@@ -516,6 +516,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | Error block | `ErrorDisplay` | For a read, `ReadFailure`: `Failure` in place of data that never loaded, `NotRefreshed` above data that a refresh could not renew (Live data) |
 | Whole server away | `Banner` | `ConnectionNotice`, `Unreachable` (`ui/src/connection-notice.tsx`) |
 | Loading | `ShimmeringLoader`, `Skeleton` | `Loading`, `Skeleton` |
+| Progress of a running job | — | `JobProgress`, or `ProgressBar` where a page has its own headline (`ui/src/progress.tsx`); Long-running jobs |
 | Empty state | `EmptyStatePresentational` | `Empty` |
 | State label | Badge states, `StatusCode` | `Status`, `CheckStatus` |
 | Metadata tag | `Badge` | `Badge` |
@@ -656,8 +657,8 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 - No skeleton matches a list of any length. On a page that stacks several (Health), what follows a list stays hidden until that list has its first answer (`[&>[aria-busy]~*]:hidden` on the page), so the page fills from the top and nothing moves. All of them still load at the same time. A header action and a sidebar block keep their place while they load: disabled, or an empty box of their height.
 - Refetches keep the previous data on screen (`placeholderData: keepPreviousData`), also when they fail (Live data), and may dim it (`opacity-80`); never swap back to a skeleton.
 - Spinners (`Loader2 animate-spin`) only in buttons and inline status, never full page.
-- Progress: an `h-1.5 rounded-full bg-muted` track with a `bg-primary` fill, `role="progressbar"` with `aria-valuenow`, and the numbers as text beside it.
-- Unknown totals and upgrade finalization omit the percentage and `aria-valuenow`; a one-third-width fill uses `motion-safe:animate-pulse` to show activity and stays still with reduced motion. A completed counted stage shows “Finishing…” instead of estimating time remaining.
+- Progress bars come from `ProgressBar`: an `h-1.5 rounded-full bg-muted` track with a `bg-primary` fill and `role="progressbar"`. Never draw one by hand. How a job shows its progress: UI Patterns › Long-running jobs.
+- An unknown amount tints the whole track (`bg-primary/30`) and omits `aria-valuenow`. A quarter of the track travels along it, and hides with reduced motion. A partly filled bar always means an amount: never use one to show mere activity.
 
 ### Icons
 
@@ -891,6 +892,24 @@ The server sends a `live` sample every 2 s. `ui/src/connection.ts` is the one pl
 - **A change happens now or fails now.** Requests do not wait for the browser to say that it is online (`networkMode: "always"`): the server may run on the same device, and a change that waited would run later, when nobody expects it. What the server answers to a change is the new state, so it goes on screen before the read that follows.
 - **Unknown is not zero.** A read that failed never looks like 0, an empty list or "all is well". A dialog that asks for a restart says that it does not know what is streaming, not that nothing is.
 
+### Long-running jobs
+
+Imports, repairs, maintenance, conversions, moves, uploads, downloads and tests show the same block, `JobProgress`:
+
+| Part | Content |
+|---|---|
+| Left, above the bar | The step: what it does now. Server text is `lang="en"` |
+| Right, above the bar | The percentage, then the time left if the server estimates it, else the time it has run ("38% · 4 min 0 s elapsed"). Without a total only the time |
+| Below the bar | The counted amounts, in one muted line |
+
+- It stands where the job is: under the name in its row, or in its card. Never in a tooltip, because a phone has no hover. Finished jobs stay one compact line.
+- On a narrow row the numbers go under the step. Neither is truncated.
+- **Standing still.** After 60 s without progress the time left is no longer true. `idleMs` replaces it with "No progress for 4 min" (`TriangleAlert`, `text-warning-text`) and turns the bar to `warning`. A job that waits for its turn says "Waiting for a free connection" in the muted color instead: nothing is wrong with it. Pass both from the server; the browser cannot tell them apart.
+- Never invent a percentage or a time left, and never let a bar run backwards within a step.
+- The bar of an unknown amount moves, so it says that work goes on. A job that waits or was stopped gets an empty bar instead, and `ProgressBar` stops the motion while the server is away.
+- A screen reader hears a change of step (`role="status"` on it), never the numbers: the block marks them `aria-live="off"`, also inside a live region.
+- Cancel is an `outline` button beside or below the block. The result takes the place of the block and stays: a `Status`, what was done, and when.
+
 ### Charts and metrics
 
 (Supabase: [Charts](https://supabase.com/design-system/docs/ui-patterns/charts), [Metric Card](https://supabase.com/design-system/docs/fragments/metric-card))
@@ -947,6 +966,7 @@ The optional API browser at `/api/v1/docs` is Scalar's own page, not part of thi
 - When the server offers the S3 storage experiment, link to **Settings → Experiments** below **PAR2 repair** until the experiment or bucket storage is enabled. Then show **PAR2 storage · Experimental** and **Bucket connection** directly after Advanced settings. Keep both panels accessible with Advanced settings collapsed or PAR2 repair off. Playback can still need saved repairs.
 - File details keep **Check availability**, **Repair with PAR2** and **Repair via Arr** as separate actions. Availability explains STAT requests and bounded body spot checks; never imply full byte integrity. Repair explains that full source sets may be read.
 - Queued work is pending, not success. Show its state and reason, decoded provider bytes, saved bytes, verified scope and duration. Announce updates in a polite status region; keep focus in place.
+- Health and the file details show a job with the same row (`JobRow` in `ui/src/par2.tsx`): file, `Status`, cancel, then `JobProgress`.
 - Reconstruction shows completed read requests and misses separately, even when no body bytes arrive. An `InfoTip` explains that the request count includes repeat reads, failed reads and cached misses, and that one request can try several providers. Show decoded provider bytes separately. Never use request counts to infer a completion percentage or a unique article count.
 - Disable duplicate requests while pending. Offer cancellation with an accurate “Cancellation requested” response; accepted publication may still finish.
 - PAR2 status lives in Health, not Overview. Health lists pending jobs and the latest twenty results, with saved repair storage use. Each job identifies its file or source set, live phase while it runs, saved reason (labeled as the previous attempt while the job runs; a pending FUSE refresh is still shown as current), attempts, retry time, live provider/saved bytes and elapsed time. Allow cancellation from this list. Poll while a job or its FUSE refresh is pending. A saved repair waiting for refresh cannot be cancelled or requested again from the file actions. When repair cleanup pauses to protect an unreadable rollback database, show a warning `Alert` (`TriangleAlert` in `text-warning-text`) naming the affected saved database path, the server reason in `font-mono text-xs` (`lang="en"`), and how to resolve it without automatic deletion, linking to Settings → Database or Settings → Backups only when that screen manages the copy. Hide the list when PAR2 repair is off and no jobs, cleanup pause or repair bucket data exist; otherwise link to the PAR2 repair switch to turn it on.
@@ -966,7 +986,7 @@ The optional API browser at `/api/v1/docs` is Scalar's own page, not part of thi
 
 - System › version card has an "Updates" line: an outline badge for how this install gets a newer version (`In-app`, `Container image`, `Package manager`, `By hand`) and an `InfoTip` with the reason.
 - A release on offer is a page notice on System (`Alert` with `CircleArrowUp`): "infinidysk 2.1.0 is available", the version without its `v`. An install that cannot update itself shows the server's reason and the release link, and no button.
-- `Update` (`outline`, `sm`) starts the download without a dialog, because nothing is interrupted yet. Progress shows inside the notice: the numbers as text above the bar ("Downloading 9.2 MB of 15.9 MB"); the verify and check steps have no total and stay indeterminate.
+- `Update` (`outline`, `sm`) starts the download without a dialog, because nothing is interrupted yet. Progress shows inside the notice (`JobProgress`), with the numbers in the step ("Downloading 9.2 MB of 15.9 MB"); the verify and check steps have no total and stay indeterminate.
 - When the download is ready, a `Dialog` (`sm:max-w-md`) asks "Install 2.1.0 and restart?" and names open streams and running imports, as the restart dialog does. Closed, the notice keeps an `Install` action. The confirm button reads "Install and restart", then "Restarting…" until the new process answers.
 - A version that changes the database adds a warning `Alert` to the dialog: infinidysk cannot go back by itself, then the age of the newest backup with a link to Backups, "You have no backup.", or on PostgreSQL "Take a database dump first." The confirm button stays enabled. Without a database change the dialog says the previous version comes back by itself.
 - A download that failed, and an update that was put back, replace the offer with a `destructive` `Alert`: what happened in plain words, the server's detail below in `font-mono text-xs`, then `Try again` (only where the install can update itself) and `Dismiss`. The dismissal is kept in the browser.
@@ -1205,6 +1225,7 @@ Report one finding per issue with `file:line`, the rule (section › heading), a
 - [ ] Navigation: a URL per view, browser titles, skip link, back links on detail routes.
 - [ ] Feedback matches its scope.
 - [ ] Live values follow `useOutdated`; `isError` and `isSuccess` never decide over data that is there; a failed refresh is said before an empty state or a hidden section, and in a sheet or dialog; no failed read looks like zero or "all is well".
+- [ ] Running jobs use `JobProgress`: no hand-drawn bar, no step or time in a tooltip, no numbers in a live region.
 
 **Copy**
 

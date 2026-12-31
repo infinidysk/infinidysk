@@ -2315,6 +2315,12 @@
     "unsupported_format": "The browser cannot play this format ({{message}}).",
     "yes": "yes"
   },
+  "progress": {
+    "elapsed": "{{time}} elapsed",
+    "idle": "No progress for {{time}}",
+    "time_left": "{{time}} left",
+    "waiting": "Waiting for a free connection"
+  },
   "providers": {
     "add": "Add provider",
     "backbones": {
@@ -2688,9 +2694,7 @@
     },
     "finished_at": "Finished {{time}}",
     "importing": {
-      "estimating": "<step>{{step}}</step>. Estimating time left",
-      "progress": "Import progress",
-      "time_left": "{{time}} left"
+      "bar": "Import of {{name}}"
     },
     "issues": {
       "downloads": "Downloads",

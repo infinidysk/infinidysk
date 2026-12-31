@@ -11,7 +11,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Unreachable } from "./connection-notice";
 import { Failure, useTitle } from "./ui";
-import { duration, num, pct } from "./format";
+import { JobProgress } from "./progress";
+import { duration, num } from "./format";
 import { switching, useSwitching } from "./database";
 import type { MessageKey } from "./i18n";
 import type { TFunction } from "i18next";
@@ -144,30 +145,20 @@ function UpgradeProgress({ status, reconnecting }: { status: Schemas["UpgradeSta
           </h1>
         </div>
         <div className="space-y-5 border-y py-5">
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-4 text-sm">
+          <JobProgress
+            className="text-sm"
+            label={phase}
+            digits={1}
+            percent={percent}
+            step={
               <p role="status">
                 {reconnecting ? t("auth.upgrade.reconnecting") : phase}
                 {!reconnecting && step ? (
                   <span className="text-muted-foreground"> · {t("auth.upgrade.step", { step, total: upgradeSteps.length })}</span>
                 ) : null}
               </p>
-              <span className="text-muted-foreground shrink-0 tabular-nums">{percent === undefined ? "" : pct(percent, 1)}</span>
-            </div>
-            <div
-              className="bg-muted h-1.5 w-full overflow-hidden rounded-full"
-              role="progressbar"
-              aria-label={phase}
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={percent}
-            >
-              <div
-                className={`bg-primary h-full ${percent === undefined ? "motion-safe:animate-pulse" : ""}`}
-                style={{ width: percent === undefined ? "33%" : `${percent}%` }}
-              />
-            </div>
-          </div>
+            }
+          />
           {progress && counted ? (
             <dl className="space-y-3 text-sm">
               <div className="flex flex-wrap justify-between gap-x-4 gap-y-1">
@@ -226,28 +217,18 @@ function CutoverProgress({ progress }: { progress: Schemas["CutoverProgress"] | 
           </div>
         </div>
         <div className="space-y-5 border-y py-5">
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-4 text-sm">
+          <JobProgress
+            className="text-sm"
+            label={phase}
+            digits={1}
+            percent={percent}
+            step={
               <p role="status">
                 {phase}
                 {progress?.table ? <span className="text-muted-foreground font-mono"> · {progress.table}</span> : null}
               </p>
-              <span className="text-muted-foreground shrink-0 tabular-nums">{percent === undefined ? "" : pct(percent, 1)}</span>
-            </div>
-            <div
-              className="bg-muted h-1.5 w-full overflow-hidden rounded-full"
-              role="progressbar"
-              aria-label={phase}
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={percent}
-            >
-              <div
-                className={`bg-primary h-full ${percent === undefined ? "motion-safe:animate-pulse" : ""}`}
-                style={{ width: percent === undefined ? "33%" : `${percent}%` }}
-              />
-            </div>
-          </div>
+            }
+          />
         </div>
       </div>
     </main>

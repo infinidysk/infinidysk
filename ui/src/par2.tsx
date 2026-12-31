@@ -8,10 +8,11 @@ import { api, body, type Schemas } from "./api/client";
 import { ago, bytes, duration, num, stamp } from "./format";
 import type { MessageKey } from "./i18n";
 import { BUCKET_EXPERIMENT } from "./par2-bucket";
+import { JobProgress } from "./progress";
 import { useSettings } from "./settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { ConfirmButton, Failure, InfoTip, inlineLink, Loading, NotRefreshed, ReadFailure, Status, type Tone, useReadFailed } from "./ui";
+import { ConfirmButton, Failure, InfoTip, inlineLink, keepFocus, Loading, NotRefreshed, ReadFailure, Status, type Tone, useReadFailed } from "./ui";
 import {
   type Access,
   type BucketStatus,
@@ -205,18 +206,6 @@ function JobDetail({ job, className }: { job: Schemas["Par2Job"]; className: str
   );
 }
 
-/** The job's state, then its phase and reason. */
-function JobStatusText({ job }: { job: Schemas["Par2Job"] }) {
-  return (
-    <>
-      <span>
-        <JobState job={job} />
-      </span>
-      <JobDetail job={job} className="min-w-0 break-words" />
-    </>
-  );
-}
-
 const PENDING: readonly string[] = [Par2State.Queued, Par2State.Running, Par2State.Deferred];
 
 const pending = (job?: Schemas["Par2Job"] | null) => !!job && PENDING.includes(job.state);
@@ -264,7 +253,8 @@ function Assessment({ job }: { job: Schemas["Par2Job"] }) {
   );
 }
 
-function JobProgress({ job }: { job: Schemas["Par2Job"] }) {
+/** What a job has counted so far. */
+function JobCounts({ job }: { job: Schemas["Par2Job"] }) {
   const { t } = useTranslation();
   const transferred = bytes(job.transferred_bytes);
   return (
@@ -292,10 +282,79 @@ function JobProgress({ job }: { job: Schemas["Par2Job"] }) {
       )}
       {job.stored_bytes > 0 && <span>{t("par2.progress.saved", { size: bytes(job.stored_bytes) })}</span>}
       {job.verified_bytes > 0 && <span>{t("par2.progress.verified", { size: bytes(job.verified_bytes) })}</span>}
-      {job.duration_ms > 0 && <span>{duration(Math.ceil(job.duration_ms / 1000))}</span>}
+      {job.state !== Par2State.Running && job.duration_ms > 0 && <span>{duration(Math.ceil(job.duration_ms / 1000))}</span>}
       <span>{t("par2.progress.attempts", { attempts: job.attempts })}</span>
       {job.state === Par2State.Deferred && <span>{t("par2.progress.retry_after", { time: stamp(job.next_at) })}</span>}
     </>
+  );
+}
+
+const jobTones: Record<Par2StateName, Tone> = {
+  queued: "muted",
+  running: "primary",
+  available: "success",
+  verified: "success",
+  repaired: "success",
+  deferred: "warning",
+  damaged: "destructive",
+  unavailable: "destructive",
+  failed: "destructive",
+  cancelled: "muted",
+};
+
+/** One job: its state, what it does now and its numbers. The Health list and the file details show it the same way. */
+function JobRow({
+  job,
+  name,
+  cancel,
+  busy,
+  onCancel,
+}: {
+  job: Schemas["Par2Job"];
+  name?: ReactNode;
+  cancel: string;
+  busy: boolean;
+  onCancel: () => void;
+}) {
+  const { t } = useTranslation();
+  const counts = <JobCounts job={job} />;
+  return (
+    <div className="space-y-1.5 text-xs">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        {name && <div className="min-w-0 flex-1 basis-48 text-sm break-all">{name}</div>}
+        <Status tone={known(job.state) ? jobTones[job.state] : "muted"}>
+          <span>
+            <JobState job={job} />
+          </span>
+        </Status>
+        {pending(job) && (
+          <Button ref={keepFocus} type="button" variant="outline" size="xs" disabled={busy} onClick={onCancel}>
+            {cancel}
+          </Button>
+        )}
+      </div>
+      {job.state === Par2State.Running ? (
+        <>
+          <JobProgress
+            label={t("par2.jobs.current")}
+            step={<span lang="en">{job.phase}</span>}
+            // Reconstruction has no total for the whole job, so its count is of the current step only (DESIGN.md › PAR2 work).
+            percent={job.verify_only && job.total_articles > 0 ? Math.min(100, (job.checked_articles / job.total_articles) * 100) : undefined}
+            aside={job.duration_ms > 0 ? t("progress.elapsed", { time: duration(Math.ceil(job.duration_ms / 1000)) }) : undefined}
+          >
+            {counts}
+          </JobProgress>
+          <JobDetail job={{ ...job, phase: null }} className="text-muted-foreground block break-words" />
+        </>
+      ) : (
+        <>
+          <JobDetail job={job} className="text-muted-foreground block break-words" />
+          <div aria-live="off" className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 tabular-nums">
+            {counts}
+          </div>
+        </>
+      )}
+    </div>
   );
 }
 
@@ -687,6 +746,7 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
   });
   if (status.isError && !status.data) return <Failure error={status.error} />;
   const enabled = status.data?.enabled ?? false;
+  const jobs = [status.data?.repair, status.data?.verification].filter((job) => job != null);
   return (
     <section className="space-y-2" aria-label={t("par2.actions.label")}>
       <div className="flex flex-wrap gap-2">
@@ -713,32 +773,20 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
       <NotRefreshed query={status} />
       {!enabled && <EnableHint className="text-muted-foreground text-xs" />}
       {!hasNzb && <p className="text-muted-foreground text-xs">{t("par2.actions.needs_nzb")}</p>}
-      <div role="status" className="text-muted-foreground space-y-1 text-xs">
+      {/* A new state, step or reason is announced by itself, without the numbers around it. */}
+      <div role="status" aria-atomic="false" className="space-y-3">
         {status.data?.refresh_pending && !status.data.repair && (
-          <p>{t("par2.actions.refresh_pending")}</p>
+          <p className="text-muted-foreground text-xs">{t("par2.actions.refresh_pending")}</p>
         )}
-        {([false, true] as const).map((verify) => {
-          const job = verify ? status.data?.verification : status.data?.repair;
-          return (
-            job && (
-              <div key={String(verify)} className="flex flex-wrap items-center gap-2">
-                <JobStatusText job={job} />
-                <JobProgress job={job} />
-                {pending(job) && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={act.isPending}
-                    onClick={() => act.mutate({ verify, cancel: true })}
-                  >
-                    {t("common.cancel")}
-                  </Button>
-                )}
-              </div>
-            )
-          );
-        })}
+        {jobs.map((job) => (
+          <JobRow
+            key={job.id}
+            job={job}
+            cancel={t("common.cancel")}
+            busy={act.isPending}
+            onCancel={() => act.mutate({ verify: job.verify_only, cancel: true })}
+          />
+        ))}
       </div>
       {status.data?.coverage && <Coverage coverage={status.data.coverage} hasRepairJob={!!status.data.repair} />}
     </section>
@@ -814,6 +862,26 @@ export function useCleanupPause(resolution: Schemas["CleanupResolution"]) {
   return { pause: pause?.resolution === resolution ? pause : undefined, query };
 }
 
+/** The file a job works on, above its folder, or the source set when no file is known. */
+function JobFile({ job }: { job: Schemas["Par2Job"] }) {
+  const { t } = useTranslation();
+  const path = job.file_path ?? job.item_id;
+  if (!path) return t("par2.jobs.source_set", { id: job.id });
+  const at = path.lastIndexOf("/") + 1;
+  return (
+    <>
+      {job.item_id ? (
+        <Link className="font-medium hover:underline" to={`/explorer?item=${job.item_id}`}>
+          {path.slice(at)}
+        </Link>
+      ) : (
+        <span className="font-medium">{path.slice(at)}</span>
+      )}
+      {at > 1 && <span className="text-muted-foreground block text-xs">{path.slice(0, at)}</span>}
+    </>
+  );
+}
+
 export function Par2Jobs() {
   const { t } = useTranslation();
   const client = useQueryClient();
@@ -882,42 +950,8 @@ export function Par2Jobs() {
         <div className="divide-y rounded-lg border" aria-label={t("par2.jobs.list_label")}>
           <p className="px-3 py-2 text-sm font-medium">{t("par2.jobs.list_title")}</p>
           {jobs.map((job) => (
-            <div key={job.id} className="space-y-1 px-3 py-2 text-xs">
-              <div className="flex flex-wrap items-center gap-2">
-                {job.item_id ? (
-                  <Link className="min-w-0 break-all underline" to={`/explorer?item=${job.item_id}`}>
-                    {job.file_path ?? job.item_id}
-                  </Link>
-                ) : (
-                  <span className="min-w-0 break-all">{job.file_path ?? t("par2.jobs.source_set", { id: job.id })}</span>
-                )}
-                <span>
-                  <JobState job={job} />
-                </span>
-                {pending(job) && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={cancelJob.isPending}
-                    onClick={() => cancelJob.mutate(job.id)}
-                  >
-                    {t("par2.jobs.cancel")}
-                  </Button>
-                )}
-              </div>
-              {job.state === Par2State.Running && (
-                <progress
-                  className="h-1 w-full accent-primary"
-                  aria-label={t("par2.jobs.current")}
-                  max={job.verify_only && job.total_articles > 0 ? job.total_articles : undefined}
-                  value={job.verify_only && job.total_articles > 0 ? job.checked_articles : undefined}
-                />
-              )}
-              <JobDetail job={job} className="block break-words text-muted-foreground" />
-              <div className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-1">
-                <JobProgress job={job} />
-              </div>
+            <div key={job.id} className="px-3 py-2.5">
+              <JobRow job={job} name={<JobFile job={job} />} cancel={t("par2.jobs.cancel")} busy={cancelJob.isPending} onCancel={() => cancelJob.mutate(job.id)} />
             </div>
           ))}
         </div>

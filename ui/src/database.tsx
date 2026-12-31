@@ -4,11 +4,12 @@ import { CircleAlert, DatabaseZap, Eye, EyeOff, Loader2, PlugZap, TriangleAlert 
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "./api/client";
-import { ago, bytes, num, pct, stamp } from "./format";
+import { ago, bytes, num, stamp } from "./format";
 import type { MessageKey } from "./i18n";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ConfirmButton, ConfirmDialog, Failure, Field, IconButton, NotRefreshed, ReadFailure, SettingsPanel, SettingsSection, Status, TextConfirmDialog } from "./ui";
+import { JobProgress } from "./progress";
 import { notAPassword } from "./settings";
 import { CleanupPaused, useCleanupPause } from "./par2";
 
@@ -278,33 +279,18 @@ function Move({ migration, target }: { migration: Migration; target?: string | n
         </p>
       )}
       {copying ? (
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="flex min-w-0 items-center gap-2">
-              <Loader2 className="text-primary size-3.5 shrink-0 animate-spin" />
-              <span className="truncate">
-                {label}
-                {migration.table && <span className="text-muted-foreground font-mono"> · {migration.table}</span>}
-              </span>
-            </span>
-            <span className="text-muted-foreground shrink-0 tabular-nums">
-              {migration.total ? `${num(migration.done)} / ${num(migration.total)} · ${pct(percent!)}` : ""}
-            </span>
-          </div>
-          <div
-            className="bg-muted h-1.5 overflow-hidden rounded-full"
-            role="progressbar"
-            aria-label={label}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={percent}
-          >
-            <div
-              className={percent === undefined ? "bg-primary/40 h-full w-1/3 motion-safe:animate-pulse" : "bg-primary h-full transition-[width]"}
-              style={percent === undefined ? undefined : { width: `${percent}%` }}
-            />
-          </div>
-        </div>
+        <JobProgress
+          label={label}
+          step={
+            <>
+              <span role="status">{label}</span>
+              {migration.table && <span className="text-muted-foreground font-mono"> · {migration.table}</span>}
+            </>
+          }
+          percent={percent}
+        >
+          {migration.total > 0 && `${num(migration.done)} / ${num(migration.total)}`}
+        </JobProgress>
       ) : migration.state === "syncing" ? (
         <dl className="space-y-2 text-sm">
           <div className="flex flex-wrap justify-between gap-x-4 gap-y-1">
