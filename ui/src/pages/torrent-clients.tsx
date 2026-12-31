@@ -1,4 +1,4 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Copy, Info, KeyRound, Pencil, Plus, Trash2, TriangleAlert } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -21,6 +21,7 @@ import {
   usernameFor,
 } from "../debrid";
 import { useDebridAccounts } from "../debrid-accounts";
+import { ago, stamp } from "../format";
 import {
   copyPending,
   copyText,
@@ -77,6 +78,15 @@ export function TorrentClients({ first, address, connection }: { /** Nothing is 
   const save = usePatchSettings();
   const query = useQueryClient();
   const accountViews = useDebridAccounts().data;
+  const revision = settings.data?.revision;
+  // By revision: a changed login has another status at once.
+  const used = useQuery({
+    queryKey: ["torrents", "clients", revision],
+    queryFn: () => body(api.GET("/api/v1/torrents/clients")),
+    enabled: !!settings.data?.settings.torrents.clients.length,
+    refetchInterval: 15_000,
+    placeholderData: keepPreviousData,
+  });
   const [editing, setEditing] = useState<Editing<TorrentClient> | null>(null);
   if (!settings.data) return null;
 
@@ -187,6 +197,7 @@ export function TorrentClients({ first, address, connection }: { /** Nothing is 
                       <span className="block truncate font-medium">{c.name}</span>
                       <PolicyLine client={c} account={accounts.find((a) => a.id === c.account)} />
                       <AccountTrouble account={accountViews?.find((a) => a.id === c.account)} />
+                      <Use status={used.data?.find((s) => s.id === c.id)} refuses={!!refusesAll(c)} />
                       <Login client={c} />
                     </div>
                     <div className="flex shrink-0 gap-2 max-sm:[&_button]:size-9">
@@ -276,6 +287,33 @@ function AccountTrouble({ account }: { account?: Schemas["DebridAccountView"] })
         {t("torrent_clients.account_link")}
       </Link>
     </p>
+  );
+}
+
+/** Which Arr signs in with a login, when it last called, and what a person should change. */
+function Use({ status, refuses }: { status?: Schemas["TorrentClientStatus"]; /** The row says already that every torrent is refused. */ refuses: boolean }) {
+  const { t } = useTranslation();
+  if (!status) return null;
+  const { arrs, last_call_at: called, refused_last_day: refused } = status;
+  return (
+    <div className="text-muted-foreground space-y-1 text-xs">
+      <p className="flex flex-wrap gap-x-3 gap-y-0.5">
+        {arrs.length > 0 ? <span>{t("torrent_clients.used_by", { arrs: arrs.map((a) => a.name).join(", ") })}</span> : called == null && <span>{t("torrent_clients.unused")}</span>}
+        {called != null && <span title={stamp(called)}>{t("torrent_clients.last_call", { time: ago(called) })}</span>}
+        {refused > 0 && (
+          <Link to="/queue/torrents" className={inlineLink}>
+            {t("torrent_clients.refused", { count: refused })}
+          </Link>
+        )}
+      </p>
+      {/* The first warning is about the missing account or choice, if there is one. */}
+      {status.warnings.slice(refuses ? 1 : 0).map((warning) => (
+        <p key={warning} lang="en" className="flex items-start gap-2 text-warning-text">
+          <TriangleAlert className="mt-px size-3.5 shrink-0" />
+          {warning}
+        </p>
+      ))}
+    </div>
   );
 }
 

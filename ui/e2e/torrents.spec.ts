@@ -308,6 +308,35 @@ test("the Torrents tab leaves the seen marker of the Usenet tab alone", async ({
   expect(history, "the Torrents tab reads no NZB history").toEqual([]);
 });
 
+test("a file kept for its replacement says so, and a person can end that", async ({ signedIn: page, simulator }) => {
+  const pack = await simulator.pack(files("kept"));
+  await connect(page);
+  expect(await addMagnet(page, ACCOUNT, pack.magnet)).toBe("added");
+  await expect.poll(async () => (await jobs(page, "finished"))[0]?.state).toBe("completed");
+  const [file] = (await api(page).get("/api/v1/files?kind=torrent_file")).json<Schemas["FilePage"]>().entries;
+  // Only an Arr that replaces a file makes one, so the answers are made here. `debrid.rs` tests the real ones.
+  let kept: Schemas["KeptFile"][] = [
+    { id: ACCOUNT, item_id: file!.item_id!, name: file!.name, path: file!.path, arr: ACCOUNT, arr_name: "Sonarr", reason: "upgrade", since: Date.now() - 2 * 86_400_000 },
+  ];
+  await page.route((url) => url.pathname.startsWith("/api/v1/health/kept"), (route) => {
+    if (route.request().method() !== "DELETE") return route.fulfill({ json: { files: kept, total: kept.length, overdue: kept.length } });
+    expect(new URL(route.request().url()).pathname).toBe(`/api/v1/health/kept/${ACCOUNT}`);
+    kept = [];
+    return route.fulfill({ status: 204 });
+  });
+  await page.goto(MAIN.health.path);
+  await expect(page.getByRole("heading", { name: msg("kept.overdue", { count: 1 }) })).toBeVisible();
+  await page.getByRole("link", { name: file!.name }).click();
+  const sheet = page.getByRole("dialog", { name: file!.name });
+  await expect(sheet.getByText(msg("kept.title"))).toBeVisible();
+  await expect(sheet).toContainText("Sonarr");
+  await sheet.getByRole("button", { name: msg("kept.end") }).click();
+  const confirm = page.getByRole("alertdialog", { name: msg("kept.end_title") });
+  await confirm.getByRole("button", { name: msg("kept.end") }).click();
+  await expect(sheet.getByText(msg("kept.title"))).toHaveCount(0);
+  expect(kept).toEqual([]);
+});
+
 test("an install without Usenet counts what comes from debrid, apart from providers", async ({ signedIn: page, simulator }) => {
   const pack = await simulator.pack({ name: "played", files: [{ path: "played.mkv", size: 4_000_000 }] });
   await connect(page);

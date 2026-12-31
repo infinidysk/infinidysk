@@ -71,6 +71,7 @@ import { copyStreamLink, download, playable, Player } from "./player";
 import { FilePin, PinBadge } from "../pins";
 import { Reconnect } from "./debrid";
 import { HostedFileHealth } from "./hosted-health";
+import { KeptFile } from "./kept-files";
 import { Par2Actions } from "../par2";
 
 type Entry = Schemas["FileEntry"];
@@ -910,6 +911,7 @@ function Details({
                       {t("explorer.action.remove")}
                     </Button>
                   </div>
+                  {file && <KeptFile id={id} />}
                   {entry.hosted && <HostedAccess hosted={entry.hosted} />}
                   {entry.hosted && <HostedFileHealth id={id} down={isDown(entry)} />}
                   {usenet && <FilePin key={id} id={id} />}

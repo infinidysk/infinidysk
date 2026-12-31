@@ -201,6 +201,27 @@ test("the choice stays in the sheet when only the account could be saved", async
   expect(await logins(page)).toMatchObject([{ account: account(2, "real_debrid", "").id, downloads: true }]);
 });
 
+test("a login shows the app that calls with it, and its warnings", async ({ signedIn: page }) => {
+  await store(page, { debrid: { accounts: [account(1, "torbox", "TorBox")] } });
+  await store(page, {
+    torrents: { clients: [{ id: account(3, "torbox", "").id, name: "Sonarr", username: "sonarr", account: account(1, "torbox", "").id, downloads: false }] },
+  });
+  await page.goto(CLIENTS.path);
+  await expect(row(page, "Sonarr").getByText(msg("torrent_clients.unused"))).toBeVisible();
+  // An app signs in the way it does at qBittorrent.
+  const [login] = await logins(page);
+  const { value } = (await api(page).get(`/api/v1/settings/keys/torrents.clients.${login!.id}.password`)).json<{ value: string }>();
+  const version = await page.evaluate(async (password) => {
+    await fetch("/qbittorrent/api/v2/auth/login", { method: "POST", body: new URLSearchParams({ username: "sonarr", password }) });
+    return (await fetch("/qbittorrent/api/v2/app/webapiVersion")).status;
+  }, value);
+  expect(version).toBe(200);
+  await page.reload();
+  await expect(row(page, "Sonarr").getByText("Last call")).toBeVisible();
+  const [status] = (await api(page).get("/api/v1/torrents/clients")).json<Schemas["TorrentClientStatus"][]>();
+  for (const warning of status!.warnings) await expect(row(page, "Sonarr").getByText(warning)).toBeVisible();
+});
+
 test("the torrent logins come first where nothing uses Usenet", async ({ signedIn: page }) => {
   const order = async () => {
     const [torrents, sab] = await Promise.all(["torrent_clients.title", "settings.sab.connection"].map((key) => page.getByText(msg(key), { exact: true }).boundingBox()));

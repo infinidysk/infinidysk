@@ -11,6 +11,7 @@ import type { MessageKey } from "../i18n";
 import { useDebridOnly } from "../debrid-accounts";
 import { useSettings } from "../settings";
 import { HostedFiles } from "./hosted-health";
+import { KeptFiles } from "./kept-files";
 import { Par2Jobs } from "../par2";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -907,6 +908,7 @@ export function Health() {
       <Reconcile />
       <Attention />
       <HostedFiles />
+      <KeptFiles />
       {usenet && <Schedule />}
       <Par2Jobs />
       <Rejected />

@@ -20,15 +20,22 @@
     "clients": {
       "here_one": "sends to infinidysk through {{count, number}} download client",
       "here_other": "sends to infinidysk through {{count, number}} download clients",
-      "none_here": "add infinidysk as a SABnzbd download client in this Arr"
+      "none_here": "add infinidysk as a SABnzbd download client in this Arr",
+      "none_here_torrents": "add infinidysk as a qBittorrent download client in this Arr"
     },
     "connected": "Connected",
     "discovered": {
       "checked": "checked {{when}}",
       "clients": "SABnzbd download clients",
+      "login": "Login: {{name}}",
+      "login_about": "About Unconfirmed",
+      "login_hint": "It has the address of this install, but it never signed in with a torrent login. Press Test in this Arr.",
+      "login_unknown": "Unconfirmed",
       "looking": "Looking for download clients…",
       "no_category": "no category",
-      "none": "None. Add this install to the Arr as a SABnzbd download client."
+      "none": "None. Add this install to the Arr as a SABnzbd download client.",
+      "torrent_clients": "Torrent clients",
+      "torrent_none": "None. Add this install to the Arr as a qBittorrent download client."
     },
     "edit": "Edit {{name}}",
     "empty": {
@@ -992,6 +999,25 @@
     },
     "title": "Torrent files"
   },
+  "kept": {
+    "end": "Stop keeping it",
+    "end_message": "infinidysk no longer waits for the new file. This one stays for now, but a cleanup can remove it once no Arr and no library link uses it. Check in the Arr that the new file plays first.",
+    "end_title": "Stop keeping this file?",
+    "ended": "The file is no longer kept for its replacement",
+    "more_one": "And {{count, number}} more file.",
+    "more_other": "And {{count, number}} more files.",
+    "overdue_one": "{{count, number}} file still waits for its replacement",
+    "overdue_other": "{{count, number}} files still wait for their replacements",
+    "overdue_about": "infinidysk has waited for more than a day for proof that their new files are there, and keeps the old ones until then. Open a file to stop keeping it.",
+    "removed_arr": "An Arr that is no longer in the settings",
+    "title": "Kept until its replacement is proved",
+    "until": "infinidysk keeps this file until the Arr has a new one that is proved to be there. No cleanup removes it before.",
+    "why": {
+      "missing": "{{arr}} no longer lists it since {{time}}.",
+      "repair": "{{arr}} was asked for another release {{time}}.",
+      "upgrade": "{{arr}} replaced it {{time}}."
+    }
+  },
   "layout": {
     "account": {
       "auth_off": "Authentication off",
@@ -1386,7 +1412,7 @@
         "confirm": "Files that two runs at least 20 hours apart found unused are removed from infinidysk. They stay at your debrid service. Run a dry run first to see the list.",
         "how": "How it works: Remove unused torrent files",
         "rules": {
-          "imports": "A file that waits for an import is given up only when its torrent left the download client a day ago and the Arr's queue, history and library do not have it. A late import takes it back.",
+          "imports": "A file that waits for an import is given up only when its torrent left the download client a day ago and the Arr’s queue, history and library do not have it. A late import takes it back.",
           "library": "Files go only while your library folders cover every root folder of every enabled Arr and can be read. Until then every file stays, and the report says what is missing.",
           "meaning": "A file is unused when no Arr has or awaits it, no symlink or STRM file in your library folders points to it, it is in no download list or history, and nobody plays it.",
           "review": "It waits for you to review the list when a library folder left the settings or lost most of its links since the last run, or when too many files are unused at once.",
@@ -3920,6 +3946,7 @@
       "one_each": "Make one login for each Arr. infinidysk tells the Arrs apart by it, so two Arrs on one login take each other’s downloads.",
       "refusal": "After a refused torrent, Sonarr and Radarr try the next release within seconds. They do not show why it was refused."
     },
+    "last_call": "Last call {{time}}",
     "locked": "Torrent logins are set by environment variables and cannot be changed here.",
     "logins": "Torrent logins",
     "no_account": {
@@ -3942,6 +3969,8 @@
         "strict_blurb": "Takes a torrent only when TorBox has it ready. Everything else is refused, and the Arr tries its next release within seconds."
       }
     },
+    "refused_one": "{{count, number}} torrent refused in the last 24 h",
+    "refused_other": "{{count, number}} torrents refused in the last 24 h",
     "refuses": {
       "no_account": "Refuses every torrent: pick a debrid account for this login",
       "no_choice": "Refuses every torrent: choose whether the service may download"
@@ -3978,6 +4007,8 @@
       "torrents": "Its torrents"
     },
     "title": "Torrents from Sonarr and Radarr",
+    "unused": "No Arr uses it yet",
+    "used_by": "Used by {{arrs}}",
     "username": "Username",
     "view": "View the login of {{name}}"
   },

@@ -28,7 +28,6 @@
   try {
     const { Nav } = await import("/src/layout.tsx");
     client.setQueryData(["queue"], [{ id: "a" }, { id: "b" }, { id: "c" }]);
-    client.setQueryData(["torrents", "count"], { torrents: [], total: 0 });
     client.setQueryData(["settings"], sources([{ id: "p" }], []));
     client.setQueryData(["health", "summary"], []);
     client.setQueryData(["arr-status"], {
@@ -56,9 +55,20 @@
     await act(async () => client.setQueryData(["arr-status"], { instances: [], categories: [] }));
     check(queueLink().querySelectorAll("span.rounded-full").length === 0, "No issues must leave no counters");
 
-    // Running torrents count too, and without Usenet the link goes to their list.
-    await act(async () => client.setQueryData(["torrents", "count"], { torrents: [], total: 2 }));
+    // An install without an account and a login asks nothing about torrents.
+    const torrents = ["torrents", "count", "active"];
+    const accounts = ["debrid", "accounts"];
+    for (const key of [torrents, accounts]) check(client.getQueryState(key)?.fetchStatus !== "fetching", `${key.join("/")} was asked for`);
+
+    // Running torrents count too, and files in trouble at an account that serves.
+    client.setQueryData(torrents, 2);
+    client.setQueryData(accounts, [{ state: "ready", troubled_files: 2 }, { state: "unauthorized", troubled_files: 9 }]);
+    await act(async () => client.setQueryData(["settings"], sources([{ id: "p" }], [{ id: "a" }])));
     check(queueLink().textContent.includes("2 in queue"), `Missing torrent count: ${queueLink().textContent}`);
+    const health = document.querySelector('a[href="/health"]').textContent;
+    check(health.includes("2 torrent files with problems"), `Missing count of torrent files: ${health}`);
+
+    // Without Usenet the link goes to their list.
     for (const [providers, accounts, href] of [
       [[{ id: "p" }], [{ id: "a" }], "/queue"],
       [[], [{ id: "a" }], "/queue/torrents"],
