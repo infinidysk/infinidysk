@@ -373,6 +373,36 @@ async fn equal_names_and_sizes_match_by_their_folders() {
     }
 }
 
+/// `TorBox` lists the file with an `and`, and the folder as it is.
+#[tokio::test]
+async fn a_name_with_an_ampersand_is_the_same_name() {
+    for rig in Rig::both().await {
+        let pack = Pack::builder("Placeholder & Pack")
+            .file("Part One & Two.mkv", 5_000)
+            .file("Part Three.mkv", 5_000)
+            .build();
+        rig.fake.hold(&pack, Supply::Cached);
+        rig.fake.users_item(&pack, Stage::Ready);
+        let Added::Item(id) = rig.account.add(&torrent(&pack), true).await.unwrap() else {
+            panic!("not added")
+        };
+        let mut item = rig.item(id.as_str()).await;
+        if item.state == RemoteState::NeedsSelection {
+            let all: Vec<_> = item.files.iter().map(|f| f.id.clone()).collect();
+            rig.account.select(&id, &all, true).await.unwrap();
+            rig.fake.advance(Duration::from_mins(10));
+            item = rig.item(id.as_str()).await;
+        }
+        let there = |name: &str| item.files.iter().any(|f| f.path.concat().contains(name));
+        assert_eq!(there("One and Two"), rig.is_torbox());
+        // As a job binds a file: with the path in the torrent.
+        let mut file = bind(&item, &pack, 0).unwrap();
+        file.path = vec!["Part One & Two.mkv".to_owned()];
+        let mut reader = rig.account.open(file, ReadMode::Playback, None).unwrap();
+        assert_eq!(reader.read_u8().await.unwrap(), pack.bytes(0, 0..1)[0]);
+    }
+}
+
 #[tokio::test]
 async fn an_item_that_is_not_the_torrent_is_refused() {
     for shape in [

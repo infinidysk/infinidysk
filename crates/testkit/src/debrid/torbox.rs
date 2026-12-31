@@ -609,11 +609,22 @@ fn ratio(done: u64, total: u64) -> f64 {
     f64::from(u32::try_from(percent).unwrap_or(100)) / 100.0
 }
 
+/// Measured: an `&` in a file name is listed as `and`, and the folder keeps its own.
+fn listed(path: &str) -> String {
+    let (folders, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let name = name.replace('&', "and");
+    if folders.is_empty() {
+        name
+    } else {
+        format!("{folders}/{name}")
+    }
+}
+
 fn file(hash: &str, file: &RemoteFile, top: Option<&str>) -> Value {
     // MODEL: an archive has no folder.
     let name = match top {
-        Some(top) if !file.zipped => format!("{top}/{}", file.path),
-        _ => file.path.clone(),
+        Some(top) if !file.zipped => format!("{top}/{}", listed(&file.path)),
+        _ => listed(&file.path),
     };
     json!({
         "id": file.id,
@@ -626,7 +637,7 @@ fn file(hash: &str, file: &RemoteFile, top: Option<&str>) -> Value {
         "s3_path": format!("{hash}/{name}"),
         "infected": false,
         "mimetype": media_type(file.name()),
-        "short_name": file.name(),
+        "short_name": listed(file.name()),
         "absolute_path": format!("/downloads/{name}"),
         "opensubtitles_hash": null,
     })
@@ -754,10 +765,10 @@ fn cached(account: &mut Account, ask: &Ask, now: Duration) -> Result<Reply, Repl
                         let name = file.path.last().map_or("", String::as_str);
                         json!({
                             "id": id,
-                            "name": file.joined(),
+                            "name": listed(&file.joined()),
                             "size": file.size,
                             "opensubtitles_hash": null,
-                            "short_name": name,
+                            "short_name": listed(name),
                             "mimetype": media_type(name),
                         })
                     })
