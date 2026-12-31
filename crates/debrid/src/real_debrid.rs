@@ -580,7 +580,8 @@ pub(crate) async fn link(api: Api<'_>, file: &FileRef) -> Result<Url, Fault> {
         return Ok(url);
     }
     // It leads to another file, so the order is of no help. Ask before making links.
-    let mut lost = false;
+    // Links that nobody looked at prove nothing.
+    let mut lost = links.len() > MAX_SEARCH + 1;
     for link in others(&links, place).take(MAX_SEARCH) {
         match ask(api, link, ours).await? {
             Leads::ToFile => {
