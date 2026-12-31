@@ -8,7 +8,7 @@ import { ago, bytes, num, pct, stamp } from "./format";
 import type { MessageKey } from "./i18n";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { ConfirmButton, ConfirmDialog, Failure, Field, IconButton, SettingsPanel, SettingsSection, Status, TextConfirmDialog } from "./ui";
+import { ConfirmButton, ConfirmDialog, Failure, Field, IconButton, NotRefreshed, SettingsPanel, SettingsSection, Status, TextConfirmDialog } from "./ui";
 import { notAPassword } from "./settings";
 import { CleanupPaused, useCleanupPause } from "./par2";
 
@@ -103,7 +103,7 @@ export function DatabasePanel({ title, description }: { title: string; descripti
               </p>
             ) : null}
           </div>
-          {view.isError && <Failure error={view.error} />}
+          <NotRefreshed query={view} />
           {!data.env_managed && data.backend === "postgres" && <Rollback copy={data.rollback} />}
           {!data.env_managed && data.backend === "sqlite" && (data.migration ? <Move migration={data.migration} target={data.target} /> : <Start folder={data.sqlite_path?.replace(/\/[^/]*$/, "") || "/"} />)}
         </SettingsPanel>

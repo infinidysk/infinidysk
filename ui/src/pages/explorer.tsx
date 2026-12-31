@@ -42,8 +42,8 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import {
-  CheckStatus,
   checkRepairs,
+  CheckStatus,
   ConfirmButton,
   Empty,
   Failure,
@@ -52,6 +52,7 @@ import {
   IconButton,
   InfoTip,
   Loading,
+  NotRefreshed,
   PAGE,
   PageHeader,
   Pager,
@@ -787,7 +788,7 @@ function Details({
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
           {details.isPending ? (
             <Loading />
-          ) : details.isError ? (
+          ) : !details.data ? (
             <Failure error={details.error} />
           ) : (
             (() => {
@@ -795,6 +796,7 @@ function Details({
               const file = entry.kind === "file";
               return (
                 <div className="space-y-6">
+                  <NotRefreshed query={details} />
                   <div className="flex flex-wrap gap-2">
                     {file && playable(entry.name) && (
                       // The player is a dialog of its own; close these details first so modals never stack.
@@ -1297,12 +1299,13 @@ export function Explorer() {
       {flat ? (
         list.isPending ? (
           <Loading />
-        ) : list.isError ? (
+        ) : !list.data ? (
           <Failure error={list.error} />
         ) : list.data.total === 0 && !filtered ? (
           <Empty title={t("explorer.empty.title")}>{t("explorer.empty.description")}</Empty>
         ) : (
           <>
+            <NotRefreshed query={list} className="mb-3" />
             {list.data.total > 0 && (
               <p className="text-muted-foreground mb-2 tabular-nums">
                 {offset === 0 && list.data.entries.length >= list.data.total

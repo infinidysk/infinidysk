@@ -1,7 +1,8 @@
 import { type ComponentProps, createContext, type ReactNode, type Ref, useContext, useEffect, useId, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import type { UseQueryResult } from "@tanstack/react-query";
 import { useLocation } from "react-router";
-import { ChevronLeft, ChevronRight, CircleAlert, Ellipsis, Glasses, Info, Loader2, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, CircleAlert, Ellipsis, Glasses, Info, Loader2, Plus, RefreshCw, RotateCcw, Trash2, TriangleAlert } from "lucide-react";
 import { RadioGroup } from "radix-ui";
 import { cn } from "@/lib/utils";
 import { FieldContext } from "@/lib/field";
@@ -34,6 +35,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { HttpError, type Schemas } from "./api/client";
+import { useConnection } from "./connection";
+import { lastTime } from "./format";
 import type { MessageKey } from "./i18n";
 import { StaleSettings, useSettings } from "./settings";
 
@@ -94,6 +97,60 @@ export function Failure({ error, className }: { error: Error; className?: string
         {error.message}
       </AlertDescription>
     </Alert>
+  );
+}
+
+/** For a button that goes away once its action worked: the focus moves to the page instead of getting lost. */
+export const keepFocus = () =>
+  requestAnimationFrame(() => {
+    if (document.activeElement === document.body) document.getElementById("main")?.focus({ preventScroll: true });
+  });
+
+/** "Try again" for a read that failed. It keeps the focus while it runs, and hands it on when it goes away. */
+export function TryAgain({ query, size = "xs" }: { query: UseQueryResult<unknown>; size?: "xs" | "sm" }) {
+  const { t } = useTranslation();
+  return (
+    <Button
+      type="button"
+      size={size}
+      variant="outline"
+      aria-disabled={query.isFetching || undefined}
+      className="aria-disabled:opacity-50"
+      onClick={() => {
+        if (!query.isFetching) void query.refetch().then(keepFocus);
+      }}
+    >
+      <RefreshCw /> {t("common.try_again")}
+    </Button>
+  );
+}
+
+/**
+ * Above data that a refresh could not renew: since when it is old, why, and another try. The data stays. Renders nothing
+ * while the data is current, and nothing while the whole server is away, which `ConnectionNotice` says once for the page.
+ */
+export function NotRefreshed({ query, className }: { query: UseQueryResult<unknown>; className?: string }) {
+  const { state } = useConnection();
+  const { error, data, dataUpdatedAt } = query;
+  if (!error || data === undefined || state === "lost") return null;
+  return (
+    <div role="status" className={cn("flex flex-wrap items-center gap-x-3 gap-y-1 text-xs", className)}>
+      <p className="flex min-w-0 items-start gap-1.5">
+        <TriangleAlert className="text-warning-text mt-px size-3.5 shrink-0" aria-hidden />
+        <span className="min-w-0 wrap-anywhere">
+          {/* Server messages are English whatever the UI language; messages built in the browser are translated. */}
+          <Trans
+            i18nKey="common.not_refreshed"
+            values={{ time: lastTime(dataUpdatedAt), error: error.message }}
+            components={{
+              since: <span className="font-medium" />,
+              reason: <span className="text-muted-foreground" lang={error instanceof HttpError && error.server ? "en" : undefined} />,
+            }}
+          />
+        </span>
+      </p>
+      <TryAgain query={query} />
+    </div>
   );
 }
 

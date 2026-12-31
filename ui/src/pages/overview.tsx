@@ -6,7 +6,8 @@ import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
-import { ago, bucketTime, bytes, clock, duration, fixed, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
+import { ago, bucketTime, bytes, clock, duration, fixed, lastTime, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
+import { useConnection } from "../connection";
 import type { MessageKey } from "../i18n";
 import { parseImportReport } from "../import-report";
 import { copyText } from "../settings";
@@ -18,7 +19,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { Empty, Failure, InfoTip, inlineLink, PageHeader, Panel, ReleaseName, Status, type Tone } from "../ui";
+import { Empty, Failure, InfoTip, inlineLink, NotRefreshed, PageHeader, Panel, ReleaseName, Status, type Tone, TryAgain } from "../ui";
 
 export type Window = Schemas["Window"];
 export type Live = Schemas["LiveView"];
@@ -198,7 +199,7 @@ export function Overview() {
           <Card title={t("overview.now.title")}>
             <TilesSkeleton n={5} flush />
           </Card>
-        ) : live.isError ? (
+        ) : !live.data ? (
           <Failure error={live.error} />
         ) : (
           <Now live={live.data} />
@@ -227,10 +228,13 @@ export function Overview() {
               </Card>
               <TilesSkeleton n={6} tall />
             </>
-          ) : history.isError ? (
+          ) : !history.data ? (
             <Failure error={history.error} />
           ) : (
-            <Windowed history={history.data} span={span} />
+            <>
+              <NotRefreshed query={history} />
+              <Windowed history={history.data} span={span} />
+            </>
           )}
         </section>
         {history.data && <Reads reads={history.data.reads} />}
@@ -244,18 +248,35 @@ function FirstByteTip() {
   return <InfoTip label={t("overview.first_byte.about")}>{t("overview.first_byte.tip")}</InfoTip>;
 }
 
+const unknownChecks = {
+  health: "overview.attention.unknown.health",
+  queue: "overview.attention.unknown.queue",
+  mount: "overview.attention.unknown.mount",
+  arrs: "overview.attention.unknown.arrs",
+} as const satisfies Record<string, MessageKey>;
+
 /** What needs a decision now; each row links to where it is fixed. Renders nothing when all is well. */
 function Attention({ live }: { live?: Live }) {
   const { t } = useTranslation();
-  const summary = useQuery({ queryKey: ["health", "summary"], queryFn: () => body(api.GET("/api/v1/health/summary")) }).data;
-  const paused = useQuery({ queryKey: ["queue", "paused"], queryFn: () => body(api.GET("/api/v1/queue/paused")) }).data?.paused;
-  const status = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }).data;
-  const arr = useQuery({ queryKey: ["arr-status"], queryFn: () => body(api.GET("/api/v1/arr/status")), refetchInterval: 30_000 }).data;
+  const { state } = useConnection();
+  const checks = {
+    health: useQuery({ queryKey: ["health", "summary"], queryFn: () => body(api.GET("/api/v1/health/summary")) }),
+    queue: useQuery({ queryKey: ["queue", "paused"], queryFn: () => body(api.GET("/api/v1/queue/paused")) }),
+    mount: useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }),
+    arrs: useQuery({ queryKey: ["arr-status"], queryFn: () => body(api.GET("/api/v1/arr/status")), refetchInterval: 30_000 }),
+  };
+  const summary = checks.health.data;
+  const paused = checks.queue.data?.paused;
+  const status = checks.mount.data;
+  const arr = checks.arrs.data;
   const actionNeeded = summary?.find((s) => s.state === "action_needed")?.files ?? 0;
   const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.filter((issue) => issue.kind === "download").length, 0) ?? 0;
   const partialQueues =
     arr?.instances.flatMap((i) => i.queue_issues.flatMap((issue) => (issue.kind === "partial_queue" ? [{ name: i.name, total: issue.total }] : []))) ?? [];
-  const down = live?.providers.filter((p) => p.open_for_ms != null) ?? [];
+  // The countdown of a pause is only true while samples arrive.
+  const down = state === "stale" || state === "lost" ? [] : (live?.providers.filter((p) => p.open_for_ms != null) ?? []);
+  // Without an answer nobody knows whether all is well, so the list says what it could not check.
+  const unknown = (Object.keys(checks) as (keyof typeof checks)[]).filter((id) => checks[id].isError && !checks[id].data);
   const items: { id: string; to: string; tone: Tone; text: ReactNode }[] = [];
   if (actionNeeded > 0) items.push({ id: "action-needed", to: "/health", tone: "warning", text: t("overview.attention.action_needed", { count: actionNeeded }) });
   if (arrIssues > 0) items.push({ id: "arr-issues", to: "/queue#arr-issues", tone: "warning", text: t("overview.attention.arr_issues", { count: arrIssues }) });
@@ -293,7 +314,7 @@ function Attention({ live }: { live?: Live }) {
   if (status?.backup_warning) {
     items.push({ id: "backup", to: "/settings/backups", tone: "warning", text: <span lang="en">{status.backup_warning}</span> });
   }
-  if (items.length === 0) return null;
+  if (items.length === 0 && unknown.length === 0) return null;
   return (
     <section aria-labelledby="attention" className="mb-6">
       <h2 id="attention" className="sr-only">
@@ -308,6 +329,14 @@ function Attention({ live }: { live?: Live }) {
               </Status>
               <ChevronRight className="text-muted-foreground size-4 shrink-0" aria-hidden />
             </Link>
+          </li>
+        ))}
+        {unknown.map((id) => (
+          <li key={id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2">
+            <Status tone="muted" className="min-w-0 flex-1 whitespace-normal">
+              <span>{t(unknownChecks[id])}</span>
+            </Status>
+            <TryAgain query={checks[id]} size="sm" />
           </li>
         ))}
       </ul>
@@ -570,14 +599,14 @@ function TilesSkeleton({ n, tall, flush }: { n: number; tall?: boolean; flush?: 
   );
 }
 
-/** `flush` drops the outer border for tiles inside a card, which is already raised. */
-export function Tiles({ tiles, flush }: { tiles: [ReactNode, ReactNode, ReactNode?, ReactNode?][]; flush?: boolean }) {
+/** `flush` drops the outer border for tiles inside a card, which is already raised. `old` mutes values that were true a while ago. */
+export function Tiles({ tiles, flush, old }: { tiles: [ReactNode, ReactNode, ReactNode?, ReactNode?][]; flush?: boolean; old?: boolean }) {
   return (
     <dl className={cn("bg-border grid gap-px overflow-hidden", !flush && "rounded-lg border", grids[tiles.length])}>
       {tiles.map(([label, value, hint, spark], i) => (
         <div key={i} className="bg-card flex min-w-0 flex-col p-3">
           <dt className="text-muted-foreground text-xs">{label}</dt>
-          <dd className="mt-0.5 font-mono text-lg font-medium tabular-nums">{value}</dd>
+          <dd className={cn("mt-0.5 font-mono text-lg font-medium tabular-nums", old && "text-muted-foreground")}>{value}</dd>
           {hint && <dd className="text-muted-foreground text-xs">{hint}</dd>}
           {spark && <dd className="mt-auto pt-2">{spark}</dd>}
         </div>
@@ -588,6 +617,8 @@ export function Tiles({ tiles, flush }: { tiles: [ReactNode, ReactNode, ReactNod
 
 function Now({ live }: { live: Live }) {
   const { t } = useTranslation();
+  const { state, at } = useConnection();
+  const old = state === "stale" || state === "lost";
   const nearCap = live.article_cap > 0 && live.article_bytes >= live.article_cap * 0.9;
   // The same count as the sidebar's "Connections": busy ones, with the warm ones after them.
   const busy = live.providers.reduce((n, p) => n + p.active, 0);
@@ -596,13 +627,20 @@ function Now({ live }: { live: Live }) {
   return (
     <Card
       title={
-        <Status tone={live.reads.length > 0 ? "success" : "muted"}>
-          <span>{t("overview.now.title")}</span>
+        <Status tone={live.reads.length > 0 && !old ? "success" : "muted"}>
+          {old ? (
+            <span>
+              {t("connection.last_known")} <span className="text-muted-foreground font-normal tabular-nums">{lastTime(at)}</span>
+            </span>
+          ) : (
+            <span>{t("overview.now.title")}</span>
+          )}
         </Status>
       }
     >
       <Tiles
         flush
+        old={old}
         tiles={[
           [
             // It counts open files: a paused player keeps one open at 0 B/s.
@@ -658,7 +696,7 @@ function Now({ live }: { live: Live }) {
                   <div className="text-muted-foreground text-xs whitespace-normal wrap-anywhere">
                     {r.delivery === "fuse" ? "FUSE" : "WebDAV"} · <Client client={r.client} /> · {t("overview.now.opened", { ago: ago(r.opened_at) })}
                   </div>
-                  <Sources sources={r.sources} />
+                  <Sources sources={r.sources} old={old} />
                 </TableCell>
                 <TableCell className="hidden md:table-cell">
                   <div className="flex items-center gap-2">
@@ -670,7 +708,7 @@ function Now({ live }: { live: Live }) {
                     </span>
                   </div>
                 </TableCell>
-                <TableCell className="text-right tabular-nums">{rate(r.bps)}</TableCell>
+                <TableCell className="text-right tabular-nums">{old ? "–" : rate(r.bps)}</TableCell>
                 <TableCell className="hidden text-right tabular-nums sm:table-cell">{r.first_byte_ms == null ? "–" : millis(r.first_byte_ms)}</TableCell>
                 <TableCell className={cn("hidden text-right tabular-nums sm:table-cell", r.stalls > 0 && "text-warning-text")}>
                   {stallText(r.stalls, r.stall_ms)}
@@ -685,7 +723,7 @@ function Now({ live }: { live: Live }) {
 }
 
 /** Which providers fetched a read's articles: share of articles and their current rate. */
-function Sources({ sources }: { sources: Schemas["LiveSource"][] }) {
+function Sources({ sources, old }: { sources: Schemas["LiveSource"][]; old: boolean }) {
   const { t } = useTranslation();
   const total = sources.reduce((n, s) => n + s.articles, 0);
   if (total === 0) return null;
@@ -696,7 +734,7 @@ function Sources({ sources }: { sources: Schemas["LiveSource"][] }) {
           {s.name || t("overview.now.unknown_provider")}{" "}
           <span className="text-muted-foreground tabular-nums">
             {s.articles < total && s.articles / total > 0.99 ? `>${pct(99)}` : share(s.articles, total)}
-            {s.bps > 0 && ` · ${rate(s.bps)}`}
+            {s.bps > 0 && !old && ` · ${rate(s.bps)}`}
           </span>
         </span>
       ))}

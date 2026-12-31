@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { HttpError } from "./api/client";
 import { PROBE_MS, useConnection, useExpectedRestart } from "./connection";
 import { fixed, lastTime } from "./format";
-import { InfoTip, useTitle } from "./ui";
+import { InfoTip, keepFocus, useTitle } from "./ui";
 
 /**
  * On every page while the server does not answer: how old the values on it are. It goes away by itself. A restart that
@@ -35,7 +35,10 @@ export function ConnectionNotice({ onRetry }: { onRetry: () => Promise<void> }) 
               onClick={() => {
                 if (trying) return;
                 setTrying(true);
-                void onRetry().finally(() => setTrying(false));
+                void onRetry().finally(() => {
+                  setTrying(false);
+                  keepFocus();
+                });
               }}
             >
               {trying ? <Loader2 className="animate-spin" /> : <RefreshCw />}

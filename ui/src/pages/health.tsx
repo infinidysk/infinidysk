@@ -18,14 +18,15 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import {
-  CheckStatus,
   checkResults,
+  CheckStatus,
   ConfirmDialog,
   Failure,
   healthStates,
   healthTones,
   InfoTip,
   Loading,
+  NotRefreshed,
   PAGE,
   PageCheckbox,
   PageHeader,
@@ -836,9 +837,10 @@ function Schedule() {
   return (
     <section className="mb-6">
       <h2 className="mb-3 font-medium">{t("health.schedule.title")}</h2>
+      <NotRefreshed query={schedule} className="mb-3" />
       {schedule.isPending ? (
         <Loading />
-      ) : schedule.isError ? (
+      ) : !schedule.data ? (
         <Failure error={schedule.error} />
       ) : (
         <Panel>
@@ -939,9 +941,10 @@ export function Health() {
           </SelectContent>
         </Select>
       </div>
+      <NotRefreshed query={health} className="mb-3" />
       {health.isPending ? (
         <Loading />
-      ) : health.isError ? (
+      ) : !health.data ? (
         <Failure error={health.error} />
       ) : (
         <>

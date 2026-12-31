@@ -11,7 +11,7 @@ import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Failure, InfoTip, Loading, PageHeader, ReleaseName, Status } from "../ui";
+import { Failure, InfoTip, Loading, NotRefreshed, PageHeader, ReleaseName, Status } from "../ui";
 import { useSettings } from "../settings";
 import { BucketState, BucketUnreadable, par2Jobs, useBucketStatus } from "../par2";
 import { type BucketStatus, JOBS_UPLOADS_POLL_MS, access, bucketKey, uploading } from "../repair-bucket";
@@ -108,10 +108,11 @@ export function Stats() {
       <WriterError error={error} />
       {history.isPending ? (
         <Loading />
-      ) : history.isError ? (
+      ) : !history.data ? (
         <Failure error={history.error} />
       ) : (
         <div className="space-y-6">
+          <NotRefreshed query={history} />
           {quiet ? (
             <p className="text-muted-foreground rounded-lg border border-dashed px-6 py-8 text-center">
               {t(quietText[span])}

@@ -16,7 +16,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { Empty, Failure, IconButton, InfoTip, Loading, PAGE, PageHeader, Pager, Panel, ReleaseName, RowActions, Status } from "../ui";
+import { Empty, Failure, IconButton, InfoTip, Loading, NotRefreshed, PAGE, PageHeader, Pager, Panel, ReleaseName, RowActions, Status } from "../ui";
 
 const RING = 2 * Math.PI * 6;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -604,7 +604,8 @@ export function Queue() {
       )}
       {removeError && <Failure error={removeError} className="mb-6" />}
       <ArrIssues />
-      {error ? (
+      <NotRefreshed query={queue.isError ? queue : history} className="mb-3" />
+      {error && (!queue.data || !history.data) ? (
         <Failure error={error} />
       ) : !queue.data || !history.data || (blank && !anyHistory.data && !anyHistory.isError) ? (
         <Loading />

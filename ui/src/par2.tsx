@@ -11,7 +11,7 @@ import { BUCKET_EXPERIMENT } from "./par2-bucket";
 import { useSettings } from "./settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { ConfirmButton, Failure, InfoTip, inlineLink, Loading, Status, type Tone } from "./ui";
+import { ConfirmButton, Failure, InfoTip, inlineLink, Loading, NotRefreshed, Status, type Tone } from "./ui";
 import {
   type Access,
   type BucketStatus,
@@ -685,7 +685,7 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
     },
     onError: (error) => toast.error(error.message),
   });
-  if (status.isError) return <Failure error={status.error} />;
+  if (status.isError && !status.data) return <Failure error={status.error} />;
   const enabled = status.data?.enabled ?? false;
   return (
     <section className="space-y-2" aria-label={t("par2.actions.label")}>
@@ -710,6 +710,7 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
         />
       </div>
       {act.isError && <Failure error={act.error} />}
+      <NotRefreshed query={status} />
       {!enabled && <EnableHint className="text-muted-foreground text-xs" />}
       {!hasNzb && <p className="text-muted-foreground text-xs">{t("par2.actions.needs_nzb")}</p>}
       <div role="status" className="text-muted-foreground space-y-1 text-xs">
@@ -849,11 +850,11 @@ export function Par2Jobs() {
   // A bucket shows its state, which comes after the jobs. Health hides what follows this until then.
   if (!query.isFetched || (query.data?.bucket && !bucketStatus.isFetched)) return <Loading />;
   // Under its own heading, so the error says which part of the page failed.
-  if (query.isPending || query.isError)
+  if (!query.data)
     return (
       <section className="mb-6 space-y-3" aria-label={t("par2.jobs.label")}>
         <h2 className="font-medium">{t("par2.jobs.title")}</h2>
-        {query.isError ? <Failure error={query.error} /> : <Loading />}
+        {query.error ? <Failure error={query.error} /> : <Loading />}
       </section>
     );
   const { bucket, cleanup_pause, enabled, jobs, pending_jobs, storage_used_bytes } = query.data;
@@ -861,6 +862,7 @@ export function Par2Jobs() {
   return (
     <section className="mb-6 space-y-3" aria-label={t("par2.jobs.label")}>
       <h2 className="font-medium">{t("par2.jobs.title")}</h2>
+      <NotRefreshed query={query} />
       <p className="text-muted-foreground text-sm">{t("par2.jobs.description")}</p>
       {!enabled && <EnableHint className="text-muted-foreground text-sm" />}
       <p role="status" className="text-muted-foreground text-sm">

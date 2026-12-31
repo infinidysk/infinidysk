@@ -15,7 +15,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { Empty, Failure, Field, InfoTip, Loading, PageHeader, Panel, Status, Toggle } from "../ui";
+import { Empty, Failure, Field, InfoTip, Loading, NotRefreshed, PageHeader, Panel, Status, Toggle } from "../ui";
 import { UpdateMethod, UpdateNotice } from "../update";
 import { ReleaseNotesDialog, WhatsNewReopenDialog } from "../whats-new";
 import { ImportReportDialog } from "./overview";
@@ -69,11 +69,12 @@ export function System() {
         <SupportPack />
       </PageHeader>
       <UpdateNotice />
+      <NotRefreshed query={status} className="mb-3" />
       {/* A lone last card spans the row instead of leaving a hole. */}
       <div className="mb-6 grid gap-4 lg:grid-cols-2 lg:[&>:last-child:nth-child(odd)]:col-span-2">
         {status.isPending ? (
           <Loading />
-        ) : status.isError ? (
+        ) : !status.data ? (
           <Failure error={status.error} />
         ) : (
           <>
@@ -666,9 +667,10 @@ function Logs() {
           ))}
         </ToggleGroup>
       </div>
+      <NotRefreshed query={logs} className="mb-3" />
       {logs.isPending ? (
         <Loading />
-      ) : logs.isError ? (
+      ) : !logs.data ? (
         <Failure error={logs.error} />
       ) : shown.length === 0 ? (
         <Empty title={t("system.logs.empty_title")}>{search ? t("system.logs.no_match") : t("system.logs.empty")}</Empty>

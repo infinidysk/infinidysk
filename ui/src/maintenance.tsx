@@ -23,6 +23,7 @@ import {
   HowItWorks,
   InfoTip,
   Locked,
+  NotRefreshed,
   NumberInput,
   PAGE,
   Pager,
@@ -437,11 +438,8 @@ export function MaintenancePanel({
             </JobCard>
           ),
         )}
-        {view.isError && (
-          <p lang="en" className="text-destructive">
-            {view.error.message}
-          </p>
-        )}
+        <NotRefreshed query={view} />
+        {view.isError && !view.data && <Failure error={view.error} />}
       </div>
 
       <Runs runs={view.data?.runs ?? []} />

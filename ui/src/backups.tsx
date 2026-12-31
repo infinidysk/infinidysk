@@ -27,6 +27,7 @@ import {
   Field,
   Loading,
   Locked,
+  NotRefreshed,
   NumberInput,
   Panel,
   RowActions,
@@ -352,7 +353,8 @@ export function BackupsPanel({
             onConfirm={() => dropLegacy.mutate()}
           />
 
-          {jobsView.isError && <Failure error={jobsView.error} />}
+          <NotRefreshed query={jobsView} />
+          {jobsView.isError && !jobsView.data && <Failure error={jobsView.error} />}
           {job && (
             <JobCard
               job={job}
@@ -377,9 +379,8 @@ export function BackupsPanel({
               {t("backups.list.upload_hint")}
             </p>
             {upload.status}
-            {view.isError ? (
-              <Failure error={view.error} />
-            ) : v.backups.length > 0 ? (
+            <NotRefreshed query={view} />
+            {v.backups.length > 0 ? (
               <BackupList backups={v.backups} quota={v.repair_quota_bytes} busy={busy} onRestore={restore} onChanged={done} />
             ) : (
               <Empty title={t("backups.list.empty_title")}>{t("backups.list.empty")}</Empty>
