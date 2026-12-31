@@ -327,7 +327,17 @@ async fn links_can_outlive_their_item_and_the_token() {
             let kept = client.url(&mine, 0).await;
             let id = service.users_item(&pack, Stage::Ready);
             let url = client.url(&id, 0).await;
+            let item = client.item(&id).await;
             service.remove_item(&id);
+            // Measured: a deleted item still gives links, by its old id or its old link.
+            let again = match item["links"][0].as_str() {
+                None => client.link(&id, 0).await,
+                Some(link) => {
+                    let path = "/rest/1.0/unrestrict/link";
+                    client.form(path, ("link", link)).await.unwrap()
+                }
+            };
+            assert_eq!(again.0 == 200, status == 206, "{}", again.1);
             assert_eq!(
                 (status_of(&url).await, status_of(&kept).await),
                 (status, 206)
@@ -523,7 +533,7 @@ async fn speed_is_real_time() {
     }
     let [first, second] = times;
     assert!(
-        first >= Duration::from_millis(300) && second < first,
+        first >= Duration::from_millis(300) && second * 2 < first,
         "{first:?}, {second:?}"
     );
 }

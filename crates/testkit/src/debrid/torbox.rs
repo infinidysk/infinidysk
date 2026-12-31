@@ -746,7 +746,7 @@ fn cached(account: &mut Account, ask: &Ask, now: Duration) -> Result<Reply, Repl
                 answer
             }
         };
-        // MODEL: an uncached hash is left out of the reply.
+        // Measured: an uncached hash is left out of the reply.
         if let Some(pack) = account.pack(&hash).filter(|_| answer) {
             let mut entry = json!({ "name": pack.name(), "size": pack.size(), "hash": hash });
             if with_files {

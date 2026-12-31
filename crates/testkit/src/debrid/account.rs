@@ -789,7 +789,7 @@ impl Account {
         let real_debrid = self.service == Service::RealDebrid;
         let number = self.new_id();
         let id = if real_debrid {
-            // MODEL: 13 capital letters and digits.
+            // Measured: 13 capital letters and digits.
             super::bencode::sha1_hex(&number.to_le_bytes())[..13].to_uppercase()
         } else {
             number.to_string()
@@ -805,8 +805,8 @@ impl Account {
         let shapes = self.known.get(&source.hash);
         let mut item = Item {
             id,
-            // MODEL: files are numbered in torrent order, from 1 at Real-Debrid and from 0
-            // at TorBox. Both leave padding files out.
+            // Measured: files are numbered from 1 at Real-Debrid and from 0 at TorBox.
+            // MODEL: in torrent order, without the padding files.
             files: self.files_of(source.pack.as_ref()),
             links: Vec::new(),
             shapes: shapes.map_or_default(|known| known.shapes.clone()),

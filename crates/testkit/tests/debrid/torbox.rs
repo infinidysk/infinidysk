@@ -560,10 +560,12 @@ async fn shapes_misrepresent_a_pack() {
         let service = FakeDebrid::torbox().await.unwrap();
         let client = Client::new(&service);
         service.hold(&pack, Supply::Cached);
-        let before = client.item(&client.add(&pack).await).await;
-        service.remove_item(&service.items()[0].id);
+        let id = service.users_item(&pack, Stage::Ready);
+        let before = client.item(&id).await;
         service.shape(&pack, shape);
-        let after = client.item(&client.add(&pack).await).await;
+        // The item from before looks the same as a new one.
+        let after = client.item(&service.users_item(&pack, Stage::Ready)).await;
+        assert_eq!(files(&client.item(&id).await), files(&after));
         let files = after["files"].as_array().unwrap().len();
         match shape {
             Shape::FilesReversed => assert_eq!(file(&after, 0), file(&before, count - 1)),

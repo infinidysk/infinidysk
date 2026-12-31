@@ -254,7 +254,6 @@ fn add(
         return Err(error(21));
     }
     let known = account.user.items.iter().find(|item| item.hash == hash);
-    // MODEL: what an add of a hash does that is in the account already.
     let id = match (api.options.repeat_add, known) {
         (RepeatAdd::SameItem, Some(item)) => item.id.clone(),
         (RepeatAdd::Refuse, Some(_)) => return Err(error(33)),
@@ -338,7 +337,8 @@ fn list(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<Re
         .filter(|item| !only_active || item.is_active(now, &account.timings))
         .collect();
     let total = items.len() as u64;
-    // Documented: `page` wins over `offset`. MODEL: pages count from 1, and 0 is refused.
+    // Documented: `page` wins over `offset`. Measured: pages count from 1.
+    // MODEL: 0 is refused.
     let offset = match number("page")? {
         Some(0) => return Err(error(2)),
         Some(page) => (page - 1).saturating_mul(limit),
