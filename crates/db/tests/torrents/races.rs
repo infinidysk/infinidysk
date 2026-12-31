@@ -2,9 +2,9 @@
 
 use super::{Publication, category, created, exists, fixtures, job, published, reserved, torrent};
 use infinidysk_db::torrents::{TorrentChange, TorrentClaim, TorrentState};
-use infinidysk_db::{Db, Error};
+use infinidysk_db::{Db, Error, OwnedFile};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
@@ -120,28 +120,45 @@ async fn two_workers_send_one_add() {
     }
 }
 
-/// Forwards connections to PostgreSQL. Once armed it passes the next COMMIT on and then
-/// cuts that connection before the answer.
-async fn proxy(server: String, armed: Arc<AtomicBool>) -> String {
+/// What [`proxy`] does.
+const PASS: u8 = 0;
+/// Passes the next COMMIT on, then cuts that connection before the answer.
+const CUT: u8 = 1;
+/// The same, and the server stays [`AWAY`].
+const CUT_FOR_LONG: u8 = 2;
+/// Cuts every connection, new or old.
+const AWAY: u8 = 3;
+
+/// Forwards connections to PostgreSQL as `mode` says.
+async fn proxy(server: String, mode: Arc<AtomicU8>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();
     tokio::spawn(async move {
         while let Ok((mut client, _)) = listener.accept().await {
+            if mode.load(Ordering::SeqCst) == AWAY {
+                continue;
+            }
             let mut upstream = TcpStream::connect(&server).await.expect("server");
-            let armed = Arc::clone(&armed);
+            let mode = Arc::clone(&mode);
             tokio::spawn(async move {
                 let (mut up, mut down) = (vec![0; 65536], vec![0; 65536]);
                 loop {
                     tokio::select! {
                         read = client.read(&mut up) => {
                             let Ok(n @ 1..) = read else { return };
+                            let now = mode.load(Ordering::SeqCst);
+                            if now == AWAY {
+                                return;
+                            }
                             let commit = up[..n].windows(6).any(|w| w == b"COMMIT");
                             if upstream.write_all(&up[..n]).await.is_err() {
                                 return;
                             }
-                            if commit && armed.swap(false, Ordering::SeqCst) {
+                            if commit && now != PASS {
                                 // The server commits; its answer goes nowhere.
                                 let _ = upstream.read(&mut down).await;
+                                let after = if now == CUT { PASS } else { AWAY };
+                                mode.store(after, Ordering::SeqCst);
                                 return;
                             }
                         }
@@ -167,10 +184,10 @@ async fn a_commit_whose_reply_is_lost_is_found_again() {
             f.close().await;
             continue;
         }
-        let armed = Arc::new(AtomicBool::new(false));
+        let mode = Arc::new(AtomicU8::new(PASS));
         let (_, rest) = f.url.split_once('@').expect("user@host");
         let (server, _) = rest.split_once('/').expect("host/database");
-        let through = proxy(server.to_owned(), Arc::clone(&armed)).await;
+        let through = proxy(server.to_owned(), Arc::clone(&mode)).await;
         let db = Db::connect(&f.url.replace(server, &through))
             .await
             .expect("connect");
@@ -179,30 +196,50 @@ async fn a_commit_whose_reply_is_lost_is_found_again() {
         let out = Publication::new(&tv, "Pack", new.id, &["a.mkv"]);
         let stamp = reserved(&db, &new, out.dir(), 110).await;
 
-        armed.store(true, Ordering::SeqCst);
+        mode.store(CUT, Ordering::SeqCst);
         assert!(
             db.publish_torrent(&stamp, &out.output(), 120)
                 .await
                 .expect("found")
         );
-        assert!(!armed.load(Ordering::SeqCst), "the reply was lost");
+        assert_eq!(mode.load(Ordering::SeqCst), PASS, "the reply was lost");
         assert!(exists(&db, out.hosted()[0]).await);
-        armed.store(true, Ordering::SeqCst);
+        mode.store(CUT, Ordering::SeqCst);
         assert!(db.finish_torrent(&stamp, 130).await.expect("found"));
-        assert!(!armed.load(Ordering::SeqCst), "the reply was lost");
+        assert_eq!(mode.load(Ordering::SeqCst), PASS, "the reply was lost");
         assert_eq!(job(&db, new.id).await.state, TorrentState::Completed);
         assert_eq!(
             db.pending_refreshes().await.expect("query"),
             [("tv".to_owned(), 1)]
         );
+
+        // The server stays away: nobody can say what became of the commit. The outputs stay,
+        // and asking again finds them saved.
+        let new = created(&db, &torrent(Some(Uuid::now_v7()), Uuid::now_v7(), 2, 100)).await;
+        let out = Publication::new(&tv, "Two", new.id, &["a.mkv"]);
+        let stamp = reserved(&db, &new, out.dir(), 110).await;
+        mode.store(CUT_FOR_LONG, Ordering::SeqCst);
+        let unknown = db.publish_torrent(&stamp, &out.output(), 120).await;
+        assert!(
+            matches!(unknown, Err(Error::CommitUnconfirmed(_))),
+            "{unknown:?}"
+        );
+        assert_eq!(mode.load(Ordering::SeqCst), AWAY);
+        mode.store(PASS, Ordering::SeqCst);
+        assert!(
+            db.publish_torrent(&stamp, &out.output(), 130)
+                .await
+                .expect("saved")
+        );
+        assert!(exists(&db, out.hosted()[0]).await);
         db.close().await;
         f.close().await;
     }
 }
 
-/// A COMMIT that fails: the caller hears whether its outputs may be saved.
+/// A COMMIT that fails and rolls back: the caller may remove its outputs.
 #[tokio::test]
-async fn a_failed_commit_says_whether_it_rolled_back() {
+async fn a_failed_commit_that_rolled_back_says_so() {
     for f in fixtures().await {
         let db = &f.db;
         if !f.url.starts_with("sqlite:") {
@@ -229,25 +266,71 @@ async fn a_failed_commit_says_whether_it_rolled_back() {
         );
         assert!(job(db, new.id).await.reserved);
         assert!(!exists(db, out.dir().id).await);
-        f.exec(
-            "CREATE TRIGGER checked BEFORE UPDATE ON torrent_jobs WHEN NEW.attempts = OLD.attempts \
-             AND NEW.updated_at = OLD.updated_at AND NEW.download_dir IS OLD.download_dir \
-             BEGIN SELECT RAISE(ABORT, 'no'); END;",
-        )
-        .await;
-        assert!(
-            matches!(
-                db.publish_torrent(&stamp, &out.output(), 120).await,
-                Err(Error::CommitUnconfirmed(_))
-            ),
-            "not known"
-        );
-        f.exec("DROP TRIGGER fail; DROP TRIGGER checked;").await;
+        f.exec("DROP TRIGGER fail").await;
         assert!(
             db.publish_torrent(&stamp, &out.output(), 130)
                 .await
                 .expect("publish")
         );
         f.close().await;
+    }
+}
+
+/// Imports, releases and deletes of the same files at once: they may wait for each other,
+/// never in a circle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owners_and_deletes_do_not_deadlock() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let (arr, other) = (Uuid::now_v7(), Uuid::now_v7());
+        for n in 1..=ROUNDS {
+            let new = torrent(Some(Uuid::now_v7()), Uuid::now_v7(), n, 100);
+            let names = ["a.mkv", "b.mkv", "c.mkv", "d.mkv"];
+            let (_, out) = super::completed(db, &new, &format!("Pack {n}"), &names).await;
+            let ids = out.hosted();
+            let under = OwnedFile::Under("/tv".to_owned());
+            for (arr, order) in [(arr, [0, 1, 2, 3]), (other, [3, 2, 1, 0])] {
+                for i in order {
+                    db.record_owner(arr, ids[i], None, &format!("/tv/{n}/{i}"), None)
+                        .await
+                        .expect("owner");
+                }
+            }
+            let import = async |arr, order: [usize; 4]| {
+                for i in order {
+                    let done = db
+                        .record_owner(arr, ids[i], None, &format!("/tv/{n}/{i}"), None)
+                        .await;
+                    // The delete won: there is nothing to own.
+                    assert!(done.as_ref().is_ok_or_gone(), "{done:?}");
+                }
+            };
+            let (first, second, deleted, (), ()) = tokio::join!(
+                db.forget_owners(arr, &under),
+                db.forget_owners(other, &under),
+                db.delete_item(out.dir().id),
+                import(arr, [0, 1, 2, 3]),
+                import(other, [3, 2, 1, 0]),
+            );
+            first.expect("no deadlock");
+            second.expect("no deadlock");
+            deleted.expect("no deadlock");
+        }
+        f.close().await;
+    }
+}
+
+trait OkOrGone {
+    /// Fine, or refused because the item is gone.
+    fn is_ok_or_gone(&self) -> bool;
+}
+
+impl OkOrGone for Result<&(), &Error> {
+    fn is_ok_or_gone(&self) -> bool {
+        match self {
+            Ok(()) => true,
+            Err(Error::Sqlx(sqlx::Error::Database(e))) => e.is_foreign_key_violation(),
+            Err(_) => false,
+        }
     }
 }

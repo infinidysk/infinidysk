@@ -144,8 +144,13 @@ impl Db {
     ///
     /// [`Error::Publishing`] while a torrent job writes there or reads it back.
     pub async fn delete_item(&self, id: ItemId) -> Result<(), Error> {
+        let postgres = matches!(self.pool, Pool::Postgres(_));
         let removed = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
+            if postgres {
+                sqlx::query(ISOLATION).execute(&mut *tx).await?;
+                sqlx::query(LOCK_SUBTREE).bind(id.0).execute(&mut *tx).await?;
+            }
             refuse_publishing!(tx, id.0);
             let removed = delete_subtree!(self, tx, id.0);
             tx.commit().await?;
@@ -169,6 +174,7 @@ impl Db {
         let removed = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             if postgres {
+                sqlx::query(ISOLATION).execute(&mut *tx).await?;
                 sqlx::query(LOCK_SUBTREE).bind(id.0).execute(&mut *tx).await?;
             }
             let kept: bool =

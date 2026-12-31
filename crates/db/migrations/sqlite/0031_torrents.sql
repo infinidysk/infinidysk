@@ -96,7 +96,7 @@ CREATE INDEX torrent_jobs_hash ON torrent_jobs (info_hash, client_id, generation
 CREATE INDEX torrent_jobs_client ON torrent_jobs (client_id, created_at) WHERE client_visible;
 CREATE INDEX torrent_jobs_active ON torrent_jobs (created_at) WHERE state < 6;
 CREATE INDEX torrent_jobs_finished ON torrent_jobs (finished_at) WHERE history_visible;
-CREATE INDEX torrent_jobs_account ON torrent_jobs (account_id);
+CREATE INDEX torrent_jobs_remote ON torrent_jobs (account_id, remote_id);
 -- Reference checks run when a folder or a manifest goes away.
 CREATE INDEX torrent_jobs_download_dir ON torrent_jobs (download_dir);
 CREATE INDEX torrent_jobs_manifest ON torrent_jobs (manifest_id);
@@ -152,7 +152,7 @@ CREATE TABLE torrent_files (
 );
 -- A job publishes each member once.
 CREATE UNIQUE INDEX torrent_files_member ON torrent_files (job_id, path);
-CREATE INDEX torrent_files_remote ON torrent_files (account_id, remote_id);
+CREATE INDEX torrent_files_remote ON torrent_files (account_id, remote_id, item_id);
 CREATE INDEX torrent_files_manifest ON torrent_files (manifest_id);
 CREATE INDEX torrent_files_due ON torrent_files (next_check_at) WHERE next_check_at IS NOT NULL;
 CREATE INDEX torrent_files_trouble ON torrent_files (item_id) WHERE fault IS NOT NULL OR presence > 1;

@@ -227,8 +227,9 @@ impl Db {
 
     /// Commits a publication: its folder, items and file records, the handoffs and the
     /// path the client reports, and ends the reservation of the folder. The job stays
-    /// [`TorrentState::Publishing`] until [`Db::finish_torrent`]. `false`, writing nothing,
-    /// when the job moved on.
+    /// [`TorrentState::Publishing`] until [`Db::finish_torrent`]. Asked again after an
+    /// unconfirmed commit it writes nothing and answers `true` if that commit is saved.
+    /// `false`, writing nothing, when the job moved on.
     ///
     /// # Errors
     ///
@@ -249,6 +250,8 @@ impl Db {
              AND reserved_parent = $6 AND reserved_name_folded = $7 \
              RETURNING account_id, manifest_id, name"
         );
+        const COMMITTED: &str = "SELECT EXISTS (SELECT 1 FROM torrent_jobs \
+             WHERE id = $1 AND generation = $2 AND download_dir = $3)";
         const FILE: &str = "INSERT INTO torrent_files (item_id, job_id, manifest_id, account_id, \
              info_hash, file_index, path, size, remote_id, remote_file_id, generation, presence, \
              presence_at, read_ok_at, proof) \
@@ -267,8 +270,18 @@ impl Db {
                 .fetch_optional(&mut *tx)
                 .await?;
             let Some((account, manifest, name)) = job else {
+                let committed: bool = sqlx::query_scalar(COMMITTED)
+                    .bind(stamp.id.0)
+                    .bind(stamp.generation)
+                    .bind(folder.id.0)
+                    .fetch_one(&mut *tx)
+                    .await?;
                 tx.rollback().await?;
-                return Ok(false);
+                if committed {
+                    // The attempt that saved it could not announce it.
+                    self.items_changed(output.items);
+                }
+                return Ok(committed);
             };
             let Some(manifest) = manifest else {
                 tx.rollback().await?;
