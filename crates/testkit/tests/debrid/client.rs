@@ -1,13 +1,11 @@
 //! A small client for both services, written from the documents like the services are.
 
 use std::ops::Range;
-use std::time::Duration;
 
 use infinidysk_testkit::debrid::{FakeDebrid, Pack, Service};
 use reqwest::header::{HeaderMap, RANGE};
 use reqwest::{Method, Response};
 use serde_json::{Value, json};
-use tokio::time::sleep;
 
 pub struct Client<'a> {
     pub service: &'a FakeDebrid,
@@ -59,6 +57,10 @@ impl<'a> Client<'a> {
 
     /// `TorBox` `createtorrent`. An error means that no reply arrived.
     pub async fn create(&self, fields: &[(&str, &[u8])]) -> reqwest::Result<(u16, Value)> {
+        Ok(reply(self.send(fields).await?).await)
+    }
+
+    pub async fn send(&self, fields: &[(&str, &[u8])]) -> reqwest::Result<Response> {
         let mut body = Vec::new();
         for (name, value) in fields {
             let file = if *name == "file" {
@@ -74,13 +76,11 @@ impl<'a> Client<'a> {
             body.extend_from_slice(b"\r\n");
         }
         body.extend_from_slice(b"--placeholder--\r\n");
-        let response = self
-            .request(Method::POST, "/v1/api/torrents/createtorrent")
+        self.request(Method::POST, "/v1/api/torrents/createtorrent")
             .header("content-type", "multipart/form-data; boundary=placeholder")
             .body(body)
             .send()
-            .await?;
-        Ok(reply(response).await)
+            .await
     }
 
     /// A Real-Debrid POST with a form.
@@ -100,58 +100,33 @@ impl<'a> Client<'a> {
     /// Adds a pack the service has cached and returns the id of the complete item. At
     /// Real-Debrid it selects the videos, which are the first files.
     pub async fn add(&self, pack: &Pack) -> String {
-        match self.service.service() {
-            Service::TorBox => {
-                let fields: [(&str, &[u8]); 2] =
-                    [("file", pack.torrent()), ("add_only_if_cached", b"true")];
-                let (status, body) = self.create(&fields).await.unwrap();
-                assert_eq!(status, 200, "{body}");
-                let id = body["data"]["torrent_id"].to_string();
-                self.item(&id).await;
-                id
-            }
-            Service::RealDebrid => {
-                let response = self
-                    .request(Method::PUT, "/rest/1.0/torrents/addTorrent")
-                    .body(pack.torrent().to_vec())
-                    .send()
-                    .await
-                    .unwrap();
-                let (status, body) = reply(response).await;
-                assert_eq!(status, 201, "{body}");
-                let id = body["id"].as_str().unwrap().to_owned();
-                let videos: Vec<String> = files(&self.item(&id).await)
-                    .iter()
-                    .filter(|file| file["path"].as_str().unwrap().contains(".mkv"))
-                    .map(|file| file["id"].to_string())
-                    .collect();
-                let path = format!("/rest/1.0/torrents/selectFiles/{id}");
-                let (status, body) = self
-                    .form(&path, ("files", &videos.join(",")))
-                    .await
-                    .unwrap();
-                assert_eq!(status, 204, "{body}");
-                id
-            }
+        if self.service.service() == Service::TorBox {
+            let fields: [(&str, &[u8]); 2] =
+                [("file", pack.torrent()), ("add_only_if_cached", b"true")];
+            let (status, body) = self.create(&fields).await.unwrap();
+            assert_eq!(status, 200, "{body}");
+            return body["data"]["torrent_id"].to_string();
         }
+        let request = self.request(Method::PUT, "/rest/1.0/torrents/addTorrent");
+        let request = request.body(pack.torrent().to_vec()).send();
+        let (status, body) = reply(request.await.unwrap()).await;
+        assert_eq!(status, 201, "{body}");
+        let id = body["id"].as_str().unwrap().to_owned();
+        let videos = pack.visible().filter(|file| file.joined().contains(".mkv"));
+        let ids: Vec<String> = (1..=videos.count()).map(|id| id.to_string()).collect();
+        let path = format!("/rest/1.0/torrents/selectFiles/{id}");
+        let answer = self.form(&path, ("files", &ids.join(","))).await;
+        assert_eq!(answer.unwrap().0, 204);
+        id
     }
 
-    /// The item's own page, which does not know a new item at first.
+    /// The item's own page.
     pub async fn item(&self, id: &str) -> Value {
-        for _ in 0..40 {
-            let item = match self.service.service() {
-                Service::TorBox => {
-                    let path = format!("/v1/api/torrents/myitem?bypass_cache=true&id={id}");
-                    self.get(&path).await.1["data"].take()
-                }
-                Service::RealDebrid => self.get(&format!("/rest/1.0/torrents/info/{id}")).await.1,
-            };
-            if item["id"] != Value::Null {
-                return item;
-            }
-            sleep(Duration::from_millis(50)).await;
+        if self.service.service() == Service::TorBox {
+            let path = format!("/v1/api/torrents/myitem?bypass_cache=true&id={id}");
+            return self.get(&path).await.1["data"].take();
         }
-        panic!("item {id} never appeared");
+        self.get(&format!("/rest/1.0/torrents/info/{id}")).await.1
     }
 
     /// A file link: of the file with this id at `TorBox`, of the link at this position at

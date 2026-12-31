@@ -11,8 +11,18 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
-/// How long the others wait for the first request after a [`Gate::close`].
-const TRIAL: Duration = Duration::from_secs(15);
+/// Pauses of a closed gate, one step longer after each test that is turned away. A service
+/// can stay closed for an hour, and every test costs whoever waits for it.
+const CLOSED: [Duration; 4] = [
+    Duration::from_secs(30),
+    Duration::from_mins(1),
+    Duration::from_mins(2),
+    Duration::from_mins(5),
+];
+
+/// The longest a test of a closed gate takes. Whoever has less time left does not wait for
+/// one, or it would end without a result.
+const TEST: Duration = Duration::from_secs(15);
 
 /// Whose request it is, most urgent first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -35,6 +45,12 @@ enum Patience {
     Until(Instant),
     /// Until it is cancelled.
     Endless,
+}
+
+impl Patience {
+    fn ends_before(self, at: Instant) -> bool {
+        matches!(self, Self::Until(until) if at > until)
+    }
 }
 
 /// The class of one piece of work. It becomes [`Class::Player`] once a player waits for it,
@@ -155,10 +171,11 @@ struct State {
     due: Instant,
     /// The service asked for silence until then.
     paused: Option<Instant>,
-    /// Nobody got through since the pause began. After it one request tries, and the others
-    /// wait until then to see how that goes.
-    closed: bool,
-    trial: Option<Instant>,
+    /// How many times in a row the service turned us away. 0 while the gate is open. When
+    /// it is closed, one request at a time tests it after the pause.
+    refused: u32,
+    /// That request runs now. The others wait for its result.
+    testing: bool,
     /// Waiters by class, then arrival. Only the first may start.
     queue: BTreeSet<(Class, u64)>,
     arrivals: u64,
@@ -168,6 +185,8 @@ struct State {
 #[derive(Debug)]
 pub(crate) struct Permit {
     gate: Arc<Gate>,
+    /// It tests a closed gate for everyone and has no result yet.
+    test: bool,
     leaving: bool,
 }
 
@@ -194,6 +213,41 @@ impl Permit {
             changed.await;
         }
     }
+
+    /// The service answered this request, whatever it said. Only a test opens the gate: an
+    /// older request says nothing about a service that closed since.
+    pub(crate) fn answered(&mut self) {
+        if std::mem::take(&mut self.test) {
+            {
+                let mut state = self.gate.lock();
+                state.testing = false;
+                state.refused = 0;
+            }
+            self.gate.changed.notify_waiters();
+        }
+    }
+
+    /// The service turned this request away without an answer. Returns how long everyone
+    /// waits now, and whether the gate was open before.
+    pub(crate) fn turned_away(&mut self) -> (Duration, bool) {
+        let now = Instant::now();
+        let mut state = self.gate.lock();
+        let first = state.refused == 0;
+        // Requests that ran at the same time fail together. That is one refusal.
+        if first || self.test {
+            let step = CLOSED.len().min(state.refused as usize + 1) - 1;
+            state.refused += 1;
+            state.paused = Some(now + CLOSED[step]);
+        }
+        if std::mem::take(&mut self.test) {
+            state.testing = false;
+        }
+        let left = state.paused.filter(|at| *at > now);
+        drop(state);
+        self.gate.changed.notify_waiters();
+        // Without a pause somebody tests right now.
+        (left.map_or(TEST, |at| at.duration_since(now)), first)
+    }
 }
 
 impl Drop for Permit {
@@ -202,6 +256,8 @@ impl Drop for Permit {
             let mut state = self.gate.lock();
             state.running -= 1;
             state.leaving -= usize::from(self.leaving);
+            // Without a result the next one tests.
+            state.testing &= !self.test;
         }
         self.gate.changed.notify_waiters();
     }
@@ -241,13 +297,13 @@ impl Drop for Ticket<'_> {
 }
 
 enum Try {
-    Start,
-    /// Another waiter or a running request is in the way.
-    Blocked,
-    /// Only time is in the way.
-    At(Instant),
-    /// Another request tries for everyone until then at the latest.
-    Trial(Instant),
+    Start {
+        test: bool,
+    },
+    /// Something is in the way, at least until then if it is only time.
+    Wait(Option<Instant>),
+    /// Waiting is no use to someone with this little time.
+    Late(Duration),
 }
 
 impl Gate {
@@ -259,8 +315,8 @@ impl Gate {
                 leaving: 0,
                 due: Instant::now(),
                 paused: None,
-                closed: false,
-                trial: None,
+                refused: 0,
+                testing: false,
                 queue: BTreeSet::new(),
                 arrivals: 0,
             }),
@@ -281,139 +337,90 @@ impl Gate {
         }
     }
 
-    /// Keeps new requests back for `after`, because the service asked for it.
-    pub(crate) fn pause(&self, after: Duration) {
-        let until = Instant::now() + after;
-        {
+    /// Keeps new requests back for `after`, because the service asked for it. Returns
+    /// whether they were free to go before.
+    pub(crate) fn pause(&self, after: Duration) -> bool {
+        let now = Instant::now();
+        let until = now + after;
+        let paused = {
             let mut state = self.lock();
-            state.paused = Some(state.paused.map_or(until, |at| at.max(until)));
-        }
-        self.changed.notify_waiters();
-    }
-
-    /// Keeps requests back for `after`, and then until one of them got through.
-    pub(crate) fn close(&self, after: Duration) {
-        {
-            let mut state = self.lock();
-            state.closed = true;
-            state.trial = None;
-        }
-        self.pause(after);
-    }
-
-    /// Somebody got through. Returns whether the gate was closed.
-    pub(crate) fn open(&self) -> bool {
-        let closed = {
-            let mut state = self.lock();
-            if state.closed {
-                state.paused = None;
-                state.trial = None;
-            }
-            std::mem::take(&mut state.closed)
+            let before = state.paused.filter(|at| *at > now);
+            state.paused = Some(before.map_or(until, |at| at.max(until)));
+            before
         };
-        if closed {
-            self.changed.notify_waiters();
-        }
-        closed
+        self.changed.notify_waiters();
+        paused.is_none()
     }
 
-    /// Waits for the end of a pause without a place in the queue. The error is the time left
-    /// when that is longer than `urgency` allows.
-    pub(crate) async fn pass(&self, urgency: &Urgency) -> Result<(), Duration> {
-        loop {
-            let mut changed = pin!(self.changed.notified());
-            changed.as_mut().enable();
-            let now = Instant::now();
-            let Some(paused) = self.paused(now) else {
-                let Some(trial) = self.lock().trial.filter(|at| *at > now) else {
-                    return Ok(());
-                };
-                tokio::select! {
-                    () = changed => {}
-                    () = sleep_until(trial) => {}
-                }
-                continue;
-            };
-            match urgency.patience() {
-                Patience::Until(until) if paused <= until => sleep_until(paused).await,
-                Patience::Endless => tokio::select! {
-                    () = sleep_until(paused) => {}
-                    () = urgency.raised() => {}
-                },
-                Patience::Until(_) | Patience::Short => return Err(paused.duration_since(now)),
-            }
-        }
+    /// The end of a pause that began since the caller entered.
+    pub(crate) fn is_paused(&self) -> bool {
+        let now = Instant::now();
+        self.lock().paused.is_some_and(|at| at > now)
     }
 
-    fn paused(&self, now: Instant) -> Option<Instant> {
-        self.lock().paused.filter(|at| *at > now)
-    }
-
-    /// Waits for a turn. The error is the time left when that is longer than `urgency`
-    /// allows.
+    /// Waits for a turn. The error is how long it would take when `urgency` does not allow
+    /// that.
     pub(crate) async fn enter(self: &Arc<Self>, urgency: &Urgency) -> Result<Permit, Duration> {
         let mut ticket = Ticket::new(self, urgency.class());
         self.changed.notify_waiters();
         loop {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
-            let turn = self.attempt(ticket.place);
-            let at = match turn {
-                Try::Start => {
+            let at = match self.attempt(ticket.place, urgency.patience()) {
+                Try::Start { test } => {
                     return Ok(Permit {
                         gate: Arc::clone(self),
+                        test,
                         leaving: false,
                     });
                 }
-                Try::Blocked => None,
-                Try::At(at) | Try::Trial(at) => Some(at),
+                Try::Late(after) => return Err(after),
+                Try::Wait(at) => at,
             };
-            let now = Instant::now();
-            let paused = self.paused(now);
-            let too_late = match (urgency.patience(), &turn) {
-                (Patience::Short, _) => paused,
-                // A trial can be over any moment.
-                (Patience::Until(until), Try::At(at)) => Some(*at).filter(|at| *at > until),
-                (Patience::Until(until), Try::Blocked) => paused.filter(|at| *at > until),
-                (Patience::Until(_) | Patience::Endless, _) => None,
-            };
-            if let Some(at) = too_late {
-                return Err(at.duration_since(now));
-            }
             tokio::select! {
                 () = changed => {}
-                () = sleep_until(at.unwrap_or(now)), if at.is_some() => {}
+                () = sleep_until(at.unwrap_or_else(Instant::now)), if at.is_some() => {}
                 () = urgency.raised(), if ticket.place.0 != Class::Player => ticket.raise(),
             }
         }
     }
 
-    fn attempt(&self, place: (Class, u64)) -> Try {
+    fn attempt(&self, place: (Class, u64), patience: Patience) -> Try {
         let now = Instant::now();
         let mut state = self.lock();
+        let paused = state.paused.filter(|at| *at > now);
+        let closed = state.refused > 0;
+        // Whoever waits for a closed gate may have to test it.
+        let test = if closed { TEST } else { Duration::ZERO };
+        if let Some(at) = paused
+            && (matches!(patience, Patience::Short) || patience.ends_before(at + test))
+        {
+            return Try::Late(at.duration_since(now));
+        }
+        if closed && paused.is_none() && !state.testing && patience.ends_before(now + test) {
+            return Try::Late(test);
+        }
         if state.queue.first() != Some(&place) || state.running >= self.room(place.0) {
-            return Try::Blocked;
+            return Try::Wait(None);
         }
-        if let Some(paused) = state.paused {
-            if paused > now {
-                return Try::At(paused);
-            }
-            state.paused = None;
-        }
-        if let Some(trial) = state.trial.filter(|at| *at > now) {
-            return Try::Trial(trial);
+        if paused.is_some() || state.testing {
+            return Try::Wait(paused);
         }
         let due = state.due.max(now) + self.limits.every;
         let ahead = self.limits.every * self.limits.burst;
         if due > now + ahead {
-            return Try::At(due - ahead);
+            let at = due - ahead;
+            return if patience.ends_before(at) {
+                Try::Late(at.duration_since(now))
+            } else {
+                Try::Wait(Some(at))
+            };
         }
         state.due = due;
         state.running += 1;
-        if state.closed {
-            state.trial = Some(now + TRIAL);
-        }
-        Try::Start
+        state.testing = closed;
+        drop(state);
+        Try::Start { test: closed }
     }
 }
 
@@ -513,13 +520,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_pause_is_waited_out_only_by_those_with_the_time() {
         let gate = Gate::new(OPEN);
-        gate.pause(Duration::from_secs(20));
+        assert!(gate.pause(Duration::from_secs(20)));
+        assert!(
+            !gate.pause(Duration::from_secs(10)),
+            "it was paused already"
+        );
         let left = gate.enter(&Urgency::call(Class::Health)).await.unwrap_err();
         assert_eq!(left, Duration::from_secs(20));
         // A player without the time hears of it at once, also when it waits already.
         let begun = Instant::now();
         assert_eq!(gate.enter(&player(19)).await.unwrap_err(), left);
-        assert_eq!(gate.pass(&player(19)).await, Err(left));
         let ahead = Urgency::read_ahead();
         let waiting = tokio::spawn({
             let (gate, ahead) = (Arc::clone(&gate), ahead.clone());
@@ -530,30 +540,81 @@ mod tests {
         assert_eq!(waiting.await.unwrap(), Err(left));
         assert_eq!(begun.elapsed(), Duration::ZERO);
 
-        gate.pass(&player(30)).await.unwrap();
+        gate.enter(&player(20)).await.unwrap();
         assert_eq!(begun.elapsed(), Duration::from_secs(20));
-        gate.enter(&player(30)).await.unwrap();
         gate.enter(&Urgency::call(Class::Health)).await.unwrap();
     }
 
+    fn host() -> Arc<Gate> {
+        Gate::new(Limits::rate(Duration::ZERO, 0))
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn after_a_lockout_one_request_tries_for_all() {
-        let gate = Gate::new(Limits::rate(Duration::ZERO, 0));
-        gate.close(Duration::from_secs(30));
-        let begun = Instant::now();
+    async fn one_request_tests_a_closed_gate_for_all() {
+        let gate = host();
+        let mut old = gate.enter(&player(60)).await.unwrap();
+        let mut other = gate.enter(&player(60)).await.unwrap();
+        assert_eq!(old.turned_away(), (Duration::from_secs(30), true));
         let order = Arc::new(Mutex::new(Vec::new()));
         queue(&gate, &order, "ahead", &Urgency::read_ahead());
         settle().await;
-        queue(&gate, &order, "player", &player(32));
-        // The trial may last longer than this one has. It waits all the same.
-        queue(&gate, &order, "late", &player(32));
-        tokio::time::sleep(Duration::from_secs(31)).await;
-        assert_eq!(*order.lock().unwrap(), ["player"]);
-        assert!(gate.open(), "it got through");
+        // An answer to an older request opens nothing.
+        other.answered();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(order.lock().unwrap().is_empty());
+
+        let begun = Instant::now();
+        let test = gate.enter(&player(60)).await.unwrap();
+        assert_eq!(begun.elapsed().as_secs(), 20);
+        let next = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.enter(&player(60)).await }
+        });
+        // This one has no time left for a test of its own.
+        let short = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.enter(&player(16)).await }
+        });
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            !next.is_finished() && !short.is_finished(),
+            "they wait for the result"
+        );
+        // It ends without one, and the next in line tests at once.
+        drop(test);
+        let mut test = next.await.unwrap().unwrap();
+        assert_eq!(short.await.unwrap().unwrap_err(), TEST);
+        assert_eq!(begun.elapsed().as_secs(), 25);
         settle().await;
-        assert_eq!(*order.lock().unwrap(), ["player", "late", "ahead"]);
-        assert_eq!(begun.elapsed().as_secs(), 31);
-        assert!(!gate.open());
+        assert!(order.lock().unwrap().is_empty());
+        test.answered();
+        settle().await;
+        assert_eq!(*order.lock().unwrap(), ["ahead"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_gate_is_tested_less_and_less_often() {
+        let gate = host();
+        for round in 0..2 {
+            let mut test = gate.enter(&player(60)).await.unwrap();
+            let mut same = gate.enter(&player(60)).await.unwrap();
+            for (n, seconds) in [30, 60, 120, 300, 300].into_iter().enumerate() {
+                let pause = Duration::from_secs(seconds);
+                assert_eq!(test.turned_away(), (pause, n == 0), "round {round}");
+                // What ran at the same time fails a little later, and says nothing new.
+                tokio::time::advance(Duration::from_secs(10)).await;
+                let left = pause.checked_sub(Duration::from_secs(10)).unwrap();
+                assert_eq!(same.turned_away(), (left, false));
+                // A read waits only if there is time for a test after the pause.
+                let short = player(left.as_secs() + 14);
+                assert_eq!(gate.enter(&short).await.unwrap_err(), left);
+                let begun = Instant::now();
+                test = gate.enter(&player(left.as_secs() + 15)).await.unwrap();
+                assert_eq!(begun.elapsed(), left, "right after the pause");
+            }
+            // One good answer and it starts over.
+            test.answered();
+        }
     }
 
     #[tokio::test(start_paused = true)]

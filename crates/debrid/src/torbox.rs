@@ -294,10 +294,18 @@ pub(crate) async fn lookup(api: Api<'_>, id: &RemoteId) -> Result<Lookup, Error>
 /// What became of a torrent that waited in the service's queue. Leaving the queue without
 /// an item proves nothing, so this is never [`Lookup::Gone`].
 async fn started(api: Api<'_>, hash: InfoHash) -> Result<Lookup, Error> {
-    let mut found = Box::pin(find(api, hash)).await?;
+    let found = Box::pin(find(api, hash)).await?;
     // An item goes before a queue entry of the same torrent.
-    found.sort_by_key(|r| r.id.as_str().starts_with(QUEUED));
-    found.into_iter().next().map(Lookup::Found).ok_or_else(|| {
+    let (waiting, mut items): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .partition(|r| r.id.as_str().starts_with(QUEUED));
+    if items.len() > 1 {
+        return Err(Error::unavailable(
+            "TorBox lists several items for the torrent that waited in its queue",
+        ));
+    }
+    let found = items.pop().or_else(|| waiting.into_iter().next());
+    found.map(Lookup::Found).ok_or_else(|| {
         Error::unavailable("TorBox has not listed the torrent since it left its queue")
     })
 }
@@ -314,8 +322,8 @@ pub(crate) async fn list(
         ("offset", offset.as_str()),
         ("limit", &limit),
         ("files", if files { "true" } else { "false" }),
-        // A routine page may come from the service's cache, as the documentation asks.
-        ("bypass_cache", if files { "false" } else { "true" }),
+        // Without this the list can be 10 minutes old.
+        ("bypass_cache", "true"),
     ];
     let items: Option<Vec<Item>> = ask(api, "v1/api/torrents/mylist", &query).await?;
     let items = items.unwrap_or_default().into_iter();
@@ -335,8 +343,8 @@ struct Waiting {
 }
 
 /// Entries `offset..` of the service's own queue.
-async fn queue(api: Api<'_>, offset: u64) -> Result<Entries, Error> {
-    let (offset, limit) = (offset.to_string(), LIST.to_string());
+async fn queue(api: Api<'_>, offset: u64, limit: u64) -> Result<Entries, Error> {
+    let (offset, limit) = (offset.to_string(), limit.to_string());
     let query = [
         ("type", "torrent"),
         ("offset", &offset),
@@ -367,8 +375,8 @@ fn queued(hash: InfoHash) -> RemoteId {
 /// Everything the account holds of `hash`, with details.
 pub(crate) async fn find(api: Api<'_>, hash: InfoHash) -> Result<Vec<Remote>, Error> {
     // The queue goes first: a torrent that starts in between is then in the list.
-    let waiting = whole(LIST, |at| Box::pin(queue(api, at))).await?;
-    let listed = whole(LIST, |at| Box::pin(list(api, at, LIST, false))).await?;
+    let waiting = whole(LIST, |at, limit| Box::pin(queue(api, at, limit))).await?;
+    let listed = whole(LIST, |at, limit| Box::pin(list(api, at, limit, false))).await?;
     let mut found = Vec::new();
     for entry in listed.into_iter().filter_map(|l| l.remote) {
         if entry.is(hash)
@@ -477,15 +485,16 @@ pub(crate) async fn link(api: Api<'_>, file: &FileRef) -> Result<Url, Fault> {
         ("file_id", &id.to_string()),
         ("redirect", "false"),
     ]);
-    // Together, as a player may wait. The lookup decides first: it alone knows the item.
-    let (binding, link) = tokio::join!(
-        lookup(api, &file.remote),
-        call::<String>(api, RATES.links.0, request)
-    );
-    match binding? {
-        Lookup::Found(remote) => file.confirm_for_link(&remote)?,
-        Lookup::Gone => return Err(Error::Gone.into()),
-    }
+    // Together, as a player may wait. The lookup decides first: it alone knows the item, and
+    // if it fails, nobody waits for a link any more.
+    let binding = async {
+        match lookup(api, &file.remote).await? {
+            Lookup::Found(remote) => file.confirm_for_link(&remote),
+            Lookup::Gone => Err(Error::Gone.into()),
+        }
+    };
+    let link = async { Ok(call::<String>(api, RATES.links.0, request).await) };
+    let ((), link) = tokio::try_join!(binding, link)?;
     let link = match link {
         // The lookup just saw the finished files, so this is not about the torrent.
         Err(Error::NotCached) => {

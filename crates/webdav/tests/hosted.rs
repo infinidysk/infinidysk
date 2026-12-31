@@ -196,9 +196,9 @@ async fn a_failed_read_logs_one_readable_warning_and_a_suspended_account_none() 
         .with_writer(move || log.clone())
         .finish();
     let _logging = tracing::subscriber::set_default(subscriber);
-    library.account().suspend(Suspension::Disabled);
+    library.account().suspend(Suspension::Plan);
     send(&app, "GET", FILE, "").await;
-    library.account().resume();
+    assert!(library.account().resume());
     let host = library.fake.host();
     host.fault(Target::default(), When::Always, HostFault::Page);
     send(&app, "GET", FILE, "").await;

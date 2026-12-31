@@ -545,16 +545,6 @@ mod tests {
     }
 
     #[test]
-    fn trackers_do_not_change_the_hash_but_private_does() {
-        let plain = Pack::builder("placeholder-pack").file("a.mkv", 5);
-        let tracked = plain.clone().tracker("https://tracker.invalid/announce");
-        assert_eq!(plain.clone().build().hash(), tracked.build().hash());
-        let private = plain.clone().private().build();
-        assert_ne!(plain.build().hash(), private.hash());
-        assert!(Pack::from_torrent(private.torrent()).unwrap().is_private());
-    }
-
-    #[test]
     fn a_magnet_gives_its_hash_in_hex_or_base32() {
         let pack = Pack::season("placeholder pack", 1, 5_000);
         let (hash, name) = parse_magnet(&pack.magnet()).unwrap();

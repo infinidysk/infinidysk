@@ -93,6 +93,23 @@ impl Memory {
         }
     }
 
+    /// Whether somebody waits for memory.
+    pub(crate) fn is_wanted(&self) -> bool {
+        !self.lock().queue.is_empty()
+    }
+
+    /// Completes once somebody waits for memory.
+    pub(crate) async fn wanted(&self) {
+        loop {
+            let mut changed = pin!(self.changed.notified());
+            changed.as_mut().enable();
+            if self.is_wanted() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     fn lease(self: &Arc<Self>, bytes: u64) -> Lease {
         Lease {
             memory: Arc::clone(self),
@@ -114,6 +131,7 @@ impl<'a> Place<'a> {
         let arrival = state.arrivals;
         state.queue.push_back(arrival);
         drop(state);
+        memory.changed.notify_waiters();
         Self { memory, arrival }
     }
 }
@@ -177,11 +195,13 @@ mod tests {
         let mut held = memory.try_take(8).unwrap();
         assert!(memory.try_take(3).is_none());
 
+        assert!(!memory.is_wanted());
         let first = tokio::spawn({
             let memory = Arc::clone(&memory);
             async move { memory.take(9).await }
         });
         tokio::task::yield_now().await;
+        memory.wanted().await;
         assert!(memory.try_take(1).is_none(), "someone came first");
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());

@@ -431,6 +431,7 @@ impl Rig {
             token: self.fake.token(),
             enabled: true,
         }]);
+        assert!(accounts.get(ACCOUNT).unwrap().resume());
         let queue = Arc::new(Queue::new(self.db().clone(), Arc::new(client)));
         queue.set_handoff(Arc::clone(&self.files) as _);
         let reader = Arc::new(Reads {

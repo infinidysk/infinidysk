@@ -130,6 +130,7 @@ mod tests {
                 token: fake.token(),
                 enabled: true,
             }]);
+            assert!(accounts.get(account).unwrap().resume());
             let client = Arc::new(Client::new([]));
             let vfs = Vfs::new(
                 db.clone(),

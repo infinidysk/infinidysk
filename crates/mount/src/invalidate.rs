@@ -455,6 +455,9 @@ mod tests {
             })
             .into(),
         );
+        for id in ids {
+            assert!(accounts.get(id).unwrap().resume());
+        }
         let accounts = Arc::new(accounts);
         let vfs = vfs().await.with_accounts(Arc::clone(&accounts));
         let fs = test_fs().await;

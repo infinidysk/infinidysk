@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::account::{Account, Item, Phase, Supply};
+use super::RepeatAdd;
+use super::account::{Account, Item, Phase};
 use super::api::{Api, Ask, Reply, not_modelled};
 use super::content::{Pack, media_type, parse_magnet};
 use super::faults::Call;
-use super::{InstantAvailability, RepeatAdd};
+use super::host::Served;
 
 /// The documented error numbers with the status and word they come with.
 // Measured: that the text is a word, and the rows marked with a star. MODEL: the others.
@@ -91,20 +92,14 @@ pub(super) fn numbered_error(number: &str) -> Reply {
         .map_or_else(|_| not_modelled(&format!("the error {number}")), error)
 }
 
-/// The verb and the path below the API's base.
-fn target(ask: &Ask) -> (&str, Vec<&str>) {
-    // Documented: a client may send any verb as a header.
-    let verb = ask
-        .headers
-        .get("x-http-verb")
-        .and_then(|verb| verb.to_str().ok())
-        .unwrap_or(&ask.method);
+/// The path below the API's base.
+fn target(ask: &Ask) -> Vec<&str> {
     let path = ask.path.strip_prefix("/rest/1.0/").unwrap_or_default();
-    (verb, path.trim_end_matches('/').split('/').collect())
+    path.trim_end_matches('/').split('/').collect()
 }
 
 pub(super) fn call(ask: &Ask) -> Call {
-    match target(ask).1.as_slice() {
+    match target(ask).as_slice() {
         ["user"] => Call::User,
         ["torrents"] => Call::List,
         ["torrents", "info", _] => Call::Item,
@@ -114,6 +109,7 @@ pub(super) fn call(ask: &Ask) -> Call {
         ["torrents", "selectFiles", _] => Call::Select,
         ["torrents", "delete", _] => Call::Control,
         ["unrestrict", "link"] => Call::Link,
+        ["unrestrict", "check"] => Call::Check,
         _ => Call::Other,
     }
 }
@@ -122,38 +118,23 @@ pub(super) fn answer(api: &Api, ask: &Ask) -> Reply {
     let now = api.clock.now();
     let mut account = api.account();
     // Documented: refused requests count in the limit as well.
-    if account.user.request("", now).1.is_err() {
+    if !account.user.request("", now).0 {
         // MODEL: without a Retry-After.
         return error(34);
     }
-    // Documented: the token may come as a parameter instead of a header.
+    // Documented: the token may come as a parameter, and one endpoint needs none.
     let token = ask.bearer().or_else(|| ask.param("auth_token"));
-    if token != Some(account.token.as_str()) || !account.token_works {
+    let known = token == Some(account.token.as_str()) && account.token_works;
+    if !known && call(ask) != Call::Check {
         return error(8);
     }
-    let reply = handle(api, &mut account, ask, now).unwrap_or_else(|refusal| refusal);
+    let reply = handle(api, &mut account, ask, now);
     drop(account);
-    if ask.method == "GET" && reply.status == 200 {
-        return tagged(ask, reply);
-    }
-    reply
-}
-
-/// Documented: the API sends an `ETag` and honors `If-None-Match`.
-fn tagged(ask: &Ask, reply: Reply) -> Reply {
-    let text = reply.body.as_ref().map(Value::to_string);
-    let digest = super::bencode::sha1_hex(text.unwrap_or_default().as_bytes());
-    let etag = format!("\"{digest}\"");
-    let known = ask.headers.get("if-none-match");
-    if known.is_some_and(|known| known.as_bytes() == etag.as_bytes()) {
-        return Reply::new(304, None).with("etag", &etag);
-    }
-    reply.with("etag", &etag)
+    reply.unwrap_or_else(|refusal| refusal)
 }
 
 fn handle(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<Reply, Reply> {
-    let (verb, path) = target(ask);
-    match (verb, path.as_slice()) {
+    match (ask.method.as_str(), target(ask).as_slice()) {
         ("GET", ["user"]) => Ok(user(api, account, now)),
         ("GET", ["torrents"]) => list(api, account, ask, now),
         ("GET", ["torrents", "info", id]) => {
@@ -162,7 +143,7 @@ fn handle(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<
             let item = item.ok_or_else(|| error(7))?;
             Ok(Reply::json(200, info(api, account, item, now)))
         }
-        ("GET", ["torrents", "instantAvailability", hashes @ ..]) => Ok(availability(api, hashes)),
+        ("GET", ["torrents", "instantAvailability", ..]) => Err(error(37)),
         ("GET", ["torrents", "activeCount"]) => Ok(Reply::json(
             200,
             json!({ "nb": account.active(now), "limit": api.options.active_limit }),
@@ -186,7 +167,7 @@ fn handle(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<
             let magnet = Some(magnet.to_owned());
             add(api, account, ask, (hash, name, magnet, None), now)
         }
-        ("POST", ["torrents", "selectFiles", id]) => select(account, ask, id, now),
+        ("POST", ["torrents", "selectFiles", id]) => select(api, account, ask, id, now),
         ("DELETE", ["torrents", "delete", id]) => {
             account.change(id, Call::Control).ok_or_else(|| error(7))?;
             account.remove(id);
@@ -194,9 +175,16 @@ fn handle(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<
             Ok(Reply::new(204, None))
         }
         ("POST", ["unrestrict", "link"]) => unrestrict(api, account, ask, now),
-        ("GET", ["disable_access_token"]) => {
-            account.revoke_token();
-            Ok(Reply::new(204, None))
+        ("POST", ["unrestrict", "check"]) => {
+            let (_, served) = find_link(account, ask, now)?;
+            let body = json!({
+                "host": HOST,
+                "link": ask.field("link"),
+                "filename": served.name,
+                "filesize": served.size,
+                "supported": 1,
+            });
+            Ok(Reply::json(200, body))
         }
         _ if call(ask) != Call::Other => Err(error(4)),
         (_, [group, ..]) if NOT_MODELLED.contains(group) => Err(not_modelled(&ask.path)),
@@ -224,16 +212,6 @@ fn user(api: &Api, account: &Account, now: Duration) -> Reply {
     Reply::json(200, body)
 }
 
-fn availability(api: &Api, hashes: &[&str]) -> Reply {
-    match api.options.instant_availability {
-        InstantAvailability::Disabled => error(37),
-        InstantAvailability::Empty => {
-            let known = hashes.iter().map(|hash| (hash.to_lowercase(), json!([])));
-            Reply::json(200, Value::Object(known.collect()))
-        }
-    }
-}
-
 type Submitted = (String, Option<String>, Option<String>, Option<Pack>);
 
 fn add(
@@ -247,36 +225,40 @@ fn add(
     if !account.user.subscribed {
         return Err(error(9));
     }
-    if account.user.adds.hit(now).is_err() {
+    if !account.user.adds.hit(now) {
         return Err(error(34));
     }
     if account.active(now) >= api.options.active_limit {
         return Err(error(21));
     }
     let known = account.user.items.iter().find(|item| item.hash == hash);
-    let id = match (api.options.repeat_add, known) {
-        (RepeatAdd::SameItem, Some(item)) => item.id.clone(),
-        (RepeatAdd::Refuse, Some(_)) => return Err(error(33)),
-        _ => {
-            let source = account.source(hash, name, magnet, torrent);
-            let id = account.add(source, now).id.clone();
-            account.created.push(id.clone());
-            id
-        }
+    let known = known.filter(|_| api.options.repeat_add == RepeatAdd::SameItem);
+    let id = if let Some(item) = known {
+        item.id.clone()
+    } else {
+        let source = account.source(hash, name, magnet, torrent);
+        let id = account.add(source, now).id.clone();
+        account.created.push(id.clone());
+        id
     };
     let uri = format!("{}/rest/1.0/torrents/info/{id}", ask.origin);
     Ok(Reply::json(201, json!({ "id": id, "uri": uri })))
 }
 
-fn select(account: &mut Account, ask: &Ask, id: &str, now: Duration) -> Result<Reply, Reply> {
+fn select(
+    api: &Api,
+    account: &mut Account,
+    ask: &Ask,
+    id: &str,
+    now: Duration,
+) -> Result<Reply, Reply> {
     if !account.user.subscribed {
         return Err(error(9));
     }
-    let timings = account.timings;
     let item = account.user.item(id).filter(|item| item.appears <= now);
     let item = item.ok_or_else(|| error(7))?;
     let wanted = ask.field("files").ok_or_else(|| error(1))?;
-    match item.phase(now, &timings) {
+    match item.phase(now, &account.timings) {
         Phase::Waiting => {}
         // Measured: a 404 about a missing parameter while the files are not known, even
         // when the client sent it.
@@ -286,7 +268,7 @@ fn select(account: &mut Account, ask: &Ask, id: &str, now: Duration) -> Result<R
         _ => return Err(Reply::new(204, None)),
     }
     let known: Vec<u32> = item.files.iter().map(|file| file.id).collect();
-    let chosen: Vec<u32> = if wanted == "all" {
+    let mut chosen: Vec<u32> = if wanted == "all" {
         known
     } else {
         // Documented: 404 for an id the torrent does not have.
@@ -296,15 +278,9 @@ fn select(account: &mut Account, ask: &Ask, id: &str, now: Duration) -> Result<R
             .collect::<Option<_>>()
             .ok_or_else(|| not_found(2))?
     };
-    if let Some(item) = account.change(id, Call::Select) {
-        if item.cached() && !item.is_usual_choice(&chosen) {
-            item.supply = Supply::Download { rate: 10_000_000 };
-        }
-        item.select(&chosen, now + timings.queue);
-        if item.supply != Supply::Cached {
-            let hash = item.hash.clone();
-            account.downloads_started.push(hash);
-        }
+    chosen.sort_unstable();
+    if !account.select(id, &chosen, now, api.options.active_limit) {
+        return Err(error(21));
     }
     Ok(Reply::new(204, None))
 }
@@ -352,7 +328,8 @@ fn list(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<Re
         .map(|item| summary(api, account, item, now))
         .collect();
     account.page_served(now);
-    let reply = if page.is_empty() && api.options.empty_list_is_204 {
+    // Measured: an empty page has no body.
+    let reply = if page.is_empty() {
         Reply::new(204, None)
     } else {
         Reply::json(200, page.into())
@@ -472,24 +449,32 @@ fn host_link(id: &str) -> String {
     format!("https://{HOST}/d/{id}")
 }
 
-fn unrestrict(api: &Api, account: &Account, ask: &Ask, now: Duration) -> Result<Reply, Reply> {
+/// What a link in a request leads to, and its item.
+fn find_link<'a>(
+    account: &'a Account,
+    ask: &Ask,
+    now: Duration,
+) -> Result<(&'a Item, &'a Served), Reply> {
     let link = ask.field("link").ok_or_else(|| error(1))?;
-    if !account.user.subscribed {
-        return Err(error(20));
-    }
     // Measured: a link works on after its item is deleted, and a complete item can have
     // links that are dead.
     let items = account.user.items.iter().chain(&account.user.gone);
-    let (item, served) = items
-        .flat_map(|item| item.links.iter().map(move |link| (item, link)))
+    let mut links = items.flat_map(|item| item.links.iter().map(move |link| (item, link)));
+    let (item, (_, served)) = links
         .find(|(_, (id, _))| host_link(id) == link)
-        .map(|(item, (_, served))| (item, served))
         .ok_or_else(|| error(24))?;
     match item.phase(now, &account.timings) {
-        Phase::Ready => {}
-        Phase::Expired => return Err(error(19)),
-        _ => return Err(error(24)),
+        Phase::Ready => Ok((item, served)),
+        Phase::Expired => Err(error(19)),
+        _ => Err(error(24)),
     }
+}
+
+fn unrestrict(api: &Api, account: &Account, ask: &Ask, now: Duration) -> Result<Reply, Reply> {
+    if !account.user.subscribed {
+        return Err(error(20));
+    }
+    let (item, served) = find_link(account, ask, now)?;
     let url = api.host.link(&item.id, served.clone());
     let id = super::bencode::sha1_hex(url.as_bytes())[..13].to_uppercase();
     let body = json!({
@@ -497,7 +482,7 @@ fn unrestrict(api: &Api, account: &Account, ask: &Ask, now: Duration) -> Result<
         "filename": served.name,
         "mimeType": media_type(&served.name),
         "filesize": served.size,
-        "link": link,
+        "link": ask.field("link"),
         "host": HOST,
         "chunks": 32,
         "crc": 1,
@@ -505,16 +490,4 @@ fn unrestrict(api: &Api, account: &Account, ask: &Ask, now: Duration) -> Result<
         "streamable": u8::from(media_type(&served.name).starts_with("video/")),
     });
     Ok(Reply::json(200, body))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn progress_has_a_fraction_only_when_it_needs_one() {
-        assert_eq!(percent(1, 3).to_string(), "33.3");
-        assert_eq!(percent(3, 3).to_string(), "100");
-        assert_eq!(percent(0, 0).to_string(), "0");
-    }
 }
