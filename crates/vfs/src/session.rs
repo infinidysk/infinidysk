@@ -593,6 +593,12 @@ impl Sessions {
         !self.lock().open.is_empty()
     }
 
+    /// Whether a Usenet file is open. For work that only competes for provider connections,
+    /// which a hosted file does not use.
+    pub fn has_open_usenet(&self) -> bool {
+        self.lock().open.iter().any(|s| s.hosted.is_none())
+    }
+
     /// Time until Health can try a destructive action. Explicit requests skip
     /// startup grace. Open handles and positive reads still protect the file.
     pub fn repair_delay(&self, item: ItemId, manual: bool) -> Option<Duration> {
