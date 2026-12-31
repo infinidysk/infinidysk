@@ -454,4 +454,13 @@ test("running and finished torrents page as one list, which stays in view when i
   await page.getByRole("alertdialog").getByRole("button", { name: msg("queue.action.remove") }).click();
   await expect(page.getByRole("row")).toHaveCount(51);
   await expect(row(page, "job-50")).toBeVisible();
+
+  // A job that ends between the two requests is in both answers, and still one row. No row of it stays behind.
+  const both = finished[0]!;
+  running.push({ ...both, state: "publishing" });
+  await expect(page.getByRole("row")).toHaveCount(50, { timeout: 10_000 });
+  await expect(page.getByRole("row", { name: new RegExp(`^${both.name}\\b.*`) })).toHaveCount(1);
+  running.pop();
+  await expect(page.getByRole("row")).toHaveCount(51, { timeout: 10_000 });
+  await expect(page.getByText(msg("torrents.state.publishing")).filter({ visible: true })).toHaveCount(0);
 });

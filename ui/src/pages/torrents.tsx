@@ -109,6 +109,8 @@ export function Torrents() {
     placeholderData: keepPreviousData,
   });
   const ended = filter === "active" ? [] : (finished.data?.torrents.slice(0, limit) ?? []);
+  // The two answers are from different moments, so a job that ended in between is in both. It gets one row.
+  const rows = [...jobs.filter((job) => !ended.some((other) => other.id === job.id)), ...ended];
   const total = before + (filter === "active" ? 0 : (finished.data?.total ?? 0));
   // A list that got shorter shows its last page, not an empty one.
   const settled = (!withRunning || (active.isSuccess && !active.isPlaceholderData)) && (filter === "active" || (finished.isSuccess && !finished.isPlaceholderData));
@@ -260,7 +262,7 @@ export function Torrents() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {[...jobs, ...ended].map((job) => (
+                  {rows.map((job) => (
                     <Row
                       key={job.id}
                       job={job}
