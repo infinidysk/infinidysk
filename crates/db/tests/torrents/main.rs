@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 mod access;
 mod cleanup;
+mod clients;
 mod jobs;
 mod publish;
 mod races;

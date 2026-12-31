@@ -244,6 +244,21 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// The folder finished downloads are handed off in, as the Arrs see it; no slash at the
+    /// end.
+    #[must_use]
+    pub fn completed_dir(&self) -> String {
+        match self.imports.strategy {
+            ImportStrategy::Symlinks => {
+                format!(
+                    "{}/completed-symlinks",
+                    self.mount.dir.trim_end_matches('/')
+                )
+            }
+            ImportStrategy::Strm => self.imports.strm_dir.trim_end_matches('/').to_owned(),
+        }
+    }
+
     /// A copy safe to return from the API or log: every non-empty secret is [`MASK`].
     #[must_use]
     pub fn masked(&self) -> Self {

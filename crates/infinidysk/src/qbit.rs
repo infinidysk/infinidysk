@@ -1,0 +1,797 @@
+//! The qBittorrent-compatible API at `/qbittorrent/api/v2`, as Sonarr and Radarr call it.
+//!
+//! It answers the calls those two were seen to make and nothing else: any other path or
+//! method is 404, and an option we cannot honor refuses the torrent. Each login of
+//! `torrents.clients` has its own sessions and sees only its own jobs.
+//!
+//! An app reads our answers like this, which decides most of what is here:
+//!
+//! - Only `Fails.` with status 200 refuses a torrent well: the app takes the next release at
+//!   once. Any other answer tells its user to check the settings. No answer names a reason,
+//!   so each refusal is kept in the history of the torrent jobs.
+//! - A failed login makes it skip its other torrents as well, so a login never fails for the
+//!   state of an account or a service.
+//! - After an accepted torrent failed, only a person gets it further.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::request::Parts;
+use axum::http::{Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use infinidysk_core::blob;
+use infinidysk_core::torrent::{self, Magnet, Metainfo, Source};
+use infinidysk_core::{InfoHash, JobId};
+use infinidysk_db::torrents::{NewTorrentJob, TorrentJob, TorrentOrigin, TorrentState};
+use infinidysk_db::{Db, now_ms};
+use infinidysk_nntp::spawn_named;
+use infinidysk_queue::torrents::{Input, NewTorrent, SubmitError, Submitted, Torrents};
+use infinidysk_queue::{Queue, names};
+use serde_json::{Value, json};
+use tokio::sync::{RwLock, oneshot};
+use uuid::Uuid;
+
+use crate::auth;
+use crate::config::{ConfigStore, TorrentClient};
+
+mod form;
+mod sessions;
+
+use form::{BadForm, Form};
+use sessions::Sessions;
+
+/// Where the API lives, also behind a reverse proxy that adds a prefix.
+pub(crate) const BASE: &str = "/qbittorrent";
+/// The Web API version we answer as: that of the client Sonarr and Radarr were traced with.
+const API_VERSION: &str = "2.11.4";
+/// What the apps read as "unknown". Tools that clear stalled downloads read it as stalled.
+const NO_ETA: u64 = 8_640_000;
+/// The time left while nobody knows it: the service has not started or names no speed.
+const UNKNOWN_ETA: u64 = 60 * 60;
+/// Reading a few bytes and writing the folder takes seconds.
+const CHECKING_ETA: u64 = 60;
+
+const MAX_LOGIN: usize = 4_000;
+/// `delete` and `setCategory` name the jobs by hash.
+const MAX_FORM: usize = 1_000_000;
+/// The largest torrent file, and the fields around it.
+const MAX_ADD: usize = torrent::MAX_TORRENT_BYTES + 200_000;
+const MAX_CATEGORY: usize = 255;
+/// Categories one client can make.
+const MAX_CATEGORIES: usize = 200;
+/// Config key of the categories clients made, as `{"<client id>": ["tv"]}`.
+const CATEGORIES_KEY: &str = "torrents.categories";
+const LOGIN_WARN_EVERY_MS: i64 = 5 * 60 * 1000;
+
+const REFUSED: &str = "Fails.";
+
+/// See the [module](self).
+pub struct Qbit {
+    torrents: Arc<Torrents>,
+    queue: Arc<Queue>,
+    config: Arc<RwLock<ConfigStore>>,
+    sessions: Mutex<Sessions>,
+    /// Orders changes of [`CATEGORIES_KEY`].
+    categories: tokio::sync::Mutex<()>,
+    last_login_warning: AtomicI64,
+}
+
+/// Why a torrent was not taken.
+enum Refusal {
+    /// The job worker refused it and kept the reason.
+    Kept,
+    /// We cannot do what it asks for. `None` when it is not even a torrent.
+    Asked(String),
+    Db(infinidysk_db::Error),
+}
+
+impl From<infinidysk_db::Error> for Refusal {
+    fn from(error: infinidysk_db::Error) -> Self {
+        Self::Db(error)
+    }
+}
+
+/// What an app submitted.
+enum Given {
+    Magnet(String),
+    File(Vec<u8>),
+}
+
+impl Given {
+    fn input(&self) -> Input<'_> {
+        match self {
+            Self::Magnet(link) => Input::Magnet(link),
+            Self::File(bytes) => Input::File(bytes),
+        }
+    }
+}
+
+pub fn router(state: Arc<Qbit>) -> Router {
+    Router::new()
+        .route(BASE, any(|| async { StatusCode::NOT_FOUND }))
+        .route("/qbittorrent/{*call}", any(serve))
+        // Each call has its own limit.
+        .layer(DefaultBodyLimit::disable())
+        .with_state(state)
+}
+
+/// Every call goes through here, so whatever is not named is 404.
+async fn serve(State(qbit): State<Arc<Qbit>>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let path = parts.uri.path().to_owned();
+    let Some(call) = path
+        .strip_prefix(BASE)
+        .and_then(|p| p.strip_prefix("/api/v2/"))
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let get = parts.method == Method::GET;
+    let post = parts.method == Method::POST;
+    if post && call == "auth/login" {
+        return qbit.login(parts, body).await;
+    }
+    let known = match call {
+        "app/webapiVersion"
+        | "app/preferences"
+        | "torrents/info"
+        | "torrents/properties"
+        | "torrents/categories" => get,
+        "torrents/createCategory" | "torrents/add" | "torrents/setCategory" | "torrents/delete" => {
+            post
+        }
+        _ => false,
+    };
+    if !known {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // The apps log in again when they read this.
+    let Some(client) = qbit.session(&parts).await else {
+        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+    };
+    let answer = match call {
+        "app/webapiVersion" => Ok(API_VERSION.into_response()),
+        "app/preferences" => Ok(qbit.preferences().await),
+        "torrents/info" => qbit.info(&client, &parts).await,
+        "torrents/properties" => qbit.properties(&client, &parts).await,
+        "torrents/categories" => qbit.list_categories(&client).await,
+        "torrents/add" => return qbit.add(client, parts, body).await,
+        change => match Form::read(parts, body, MAX_FORM).await {
+            Ok(form) => qbit.change(change, &client, &form).await,
+            Err(error) => Ok(error.into_response()),
+        },
+    };
+    answer.unwrap_or_else(|error: infinidysk_db::Error| failed(&error))
+}
+
+fn failed(error: &infinidysk_db::Error) -> Response {
+    tracing::warn!(reason = %error, "torrent client request failed");
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+impl IntoResponse for BadForm {
+    fn into_response(self) -> Response {
+        let status = match self {
+            Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Malformed => StatusCode::BAD_REQUEST,
+        };
+        (status, self.to_string()).into_response()
+    }
+}
+
+/// The value of `name` in the query string; the apps send each name once.
+fn query(parts: &Parts, name: &str) -> Option<String> {
+    query_pairs(parts)
+        .into_iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value)
+}
+
+fn query_pairs(parts: &Parts) -> Vec<(String, String)> {
+    axum::extract::Query::<Vec<(String, String)>>::try_from_uri(&parts.uri)
+        .map(|query| query.0)
+        .unwrap_or_default()
+}
+
+/// The hashes of a `hash|hash` list; `None` when one is no hash, as in `all`.
+fn hashes(list: &str) -> Option<BTreeSet<InfoHash>> {
+    list.split('|')
+        .filter(|hash| !hash.is_empty())
+        .map(|hash| hash.parse().ok())
+        .collect()
+}
+
+impl Qbit {
+    pub fn new(
+        torrents: Arc<Torrents>,
+        queue: Arc<Queue>,
+        config: Arc<RwLock<ConfigStore>>,
+    ) -> Self {
+        Self {
+            torrents,
+            queue,
+            config,
+            sessions: Mutex::default(),
+            categories: tokio::sync::Mutex::default(),
+            last_login_warning: AtomicI64::new(i64::MIN),
+        }
+    }
+
+    fn db(&self) -> &Db {
+        self.queue.db()
+    }
+
+    fn sessions(&self) -> MutexGuard<'_, Sessions> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // --- Logging in
+
+    /// `Ok.` with a session, or `Fails.`. Only the credentials decide: an account that is
+    /// suspended refuses torrents, not logins.
+    async fn login(&self, parts: Parts, body: Body) -> Response {
+        let (headers, extensions) = (parts.headers.clone(), parts.extensions.clone());
+        let form = match Form::read(parts, body, MAX_LOGIN).await {
+            Ok(form) => form,
+            Err(error) => return error.into_response(),
+        };
+        let username = form.text("username").unwrap_or_default();
+        let password = form.text("password").unwrap_or_default();
+        let (caller, clients) = {
+            let store = self.config.read().await;
+            let settings = store.settings();
+            (
+                auth::caller(settings, &headers, &extensions),
+                settings.torrents.clients.clone(),
+            )
+        };
+        let sid = self
+            .sessions()
+            .log_in(caller, &clients, &username, &password, Instant::now());
+        match sid {
+            Ok(sid) => (
+                [(
+                    header::SET_COOKIE,
+                    format!("SID={sid}; HttpOnly; SameSite=Strict; path=/"),
+                )],
+                "Ok.",
+            )
+                .into_response(),
+            Err(refused) => {
+                self.warn_login(&caller, refused);
+                match refused {
+                    sessions::Refused::Credentials => REFUSED.into_response(),
+                    sessions::Refused::Blocked => (
+                        StatusCode::FORBIDDEN,
+                        "Too many failed logins. Try again later.",
+                    )
+                        .into_response(),
+                }
+            }
+        }
+    }
+
+    /// One warning now and then: an app with a wrong password tries every minute. The
+    /// username stays out, as it can be a private name.
+    fn warn_login(&self, caller: &auth::throttle::Client, refused: sessions::Refused) {
+        let now = now_ms();
+        let last = self.last_login_warning.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= LOGIN_WARN_EVERY_MS
+            && self
+                .last_login_warning
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                %caller,
+                reason = %refused,
+                "torrent client login rejected; check the username and password in the download client"
+            );
+        }
+    }
+
+    /// The client of the session a request belongs to, as the settings are now.
+    async fn session(&self, parts: &Parts) -> Option<TorrentClient> {
+        let sid = parts
+            .headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|cookies| cookies.split(';'))
+            .find_map(|cookie| cookie.trim().strip_prefix("SID="))?;
+        let store = self.config.read().await;
+        self.sessions()
+            .client(sid, &store.settings().torrents.clients, Instant::now())
+            .cloned()
+    }
+
+    // --- What the apps read
+
+    /// An app refuses a client that has no DHT, for magnet links, or that removes torrents
+    /// by itself.
+    async fn preferences(&self) -> Response {
+        let save_path = self.config.read().await.settings().completed_dir();
+        Json(json!({
+            "save_path": save_path,
+            "dht": true,
+            "queueing_enabled": false,
+            "max_ratio_enabled": false,
+            "max_ratio": -1,
+            "max_seeding_time_enabled": false,
+            "max_seeding_time": -1,
+            "max_inactive_seeding_time_enabled": false,
+            "max_inactive_seeding_time": -1,
+            // Stop, not remove.
+            "max_ratio_act": 0,
+        }))
+        .into_response()
+    }
+
+    async fn info(
+        &self,
+        client: &TorrentClient,
+        parts: &Parts,
+    ) -> Result<Response, infinidysk_db::Error> {
+        let asked = query_pairs(parts);
+        // A filter we ignore would show jobs that were not asked for.
+        if asked.iter().any(|(name, _)| name != "category") {
+            return Ok((StatusCode::BAD_REQUEST, "Only category can be asked for.").into_response());
+        }
+        let category = query(parts, "category");
+        let root = self.config.read().await.settings().completed_dir();
+        let rows: Vec<Value> = self
+            .db()
+            .client_torrents(client.id)
+            .await?
+            .iter()
+            .filter(|job| category.as_ref().is_none_or(|c| *c == job.category))
+            .map(|job| self.row(job, &root))
+            .collect();
+        Ok(Json(rows).into_response())
+    }
+
+    fn row(&self, job: &TorrentJob, root: &str) -> Value {
+        let live = self.torrents.live(job.id);
+        let state = shown_state(job, self.torrents.is_paused());
+        let progress = progress(job);
+        let (save_path, content_path) = paths(job, root);
+        json!({
+            "hash": job.info_hash.to_string(),
+            "name": job.name,
+            "category": job.category,
+            "state": state,
+            "size": job.total_bytes,
+            "total_size": job.total_bytes,
+            "completed": job.done_bytes,
+            "progress": progress,
+            "eta": eta(job, state, live.speed, now_ms()),
+            "dlspeed": if state == DOWNLOADING { live.speed } else { 0 },
+            "num_seeds": live.seeds,
+            "save_path": save_path,
+            "content_path": content_path,
+            // Nothing is shared from here, and a limit of 0 is met: the app may remove it.
+            "ratio": 0,
+            "ratio_limit": 0,
+            "seeding_time": 0,
+            "seeding_time_limit": -2,
+            "inactive_seeding_time_limit": -2,
+            "added_on": job.created_at / 1000,
+            "completion_on": match job.state {
+                TorrentState::Completed => job.finished_at.unwrap_or(job.updated_at) / 1000,
+                _ => -1,
+            },
+            "last_activity": job.updated_at / 1000,
+        })
+    }
+
+    async fn properties(
+        &self,
+        client: &TorrentClient,
+        parts: &Parts,
+    ) -> Result<Response, infinidysk_db::Error> {
+        let hash = query(parts, "hash").and_then(|hash| hash.parse().ok());
+        let job = match hash {
+            Some(hash) => self.db().offered_torrent(Some(client.id), hash).await?,
+            None => None,
+        };
+        let Some(job) = job else {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        };
+        let root = self.config.read().await.settings().completed_dir();
+        Ok(Json(json!({
+            "hash": job.info_hash.to_string(),
+            "name": job.name,
+            "save_path": paths(&job, &root).0,
+            "total_size": job.total_bytes,
+            "seeding_time": 0,
+            "share_ratio": 0,
+            "addition_date": job.created_at / 1000,
+        }))
+        .into_response())
+    }
+
+    async fn list_categories(
+        &self,
+        client: &TorrentClient,
+    ) -> Result<Response, infinidysk_db::Error> {
+        let mut categories: BTreeSet<String> = self
+            .made_categories()
+            .await?
+            .remove(&client.id)
+            .unwrap_or_default();
+        let jobs = self.db().client_torrents(client.id).await?;
+        categories.extend(jobs.into_iter().map(|job| job.category));
+        categories.remove("");
+        let root = self.config.read().await.settings().completed_dir();
+        let list: serde_json::Map<String, Value> = categories
+            .into_iter()
+            .map(|name| {
+                let save_path = format!("{root}/{}", folder(&name));
+                (name.clone(), json!({ "name": name, "savePath": save_path }))
+            })
+            .collect();
+        Ok(Json(list).into_response())
+    }
+
+    async fn made_categories(
+        &self,
+    ) -> Result<HashMap<Uuid, BTreeSet<String>>, infinidysk_db::Error> {
+        let config = self.db().config().await?;
+        Ok(config
+            .into_iter()
+            .find(|(key, _)| key == CATEGORIES_KEY)
+            .and_then(|(_, value)| serde_json::from_str(&value).ok())
+            .unwrap_or_default())
+    }
+
+    // --- What the apps change
+
+    async fn change(
+        &self,
+        call: &str,
+        client: &TorrentClient,
+        form: &Form,
+    ) -> Result<Response, infinidysk_db::Error> {
+        let refuse = |status: StatusCode, why: &'static str| Ok((status, why).into_response());
+        let category = form.text("category").unwrap_or_default();
+        if call == "torrents/createCategory" {
+            if names::sanitize(&category).is_none() || category.len() > MAX_CATEGORY {
+                return refuse(StatusCode::BAD_REQUEST, "This name cannot be a category.");
+            }
+            let root = self.config.read().await.settings().completed_dir();
+            let own = format!("{root}/{}", folder(&category));
+            if form
+                .text("savePath")
+                .is_some_and(|path| !path.is_empty() && path.trim_end_matches('/') != own)
+            {
+                return refuse(StatusCode::CONFLICT, "The folder of a category is fixed.");
+            }
+            return self.make_category(client, category).await;
+        }
+        let Some(hashes) = form.text("hashes").as_deref().and_then(hashes) else {
+            return refuse(StatusCode::BAD_REQUEST, "Name the torrents by their hash.");
+        };
+        let jobs = self.db().client_torrents(client.id).await?;
+        let jobs: Vec<&TorrentJob> = jobs
+            .iter()
+            .filter(|job| hashes.contains(&job.info_hash))
+            .collect();
+        let ids: Vec<JobId> = jobs.iter().map(|job| job.id).collect();
+        if call == "torrents/delete" {
+            // The files stay whatever `deleteFiles` says: the library link the app just made
+            // leads to them. A torrent that is not in the list is gone already.
+            let _writing = self.db().write_permit().await;
+            self.torrents.detach(client.id, &ids).await?;
+            return Ok(StatusCode::OK.into_response());
+        }
+        if !category.is_empty()
+            && !self
+                .made_categories()
+                .await?
+                .get(&client.id)
+                .is_some_and(|made| made.contains(&category))
+            && !jobs.iter().any(|job| job.category == category)
+        {
+            return refuse(StatusCode::CONFLICT, "This category does not exist.");
+        }
+        let _writing = self.db().write_permit().await;
+        self.db()
+            .set_torrent_category(&ids, &category, now_ms())
+            .await?;
+        Ok(StatusCode::OK.into_response())
+    }
+
+    async fn make_category(
+        &self,
+        client: &TorrentClient,
+        category: String,
+    ) -> Result<Response, infinidysk_db::Error> {
+        let clients: BTreeSet<Uuid> = {
+            let store = self.config.read().await;
+            store
+                .settings()
+                .torrents
+                .clients
+                .iter()
+                .map(|c| c.id)
+                .collect()
+        };
+        let _order = self.categories.lock().await;
+        let mut made = self.made_categories().await?;
+        made.retain(|id, _| clients.contains(id));
+        let own = made.entry(client.id).or_default();
+        if own.len() >= MAX_CATEGORIES && !own.contains(&category) {
+            return Ok((StatusCode::CONFLICT, "There are too many categories.").into_response());
+        }
+        // The apps look for the folder and warn while it is missing.
+        if let Err(error) = self.queue.add_categories(&[&category]).await {
+            tracing::warn!(reason = %error, "could not create the folder of a torrent category");
+        }
+        if own.insert(category) {
+            let made = serde_json::to_string(&made)
+                .map_err(|_| infinidysk_db::Error::Corrupt("torrent categories"))?;
+            let _writing = self.db().write_permit().await;
+            self.db()
+                .write_config(&[(CATEGORIES_KEY, &made)], &[])
+                .await?;
+        }
+        Ok(StatusCode::OK.into_response())
+    }
+
+    /// `Ok.` once a job exists, `Fails.` for every refusal. Waits up to 20 seconds, see
+    /// [`Torrents::submit`].
+    async fn add(self: Arc<Self>, client: TorrentClient, parts: Parts, body: Body) -> Response {
+        let (reply, answer) = oneshot::channel();
+        // In a task of its own, because this future ends when the app hangs up.
+        spawn_named("torrent-add", async move {
+            let taken = match Form::read(parts, body, MAX_ADD).await {
+                Ok(form) => self.take(&client, form).await,
+                Err(error) => Err(Refusal::Asked(error.to_string())),
+            };
+            let new = match &taken {
+                Ok(taken) if !taken.existing => Some(taken.job.id),
+                _ => None,
+            };
+            let answer = match taken {
+                Ok(_) => "Ok.".into_response(),
+                Err(Refusal::Kept) => REFUSED.into_response(),
+                Err(Refusal::Asked(reason)) => {
+                    tracing::warn!(client = %client.id, %reason, "torrent refused");
+                    REFUSED.into_response()
+                }
+                Err(Refusal::Db(error)) => failed(&error),
+            };
+            // An app that hung up counts the grab as failed and takes another release.
+            if reply.send(answer).is_err()
+                && let Some(job) = new
+            {
+                tracing::warn!(%job, reason = "the app stopped waiting for the answer",
+                    "torrent cancelled");
+                if let Err(error) = self.torrents.detach(client.id, &[job]).await {
+                    tracing::warn!(%job, reason = %error, "could not cancel a torrent");
+                }
+            }
+        });
+        answer
+            .await
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    }
+
+    async fn take(&self, client: &TorrentClient, form: Form) -> Result<Submitted, Refusal> {
+        let category = form.text("category").unwrap_or_default();
+        let given = given(&form)?;
+        let root = self.config.read().await.settings().completed_dir();
+        let own = format!("{root}/{}", folder(&category));
+        if let Some(reason) = unmet(&form, &own) {
+            return Err(self.keep(client, &given, &category, reason).await?);
+        }
+        let new = NewTorrent {
+            input: given.input(),
+            origin: TorrentOrigin::Client,
+            client: Some(client.id),
+            arr_instance: None,
+            account: client.account,
+            downloads: client.downloads,
+            category: &category,
+            selection: None,
+        };
+        self.torrents
+            .submit(new)
+            .await
+            .map_err(|error| match error {
+                SubmitError::Refused { .. } => Refusal::Kept,
+                SubmitError::Db(error) => Refusal::Db(error),
+                // The worker logged these.
+                SubmitError::Invalid(_) | SubmitError::Conflict(_) | SubmitError::Blob(_) => {
+                    Refusal::Kept
+                }
+            })
+    }
+
+    /// Keeps a torrent this API refuses by itself in the history, with the reason.
+    async fn keep(
+        &self,
+        client: &TorrentClient,
+        given: &Given,
+        category: &str,
+        reason: String,
+    ) -> Result<Refusal, Refusal> {
+        let (source, name, total_bytes) = match given {
+            Given::Magnet(link) => {
+                let magnet = Magnet::parse(link).map_err(refused)?;
+                let name = magnet.name.clone();
+                (Source::from(magnet), name, 0)
+            }
+            Given::File(bytes) => {
+                let metainfo = Metainfo::parse(bytes).map_err(refused)?;
+                let size = metainfo.files.iter().map(|f| f.size).sum();
+                let source = Source::from(&metainfo);
+                (source, Some(metainfo.name), size)
+            }
+        };
+        let hash = source.magnet().hash;
+        let id = JobId::new();
+        let _writing = self.db().write_permit().await;
+        self.db()
+            .refuse_torrent(
+                &NewTorrentJob {
+                    id,
+                    created_at: now_ms(),
+                    origin: TorrentOrigin::Client,
+                    client: Some(client.id),
+                    arr_instance: None,
+                    info_hash: hash,
+                    account: client.account.unwrap_or_default(),
+                    downloads: client.downloads == Some(true),
+                    category,
+                    name: &name.unwrap_or_else(|| hash.to_string()),
+                    selection: None,
+                    total_bytes,
+                    source: &source
+                        .encode()
+                        .map_err(|error: blob::Error| Refusal::Asked(error.to_string()))?,
+                    change: None,
+                },
+                &reason,
+            )
+            .await?;
+        tracing::warn!(job = %id, %reason, "torrent refused");
+        Ok(Refusal::Kept)
+    }
+}
+
+fn refused(error: torrent::Error) -> Refusal {
+    Refusal::Asked(error.to_string())
+}
+
+/// The one torrent of an add.
+fn given(form: &Form) -> Result<Given, Refusal> {
+    let links = form.text("urls").unwrap_or_default();
+    let mut links = links.lines().map(str::trim).filter(|link| !link.is_empty());
+    let mut files = form.files("torrents");
+    let one = match (links.next(), files.next()) {
+        (Some(link), None) => Given::Magnet(link.to_owned()),
+        (None, Some(file)) => Given::File(file.to_vec()),
+        (None, None) => return Err(Refusal::Asked("no torrent was sent".to_owned())),
+        (Some(_), Some(_)) => return Err(Refusal::Asked(SEVERAL.to_owned())),
+    };
+    if links.next().is_some() || files.next().is_some() {
+        return Err(Refusal::Asked(SEVERAL.to_owned()));
+    }
+    Ok(one)
+}
+
+const SEVERAL: &str = "send one torrent at a time";
+
+/// What an add asks for that we cannot do, as a sentence for the person who set it up.
+/// `own` is the folder of its category.
+fn unmet(form: &Form, own: &str) -> Option<String> {
+    let positive = |name: &str| {
+        form.text(name)
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .is_some_and(|limit| limit > 0.0)
+    };
+    if positive("ratioLimit")
+        || positive("seedingTimeLimit")
+        || positive("inactiveSeedingTimeLimit")
+    {
+        return Some(
+            "The app asks to seed this torrent, and infinidysk never seeds. Remove the seed ratio \
+             and seed time from this indexer in the app."
+                .to_owned(),
+        );
+    }
+    let on = |name: &str| {
+        form.text(name)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    };
+    if on("stopped") || on("paused") {
+        return Some(
+            "The app asks to add torrents stopped. Set Initial State to Start in the download \
+             client of the app."
+                .to_owned(),
+        );
+    }
+    let elsewhere = form
+        .text("savepath")
+        .is_some_and(|path| !path.is_empty() && path.trim_end_matches('/') != own);
+    (elsewhere || form.text("rename").is_some_and(|name| !name.is_empty())).then(|| {
+        "The app asks for another folder or name than infinidysk uses for this category.".to_owned()
+    })
+}
+
+/// The folder of a category, as the job worker names it.
+pub(crate) fn folder(category: &str) -> String {
+    names::sanitize(category).unwrap_or_else(|| "default".to_owned())
+}
+
+/// The folder a job's own folder is in, and that folder once it exists. The apps refuse to
+/// import when the two are the same.
+fn paths(job: &TorrentJob, root: &str) -> (String, String) {
+    let published = job.storage.as_deref().map(|dir| dir.trim_end_matches('/'));
+    match published.and_then(|dir| Some((dir.rsplit_once('/')?.0, dir))) {
+        Some((parent, dir)) => (parent.to_owned(), dir.to_owned()),
+        None => (format!("{root}/{}", folder(&job.category)), String::new()),
+    }
+}
+
+const DOWNLOADING: &str = "downloading";
+
+/// `metaDL` and `stalledDL` make an app warn, and it imports in every finished state, so a
+/// job says it is finished only once its files were read through their own path.
+const fn shown_state(job: &TorrentJob, all_paused: bool) -> &'static str {
+    match job.state {
+        TorrentState::Completed => "stoppedUP",
+        TorrentState::Failed | TorrentState::Cancelled => "error",
+        _ if job.paused || all_paused => "stoppedDL",
+        TorrentState::Verifying | TorrentState::Publishing => "checkingDL",
+        TorrentState::Submitted
+        | TorrentState::Adding
+        | TorrentState::Resolving
+        | TorrentState::Downloading => DOWNLOADING,
+    }
+}
+
+/// From 0 to 1. The service has everything once the files are being checked.
+fn progress(job: &TorrentJob) -> f64 {
+    match job.state {
+        TorrentState::Verifying | TorrentState::Publishing | TorrentState::Completed => 1.0,
+        _ if job.total_bytes == 0 => 0.0,
+        #[allow(clippy::cast_precision_loss)] // Shown with a few digits.
+        _ => (job.done_bytes as f64 / job.total_bytes as f64).min(1.0),
+    }
+}
+
+/// Seconds left, never [`NO_ETA`] while a job is worked on.
+fn eta(job: &TorrentJob, state: &str, speed: u64, now: i64) -> u64 {
+    if state == "checkingDL" {
+        return CHECKING_ETA;
+    }
+    if state != DOWNLOADING {
+        return NO_ETA;
+    }
+    let left = job.total_bytes.saturating_sub(job.done_bytes);
+    // Without a speed from the service, the time so far tells it.
+    let spent = u64::try_from((now - job.created_at) / 1000).unwrap_or(0);
+    let speed = if speed > 0 {
+        speed
+    } else {
+        job.done_bytes / spent.max(1)
+    };
+    if speed == 0 || job.total_bytes == 0 {
+        return UNKNOWN_ETA;
+    }
+    (left / speed).clamp(1, NO_ETA - 1)
+}
+
+/// How long a login may be idle.
+const SESSION: Duration = Duration::from_hours(1);
+
+#[cfg(test)]
+mod tests;
