@@ -4,21 +4,22 @@ import { ArrowDown, ArrowUp, Settings } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
-import { api, body, type Schemas } from "../api/client";
+import type { Schemas } from "../api/client";
+import { useOutdated } from "../connection";
 import { ago, bucketTime, bytes, date, fixed, longDuration, millis, num, pct, rate, share, stamp } from "../format";
 import type { MessageKey } from "../i18n";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Failure, InfoTip, Loading, PageHeader, ReleaseName, Status } from "../ui";
+import { type Live, useLive } from "../live-sample";
+import { Failure, InfoTip, Loading, NotRefreshed, PageHeader, ReadFailure, ReleaseName, Status, useReadFailed } from "../ui";
 import { useSettings } from "../settings";
 import { BucketState, BucketUnreadable, par2Jobs, useBucketStatus } from "../par2";
 import { type BucketStatus, JOBS_UPLOADS_POLL_MS, access, bucketKey, uploading } from "../repair-bucket";
 import {
   Card,
   type History,
-  type Live,
   Spark,
   Tiles,
   type Window,
@@ -90,11 +91,7 @@ export function Stats() {
   const { t } = useTranslation();
   const [span, setSpan] = useState<Window>("24h");
   // Kept fresh by the `live` server-sent event; only the provider table reads it.
-  const live = useQuery({
-    queryKey: ["live"],
-    queryFn: () => body(api.GET("/api/v1/live")),
-    staleTime: Infinity,
-  });
+  const live = useLive();
   const history = useHistory(span);
   const error = live.data?.writer_error ?? history.data?.writer_error;
   const h = history.data;
@@ -108,10 +105,11 @@ export function Stats() {
       <WriterError error={error} />
       {history.isPending ? (
         <Loading />
-      ) : history.isError ? (
+      ) : !history.data ? (
         <Failure error={history.error} />
       ) : (
         <div className="space-y-6">
+          <NotRefreshed query={history} />
           {quiet ? (
             <p className="text-muted-foreground rounded-lg border border-dashed px-6 py-8 text-center">
               {t(quietText[span])}
@@ -161,6 +159,7 @@ const SETTINGS_RELOAD_MS = 60_000;
 
 function Providers({ history: h, live, span }: { history: History; live?: Live; span: Window }) {
   const { t } = useTranslation();
+  const outdated = useOutdated();
   // Settings are not pushed live, so a provider level changed in another browser reloads them; otherwise a removed
   // level stays in the cached settings and shifts the fallback numbers. Live data leaves out disabled providers, so a
   // change to those alone only shows up on the periodic reload.
@@ -239,7 +238,7 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                 <TableCell className="w-full max-w-0">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                     <Status
-                      tone={!n ? "muted" : n.open_for_ms != null ? "destructive" : n.live > 0 ? "success" : "muted"}
+                      tone={!n || outdated ? "muted" : n.open_for_ms != null ? "destructive" : n.live > 0 ? "success" : "muted"}
                       className="max-w-full min-w-0"
                     >
                       <span className={cn("font-medium whitespace-normal wrap-anywhere sm:truncate", !n && "text-muted-foreground")} title={name}>
@@ -250,7 +249,7 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                       <Badge variant="secondary">{t("stats.providers.fallback", { level: levels.indexOf(n.priority) })}</Badge>
                     )}
                     {!n && <Badge variant="outline">{t("stats.providers.removed")}</Badge>}
-                    {n?.open_for_ms != null && (
+                    {n?.open_for_ms != null && !outdated && (
                       <span className="text-destructive text-xs">{t("stats.providers.paused", { seconds: fixed(Math.ceil(n.open_for_ms / 1000)) })}</span>
                     )}
                   </div>
@@ -707,8 +706,8 @@ function RepairBucket() {
   });
   const bucket = on ? jobs.data?.bucket : undefined;
   const transfers = status.data?.transfers;
-  const failure = status.isError ? status.error : jobs.isError ? jobs.error : null;
-  if (!failure && bucket == null && transfers == null) return null;
+  const failed = useReadFailed([status, jobs]);
+  if (!failed && bucket == null && transfers == null) return null;
   const stored = (objects: Schemas["StoredObjects"]) => t("stats.bucket.objects", { count: objects.objects });
   return (
     <Card
@@ -721,7 +720,7 @@ function RepairBucket() {
       }
     >
       <div className="space-y-4">
-        {failure && <Failure error={failure} />}
+        <ReadFailure query={[status, jobs]} />
         {bucket && <BucketUnreadable bucket={bucket} status={status.data} />}
         <Tiles
           flush

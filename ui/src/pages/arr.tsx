@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Trans, useTranslation } from "react-i18next";
 import { CircleAlert, Info, Loader2, Pencil, PlugZap, Plus, RefreshCw, Trash2, TriangleAlert } from "lucide-react";
 import { api, body, type Schemas } from "../api/client";
+import { useOutdated } from "../connection";
 import { ago } from "../format";
 import type { MessageKey } from "../i18n";
 import { draftRevision, type Editing, MASK, notAPassword, rebased, staleEntry, StaleSettings, usePatchSettings, useSettings, uuid } from "../settings";
@@ -21,6 +22,7 @@ import {
   IconButton,
   InfoTip,
   Loading,
+  ReadFailure,
   SettingsSection,
   Status,
   Toggle,
@@ -53,7 +55,9 @@ export function ArrInstances({ title, description }: { title: string; descriptio
     queryKey: ["arr-status"],
     queryFn: () => body(api.GET("/api/v1/arr/status")),
     refetchInterval: 5000,
-  }).data;
+  });
+
+  const outdated = useOutdated();
 
   // A failed refresh keeps the cached settings, and with them an open editor. Settings shows the error above.
   if (!settings.data)
@@ -107,6 +111,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
           <AlertDescription>{t("arr.locked")}</AlertDescription>
         </Alert>
       )}
+      <ReadFailure query={status} />
       {save.isError && editing === null && <Failure error={save.error} />}
       {arr.length === 0 ? (
         <Empty title={t("arr.empty.title")} action={!locked && addButton("outline")}>
@@ -124,7 +129,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
                   {a.enabled === false && <Badge variant="outline">{t("common.disabled")}</Badge>}
                 </div>
                 <div className="text-muted-foreground truncate font-mono text-xs">{a.url}</div>
-                {a.enabled !== false && <Summary status={status?.instances.find((s) => s.id === a.id)} />}
+                {a.enabled !== false && <Summary status={status.data?.instances.find((s) => s.id === a.id)} old={outdated || status.isError} />}
               </div>
               <div className="flex shrink-0 gap-2 max-sm:[&_button]:size-9">
                 <IconButton
@@ -160,7 +165,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
         existing={!!editing?.saved}
         stale={stale}
         locked={locked}
-        status={status?.instances.find((s) => s.id === editing?.initial.id)}
+        status={status.data?.instances.find((s) => s.id === editing?.initial.id)}
         error={editing ? save.error : null}
         saving={save.isPending}
         onSave={onSave}
@@ -174,8 +179,8 @@ export function ArrInstances({ title, description }: { title: string; descriptio
   );
 }
 
-/** One line on what discovery last found: connection, SABnzbd clients pointing here, webhook trouble. */
-function Summary({ status }: { status?: ArrStatus }) {
+/** One line on what discovery last found: connection, SABnzbd clients pointing here, webhook trouble. `old`: it could not be renewed. */
+function Summary({ status, old }: { status?: ArrStatus; old: boolean }) {
   const { t } = useTranslation();
   if (!status) return null;
   if (status.checked_at_ms == null)
@@ -187,7 +192,7 @@ function Summary({ status }: { status?: ArrStatus }) {
   if (status.error)
     return (
       <div className="flex min-w-0 items-center gap-2 text-xs">
-        <Status tone="destructive">{t("arr.not_connected")}</Status>
+        <Status tone={old ? "muted" : "destructive"}>{t("arr.not_connected")}</Status>
         <span lang="en" className="text-muted-foreground truncate">
           {status.error}
         </span>
@@ -203,7 +208,7 @@ function Summary({ status }: { status?: ArrStatus }) {
   const issue = webhook ?? (status.warnings.length > 0 ? t("arr.issue.setting") : null);
   return (
     <div className="flex min-w-0 items-start gap-2 text-xs">
-      <Status tone={issue || here === 0 ? "warning" : "success"}>{t("arr.connected")}</Status>
+      <Status tone={old ? "muted" : issue || here === 0 ? "warning" : "success"}>{t("arr.connected")}</Status>
       <span className="text-muted-foreground min-w-0 text-pretty">
         {here === 0 ? t("arr.clients.none_here") : t("arr.clients.here", { count: here })}
         {issue && ` · ${issue}`}

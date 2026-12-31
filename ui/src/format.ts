@@ -209,6 +209,11 @@ export function time(ms: number): string {
   return new Date(ms).toLocaleTimeString(counts);
 }
 
+/** When something on screen was last true: "3:52:07 PM", or with its date when that was not today. */
+export function lastTime(ms: number): string {
+  return new Date(ms).toDateString() === new Date().toDateString() ? time(ms) : stamp(ms);
+}
+
 /** "03:52:07 PM": a time of day at a fixed width, for rows under each other. */
 export function clock(ms: number): string {
   return when(ms, { hour: "2-digit", minute: "2-digit", second: "2-digit" });

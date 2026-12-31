@@ -11,7 +11,7 @@ import { Slider } from "@/components/ui/slider";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Empty, Failure, IconButton, InfoTip, Loading, PageHeader, Panel, Status } from "../ui";
+import { Empty, Failure, IconButton, InfoTip, Loading, NotRefreshed, PageHeader, Panel, ReadFailure, Status } from "../ui";
 
 // The server sends these untyped (`summary`, JSON lines); they mirror `infinidysk_core::trace`.
 type Cause = "budget" | "permit" | "connection" | "pipeline" | "latency" | "transfer" | "decode" | "disk" | "shared" | "other";
@@ -224,11 +224,10 @@ export function Tracing() {
         )}
       </div>
       {set.isError && <Failure error={set.error} />}
+      <ReadFailure query={[tracing, traces]} className="mb-3" />
       {traces.isPending ? (
         <Loading />
-      ) : traces.isError ? (
-        <Failure error={traces.error} />
-      ) : traces.data.length === 0 ? (
+      ) : !traces.data ? null : traces.data.length === 0 ? (
         <Empty title={t("traces.tracing.empty")}>{on ? t("traces.tracing.empty_on") : t("traces.tracing.empty_off")}</Empty>
       ) : (
         <Panel>
@@ -419,7 +418,8 @@ export function TracePage() {
           </a>
         </Button>
       </PageHeader>
-      {trace.isPending ? <Loading /> : trace.isError ? <Failure error={trace.error} /> : <TraceBody key={id} {...trace.data} />}
+      <NotRefreshed query={trace} className="mb-3" />
+      {trace.isPending ? <Loading /> : !trace.data ? <Failure error={trace.error} /> : <TraceBody key={id} {...trace.data} />}
     </>
   );
 }
