@@ -716,13 +716,13 @@ function Logs() {
         {/* The marker of `useReading`. Below `lg` it sits as much higher as the top bar covers. */}
         <div aria-hidden className="pointer-events-none relative -top-12 h-px lg:top-0" />
         {/* It takes no height, so nothing moves when it shows, and it sits where rows are mostly empty. */}
-        <div className="sticky top-14 z-10 flex h-0 justify-end pr-2 lg:top-2">
+        <div className="sticky top-14 z-10 flex h-0 items-start justify-end px-2 lg:top-2">
           {/* The number of new entries grows all the time, so only that the list holds is announced. */}
           <span role="status" className="sr-only">
             {hold && t("system.logs.held")}
           </span>
           {hold && (
-            <div className="bg-popover text-popover-foreground flex h-8 items-center gap-2.5 rounded-lg border pr-1 pl-3 text-xs shadow-md">
+            <div className="bg-popover text-popover-foreground flex min-h-8 max-w-full flex-wrap items-center gap-x-2.5 rounded-lg border py-0.5 pr-1 pl-3 text-xs shadow-md">
               <Pause className="text-muted-foreground size-3.5" aria-hidden />
               <span className="tabular-nums">{waiting > 0 ? t("system.logs.new", { count: waiting }) : t("system.logs.held")}</span>
               <Button
