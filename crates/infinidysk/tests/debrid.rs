@@ -1249,6 +1249,25 @@ async fn torrents_are_added_together_and_each_says_what_became_of_it() {
     let (_, answer) = server.add(&fields, &[]).await;
     assert_eq!(answer[0]["outcome"], "refused", "{answer}");
     assert_eq!(kept(&answer[0]).await, true);
+    // Adding it again does not bring deleted files back, which is said once none is left.
+    let again = async || {
+        let (_, answer) = server
+            .add(&[account.clone(), ("magnet", cached.magnet())], &[])
+            .await;
+        assert_eq!(answer[0]["outcome"], "existing", "{answer}");
+        answer[0]["error"].clone()
+    };
+    for file in job["files"].as_array().unwrap() {
+        assert_eq!(again().await, Value::Null);
+        let path = format!("files/{}?files=1", file["item_id"].as_str().unwrap());
+        let status = server.send("DELETE", &path, Value::Null).await.status();
+        assert_eq!(status, 204);
+    }
+    let why = again().await;
+    assert!(
+        why.as_str().unwrap().starts_with("Its files were deleted."),
+        "{why}"
+    );
     server.stop().await;
     let _ = std::fs::remove_dir_all(home);
 }
