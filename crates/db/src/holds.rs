@@ -112,6 +112,14 @@ impl Db {
                 .bind(hold.created_at)
                 .execute(&mut *tx)
                 .await?;
+            // Cleanup starts over once the hold ends.
+            sqlx::query(
+                "UPDATE torrent_files SET unused_at = NULL, unused_seen_at = NULL \
+                 WHERE item_id = $1",
+            )
+            .bind(hold.item.0)
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
         });
         Ok(true)

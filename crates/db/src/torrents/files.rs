@@ -11,11 +11,10 @@ use std::sync::atomic::Ordering;
 use infinidysk_core::{ByteRange, InfoHash, ItemId, JobId};
 use uuid::Uuid;
 
-use super::{account_held, info_hash, lock_owned, stored};
+use super::{info_hash, lock_owned, stored};
 use crate::{
-    Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, Item, ItemRow, ListingChange, Pool,
-    RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, item_columns, lock_subtree, now_ms, on,
-    release_nzb, select_items,
+    Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, ListingChange, Pool, RELEASE_NZB,
+    SUBTREE_BLOBS, delete_subtree, lock_subtree, now_ms, on, release_nzb,
 };
 
 /// Two lookups at least this far apart must find a file absent before it counts as missing.
@@ -82,7 +81,8 @@ pub struct Access {
     pub listed_at: Option<i64>,
     /// When the first lookup of the current absence ended.
     pub missed_at: Option<i64>,
-    /// Since when every lookup has said that the service cannot serve the file now.
+    /// Since when every lookup that got an answer has said that the service cannot serve the
+    /// file now.
     pub unavailable_at: Option<i64>,
     /// When a lookup last ended, whatever it proved.
     pub checked_at: Option<i64>,
@@ -209,7 +209,7 @@ impl Access {
             checked_at: Some(check.ended_at),
             check_reason: None,
             next_check_at: None,
-            unavailable_at: None,
+            // An answer that proves nothing does not end a day of refusals.
             ..self.clone()
         };
         let wait = |retry_at: Option<i64>| {
@@ -226,9 +226,11 @@ impl Access {
                 };
                 next.presence_at = Some(check.ended_at);
                 next.missed_at = None;
+                next.unavailable_at = None;
             }
             CheckResult::Absent => {
                 next.presence_at = Some(check.ended_at);
+                next.unavailable_at = None;
                 match (self.presence, self.missed_at) {
                     (Presence::Missing, _) => {}
                     (Presence::Suspected, Some(first))
@@ -471,15 +473,25 @@ impl TryFrom<FileRow> for TorrentFile {
     }
 }
 
-macro_rules! select_files {
-    ($filter:expr) => {
-        concat!(
-            "SELECT f.item_id, f.job_id, f.manifest_id, f.account_id, f.info_hash, f.file_index, \
+/// The columns of [`FileRow`], for a table `f`.
+macro_rules! file_columns {
+    () => {
+        "f.item_id, f.job_id, f.manifest_id, f.account_id, f.info_hash, f.file_index, \
              f.path AS torrent_path, f.size AS torrent_size, f.remote_id, f.remote_file_id, \
              f.generation, f.handoff_state, f.presence, f.presence_at, f.listed_at, f.missed_at, f.unavailable_at, \
              f.checked_at, f.check_reason, f.next_check_at, f.read_ok_at, f.proof, f.fault, \
              f.fault_reason, f.fault_at, f.fault_seen_at, f.fault_found, f.fault_ranges, \
-             f.fault_proof FROM torrent_files f ",
+             f.fault_proof"
+    };
+}
+pub(super) use file_columns;
+
+macro_rules! select_files {
+    ($filter:expr) => {
+        concat!(
+            "SELECT ",
+            $crate::torrents::files::file_columns!(),
+            " FROM torrent_files f ",
             $filter
         )
     };
@@ -495,14 +507,6 @@ pub(super) const OF_ACCOUNT: &str = select_files!(
     "WHERE f.account_id = $1 AND (f.remote_id, f.item_id) > ($2, $3) \
      ORDER BY f.remote_id, f.item_id LIMIT $4"
 );
-
-/// Up to `$2` files whose own lookup is due at `$1`.
-pub(super) const DUE: &str = select_files!(concat!(
-    "WHERE f.next_check_at IS NOT NULL AND f.next_check_at <= $1 AND f.handoff_state <> 3 \
-     AND NOT ",
-    account_held!("f.account_id"),
-    " ORDER BY f.next_check_at, f.item_id LIMIT $2"
-));
 
 const SET_ACCESS: &str = "UPDATE torrent_files SET presence = $2, presence_at = $3, \
      missed_at = $4, checked_at = $5, check_reason = $6, next_check_at = $7, unavailable_at = $8 \
@@ -590,58 +594,6 @@ impl Db {
             .bind(account)
             .bind(remote_id)
             .bind(item.0)
-            .bind(limit)
-            .fetch_all(pool)
-            .await?))
-    }
-
-    /// One page of the hosted items in trouble, by id, and how many there are: a fault, or
-    /// an absence that is suspected, confirmed or not yet disproved by a read.
-    pub async fn troubled_torrent_files(
-        &self,
-        limit: i64,
-        offset: i64,
-    ) -> Result<(Vec<(Item, TorrentFile)>, u64), Error> {
-        let sql = select_files!(
-            "WHERE (f.fault IS NOT NULL OR f.presence > 1) ORDER BY f.item_id LIMIT $1 OFFSET $2"
-        );
-        let count = "SELECT COUNT(*) FROM torrent_files WHERE fault IS NOT NULL OR presence > 1";
-        // One snapshot, so a file that recovers meanwhile leaves both.
-        let (rows, total): (Vec<(FileRow, ItemRow)>, i64) = on!(self, pool => {
-            let mut tx = pool.begin_with(self.begin_read()).await?;
-            let found: Vec<FileRow> = sqlx::query_as(sql)
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(&mut *tx)
-                .await?;
-            let mut rows = Vec::with_capacity(found.len());
-            for row in found {
-                let item: ItemRow = sqlx::query_as(select_items!("WHERE id = $1"))
-                    .bind(row.item_id)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                rows.push((row, item));
-            }
-            let total = sqlx::query_scalar(count).fetch_one(&mut *tx).await?;
-            tx.commit().await?;
-            (rows, total)
-        });
-        let rows = rows
-            .into_iter()
-            .map(|(file, item)| Ok((item.try_into()?, file.try_into()?)))
-            .collect::<Result<_, Error>>()?;
-        Ok((rows, total.cast_unsigned()))
-    }
-
-    /// Up to `limit` files whose own lookup is due at `now`, longest due first. Files of an
-    /// account that is held wait with it.
-    pub async fn due_torrent_checks(
-        &self,
-        now: i64,
-        limit: i64,
-    ) -> Result<Vec<TorrentFile>, Error> {
-        files(on!(self, pool => sqlx::query_as(DUE)
-            .bind(now)
             .bind(limit)
             .fetch_all(pool)
             .await?))
