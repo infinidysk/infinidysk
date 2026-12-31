@@ -11,6 +11,15 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
+/// Pauses of a closed gate, one step longer after each try that is turned away. A service
+/// can stay closed for an hour, and every try costs whoever waits for it.
+const CLOSED: [Duration; 4] = [
+    Duration::from_secs(30),
+    Duration::from_mins(1),
+    Duration::from_mins(2),
+    Duration::from_mins(5),
+];
+
 /// How long the others wait for the first request after a [`Gate::close`].
 const TRIAL: Duration = Duration::from_secs(15);
 
@@ -157,8 +166,9 @@ struct State {
     paused: Option<Instant>,
     /// Nobody got through since the pause began. After it one request tries, and the others
     /// wait until then to see how that goes.
-    closed: bool,
     trial: Option<Instant>,
+    /// How many tries in a row were turned away. 0 while the gate is open.
+    refused: u32,
     /// Waiters by class, then arrival. Only the first may start.
     queue: BTreeSet<(Class, u64)>,
     arrivals: u64,
@@ -259,8 +269,8 @@ impl Gate {
                 leaving: 0,
                 due: Instant::now(),
                 paused: None,
-                closed: false,
                 trial: None,
+                refused: 0,
                 queue: BTreeSet::new(),
                 arrivals: 0,
             }),
@@ -291,30 +301,44 @@ impl Gate {
         self.changed.notify_waiters();
     }
 
-    /// Keeps requests back for `after`, and then until one of them got through.
-    pub(crate) fn close(&self, after: Duration) {
-        {
-            let mut state = self.lock();
-            state.closed = true;
-            state.trial = None;
+    /// Keeps requests back after one was turned away, and then until one of them gets
+    /// through: for as long as the service `asked`, or longer after each try. Returns how
+    /// long that is from now, and whether the gate was open before.
+    pub(crate) fn close(&self, asked: Option<Duration>) -> (Duration, bool) {
+        let now = Instant::now();
+        let mut state = self.lock();
+        let first = state.refused == 0;
+        let paused = state.paused.filter(|at| *at > now);
+        if paused.is_none() {
+            state.refused += 1;
         }
-        self.pause(after);
+        // Requests that ran at the same time fail together. That is one refusal.
+        let step = (state.refused.max(1) as usize - 1).min(CLOSED.len() - 1);
+        let until = match (asked, paused) {
+            (None, Some(paused)) => paused,
+            (asked, paused) => {
+                let until = now + asked.unwrap_or(CLOSED[step]);
+                paused.map_or(until, |at| at.max(until))
+            }
+        };
+        state.paused = Some(until);
+        state.trial = None;
+        drop(state);
+        self.changed.notify_waiters();
+        (until.duration_since(now), first)
     }
 
-    /// Somebody got through. Returns whether the gate was closed.
-    pub(crate) fn open(&self) -> bool {
-        let closed = {
+    /// Somebody got through.
+    pub(crate) fn open(&self) {
+        {
             let mut state = self.lock();
-            if state.closed {
-                state.paused = None;
-                state.trial = None;
+            if std::mem::take(&mut state.refused) == 0 {
+                return;
             }
-            std::mem::take(&mut state.closed)
-        };
-        if closed {
-            self.changed.notify_waiters();
+            state.paused = None;
+            state.trial = None;
         }
-        closed
+        self.changed.notify_waiters();
     }
 
     /// Waits for the end of a pause without a place in the queue. The error is the time left
@@ -410,7 +434,7 @@ impl Gate {
         }
         state.due = due;
         state.running += 1;
-        if state.closed {
+        if state.refused > 0 {
             state.trial = Some(now + TRIAL);
         }
         Try::Start
@@ -539,7 +563,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn after_a_lockout_one_request_tries_for_all() {
         let gate = Gate::new(Limits::rate(Duration::ZERO, 0));
-        gate.close(Duration::from_secs(30));
+        gate.close(None);
         let begun = Instant::now();
         let order = Arc::new(Mutex::new(Vec::new()));
         queue(&gate, &order, "ahead", &Urgency::read_ahead());
@@ -549,11 +573,38 @@ mod tests {
         queue(&gate, &order, "late", &player(32));
         tokio::time::sleep(Duration::from_secs(31)).await;
         assert_eq!(*order.lock().unwrap(), ["player"]);
-        assert!(gate.open(), "it got through");
+        gate.open();
         settle().await;
         assert_eq!(*order.lock().unwrap(), ["player", "late", "ahead"]);
         assert_eq!(begun.elapsed().as_secs(), 31);
-        assert!(!gate.open());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_gate_is_tried_less_and_less_often() {
+        let gate = Gate::new(Limits::rate(Duration::ZERO, 0));
+        for round in 0..2 {
+            for (n, seconds) in [30, 60, 120, 300, 300].into_iter().enumerate() {
+                let pause = Duration::from_secs(seconds);
+                assert_eq!(gate.close(None), (pause, n == 0), "round {round}");
+                // What ran at the same time fails a little later, and says nothing new.
+                tokio::time::advance(Duration::from_secs(10)).await;
+                let left = pause.checked_sub(Duration::from_secs(10)).unwrap();
+                assert_eq!(gate.close(None), (left, false));
+                // Nobody waits for longer than a read may take.
+                let read = player(60);
+                let read = tokio::time::timeout(Duration::ZERO, gate.enter(&read)).await;
+                assert_eq!(matches!(read, Ok(Err(_))), seconds > 60, "{seconds}");
+                let begun = Instant::now();
+                gate.enter(&Urgency::read_ahead()).await.unwrap();
+                assert_eq!(begun.elapsed(), left, "one try, right after the pause");
+            }
+            // One good answer and it starts over.
+            gate.open();
+            gate.enter(&player(60)).await.unwrap();
+        }
+        // The service's own word counts, up or down.
+        let asked = Duration::from_mins(10);
+        assert_eq!(gate.close(Some(asked)), (asked, true));
     }
 
     #[tokio::test(start_paused = true)]

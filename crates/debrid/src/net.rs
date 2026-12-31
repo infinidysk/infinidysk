@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -33,8 +32,6 @@ const IDLE: Duration = Duration::from_secs(10);
 /// connections for an hour after about 300 in a minute. This starts at most 240.
 const TORBOX_HOST: Limits = Limits::rate(Duration::from_millis(300), 40);
 const ANY_HOST: Limits = Limits::rate(Duration::ZERO, 0);
-/// Pause after a refusal of a file host that does not say how long.
-const LOCKOUT: Duration = Duration::from_secs(30);
 /// Longest pause a service can ask for.
 pub(crate) const MAX_PAUSE: Duration = Duration::from_mins(10);
 /// How long an unused host is remembered.
@@ -101,8 +98,6 @@ pub(crate) struct HostLimits(Mutex<HashMap<String, Arc<HostLimit>>>);
 #[derive(Debug)]
 struct HostLimit {
     gate: Arc<Gate>,
-    /// It turned us away and has not answered since. One warning is enough.
-    locked: AtomicBool,
     used: Mutex<Instant>,
 }
 
@@ -120,7 +115,6 @@ impl HostLimits {
         });
         let limit = Arc::new(HostLimit {
             gate: Gate::new(limits),
-            locked: AtomicBool::new(false),
             used: Mutex::new(now),
         });
         hosts.insert(host.to_owned(), Arc::clone(&limit));
@@ -131,10 +125,10 @@ impl HostLimits {
 
 impl HostLimit {
     /// Keeps every reader away from the host after it turned one away.
-    fn lock_out(&self, host: &str, after: Option<Duration>, reason: &str) -> Error {
-        let after = after.unwrap_or(LOCKOUT).min(MAX_PAUSE);
-        self.gate.close(after);
-        if !self.locked.swap(true, Ordering::Relaxed) {
+    fn lock_out(&self, host: &str, asked: Option<Duration>, reason: &str) -> Error {
+        let (after, first) = self.gate.close(asked.map(|after| after.min(MAX_PAUSE)));
+        // It stays closed until it answers, so one warning is enough.
+        if first {
             let seconds = after.as_secs();
             warn!(host, reason, seconds, "a debrid file host turns us away");
         }
@@ -260,7 +254,6 @@ impl Hosts {
                 return Err(limit.lock_out(host, after, "too many requests").into());
             }
             limit.gate.open();
-            limit.locked.store(false, Ordering::Relaxed);
             if !response.status().is_redirection() {
                 return Body::check(response, range, size);
             }
@@ -620,7 +613,7 @@ mod tests {
             let got = hosts.get(&url, &(0..1), 1, &urgency(), count).await;
             got.unwrap_err()
         };
-        let after = LOCKOUT;
+        let after = Duration::from_secs(30);
         let first = get().await;
         assert!(matches!(first, Fault::Host(e) if e == Error::Throttled { after }));
         // Nobody else has to find out, and nobody waits for longer than it can.
@@ -628,7 +621,6 @@ mod tests {
         assert!(matches!(second, Fault::Other(Error::Throttled { .. })));
         assert!(hosts.wait_for(&url, &urgency()).await.is_err());
         assert_eq!(sent.get(), 1);
-        assert!(hosts.limit("127.0.0.1").locked.load(Ordering::Relaxed));
     }
 
     #[test]
