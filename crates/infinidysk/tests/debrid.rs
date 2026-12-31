@@ -762,6 +762,19 @@ async fn a_hosted_file_plays_only_while_its_account_serves() {
     assert_eq!(got.len() as u64, SIZE);
     assert!(library.is_right(0, 0, &got));
 
+    // Without an allowance there are no new links for a while, and the account says so.
+    torbox.set_quota_spent(true);
+    torbox.host().expire_links();
+    let mut refused = server.play().await;
+    let begins = refused.status() == 200;
+    assert!(!begins || read(&mut refused, &mut Vec::new()).await.is_err());
+    let view = server.accounts().await[0].clone();
+    assert_eq!(view["state"], "quota", "{view}");
+    assert!(view["reason"].as_str().unwrap().contains("allowance"));
+    let left = view["retry_at"].as_i64().unwrap() - infinidysk_db::now_ms();
+    assert!((840_000..=900_000).contains(&left), "{left} ms");
+    torbox.set_quota_spent(false);
+
     // A stored suspension holds from the first request after a restart.
     torbox.revoke_token();
     let (status, _) = server.call("POST", &reconnect, Value::Null).await;
