@@ -677,6 +677,45 @@ impl Queue {
             .collect()
     }
 
+    /// The running jobs that only wait for a download slot which other work holds, such as
+    /// playback, a health check or another import. They stand still, but nothing is wrong.
+    pub fn waiting_for_slot(&self) -> Vec<JobId> {
+        let active: Vec<_> = self
+            .lock_active()
+            .iter()
+            .map(|(id, running)| (*id, Arc::clone(&running.progress)))
+            .collect();
+        active
+            .into_iter()
+            .filter(|(id, progress)| self.waits_for_slot(*id, progress))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Whether no provider that job `id` asks has a slot for it, and none of the slots taken
+    /// there is its own. One that an earlier attempt left hanging is a fault, not a turn to
+    /// wait for.
+    fn waits_for_slot(&self, id: JobId, progress: &Progress) -> bool {
+        if progress.only_waiting_for_check() {
+            return true;
+        }
+        let providers = progress.active_providers();
+        progress.held() == 0
+            && !providers.is_empty()
+            && providers.into_iter().all(|provider| {
+                let Some(budget) = self.client.provider_background_budget(provider) else {
+                    return false;
+                };
+                let pool_full = !budget.pool_admits;
+                let shared_full = budget.shared.filter(|(admits, ..)| !admits);
+                let own =
+                    |providers: &[u16], shared| self.abandoned_on(id, providers, shared).1 > 0;
+                (pool_full || shared_full.is_some())
+                    && !(pool_full && own(&[provider], false))
+                    && !shared_full.is_some_and(|(_, _, peers)| own(&peers, true))
+            })
+    }
+
     fn lock_active(&self) -> std::sync::MutexGuard<'_, Vec<(JobId, Running)>> {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }

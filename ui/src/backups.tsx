@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
 import { Trans, useTranslation } from "react-i18next";
@@ -10,6 +10,7 @@ import { useDatabase } from "./database";
 import { JobCard, useMaintenance } from "./maintenance";
 import { CleanupPaused, useCleanupPause } from "./par2";
 import { BackupEstimate, useBucketEstimate } from "./pages/par2-bucket";
+import { JobProgress, ProgressBar } from "./progress";
 import { type Settings as Doc, waitForRestart } from "./settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -225,6 +226,12 @@ export function BackupsPanel({
                     t("backups.wait.restart")
                   )}
                 </p>
+                {wait.live?.total ? (
+                  <ProgressBar
+                    label={wait.action === "restore" ? t("backups.wait.restoring") : t("backups.wait.undoing")}
+                    percent={Math.min(100, (wait.live.done / wait.live.total) * 100)}
+                  />
+                ) : null}
                 <p>{t("backups.wait.reload")}</p>
               </AlertDescription>
             </Alert>
@@ -734,7 +741,6 @@ function useUpload(busy: boolean, onUploaded: () => void) {
   const { t } = useTranslation();
   const input = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
-  const progressId = useId();
   const [sent, setSent] = useState<number | null>(null);
   /** Why the upload failed: the text the server or a proxy wrote, or `unreachable` when no answer came. */
   const [error, setError] = useState<{ text: string } | "unreachable" | null>(null);
@@ -796,17 +802,12 @@ function useUpload(busy: boolean, onUploaded: () => void) {
   const status = (
     <>
       {file && sent != null && (
-        <div className="space-y-1">
-          <div className="text-muted-foreground flex justify-between gap-2 text-xs tabular-nums">
-            <span id={progressId} className="min-w-0 truncate">{t("backups.upload.progress", { name: file.name })}</span>
-            <span className="shrink-0">
-              {bytes(sent)} / {bytes(file.size)}
-            </span>
-          </div>
-          <div className="bg-muted h-1.5 overflow-hidden rounded-full" role="progressbar" aria-labelledby={progressId} aria-valuenow={Math.round(percent)}>
-            <div className="bg-primary h-full transition-[width]" style={{ width: `${percent}%` }} />
-          </div>
-        </div>
+        <JobProgress
+          label={t("backups.upload.progress", { name: file.name })}
+          step={t("backups.upload.progress", { name: file.name })}
+          percent={percent}
+          aside={`${bytes(sent)} / ${bytes(file.size)}`}
+        />
       )}
       {error && (
         <Alert variant="destructive">
