@@ -180,7 +180,11 @@ impl Discovery {
         let install = self.install_id().await.map_err(|e| e.to_string())?;
         let db = self.queue.db();
         let own = if found.torrents.iter().any(|(_, login)| login.is_some()) {
-            let secret = self.hook_secrets.ensure(db, arr.id).await;
+            let store = self.config.read().await;
+            let arrs = &store.settings().arr_instances;
+            let known = arrs.iter().map(|a| a.id).collect();
+            drop(store);
+            let secret = self.hook_secrets.ensure(db, arr.id, &known).await;
             Some(secret.map_err(|e| e.to_string())?)
         } else {
             let known = self.hook_secrets.get(db, arr.id).await;
