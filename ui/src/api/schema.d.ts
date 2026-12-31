@@ -892,6 +892,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/health/kept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The files that stay until their replacement is proved. */
+        get: operations["get_kept"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/kept/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Stops keeping a file for one Arr. The file itself stays: from now on the cleanup jobs
+         *     treat it like any other file.
+         */
+        delete: operations["delete_kept"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/health/par2": {
         parameters: {
             query?: never;
@@ -3750,6 +3787,11 @@ export interface components {
         };
         /** @enum {string} */
         HistoryStatus: "completed" | "failed";
+        /**
+         * @description Why a file is kept although its Arr may not use it any more.
+         * @enum {string}
+         */
+        HoldReason: "upgrade" | "missing" | "repair";
         /** @description How the files of one account are doing. All times are Unix milliseconds. */
         HostedAccountHealth: {
             /** Format: uuid */
@@ -4155,6 +4197,39 @@ export interface components {
          * @enum {string}
          */
         Kept: "root" | "configured" | "not_empty";
+        /** @description A file that stays until the one that replaces it is proved. No cleanup deletes it. */
+        KeptFile: {
+            /**
+             * Format: uuid
+             * @description The Arr whose new file is awaited.
+             */
+            arr: string;
+            /** @description Its name in the settings; absent once it left them. */
+            arr_name?: string | null;
+            /**
+             * Format: uuid
+             * @description Names it in `DELETE /api/v1/health/kept/{id}`. A file has one for each Arr.
+             */
+            id: string;
+            /** Format: uuid */
+            item_id: string;
+            name: string;
+            path: string;
+            reason: components["schemas"]["HoldReason"];
+            /**
+             * Format: int64
+             * @description Unix milliseconds.
+             */
+            since: number;
+        };
+        KeptPage: {
+            /** @description The oldest first. */
+            files: components["schemas"]["KeptFile"][];
+            /** @description How many of them have been kept for more than a day. */
+            overdue: number;
+            /** @description How many there are across all pages. */
+            total: number;
+        };
         KeyView: {
             /** Format: int64 */
             added_ms: number;
@@ -5702,7 +5777,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2cb15-00a3-764b-91c0-20585dab3192
+             * @default 01a2cb19-55be-7321-b4ed-cd8173c23f10
              */
             id: string;
             /**
@@ -9614,6 +9689,60 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HostedFilePage"];
+                };
+            };
+        };
+    };
+    get_kept: {
+        parameters: {
+            query?: {
+                /** @description Only what keeps this file. */
+                item?: string;
+                /** @description Only those kept for more than a day. */
+                overdue?: boolean;
+                /** @description Default 50, at most 1000. */
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeptPage"];
+                };
+            };
+        };
+    };
+    delete_kept: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
         };

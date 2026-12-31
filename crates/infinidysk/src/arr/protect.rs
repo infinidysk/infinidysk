@@ -26,7 +26,7 @@ use crate::library::{self, PointerResolver};
 /// Why an item is held.
 pub(crate) const UPGRADE: &str = "upgrade";
 /// Its Arr no longer lists it, and nobody told us why.
-const MISSING: &str = "missing";
+pub(crate) const MISSING: &str = "missing";
 
 /// What a library path of an Arr holds, seen from here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

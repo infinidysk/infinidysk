@@ -15,7 +15,7 @@ use infinidysk::config::{
     ConfigStore, DebridAccount, DebridService, Error, MASK, Secret, Settings, TorrentClient,
 };
 use infinidysk_core::ItemKind;
-use infinidysk_db::{Db, Item};
+use infinidysk_db::{Db, Item, ReplacementHold};
 use infinidysk_testkit::debrid::{ApiFault, Call, FakeDebrid, Options, Pack, Speed, Supply, When};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -774,6 +774,65 @@ async fn a_hosted_file_plays_only_while_its_account_serves() {
     let body = json!({"service": "torbox", "token": token});
     let (_, test) = server.call("POST", "debrid/test", body).await;
     assert_eq!((&test["known"], &test["files"]), (&json!(true), &json!(2)));
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A file whose replacement never gets proved is listed with its Arr, and a person can end
+/// the wait. The file stays.
+#[tokio::test]
+async fn a_kept_file_waits_until_a_person_ends_it() {
+    let library = hosted::Library::torbox(&[hosted::MB]).await;
+    let holds = [("upgrade", 2), ("missing", 0)].map(|(reason, days)| ReplacementHold {
+        id: Uuid::now_v7(),
+        instance: Uuid::now_v7(),
+        item: library.files[0].id,
+        file_id: Some(7),
+        path: "/library/tv/placeholder.mkv".to_owned(),
+        job: None,
+        kind: "episode".to_owned(),
+        media: vec![1],
+        reason: reason.to_owned(),
+        created_at: infinidysk_db::now_ms() - days * 25 * 60 * 60 * 1000,
+    });
+    for hold in &holds {
+        assert!(library.db.hold_for_replacement(hold).await.unwrap());
+    }
+    library.db.close().await;
+    let item = library.files[0].id.0;
+    let home = home();
+    let nowhere = "http://127.0.0.1:9";
+    let server = Server::start_on(&home, library.url.clone(), nowhere, nowhere).await;
+
+    let page = server.get("health/kept").await;
+    assert_eq!((&page["total"], &page["overdue"]), (&json!(2), &json!(1)));
+    let old = &page["files"][0];
+    assert_eq!(old["id"], json!(holds[0].id));
+    assert_eq!(old["item_id"], json!(item));
+    assert_eq!(
+        (&old["reason"], &old["arr_name"]),
+        (&json!("upgrade"), &Value::Null)
+    );
+    assert_eq!(page["files"][1]["reason"], "missing");
+    let late = server.get("health/kept?overdue=true&limit=1").await;
+    assert_eq!(
+        (&late["total"], &late["files"][0]["id"]),
+        (&json!(1), &json!(holds[0].id))
+    );
+    let other = server
+        .get(&format!("health/kept?item={}", Uuid::now_v7()))
+        .await;
+    assert_eq!(other["total"], 0);
+
+    let one = format!("health/kept/{}", holds[0].id);
+    for expected in [204, 404] {
+        let status = server.send("DELETE", &one, Value::Null).await.status();
+        assert_eq!(status, expected);
+    }
+    let left = server.get(&format!("health/kept?item={item}")).await;
+    assert_eq!((&left["total"], &left["overdue"]), (&json!(1), &json!(0)));
+    let file = server.get(&format!("files/{item}")).await;
+    assert_eq!(file["entry"]["item_id"], json!(item), "{file}");
     server.stop().await;
     let _ = std::fs::remove_dir_all(home);
 }
