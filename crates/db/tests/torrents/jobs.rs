@@ -161,6 +161,17 @@ async fn a_write_with_an_old_stamp_changes_nothing_and_says_so() {
         assert_eq!((waiting.attempts, waiting.retry_at), (1, Some(900)));
         assert_eq!(waiting.last_error.as_deref(), Some("timeout"));
         assert!(waiting.intent.is_some());
+        // An account that serves again ends the waits of its own jobs and nothing else.
+        let wake = |account| db.wake_account_torrents(account);
+        assert_eq!(wake(Uuid::now_v7()).await.expect("wake"), 0);
+        assert_eq!(job(db, old.id).await, waiting);
+        assert_eq!(wake(waiting.account).await.expect("wake"), 1);
+        assert_eq!(wake(waiting.account).await.expect("wake"), 0);
+        let woken = super::TorrentJob {
+            retry_at: None,
+            ..waiting
+        };
+        assert_eq!(job(db, old.id).await, woken);
         let step = TorrentStep {
             remote_id: Some("r1"),
             name: Some("Näme"),

@@ -578,6 +578,23 @@ impl Db {
         Ok(changed > 0)
     }
 
+    /// Ends the waits of an account's unfinished jobs once it serves again; returns how many
+    /// waited.
+    pub async fn wake_account_torrents(&self, account: Uuid) -> Result<u64, Error> {
+        let woken = on!(self, pool => sqlx::query(
+            "UPDATE torrent_jobs SET retry_at = NULL \
+             WHERE account_id = $1 AND state < 6 AND retry_at IS NOT NULL",
+        )
+        .bind(account)
+        .execute(pool)
+        .await?
+        .rows_affected());
+        if woken > 0 {
+            self.notify(Change::Torrents);
+        }
+        Ok(woken)
+    }
+
     /// Forgets the unanswered change of a job and ends its claim, once it is known what the
     /// service made of it or the search for that ended. The job stays in its state, also one
     /// that ended. `false` when the job moved on.
