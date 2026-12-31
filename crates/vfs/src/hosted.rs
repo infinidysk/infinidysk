@@ -309,7 +309,7 @@ impl Reports {
         Arc::new(move |event| {
             let at = now_ms();
             let (range, proof, outcome) = match event {
-                ReadEvent::Verified { range, proof } => {
+                ReadEvent::Verified { range, proof, .. } => {
                     let since = since.load(Ordering::Relaxed);
                     (range, Some(proof), Outcome::Read { since })
                 }
@@ -317,6 +317,7 @@ impl Reports {
                     range,
                     proof,
                     error,
+                    ..
                 } => {
                     // The read that failed had used up everything read ahead.
                     since.store(at, Ordering::Relaxed);

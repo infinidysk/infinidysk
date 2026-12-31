@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::Deserialize;
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep_until};
 
 use super::Service;
+
+pub(super) const MIB: u64 = 1 << 20;
 
 /// How far a pace may fall behind and still catch up. It hides the timer's millisecond
 /// steps. After a longer pause the pace starts anew, so waiting never earns a burst.
@@ -22,6 +24,8 @@ pub struct Speed {
     pub connect_ms: u64,
     /// Milliseconds from the request to the response head.
     pub first_byte_ms: u64,
+    /// Milliseconds the first MiB of a response takes at least.
+    pub first_mib_ms: u64,
     /// Up to this many milliseconds more, different for each response.
     pub jitter_ms: u64,
     /// The rate of one connection.
@@ -33,19 +37,27 @@ pub struct Speed {
 }
 
 impl Speed {
-    /// Close to what others measured in December 2026: Real-Debrid takes 0.46 s to the
-    /// response head and 1.4 s to the first MiB, then it is fast. `TorBox` starts quickly.
-    /// Four connections reach about 105 and 95 MB/s with long ranges.
-    // MODEL: one number for the start, because the slow first MiB is not modelled.
+    /// What others measured in December 2026 with ranged requests. Do not compare range
+    /// sizes at `TorBox` with it: four connections with ranges of 8 MiB reach about 65 MB/s
+    /// here and 105 MB/s in the published figures.
+    // MODEL: a new connection costs about three round trips.
     #[must_use]
     pub fn measured(service: Service) -> Self {
         let torbox = service == Service::TorBox;
         Self {
-            first_byte_ms: if torbox { 180 } else { 1_360 },
-            per_connection: Some(if torbox { 26_000_000 } else { 68_000_000 }),
-            total: Some(105_000_000),
+            connect_ms: 100,
+            first_byte_ms: if torbox { 35 } else { 460 },
+            first_mib_ms: if torbox { 185 } else { 915 },
+            per_connection: Some(if torbox { 36_000_000 } else { 66_000_000 }),
+            total: Some(if torbox { 105_000_000 } else { 185_000_000 }),
             ..Self::default()
         }
+    }
+
+    /// The rate of one connection after `done` bytes of a response.
+    pub(super) fn of_connection(&self, done: u64) -> Option<u64> {
+        let slow = (done < MIB && self.first_mib_ms > 0).then(|| MIB * 1000 / self.first_mib_ms);
+        slow.into_iter().chain(self.per_connection).min()
     }
 }
 
@@ -65,24 +77,41 @@ impl Pace {
         Self(Arc::new(Mutex::new(Instant::now())))
     }
 
-    /// Books `bytes` at `rate` and returns when they may go out.
-    pub(super) fn book(&self, bytes: u64, rate: u64) -> Instant {
+    /// Books the time that `bytes` take at `rate`.
+    pub(super) fn book(&self, bytes: u64, rate: u64) -> Booking {
+        let cost = Duration::from_nanos(bytes.saturating_mul(1_000_000_000) / rate.max(1));
         let now = Instant::now();
         let mut next = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let start = if *next + SLACK < now { now } else { *next };
-        *next = start + cost(bytes, rate);
-        *next
-    }
-
-    /// Gives back what was booked and never sent.
-    pub(super) fn refund(&self, bytes: u64, rate: u64) {
-        let mut next = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        *next = next.checked_sub(cost(bytes, rate)).unwrap_or(*next);
+        *next = start + cost;
+        Booking {
+            pace: self.clone(),
+            due: *next,
+            cost,
+        }
     }
 }
 
-fn cost(bytes: u64, rate: u64) -> Duration {
-    Duration::from_nanos(bytes.saturating_mul(1_000_000_000) / rate.max(1))
+/// Time booked on a [`Pace`]. Dropped early, it gives back what has not passed.
+pub(super) struct Booking {
+    pace: Pace,
+    due: Instant,
+    cost: Duration,
+}
+
+impl Booking {
+    /// Waits until the bytes may go out.
+    pub(super) async fn wait(self) {
+        sleep_until(self.due).await;
+    }
+}
+
+impl Drop for Booking {
+    fn drop(&mut self) {
+        let left = self.due.saturating_duration_since(Instant::now());
+        let mut next = self.pace.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *next = next.checked_sub(left.min(self.cost)).unwrap_or(*next);
+    }
 }
 
 /// Counts requests over the last `period`.
@@ -105,8 +134,8 @@ impl Window {
         }
     }
 
-    /// Counts a request. An error says how long to wait for a free place.
-    pub(super) fn hit(&mut self, now: Duration) -> Result<(), Duration> {
+    /// Counts a request. False when there was no place for it.
+    pub(super) fn hit(&mut self, now: Duration) -> bool {
         while self.hits.front().is_some_and(|&at| at + self.period <= now) {
             self.hits.pop_front();
         }
@@ -114,15 +143,14 @@ impl Window {
         if free || self.refused_count {
             self.hits.push_back(now);
         }
-        if free {
-            return Ok(());
-        }
-        // A place is free once fewer than `limit` of the hits are left in the period.
-        let blocking = self.hits.len().saturating_sub(self.limit);
-        Err(self
-            .hits
-            .get(blocking)
-            .map_or(self.period, |&at| (at + self.period).saturating_sub(now)))
+        free
+    }
+
+    /// How long until the next place is free, or until the window ends when some are.
+    pub(super) fn wait(&self, now: Duration) -> Duration {
+        let first = self.hits.len().saturating_sub(self.limit);
+        let hit = self.hits.get(first);
+        hit.map_or(self.period, |&at| (at + self.period).saturating_sub(now))
     }
 
     pub(super) fn left(&self) -> usize {
@@ -141,31 +169,33 @@ mod tests {
         let mut strict = Window::new(2, 10 * SECOND, true);
         let mut fair = Window::new(2, 10 * SECOND, false);
         for (window, wait) in [(&mut strict, 7 * SECOND), (&mut fair, 6 * SECOND)] {
-            assert!(window.hit(Duration::ZERO).is_ok());
-            assert!(window.hit(SECOND).is_ok());
-            assert_eq!(window.hit(4 * SECOND), Err(wait));
+            assert!(window.hit(Duration::ZERO));
+            assert!(window.hit(SECOND));
+            assert!(!window.hit(4 * SECOND));
+            assert_eq!(window.wait(4 * SECOND), wait);
         }
         // The first two requests have left the period. Only the refused one can still count.
-        assert!(fair.hit(11 * SECOND).is_ok());
-        assert!(fair.hit(11 * SECOND).is_ok());
-        assert!(strict.hit(11 * SECOND).is_ok());
-        assert!(strict.hit(11 * SECOND).is_err());
+        assert!(fair.hit(11 * SECOND) && fair.hit(11 * SECOND));
+        assert!(strict.hit(11 * SECOND) && !strict.hit(11 * SECOND));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn pauses_earn_nothing_and_refunds_come_back() {
+    async fn pauses_earn_nothing_and_time_left_comes_back() {
         let pace = Pace::new();
-        let wait = |bytes| pace.book(bytes, 1_000) - Instant::now();
-        assert_eq!(wait(100), Duration::from_millis(100));
+        let started = Instant::now();
+        pace.book(100, 1_000).wait().await;
         tokio::time::advance(SECOND).await;
+        pace.book(100, 1_000).wait().await;
         assert_eq!(
-            wait(100),
-            Duration::from_millis(100),
+            started.elapsed(),
+            Duration::from_millis(1_200),
             "a pause is no credit"
         );
-        tokio::time::advance(Duration::from_millis(105)).await;
-        assert_eq!(wait(100), Duration::from_millis(95), "a late timer is");
-        pace.refund(100, 1_000);
-        assert_eq!(wait(100), Duration::from_millis(95));
+        // The first one leaves after 40 of its 100 ms.
+        let (left, _other) = (pace.book(100, 1_000), pace.book(100, 1_000));
+        tokio::time::advance(Duration::from_millis(40)).await;
+        drop(left);
+        pace.book(100, 1_000).wait().await;
+        assert_eq!(started.elapsed(), Duration::from_millis(1_440));
     }
 }

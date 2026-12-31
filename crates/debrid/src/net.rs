@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -19,22 +18,38 @@ use reqwest::{Client, ClientBuilder, Response, StatusCode, Url, redirect, retry}
 use tokio::time::{Instant, timeout};
 use tracing::warn;
 
+use crate::account::Standing;
 use crate::error::Error;
-use crate::gate::{Gate, Limits, Urgency};
+use crate::gate::{Gate, Limits, Permit, Urgency};
 
 /// DNS, TCP and TLS together.
 const CONNECT: Duration = Duration::from_secs(10);
 /// Longest silence of a file host: before its answer, and inside a body.
 pub(crate) const STALL: Duration = Duration::from_secs(15);
 const MAX_REDIRECTS: usize = 3;
-/// How long a connection waits for the next request to its host.
-const IDLE: Duration = Duration::from_secs(10);
+/// How long a connection waits for the next request to its host. A slow player needs this
+/// long between two.
+const IDLE: Duration = Duration::from_secs(30);
 /// Requests to one `TorBox` file host, counted by address and not by account. It refuses
-/// connections for an hour after about 300 in a minute. This starts at most 240.
-const TORBOX_HOST: Limits = Limits::rate(Duration::from_millis(300), 40);
+/// connections for an hour after about 300 in a minute. This starts at most 240. Reports
+/// about the connections it allows differ, from 16 up.
+const TORBOX_HOST: Limits = Limits {
+    concurrent: 12,
+    every: Duration::from_millis(300),
+    burst: 40,
+};
+/// Pause after "too many requests" without a time. A `TorBox` host says so when it has too
+/// many connections, and takes new ones as soon as others end.
+const TOO_MANY: Duration = Duration::from_secs(5);
+/// A pause this long is worth a warning.
+const LONG: Duration = Duration::from_secs(30);
 const ANY_HOST: Limits = Limits::rate(Duration::ZERO, 0);
-/// Pause after a refusal of a file host that does not say how long.
-const LOCKOUT: Duration = Duration::from_secs(30);
+/// File requests of one account at the same time.
+const PLACES: Limits = Limits {
+    concurrent: 16,
+    every: Duration::ZERO,
+    burst: 0,
+};
 /// Longest pause a service can ask for.
 pub(crate) const MAX_PAUSE: Duration = Duration::from_mins(10);
 /// How long an unused host is remembered.
@@ -77,14 +92,20 @@ pub(crate) enum Fault {
     /// The host is closed, silent or crawls. The link may be good, and one to another host
     /// better.
     Host(Error),
+    /// Neither another link nor another try within the same read is any use.
+    Final(Error),
     Other(Error),
 }
 
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (Self::Link(error) | Self::Fresh(error) | Self::Host(error) | Self::Other(error)) =
-            self;
-        error.fmt(f)
+        match self {
+            Self::Link(error)
+            | Self::Fresh(error)
+            | Self::Host(error)
+            | Self::Final(error)
+            | Self::Other(error) => error.fmt(f),
+        }
     }
 }
 
@@ -101,8 +122,6 @@ pub(crate) struct HostLimits(Mutex<HashMap<String, Arc<HostLimit>>>);
 #[derive(Debug)]
 struct HostLimit {
     gate: Arc<Gate>,
-    /// It turned us away and has not answered since. One warning is enough.
-    locked: AtomicBool,
     used: Mutex<Instant>,
 }
 
@@ -120,7 +139,6 @@ impl HostLimits {
         });
         let limit = Arc::new(HostLimit {
             gate: Gate::new(limits),
-            locked: AtomicBool::new(false),
             used: Mutex::new(now),
         });
         hosts.insert(host.to_owned(), Arc::clone(&limit));
@@ -130,15 +148,26 @@ impl HostLimits {
 }
 
 impl HostLimit {
-    /// Keeps every reader away from the host after it turned one away.
-    fn lock_out(&self, host: &str, after: Option<Duration>, reason: &str) -> Error {
-        let after = after.unwrap_or(LOCKOUT).min(MAX_PAUSE);
-        self.gate.close(after);
-        if !self.locked.swap(true, Ordering::Relaxed) {
-            let seconds = after.as_secs();
-            warn!(host, reason, seconds, "a debrid file host turns us away");
+    /// The host turned a request away without an answer, as one does that is closed to us.
+    fn turned_away(turn: &mut Permit, host: &str, reason: &str) -> Fault {
+        let (after, first) = turn.turned_away();
+        // It stays closed until it answers, so one warning is enough.
+        if first {
+            Self::warn(host, reason, after);
         }
-        Error::Throttled { after }
+        Fault::Host(Error::Throttled { after })
+    }
+
+    /// The host asked everyone to wait.
+    fn pause(&self, host: &str, after: Duration) {
+        if self.gate.pause(after.min(MAX_PAUSE)) && after >= LONG {
+            Self::warn(host, "it asked for a pause", after);
+        }
+    }
+
+    fn warn(host: &str, reason: &str, after: Duration) {
+        let seconds = after.as_secs();
+        warn!(host, reason, seconds, "a debrid file host turns us away");
     }
 }
 
@@ -149,18 +178,28 @@ pub(crate) struct Hosts {
     /// Holds the connections of the account, so that they can all be closed.
     http: Mutex<Option<Client>>,
     limits: Arc<HostLimits>,
+    standing: Arc<Standing>,
+    /// Orders the requests of the account to all hosts.
+    places: Arc<Gate>,
     torbox: bool,
-    /// Tests serve files from this machine without TLS.
-    loopback: bool,
+    /// Tests serve files from this machine or its network, without TLS.
+    simulated: bool,
 }
 
 impl Hosts {
-    pub(crate) const fn new(limits: Arc<HostLimits>, torbox: bool, loopback: bool) -> Self {
+    pub(crate) fn new(
+        limits: Arc<HostLimits>,
+        standing: Arc<Standing>,
+        torbox: bool,
+        simulated: bool,
+    ) -> Self {
         Self {
             http: Mutex::new(None),
             limits,
+            standing,
+            places: Gate::new(PLACES),
             torbox,
-            loopback,
+            simulated,
         }
     }
 
@@ -180,9 +219,9 @@ impl Hosts {
             return Ok(client.clone());
         }
         let client = builder()
-            .https_only(!self.loopback)
+            .https_only(!self.simulated)
             .dns_resolver(Guard {
-                loopback: self.loopback,
+                simulated: self.simulated,
             })
             .pool_idle_timeout(IDLE)
             .build()
@@ -194,30 +233,21 @@ impl Hosts {
 
     /// Whether `url` may be fetched. Host names are checked again when they resolve.
     pub(crate) fn check(&self, url: &Url) -> Result<(), Error> {
-        let scheme = url.scheme() == "https" || (self.loopback && url.scheme() == "http");
+        let scheme = url.scheme() == "https" || (self.simulated && url.scheme() == "http");
         let host = url.host_str().unwrap_or_default();
         let literal = host.trim_start_matches('[').trim_end_matches(']').parse();
         if !scheme || host.is_empty() || !url.username().is_empty() || url.password().is_some() {
             return Err(Error::Malformed("a file link that is not plain HTTPS"));
         }
-        if literal.is_ok_and(|ip| !reachable(ip, self.loopback)) {
+        if literal.is_ok_and(|ip| !reachable(ip, self.simulated)) {
             return Err(LOCAL);
         }
         Ok(())
     }
 
-    /// Waits until the host of `link` lets anyone in, before the caller takes a place that
-    /// others could use for another host.
-    pub(crate) async fn wait_for(&self, link: &Url, urgency: &Urgency) -> Result<(), Fault> {
-        let host = link.host_str().unwrap_or_default();
-        let limit = self.limit(host);
-        let passed = limit.gate.pass(urgency).await;
-        passed.map_err(|after| Error::Throttled { after }.into())
-    }
-
-    /// Requests `range` of a file of `size` bytes once its host lets `urgency` in. The
-    /// answer is checked in full, so the bytes of the returned body are those of `range`.
-    /// `sent` is called for each request that goes out.
+    /// Requests `range` of a file of `size` bytes once its host and the account have a place
+    /// for `urgency`. The answer is checked in full, so the bytes of the returned body are
+    /// those of `range`. `sent` is called for each request that goes out.
     pub(crate) async fn get(
         &self,
         link: &Url,
@@ -226,43 +256,46 @@ impl Hosts {
         urgency: &Urgency,
         sent: impl Fn(),
     ) -> Result<Body, Fault> {
-        let http = self.client()?;
         let mut url = link.clone();
         for _ in 0..=MAX_REDIRECTS {
             self.check(&url)?;
             let host = url.host_str().unwrap_or_default();
             let limit = self.limit(host);
-            let turn = limit.gate.enter(urgency).await;
-            drop(turn.map_err(|after| Error::Throttled { after })?);
-            let request = http
+            // The host first: waiting for a closed one must not take a place from others.
+            let late = |after| Fault::Final(Error::Throttled { after });
+            let mut turn = limit.gate.enter(urgency).await.map_err(late)?;
+            let place = self.places.enter(urgency).await.map_err(late)?;
+            self.standing.check()?;
+            let request = self
+                .client()?
                 .get(url.clone())
                 .header(RANGE, format!("bytes={}-{}", range.start, range.end - 1))
                 .header(ACCEPT_ENCODING, "identity");
             sent();
+            let sent_at = jiff::Timestamp::now().as_millisecond();
             let response = match timeout(STALL, request.send()).await {
                 // A TorBox host that had enough is silent before it refuses connections.
                 Err(_) if self.torbox => {
-                    return Err(Fault::Host(limit.lock_out(host, None, "no answer")));
+                    return Err(HostLimit::turned_away(&mut turn, host, "no answer"));
                 }
                 Err(_) => return Err(Fault::Host(Error::Timeout)),
                 Ok(Err(e)) if is_refused(&e) => {
-                    return Err(Fault::Host(limit.lock_out(
+                    return Err(HostLimit::turned_away(
+                        &mut turn,
                         host,
-                        None,
                         "connection refused",
-                    )));
+                    ));
                 }
                 Ok(Err(e)) => return Err(failure(&e, "the file host").into()),
                 Ok(Ok(response)) => response,
             };
-            if response.status() == StatusCode::TOO_MANY_REQUESTS {
-                let after = retry_after(response.headers());
-                return Err(limit.lock_out(host, after, "too many requests").into());
-            }
-            limit.gate.open();
-            limit.locked.store(false, Ordering::Relaxed);
+            turn.answered();
             if !response.status().is_redirection() {
-                return Body::check(response, range, size);
+                let body = Body::check(response, range, size, sent_at, [turn, place]);
+                if let Err(Fault::Other(Error::Throttled { after })) = &body {
+                    limit.pause(host, *after);
+                }
+                return body;
             }
             url = response
                 .headers()
@@ -276,17 +309,35 @@ impl Hosts {
 
 const LOCAL: Error = Error::Malformed("a file link to a private or local address");
 
-/// The body of a checked range response.
-#[derive(Debug)]
+/// The body of a checked range response, with the places it takes at its host and in its
+/// account.
 pub(crate) struct Body {
     response: Response,
     left: u64,
     /// What the host says to tell versions of the file apart, if it says anything.
     pub(crate) validator: Option<String>,
+    /// When its request went out, in Unix milliseconds.
+    pub(crate) sent_at: i64,
+    places: [Permit; 2],
+}
+
+/// The response would show its URL.
+impl fmt::Debug for Body {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Body")
+            .field("left", &self.left)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Body {
-    fn check(response: Response, range: &Range<u64>, size: u64) -> Result<Self, Fault> {
+    fn check(
+        response: Response,
+        range: &Range<u64>,
+        size: u64,
+        sent_at: i64,
+        places: [Permit; 2],
+    ) -> Result<Self, Fault> {
         let headers = response.headers();
         let odd = |what| Err(Fault::Link(Error::Malformed(what)));
         // Says nothing about the item: the link alone may have expired.
@@ -309,6 +360,10 @@ impl Body {
                     return Err(Error::Changed.into());
                 }
                 return odd("a refused range inside the file");
+            }
+            StatusCode::TOO_MANY_REQUESTS => {
+                let after = retry_after(headers).unwrap_or(TOO_MANY);
+                return Err(Error::Throttled { after }.into());
             }
             status if status.is_server_error() => {
                 return Err(match retry_after(headers) {
@@ -348,7 +403,18 @@ impl Body {
             response,
             left,
             validator,
+            sent_at,
+            places,
         })
+    }
+
+    /// Completes when another request waits for one of the places of this one.
+    pub(crate) async fn wanted(&mut self) {
+        let [host, account] = &mut self.places;
+        tokio::select! {
+            () = host.wanted() => {}
+            () = account.wanted() => {}
+        }
     }
 
     /// Whether every byte of the range came.
@@ -405,14 +471,15 @@ fn content_range(value: &str) -> Option<(u64, u64, u64)> {
 /// How long `Retry-After` asks to wait, as seconds or as a date.
 pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let value = header(headers, &RETRY_AFTER)?.trim();
-    if let Ok(seconds) = value.parse() {
-        return Some(Duration::from_secs(seconds));
-    }
-    let at = httpdate::parse_http_date(value).ok()?;
-    Some(
+    let after = if let Ok(seconds) = value.parse() {
+        Duration::from_secs(seconds)
+    } else {
+        let at = httpdate::parse_http_date(value).ok()?;
         at.duration_since(std::time::SystemTime::now())
-            .unwrap_or_default(),
-    )
+            .unwrap_or_default()
+    };
+    // At once is what brought the refusal.
+    Some(after.max(Duration::from_secs(1)))
 }
 
 /// The error for a request without a usable answer. Nothing of `error` is kept, as its
@@ -467,17 +534,17 @@ fn is_refused(error: &reqwest::Error) -> bool {
 /// Resolves names and refuses the whole answer unless every address may be fetched, so a
 /// connection only ever uses addresses checked here.
 struct Guard {
-    loopback: bool,
+    simulated: bool,
 }
 
 impl Resolve for Guard {
     fn resolve(&self, name: Name) -> Resolving {
-        let loopback = self.loopback;
+        let simulated = self.simulated;
         let host = name.as_str().to_owned();
         Box::pin(async move {
             let addrs: Vec<SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            if addrs.iter().any(|a| !reachable(a.ip(), loopback)) {
+            if addrs.iter().any(|a| !reachable(a.ip(), simulated)) {
                 return Err(Refused.into());
             }
             Ok(Box::new(addrs.into_iter()) as Addrs)
@@ -485,13 +552,15 @@ impl Resolve for Guard {
     }
 }
 
-/// Whether a file host may live at `ip`: public addresses only, and loopback for tests.
-fn reachable(ip: IpAddr, loopback: bool) -> bool {
-    (loopback && ip.is_loopback())
-        || match ip {
-            IpAddr::V4(v4) => public_v4(v4),
-            IpAddr::V6(v6) => public_v6(v6),
+/// Whether a file host may live at `ip`: public addresses only. Simulated ones also live on
+/// this machine and in its private networks.
+fn reachable(ip: IpAddr, simulated: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => public_v4(v4) || (simulated && (v4.is_private() || v4.is_loopback())),
+        IpAddr::V6(v6) => {
+            public_v6(v6) || (simulated && (v6.is_unique_local() || v6.is_loopback()))
         }
+    }
 }
 
 fn public_v4(ip: Ipv4Addr) -> bool {
@@ -534,6 +603,10 @@ mod tests {
     use super::*;
     use crate::gate::Class;
 
+    fn hosts(torbox: bool, simulated: bool) -> Hosts {
+        Hosts::new(Arc::default(), Arc::default(), torbox, simulated)
+    }
+
     #[test]
     fn only_public_addresses_are_file_hosts() {
         for local in [
@@ -569,13 +642,17 @@ mod tests {
         ] {
             assert!(reachable(public.parse().unwrap(), false), "{public}");
         }
-        assert!(reachable("127.0.0.1".parse().unwrap(), true));
-        assert!(!reachable("192.168.1.1".parse().unwrap(), true));
+        for near in ["127.0.0.1", "192.168.1.1", "172.17.0.2", "::1", "fd00::1"] {
+            assert!(reachable(near.parse().unwrap(), true), "{near}");
+        }
+        for never in ["169.254.169.254", "0.0.0.0", "fe80::1"] {
+            assert!(!reachable(never.parse().unwrap(), true), "{never}");
+        }
     }
 
     #[test]
     fn links_must_be_plain_https_to_a_public_host() {
-        let hosts = Hosts::new(Arc::default(), true, false);
+        let hosts = hosts(true, false);
         let check = |s: &str| hosts.check(&Url::parse(s).unwrap());
         assert_eq!(check("https://files.example/a?b=c"), Ok(()));
         for bad in [
@@ -596,7 +673,7 @@ mod tests {
     #[tokio::test]
     async fn a_name_that_resolves_to_this_machine_is_refused() {
         let url = Url::parse("https://localhost:9/a").unwrap();
-        let hosts = Hosts::new(Arc::default(), true, false);
+        let hosts = hosts(true, false);
         let urgency = Urgency::read_ahead();
         let fault = hosts
             .get(&url, &(0..1), 1, &urgency, || {})
@@ -612,7 +689,7 @@ mod tests {
             listener.local_addr().unwrap()
         };
         let url = Url::parse(&format!("http://{closed}/a")).unwrap();
-        let hosts = Hosts::new(Arc::default(), false, true);
+        let hosts = hosts(false, true);
         let sent = std::cell::Cell::new(0);
         let urgency = || Urgency::read(Class::Player, Instant::now() + CONNECT);
         let get = async || {
@@ -620,15 +697,18 @@ mod tests {
             let got = hosts.get(&url, &(0..1), 1, &urgency(), count).await;
             got.unwrap_err()
         };
-        let after = LOCKOUT;
+        let after = Duration::from_secs(30);
         let first = get().await;
         assert!(matches!(first, Fault::Host(e) if e == Error::Throttled { after }));
         // Nobody else has to find out, and nobody waits for longer than it can.
         let second = get().await;
-        assert!(matches!(second, Fault::Other(Error::Throttled { .. })));
-        assert!(hosts.wait_for(&url, &urgency()).await.is_err());
+        assert!(matches!(second, Fault::Final(Error::Throttled { .. })));
         assert_eq!(sent.get(), 1);
-        assert!(hosts.limit("127.0.0.1").locked.load(Ordering::Relaxed));
+        // Waiting for this host takes no place from the others.
+        let mut players = Vec::new();
+        for _ in 0..PLACES.concurrent {
+            players.push(hosts.places.enter(&urgency()).await.unwrap());
+        }
     }
 
     #[test]
@@ -660,6 +740,8 @@ mod tests {
         let left = after(httpdate::fmt_http_date(later)).unwrap();
         assert!((90..=100).contains(&left.as_secs()), "{left:?}");
         let past = std::time::SystemTime::now() - Duration::from_secs(100);
-        assert_eq!(after(httpdate::fmt_http_date(past)), Some(Duration::ZERO));
+        let second = Some(Duration::from_secs(1));
+        assert_eq!(after(httpdate::fmt_http_date(past)), second);
+        assert_eq!(after("0".into()), second);
     }
 }

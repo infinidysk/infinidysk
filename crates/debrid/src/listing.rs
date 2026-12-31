@@ -15,11 +15,12 @@ pub(crate) struct Listed {
 /// Some entries of a list, and the length of the whole list if the service tells.
 pub(crate) type Entries = (Vec<Listed>, Option<u64>);
 
-/// Reads a list to its end through `page`, which returns the entries from an offset on. Each page starts with the last entry
-/// of the one before, so an entry that moves away in between is noticed.
+/// Reads a list to its end through `page`, which returns entries from an offset on, up to a
+/// limit. Each page starts with the last entry of the one before, so an entry that moves
+/// away in between is noticed. New ones come first, so the first entry is looked at again.
 pub(crate) async fn whole<'a>(
     limit: u64,
-    page: impl Fn(u64) -> BoxFuture<'a, Result<Entries, Error>>,
+    page: impl Fn(u64, u64) -> BoxFuture<'a, Result<Entries, Error>>,
 ) -> Result<Vec<Listed>, Error> {
     const TRIES: usize = 3;
     // No account comes near this, so a list that goes on is broken.
@@ -28,7 +29,7 @@ pub(crate) async fn whole<'a>(
         let mut all: Vec<Listed> = Vec::new();
         loop {
             let offset = all.len().saturating_sub(1) as u64;
-            let (mut entries, total) = page(offset).await?;
+            let (mut entries, total) = page(offset, limit).await?;
             let end = is_last(offset, entries.len(), limit, total);
             if let Some(last) = all.pop()
                 && entries.first().is_none_or(|first| first.id != last.id)
@@ -40,6 +41,12 @@ pub(crate) async fn whole<'a>(
                 return Err(Error::Malformed("a list without an end"));
             }
             if end {
+                if offset > 0 {
+                    let (now, _) = page(0, 1).await?;
+                    if now.first().map(|e| &e.id) != all.first().map(|e| &e.id) {
+                        continue 'again;
+                    }
+                }
                 return Ok(all);
             }
         }
@@ -76,13 +83,13 @@ mod tests {
         change: impl Fn(usize, &mut Vec<u64>),
     ) -> Result<Vec<String>, Error> {
         let state = Mutex::new((0, ids));
-        let all = whole(3, |offset| {
+        let all = whole(3, |offset, limit| {
             let mut state = state.lock().unwrap();
             state.0 += 1;
             let pages = state.0;
             change(pages, &mut state.1);
             let from = usize::try_from(offset).unwrap().min(state.1.len());
-            let to = (from + 3).min(state.1.len());
+            let to = (from + usize::try_from(limit).unwrap()).min(state.1.len());
             let len = state.1.len() as u64;
             let page = (entries(&state.1[from..to]), total.then_some(len));
             drop(state);
@@ -113,6 +120,16 @@ mod tests {
         };
         let read_all = read(ids.clone(), false, gone).await.unwrap();
         assert_eq!(read_all, ["1", "2", "3", "4", "5", "6", "7"]);
+
+        // One that comes in front after the first page is noticed too.
+        let new = |page: usize, ids: &mut Vec<u64>| {
+            if page == 4 {
+                ids.insert(0, 100);
+            }
+        };
+        let read_all = read(ids.clone(), false, new).await.unwrap();
+        assert_eq!(read_all.first().map(String::as_str), Some("100"));
+        assert_eq!(read_all.len(), 9);
 
         let restless = |_: usize, ids: &mut Vec<u64>| {
             ids.insert(0, 100 + ids.len() as u64);
