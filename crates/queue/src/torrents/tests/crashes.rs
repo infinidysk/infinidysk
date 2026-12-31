@@ -1,6 +1,6 @@
 //! The worker stops at every boundary, and the next one finishes the job.
 
-use infinidysk_testkit::debrid::{ApiFault, Call, When};
+use infinidysk_testkit::debrid::{ApiFault, Call, Stage, When};
 
 use super::*;
 
@@ -15,9 +15,24 @@ const POINTS: [Point; 8] = [
     Point::ReadBack,
 ];
 
-/// Whether a job of this service gets to `point`.
-fn happens(rig: &Rig, point: Point) -> bool {
-    !(rig.is_torbox() && matches!(point, Point::SelectRecorded | Point::SelectAnswered))
+/// Whether a job of this service gets to `point`. Only an allowed download at Real-Debrid
+/// selects files.
+fn happens(rig: &Rig, point: Point, downloads: bool) -> bool {
+    !matches!(point, Point::SelectRecorded | Point::SelectAnswered)
+        || (downloads && !rig.is_torbox())
+}
+
+/// Lets the service have `pack` as a job with this permission needs it. Without permission
+/// that is `TorBox`'s cache, or a finished item the user added to Real-Debrid.
+fn supply(rig: &Rig, pack: &Pack, downloads: bool) {
+    if downloads {
+        rig.hold(pack, Supply::Download { rate: 50_000_000 });
+    } else {
+        rig.hold(pack, Supply::Cached);
+        if !rig.is_torbox() {
+            rig.fake.users_item_with(pack, Stage::Ready, &[0, 1]);
+        }
+    }
 }
 
 /// What a finished `season` looks like, whatever happened on the way.
@@ -44,8 +59,10 @@ async fn assert_published_once(rig: &Rig, job: &TorrentJob, strm: bool, case: &s
     }
     assert_eq!(rig.tree().await, tree, "{case}");
     assert_eq!(rig.on_disk(), if strm { disk } else { vec![] }, "{case}");
-    assert_eq!(rig.fake.created().len(), 1, "{case}: one remote item");
-    assert_eq!(rig.fake.items().len(), 1, "{case}");
+    let items = rig.fake.items();
+    assert_eq!(items.len(), 1, "{case}: one remote item");
+    let added = usize::from(!items[0].users);
+    assert_eq!(rig.fake.created().len(), added, "{case}");
     assert!(
         rig.fake.deleted().is_empty() && rig.fake.touched().is_empty(),
         "{case}"
@@ -58,20 +75,43 @@ async fn assert_published_once(rig: &Rig, job: &TorrentJob, strm: bool, case: &s
 }
 
 /// Stops the worker at `point`, starts another one and checks the outcome.
-async fn stop_and_go_on(rig: Rig, point: Point, strm: bool) {
-    let case = format!("{} {point:?}, files: {strm}", rig.service());
+async fn stop_and_go_on(rig: Rig, point: Point, strm: bool, downloads: bool) {
+    let case = format!(
+        "{} {point:?}, files: {strm}, downloads: {downloads}",
+        rig.service()
+    );
     rig.hand_off_to(strm.then_some("strm"));
     let pack = season("Pack");
-    rig.hold(&pack, Supply::Download { rate: 50_000_000 });
+    supply(&rig, &pack, downloads);
     let first = rig.boot();
-    let id = first.store(grab(&pack)).await.id;
+    let new = NewTorrent {
+        downloads: Some(downloads),
+        ..grab(&pack)
+    };
+    let id = first.store(new).await.id;
     first.crash_at(id, point).await;
     let planned = rig.db().torrent_reservation(id).await.unwrap();
     let planned = planned.map(|data| infinidysk_core::torrent::Reservation::decode(&data).unwrap());
 
     let second = rig.boot();
-    let job = second.finish_job(id).await;
+    let mut job = second.finish_job(id).await;
+    if point == Point::AddRecorded && downloads {
+        // Nothing shows whether the add was sent. Adding again could start a second
+        // download, so a person decides.
+        assert_eq!(job.state, TorrentState::Failed, "{case}: {job:?}");
+        let reason = job.last_error.as_deref().unwrap();
+        assert!(
+            reason.contains("did not answer clearly"),
+            "{case}: {reason}"
+        );
+        assert!(rig.fake.items().is_empty() && job.client_visible, "{case}");
+        second.retry(id).await.unwrap().unwrap();
+        job = second.finish_job(id).await;
+    }
     assert_published_once(&rig, &job, strm, &case).await;
+    if !downloads {
+        assert_eq!(rig.fake.downloads_started(), [] as [&str; 0], "{case}");
+    }
     if let Some(planned) = planned {
         let files = rig.db().torrent_job_files(id).await.unwrap();
         let ids = |of: &mut Vec<ItemId>| of.sort_unstable();
@@ -88,14 +128,16 @@ async fn stop_and_go_on(rig: Rig, point: Point, strm: bool) {
     rig.database.close().await;
 }
 
-async fn at_every_point(options: fn() -> Options, strm: bool) {
+async fn at_every_point(options: fn() -> Options, downloads: bool) {
     let mut runs = JoinSet::new();
     for point in POINTS {
-        for rig in Rig::each(options).await {
-            if happens(&rig, point) {
-                runs.spawn(stop_and_go_on(rig, point, strm));
-            } else {
-                rig.database.close().await;
+        for strm in [false, true] {
+            for rig in Rig::each(options).await {
+                if happens(&rig, point, downloads) {
+                    runs.spawn(stop_and_go_on(rig, point, strm, downloads));
+                } else {
+                    rig.database.close().await;
+                }
             }
         }
     }
@@ -105,23 +147,24 @@ async fn at_every_point(options: fn() -> Options, strm: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_torbox_job_survives_a_stop_at_every_point_with_links() {
-    at_every_point(Options::torbox, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_torbox_job_survives_a_stop_at_every_point_with_files() {
+async fn a_torbox_download_survives_a_stop_at_every_point() {
     at_every_point(Options::torbox, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_real_debrid_job_survives_a_stop_at_every_point_with_links() {
-    at_every_point(Options::real_debrid, false).await;
+async fn a_real_debrid_download_survives_a_stop_at_every_point() {
+    at_every_point(Options::real_debrid, true).await;
+}
+
+/// Without permission to download, a repeated add is harmless, so nobody has to look.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cached_torbox_torrent_survives_a_stop_at_every_point() {
+    at_every_point(Options::torbox, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_real_debrid_job_survives_a_stop_at_every_point_with_files() {
-    at_every_point(Options::real_debrid, true).await;
+async fn a_finished_real_debrid_item_survives_a_stop_at_every_point() {
+    at_every_point(Options::real_debrid, false).await;
 }
 
 /// The service did the work, and its answer never came. A second item would show here:
@@ -173,7 +216,7 @@ async fn a_cancel_at_every_point_leaves_nothing_or_everything() {
     let mut runs = JoinSet::new();
     for point in POINTS {
         for rig in Rig::all().await {
-            if happens(&rig, point) {
+            if happens(&rig, point, true) {
                 runs.spawn(cancel_at(rig, point));
             } else {
                 rig.database.close().await;

@@ -769,7 +769,6 @@ enum Phase {
 
 /// The one place that reads [`RemoteState`]. Only these two ends are bad: anything else can
 /// still become ready, also when it went back.
-// ponytail: `RemoteState::Expired` joins `Ended` here once the client has it.
 fn phase(state: &RemoteState) -> Phase {
     match *state {
         RemoteState::Resolving => Phase::Unknown,
@@ -786,6 +785,9 @@ fn phase(state: &RemoteState) -> Phase {
             seeds,
         },
         RemoteState::Complete => Phase::Ready,
+        RemoteState::Expired => {
+            Phase::Ended("the debrid service no longer keeps the files of this torrent".to_owned())
+        }
         RemoteState::Failed(ref why) => Phase::Ended(why.clone()),
     }
 }

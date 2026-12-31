@@ -277,8 +277,12 @@ impl Torrents {
             let Ok(Some(job)) = self.db.torrent_job(id).await else {
                 return;
             };
-            let sending = matches!(job.state, TorrentState::Submitted | TorrentState::Adding);
-            if !sending || job.paused || !asked.is_waiting() {
+            // Until its files are known, any of these can still end in a refusal.
+            let open = matches!(
+                job.state,
+                TorrentState::Submitted | TorrentState::Adding | TorrentState::Resolving
+            );
+            if !open || job.paused || !asked.is_waiting() {
                 return;
             }
             let watched = self.watched().get(&id).map_or(0, |w| w.next);

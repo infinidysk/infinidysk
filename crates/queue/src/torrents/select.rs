@@ -11,12 +11,6 @@ use crate::handoff::{MAX_SUBTITLE_BYTES, is_subtitle};
 use crate::import::{Candidate, filter, name, require};
 use crate::names::{self, Kind};
 
-/// Name extensions Real-Debrid serves as files of their own.
-const REAL_DEBRID_STREAMS: [&str; 15] = [
-    "avi", "flv", "m2ts", "m4v", "mkv", "mov", "mp4", "mpg", "mpeg", "ts", "webm", "wmv", "mp3",
-    "flac", "m4a",
-];
-
 /// What decides about the files of one job.
 pub(super) struct Policy<'a> {
     pub(super) service: Service,
@@ -64,21 +58,6 @@ pub(super) struct Choice {
     pub(super) fetch: Vec<usize>,
     /// Wanted subtitles the service cannot deliver.
     pub(super) lost_subtitles: usize,
-}
-
-/// Whether the service serves a file of this name by itself. Real-Debrid packs a whole
-/// selection into one archive as soon as it holds any other file.
-// ponytail: `Service::streams` of the client replaces this and the list above once it is
-// there.
-pub(super) fn streams(service: Service, name: &str) -> bool {
-    match service {
-        Service::TorBox => true,
-        Service::RealDebrid => name.rsplit_once('.').is_some_and(|(_, e)| {
-            REAL_DEBRID_STREAMS
-                .iter()
-                .any(|s| e.eq_ignore_ascii_case(s))
-        }),
-    }
 }
 
 /// Chooses the files of a torrent. The error is the reason to refuse it, for a person.
@@ -159,7 +138,7 @@ fn streamable(files: &[ManifestFile]) -> Vec<usize> {
     let of_kind = |video: bool| -> Vec<usize> {
         let is = |f: &ManifestFile| {
             f.path.last().is_some_and(|name| {
-                streams(Service::RealDebrid, name) && names::is_video(name) == video
+                Service::RealDebrid.streams(name) && names::is_video(name) == video
             })
         };
         (0..files.len()).filter(|&at| is(&files[at])).collect()

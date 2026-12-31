@@ -349,6 +349,7 @@ impl Rig {
     async fn new(database: Database, mut options: Options) -> Self {
         options.timings.resolve = Duration::from_millis(30);
         options.timings.finish = Duration::from_millis(30);
+        options.timings.appear = Duration::from_millis(10);
         let rig = Self {
             fake: FakeDebrid::start(options).await.unwrap(),
             database,
@@ -534,7 +535,33 @@ impl Torrents {
                 started.elapsed() < Duration::from_secs(20),
                 "stuck: {job:?}"
             );
-            self.drive(job, None, None).await;
+            // The submission may still be at it.
+            if let Some(_working) = self.busy.take([id]) {
+                self.drive(job, None, None).await;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Works on a job until it is in `state`.
+    async fn bring_to(self: &Arc<Self>, id: JobId, state: TorrentState) -> TorrentJob {
+        let reached = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                self.at_rest().await;
+                let job = self.db.torrent_job(id).await.unwrap().unwrap();
+                if job.state == state {
+                    return job;
+                }
+                self.drive(job, None, None).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        reached.await.expect("the job gets there")
+    }
+
+    /// Waits until no task works on a job any more.
+    async fn at_rest(&self) {
+        while !self.busy.ids().is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }

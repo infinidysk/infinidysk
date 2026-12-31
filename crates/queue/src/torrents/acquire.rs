@@ -15,7 +15,7 @@ use infinidysk_debrid::{
     Account, Added, Error, Lookup, Remote, RemoteFileId, RemoteId, Service, match_files,
 };
 
-use super::select::{Choice, streams};
+use super::select::Choice;
 use super::submit::{is_unnamed, layout_from};
 use super::{Phase, Step, Stop, Torrents, doubled, moved, ms, phase, sentence};
 
@@ -301,7 +301,11 @@ impl Torrents {
                 // A generation starts with the time of its add. A new item can be unknown for
                 // a moment to the service that just made it.
                 if now_ms() - job.generation < ms(self.timing.settle) {
-                    return Err(Stop::Rest);
+                    let service = account.service().title();
+                    return Err(Stop::Wait(
+                        self.glance(job),
+                        format!("{service} does not show the new torrent yet."),
+                    ));
                 }
                 return Err(Stop::Lost(format!(
                     "The torrent is no longer in the {} account.",
@@ -589,7 +593,7 @@ fn covered(remote: &Remote, layout: &Manifest, choice: &Choice) -> bool {
     let served = remote.files.iter().filter(|f| f.selected).all(|f| {
         f.path
             .last()
-            .is_some_and(|name| streams(Service::RealDebrid, name))
+            .is_some_and(|name| Service::RealDebrid.streams(name))
     });
     served && choice.picks.iter().all(|pick| selected(&all[pick.at]))
 }
