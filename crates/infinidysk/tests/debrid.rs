@@ -563,6 +563,7 @@ async fn an_account_is_added_tested_reconnected_and_removed_over_the_api() {
         zip.by_index(i).unwrap().read_to_string(&mut all).unwrap();
     }
     assert!(all.contains("\"plan\"") && zip.by_name("status/debrid.json").is_ok());
+    assert!(zip.by_name("status/torrents.json").is_ok());
     for secret in [torbox.token().as_str(), &password, "tv-login"] {
         assert!(!all.contains(secret), "{secret} is in the support pack");
     }

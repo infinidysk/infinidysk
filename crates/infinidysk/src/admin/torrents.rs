@@ -260,19 +260,36 @@ pub(super) async fn get_torrents(
         limit: i64::try_from(limit).unwrap_or(i64::MAX),
         offset: i64::try_from(q.offset.unwrap_or(0)).unwrap_or(i64::MAX),
     };
+    Ok(Json(page(&admin, &query).await?))
+}
+
+async fn page(admin: &Admin, query: &TorrentQuery<'_>) -> Result<TorrentPage, Fail> {
     let db = admin.queue.db();
-    let (jobs, total) = db.torrent_page(&query).await?;
+    let (jobs, total) = db.torrent_page(query).await?;
     let folders: Vec<_> = jobs.iter().filter_map(|job| job.download_dir).collect();
     let mut paths = db.torrent_folders(&folders).await?;
-    let names = Names::read(&admin).await;
+    let names = Names::read(admin).await;
     let torrents = jobs
         .into_iter()
         .map(|job| {
             let path = job.download_dir.and_then(|dir| paths.remove(&dir));
-            names.view(&admin, job, path)
+            names.view(admin, job, path)
         })
         .collect();
-    Ok(Json(TorrentPage { torrents, total }))
+    Ok(TorrentPage { torrents, total })
+}
+
+/// The unfinished and the latest finished jobs, at most `most` of each, for a support pack.
+pub(super) async fn recent(admin: &Admin, most: i64) -> Result<[TorrentPage; 2], Fail> {
+    let query = |list| TorrentQuery {
+        list,
+        limit: most,
+        ..TorrentQuery::default()
+    };
+    Ok([
+        page(admin, &query(TorrentList::Active)).await?,
+        page(admin, &query(TorrentList::Finished)).await?,
+    ])
 }
 
 /// A file of a torrent.
@@ -293,8 +310,8 @@ pub(super) struct TorrentDetails {
     job: TorrentJobView,
     /// What is worth knowing about it that is no failure.
     notes: Vec<String>,
-    /// The files of the torrent, in its order, at most 1000. Empty while the service has not
-    /// told them.
+    /// The files of the torrent, at most 1000, in its order, or by path when only the service
+    /// told them. Empty while it has not.
     files: Vec<TorrentFileView>,
     /// How many files the torrent has.
     file_count: usize,
@@ -324,7 +341,13 @@ async fn details(admin: &Admin, id: Uuid) -> Result<TorrentDetails, Fail> {
         .into_iter()
         .map(|file| (file.path, file.item.0))
         .collect();
-    let files = layout.map_or_default(|layout| layout.files);
+    let files = layout.map_or_default(|mut layout| {
+        // A service lists them in any order.
+        if !layout.indexed {
+            layout.files.sort_by(|a, b| a.path.cmp(&b.path));
+        }
+        layout.files
+    });
     let path = match job.download_dir {
         Some(dir) => db.torrent_folders(&[dir]).await?.remove(&dir),
         None => None,

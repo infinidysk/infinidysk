@@ -1296,6 +1296,7 @@ async fn start_providers(
         max_shards = config.max_shards,
         "started NNTP I/O runtime"
     );
+    warn_without_source(settings);
     let client = Arc::new(Client::with_io_runtime(
         providers(&settings.providers, &proxy, &quotas, &bandwidth)?,
         Some(Arc::new(io_runtime)),
@@ -1779,6 +1780,7 @@ impl Applied {
         } else {
             self.proxy.clone()
         };
+        warn_without_source(settings);
         let next = providers(&settings.providers, &proxy, quotas, bandwidth)?;
         // Retire old pools on every rebuild so idle sockets close immediately,
         // queued admission waiters move to `next`, and in-flight sockets stay
@@ -2026,6 +2028,22 @@ pub(crate) fn provider_proxy(
     Ok(ProviderRoute::new(Some(Arc::new(proxy))))
 }
 
+/// Whether nothing can be played. A debrid account is a source of its own, so an install
+/// with one is complete without Usenet.
+fn without_source(settings: &Settings) -> bool {
+    !settings.providers.iter().any(|p| p.enabled)
+        && !settings.debrid.accounts.iter().any(|a| a.enabled)
+}
+
+fn warn_without_source(settings: &Settings) {
+    if without_source(settings) {
+        warn!(
+            reason = "no Usenet provider is enabled",
+            "imports and playback stay unavailable until a provider is added"
+        );
+    }
+}
+
 pub(crate) fn providers(
     providers: &[config::Provider],
     proxy: &ProviderRoute,
@@ -2034,12 +2052,6 @@ pub(crate) fn providers(
 ) -> anyhow::Result<Vec<Provider>> {
     let enabled: Vec<_> = providers.iter().filter(|p| p.enabled).collect();
     let primary = enabled.iter().map(|p| p.priority).min();
-    if enabled.is_empty() {
-        warn!(
-            reason = "no Usenet provider is enabled",
-            "imports and playback stay unavailable until a provider is added"
-        );
-    }
     let weight_large = infinidysk_core::experiment("weight-large");
     enabled
         .into_iter()
@@ -2111,6 +2123,22 @@ pub(crate) fn endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn either_source_alone_makes_an_install_complete() {
+        let mut settings = Settings::default();
+        assert!(without_source(&settings));
+        settings.debrid.accounts = serde_json::from_value(serde_json::json!([
+            {"name": "main", "service": "torbox", "token": "placeholder-token"}
+        ]))
+        .unwrap();
+        assert!(!without_source(&settings));
+        settings.debrid.accounts[0].enabled = false;
+        assert!(without_source(&settings));
+        settings.providers = vec![config::Provider::default()];
+        settings.providers[0].enabled = true;
+        assert!(!without_source(&settings));
+    }
 
     #[test]
     fn adaptive_read_ahead_respects_explicit_limits_and_low_resources() {
