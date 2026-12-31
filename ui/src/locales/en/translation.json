@@ -132,7 +132,6 @@
       "setup": "Welcome to <wordmark />",
       "sign_in": "Sign in to <wordmark />"
     },
-    "unreachable": "Cannot reach the server: <server>{{error}}</server>",
     "upgrade": {
       "counting": "Counting…",
       "done": {
@@ -351,6 +350,7 @@
     "loading": "Loading…",
     "more_actions": "More actions for {{name}}",
     "no_results": "No results found",
+    "not_refreshed": "<since>Not updated since {{time}}.</since> <reason>{{error}}</reason>",
     "pager": {
       "next": "Next",
       "page": "Page {{page, number}}",
@@ -371,7 +371,29 @@
     "show_fewer": "Show fewer",
     "show_more": "Show more",
     "test_connection": "Test connection",
+    "try_again": "Try again",
     "type_to_confirm": "Type <code>{{expected}}</code> to confirm"
+  },
+  "connection": {
+    "last_known": "Last known",
+    "last_update": "Last update {{time}}",
+    "lost": {
+      "description": "This page shows the last values, from {{time}}. It reconnects by itself. If that takes more than a minute, check that infinidysk is still running.",
+      "retry": "Try now",
+      "title": "infinidysk is not answering"
+    },
+    "offline": {
+      "description": "This page shows the last values, from {{time}}. It reconnects by itself.",
+      "title": "This browser is offline"
+    },
+    "polling": "Refreshes every {{seconds}} s",
+    "polling_about": "About the slower refresh",
+    "polling_tip": "Live updates do not reach this browser. A reverse proxy in between may hold back event streams.",
+    "reconnecting": "Reconnecting…",
+    "unreachable": {
+      "description": "This page opens by itself once it does. If that takes more than a minute, check that infinidysk is still running.",
+      "tab": "Not answering"
+    }
   },
   "database": {
     "cancel": {
@@ -1680,7 +1702,13 @@
       "queue_maybe_too_long": "The {{name}} queue may be too long to read in full",
       "queue_paused": "The queue is paused",
       "queue_too_long": "The {{name}} queue is too long to read in full",
-      "title": "Needs attention"
+      "title": "Needs attention",
+      "unknown": {
+        "arrs": "Could not check your Arrs",
+        "health": "Could not check file health",
+        "mount": "Could not check the mount",
+        "queue": "Could not check whether the queue is paused"
+      }
     },
     "bucket": {
       "week_of": "Week of {{date}}"

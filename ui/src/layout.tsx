@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Component, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
+import { Component, type ReactNode, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, NavLink, Outlet, useLocation } from "react-router";
 import { toast } from "sonner";
@@ -41,8 +41,10 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api, body } from "./api/client";
+import { api, body, HttpError } from "./api/client";
 import { authKey, useAuth, Wordmark } from "./auth";
+import { connection, TICK_MS, useConnection } from "./connection";
+import { ConnectionNotice, Reconnecting, SlowRefresh } from "./connection-notice";
 import { buildChannel, num, rate } from "./format";
 import { browserLanguage, languages, type MessageKey, setLanguage, storedLanguage } from "./i18n";
 import { LibraryBanner } from "./library";
@@ -62,9 +64,13 @@ const pages: { to: string; label: MessageKey; icon: LucideIcon }[] = [
   { to: "/settings", label: "layout.nav.settings", icon: Settings },
 ];
 
-/** Refetches whatever the server says changed. */
+/** One request that asks for a sample; a server that accepts it but never answers must not stall the next one. */
+const PROBE_REQUEST_MS = 5_000;
+
+/** Refetches whatever the server says changed, and knows when it stops saying anything. Returns "try now". */
 function useLiveUpdates() {
   const client = useQueryClient();
+  const again = useRef(async () => {});
   useEffect(() => {
     let source: EventSource;
     let retry: number | undefined;
@@ -72,12 +78,17 @@ function useLiveUpdates() {
     // when the first connection attempt failed.
     let dropped = false;
     const refresh = liveRefresh(client);
+    // What failed while the server was away loads now, not at its next poll.
+    const loadFailed = () => void client.refetchQueries({ type: "active", predicate: (query) => query.state.status === "error" });
     const connect = () => {
       source = new EventSource("/api/v1/events");
       for (const name of ["queue", "history", "health", "resync"]) {
         source.addEventListener(name, () => refresh.change(name));
       }
-      source.addEventListener("live", (e) => client.setQueryData(["live"], JSON.parse((e as MessageEvent<string>).data)));
+      source.addEventListener("live", (e) => {
+        client.setQueryData(["live"], JSON.parse((e as MessageEvent<string>).data));
+        connection.heard();
+      });
       source.onopen = () => {
         // Reconnecting usually means the server restarted, perhaps on a new version.
         void client.invalidateQueries({ queryKey: ["status"] });
@@ -86,6 +97,7 @@ function useLiveUpdates() {
         if (dropped) {
           void client.invalidateQueries({ queryKey: ["whats-new"] });
           void client.invalidateQueries({ queryKey: ["release-notes"] });
+          loadFailed();
         }
         dropped = false;
         refresh.opened();
@@ -98,13 +110,37 @@ function useLiveUpdates() {
         retry = window.setTimeout(connect, 5000);
       };
     };
+    // Without samples only a request can tell a server that is gone from a proxy that holds the stream back. The
+    // stream also says which lists changed, so while it is silent each answer refreshes them.
+    const probe = async () => {
+      try {
+        client.setQueryData(["live"], await body(api.GET("/api/v1/live", { signal: AbortSignal.timeout(PROBE_REQUEST_MS) })));
+        refresh.change("reconnect");
+        loadFailed();
+        return true;
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 401) void client.invalidateQueries({ queryKey: authKey });
+        return false;
+      }
+    };
     connect();
+    // The clock starts here, not when the tab opened: nothing was sent before the sign-in.
+    connection.heard();
+    const ticker = window.setInterval(() => connection.tick(probe), TICK_MS);
+    again.current = () => {
+      source.close();
+      window.clearTimeout(retry);
+      connect();
+      return connection.ask(probe);
+    };
     return () => {
+      window.clearInterval(ticker);
       source.close();
       window.clearTimeout(retry);
       refresh.dispose();
     };
   }, [client]);
+  return useCallback(() => again.current(), []);
 }
 
 /** The fingerprinted entry script this tab loaded; it changes with every UI build. */
@@ -234,6 +270,8 @@ function Now() {
     staleTime: Infinity,
   });
   const live = query.data;
+  const { state, at } = useConnection();
+  if (state === "stale" || state === "lost") return <Reconnecting at={at} />;
   if (query.isPending) return <div className="h-11.5" />;
   if (!live) return null;
   const busy = live.providers.reduce((n, p) => n + p.active, 0);
@@ -261,8 +299,15 @@ function Now() {
           </span>
         </span>
       </Link>
+      {state === "polling" && <SlowRefresh />}
     </>
   );
+}
+
+/** In the top bar, where the live status is behind the menu button. */
+function TopBarConnection() {
+  const { state, at } = useConnection();
+  return state === "stale" || state === "lost" ? <Reconnecting at={at} compact /> : null;
 }
 
 function Account() {
@@ -487,7 +532,7 @@ export function Layout() {
   const open = openAt === location.key;
   const menuLabel = open ? t("layout.menu.close") : t("layout.menu.open");
   const menuButton = useRef<HTMLButtonElement>(null);
-  useLiveUpdates();
+  const reconnect = useLiveUpdates();
   // Escape closes the menu and returns focus to its button. A menu or tooltip open inside it closes first: Radix
   // marks the Escape it handled as default-prevented.
   useEffect(() => {
@@ -524,6 +569,9 @@ export function Layout() {
         <header className="bg-sidebar sticky top-0 z-30 border-b lg:hidden">
           <div className="flex h-12 items-center justify-between px-3">
             <Brand />
+            <span className="mr-2 ml-auto">
+              <TopBarConnection />
+            </span>
             <Tooltip>
               <TooltipTrigger asChild>
                 {/* 36px, with a 44px hit area for touch. */}
@@ -553,6 +601,7 @@ export function Layout() {
           )}
         </header>
         <main id="main" tabIndex={-1} className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 outline-none lg:px-8 lg:py-8">
+          <ConnectionNotice onRetry={reconnect} />
           <NewBuild>
             <WhatsNew />
           </NewBuild>

@@ -9,6 +9,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Unreachable } from "./connection-notice";
 import { Failure, useTitle } from "./ui";
 import { duration, num, pct } from "./format";
 import { switching, useSwitching } from "./database";
@@ -18,7 +19,12 @@ import type { TFunction } from "i18next";
 export const authKey = ["auth"];
 
 export function useAuth() {
-  return useQuery({ queryKey: authKey, queryFn: () => body(api.GET("/api/v1/auth")) });
+  return useQuery({
+    queryKey: authKey,
+    queryFn: () => body(api.GET("/api/v1/auth")),
+    // A server that restarts answers again by itself, so a page that waits for its first answer asks again too.
+    refetchInterval: ({ state }) => (state.status === "error" && state.data === undefined ? 2000 : false),
+  });
 }
 
 export function Wordmark() {
@@ -76,7 +82,7 @@ export function Gate({ children }: { children: ReactNode }) {
   if (upgrade.isPending) return <Spinner />;
   if (upgrade.data?.state === "importing") return <UpgradeProgress status={upgrade.data} reconnecting={upgrade.isError} />;
   if (upgrade.data?.state === "failed") return <UpgradeFailed status={upgrade.data} />;
-  if (upgrade.isError && !upgrade.data) return <main className="grid min-h-screen place-items-center p-4"><Failure error={upgrade.error} /></main>;
+  if (upgrade.isError && !upgrade.data) return <Unreachable error={upgrade.error} />;
   return <Signed>{children}</Signed>;
 }
 
@@ -240,19 +246,8 @@ function CutoverProgress({ progress }: { progress: Schemas["CutoverProgress"] | 
 function Signed({ children }: { children: ReactNode }) {
   const auth = useAuth();
   if (auth.isPending) return <Spinner />;
-  if (auth.isError) {
-    return (
-      <main className="grid min-h-screen place-items-center p-4">
-        <Alert variant="destructive">
-          <CircleAlert />
-          <AlertDescription>
-            {/* The server's own message, in English, so it is marked as English on a translated page. */}
-            <Trans i18nKey="auth.unreachable" values={{ error: auth.error.message }} components={{ server: <span lang="en" /> }} />
-          </AlertDescription>
-        </Alert>
-      </main>
-    );
-  }
+  // Only before the first answer. Later the app stays, with the edits on it, and `ConnectionNotice` says what is wrong.
+  if (!auth.data) return <Unreachable error={auth.error} />;
   if (!auth.data.required) return children;
   if (auth.data.setup_required) return <Credentials setup />;
   if (!auth.data.user) return <Credentials setup={false} status={auth.data} />;
