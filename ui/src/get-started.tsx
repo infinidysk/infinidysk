@@ -7,7 +7,7 @@ import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { api, body } from "./api/client";
 import type { MessageKey } from "./i18n";
-import { useSettings } from "./settings";
+import { useLive } from "./live-sample";
 import { IconButton } from "./ui";
 
 const DISMISSED = "infinidysk.dismissed-get-started";
@@ -46,23 +46,24 @@ const actions: Record<Step, MessageKey> = {
 
 /**
  * On Overview until the first import: the steps from an empty install to a file that plays, in the order of the install
- * guide. Every tick is read from the server, so a step done elsewhere is done here too. `empty` says that the library
- * has no file and never had one. Until that and every tick is known, nothing shows: a check that failed is no open step.
+ * guide. `empty` says that the library has no file and never had one. Until that and every tick is known, nothing shows:
+ * a check that failed is no open step. The ticks come from what Overview keeps up to date anyway, so a step done
+ * elsewhere is soon done here too. The live sample and the Arr status leave out what is switched off.
  */
 export function GetStarted({ empty }: { empty: boolean }) {
   const { t } = useTranslation();
   const [dismissed, setDismissed] = useState(() => localStorage.getItem(DISMISSED) === "true");
-  const settings = useSettings().data?.settings;
+  const providers = useLive().data?.providers;
   const mount = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }).data?.mount;
   const arrs = useQuery({ queryKey: ["arr-status"], queryFn: () => body(api.GET("/api/v1/arr/status")), refetchInterval: 30_000 }).data?.instances;
-  if (!empty || dismissed || !settings || !mount || !arrs) return null;
+  if (!empty || dismissed || !providers || !mount || !arrs) return null;
   const names = (list: { name: string }[]) => (list.length > 0 ? list.map((entry) => entry.name).join(", ") : undefined);
   /** What shows that a step is done. Without the built-in mount there is no step for it. */
   const done: Partial<Record<Step, ReactNode>> = {
-    provider: names(settings.providers),
+    provider: names(providers),
     // An Arr that is added here reports its SABnzbd clients. Only a verified one is this installation.
     client: names(arrs.filter((arr) => arr.clients.some((client) => client.binding === "verified"))),
-    arr: names(settings.arr_instances),
+    arr: names(arrs),
     mount: mount.mounted && <span className="font-mono break-all">{mount.dir}</span>,
   };
   const list = STEPS.filter((id) => id !== "mount" || mount.enabled);

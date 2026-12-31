@@ -7,6 +7,14 @@ import { MAIN } from "./routes";
 
 const list = (page: Page) => page.getByRole("region", { name: msg("get_started.title") });
 
+/** Loads the page and waits for the answers the list needs. Until they are in, it does not show either way. */
+async function answered(page: Page, load: () => Promise<unknown>) {
+  const answers = ["status", "arr/status"].map((path) => page.waitForResponse(`**/api/v1/${path}`).then((answer) => answer.finished()));
+  await load();
+  await Promise.all(answers);
+  await settled(page);
+}
+
 test("a new install lists what is left to set up and leads to the next step", async ({ signedIn: page }) => {
   await page.goto(MAIN.overview.path);
   await settled(page);
@@ -17,20 +25,23 @@ test("a new install lists what is left to set up and leads to the next step", as
   await expect(page).toHaveURL("/settings/providers");
 });
 
-test("a step that is done says with what, and the steps can be hidden", async ({ signedIn: page }) => {
-  const view = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
-  view.settings.providers = [{ name: "Example provider" } as Schemas["Provider"]];
-  await page.route("**/api/v1/settings", (route) => route.fulfill({ json: view }));
+test("a step done elsewhere is ticked with what shows it, and the steps can be hidden", async ({ signedIn: page }) => {
   await page.goto(MAIN.overview.path);
-  await expect(list(page).getByText("Example provider")).toBeVisible();
+  await expect(list(page).getByText(msg("get_started.done", { done: 0, total: 4 }))).toBeVisible();
+  // Another browser adds a provider. Nothing listens at its address, and nothing has to.
+  const { revision } = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+  const provider = { id: "00000000-0000-4000-8000-000000000001", name: "Example provider", enabled: true, hostname: "127.0.0.1", port: 1, tls: false };
+  const login = { username: "reader", password: "placeholder-provider", max_connections: 1, priority: 0 };
+  const saved = await api(page).patch("/api/v1/settings", { data: { revision, changes: { providers: [{ ...provider, ...login }] } } });
+  expect(saved.status).toBe(200);
+  await expect(list(page).getByText(provider.name)).toBeVisible();
   await expect(list(page).getByText(msg("get_started.done", { done: 1, total: 4 }))).toBeVisible();
   await expect(list(page).getByRole("link", { name: msg("get_started.provider.action") })).toHaveCount(0);
 
   await list(page).getByRole("button", { name: msg("get_started.dismiss") }).click();
   await expect(list(page)).toHaveCount(0);
   await expect(page.locator("#main")).toBeFocused();
-  await page.reload();
-  await settled(page);
+  await answered(page, () => page.reload());
   await expect(list(page)).toHaveCount(0);
 });
 
@@ -43,6 +54,8 @@ test("a download client of an Arr counts only when it is this installation", asy
   await page.goto(MAIN.overview.path);
   const step = list(page).getByRole("listitem").filter({ hasText: msg("get_started.client.title") });
   await expect(step.getByRole("link")).toBeVisible();
+  // The Arr itself is there.
+  await expect(list(page).getByText(msg("get_started.done", { done: 1, total: 4 }))).toBeVisible();
   binding = "verified";
   await page.reload();
   await expect(step).toContainText("Example Arr");
@@ -53,8 +66,7 @@ test("a library that has files does not ask to get started", async ({ signedIn: 
   const history = (await api(page).get("/api/v1/overview?window=24h")).json<Schemas["Overview"]>();
   history.catalogue.files = 3;
   await page.route("**/api/v1/overview?*", (route) => route.fulfill({ json: history }));
-  await page.goto(MAIN.overview.path);
-  await settled(page);
+  await answered(page, () => page.goto(MAIN.overview.path));
   await expect(page.getByRole("heading", { name: msg("overview.activity.title") })).toBeVisible();
   await expect(list(page)).toHaveCount(0);
 });
@@ -62,8 +74,7 @@ test("a library that has files does not ask to get started", async ({ signedIn: 
 test("a check that failed is not shown as a step that is left to do", async ({ signedIn: page }) => {
   let failing = true;
   await page.route("**/api/v1/arr/status", (route) => (failing ? route.fulfill({ status: 500, json: { error: "no answer" } }) : route.fallback()));
-  await page.goto(MAIN.overview.path);
-  await settled(page);
+  await answered(page, () => page.goto(MAIN.overview.path));
   const unknown = page.getByText(msg("overview.attention.unknown.arrs"), { exact: true });
   await expect(unknown).toBeVisible();
   await expect(page.getByRole("heading", { name: msg("overview.activity.title") })).toBeVisible();

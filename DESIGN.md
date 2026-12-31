@@ -840,7 +840,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 ### First run
 
 - Overview shows `GetStarted` above its cards until the first file is imported: what an empty install needs, in the order of the install guide. Each step says why it is needed and links to the page where it is done.
-- The server decides what is done, never a click: a provider in the settings, an Arr with a download client that is verified to be this installation, an Arr instance, a working mount. Where it cannot tell yet, the step says when it will. A step done elsewhere is ticked here too, and what shows it (the names, the path) takes the place of the reason. The block waits until every check has answered: a check that failed is a row under needs attention, never a step that is left to do.
+- The server decides what is done, never a click: a provider that is on, an Arr with a download client that is verified to be this installation, an Arr instance that is on, a working mount. Where it cannot tell yet, the step says when it will. A step done elsewhere is ticked here too, without a reload, and what shows it (the names, the path) takes the place of the reason. The block waits until every check has answered: a check that failed is a row under needs attention, never a step that is left to do.
 - Only the next step has the filled button. The others are `outline`, so there is one main action, and any order works.
 - A step that does not apply is left out (no mount step when the built-in mount is off). It never nags: the close button hides the block for this browser, and it is gone for good after the first import.
 
