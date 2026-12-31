@@ -322,7 +322,8 @@ type Row = {
   waits: Bar[];
   attempts: Attempt[];
   served?: number;
-  stalls: { start: number; end: number }[];
+  /** `ns` is the time waited, without the moments between waits that are drawn as one. */
+  stalls: { start: number; end: number; ns: number }[];
 };
 
 /** One row per segment: its waits before an attempt, then each provider attempt's phases. */
@@ -350,7 +351,7 @@ function rows(events: TraceEvent[]): Row[] {
   for (const e of events) {
     const at = e.at_ns;
     if (e.type === "served") row(e.segment, at).served = at;
-    else if (e.type === "stall") row(e.segment, at).stalls.push({ start: at - e.ns, end: at });
+    else if (e.type === "stall") row(e.segment, at).stalls.push({ start: at - e.ns, end: at, ns: e.ns });
     else if (e.type === "cached") close(e.segment, at);
     if (e.type !== "segment") continue;
     const r = row(e.segment, at);
@@ -400,6 +401,9 @@ function rows(events: TraceEvent[]): Row[] {
   return [...bySegment.values()].sort((a, b) => a.first - b.first || a.segment - b.segment);
 }
 
+/** Waits of one request that are closer than this are drawn as one: a slow service makes hundreds. */
+const STALL_GAP_NS = 50e6;
+
 /** One row per request for a torrent file, like a segment: its wait for a link, then what the file host did. */
 function hostedRows(events: TraceEvent[]): Row[] {
   const byRequest = new Map<number, Row>();
@@ -407,12 +411,19 @@ function hostedRows(events: TraceEvent[]): Row[] {
   // There is one phase at a time, and each step ends the one before.
   let open: Bar | undefined;
   for (const e of events) {
+    // Nobody knows what became of it in the part that was dropped.
+    if (e.type === "dropped") open = row = undefined;
     if (e.type !== "hosted" || e.step === "waiting") continue;
     const at = e.at_ns;
     if (e.step === "waited") {
       if (!row) continue;
-      row.stalls.push({ start: at - e.ns, end: at });
-      row.first = Math.min(row.first, at - e.ns);
+      const start = at - e.ns;
+      const stall = row.stalls.at(-1);
+      if (stall && start - stall.end < STALL_GAP_NS) {
+        stall.end = at;
+        stall.ns += e.ns;
+      } else row.stalls.push({ start, end: at, ns: e.ns });
+      row.first = Math.min(row.first, start);
       continue;
     }
     row = byRequest.get(e.request) ?? { segment: e.request, first: at, last: at, waits: [], attempts: [], stalls: [] };
@@ -426,7 +437,7 @@ function hostedRows(events: TraceEvent[]): Row[] {
     if (e.step === "link_asked") row.waits.push(begin("link"));
     else if (e.step === "link_given") {
       if (before) before.renewed = e.renewed;
-    } else if (e.step === "link_refused") row.attempts.push({ provider: 0, asks: "link", bars: [], outcome: { not_retrieved: e.reason } });
+    } else if (e.step === "link_refused") row.attempts.push({ provider: 0, asks: "link", bars: [], outcome: e.reason === "cancelled" ? e.reason : { not_retrieved: e.reason } });
     // A redirect sends the same request again.
     else if (e.step === "sent" && attempt && attempt.outcome === undefined) attempt.bars.push(begin("latency"));
     else if (e.step === "sent") row.attempts.push({ provider: 0, asks: [e.start, e.end], bars: [begin("latency")] });
@@ -529,8 +540,8 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
     },
     {
       id: "hedges",
-      label: t("traces.stat.hedges"),
-      value: `${t("traces.stat.hedges_won", { won: s.hedges_won, hedges: s.hedges })} · ${num(s.seeks)}`,
+      label: hosted ? t("traces.hosted.seeks") : t("traces.stat.hedges"),
+      value: hosted ? num(s.seeks) : `${t("traces.stat.hedges_won", { won: s.hedges_won, hedges: s.hedges })} · ${num(s.seeks)}`,
     },
     { id: "drained", label: t("traces.stat.drained"), value: s.drained_bytes > 0 ? `${bytes(s.drained_bytes)} · ${nanos(s.drained_ns)}` : "–" },
     {
@@ -610,7 +621,7 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
         label: t("traces.stat.reader"),
         value: wait(s.request_read_ns, s.longest_read_ns),
         about: t("traces.stat.reader_about"),
-        hint: t("traces.stat.reader_hint"),
+        hint: hosted ? t("traces.hosted.reader_hint") : t("traces.stat.reader_hint"),
       },
       {
         id: "no-request",
@@ -653,10 +664,13 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
       {samples.length > 0 && <Samples samples={samples} />}
       <section>
         <div className="mb-3 flex flex-wrap items-center gap-3">
-          <h2 className="mr-auto font-medium">{hosted ? t("traces.hosted.title") : t("traces.segments.title")}</h2>
+          <div className="mr-auto">
+            <h2 className="font-medium">{hosted ? t("traces.hosted.title") : t("traces.segments.title")}</h2>
+            {hosted && <p className="text-muted-foreground text-xs">{t("traces.hosted.description")}</p>}
+          </div>
           <Legend hosted={hosted} />
         </div>
-        {all.length === 0 ? (
+        {all.length === 0 ? !hosted && (
           <Empty title={t("traces.segments.empty")}>{t("traces.segments.empty_description")}</Empty>
         ) : (
           <>
@@ -963,7 +977,7 @@ function Waterfall({ rows, providers, hosted }: { rows: Row[]; providers: string
                       key={`s${i}`}
                       className="bg-destructive/25 absolute inset-y-0"
                       style={pos(st.start, st.end)}
-                      title={t("traces.waterfall.stalled", { time: nanos(st.end - st.start) })}
+                      title={t("traces.waterfall.stalled", { time: nanos(st.ns) })}
                     />
                   ))}
                   {r.waits.map((b, i) => (
@@ -997,7 +1011,7 @@ function Waterfall({ rows, providers, hosted }: { rows: Row[]; providers: string
                 <div className="text-muted-foreground space-y-1 pt-0.5 pr-3 pb-2 pl-[4.75rem] tabular-nums">
                   {r.stalls.map((st, i) => (
                     <p key={`s${i}`} className="text-destructive">
-                      {t("traces.waterfall.stalled", { time: nanos(st.end - st.start) })}
+                      {t("traces.waterfall.stalled", { time: nanos(st.ns) })}
                     </p>
                   ))}
                   {r.waits.length > 0 && (
