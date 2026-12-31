@@ -280,11 +280,11 @@ const fn fault_kind(error: &debrid::Error, others_served: bool) -> Option<FaultK
 }
 
 /// Whether only a lookup can tell what is wrong with the file: the service said that it no
-/// longer has the item, or nothing arrived and nobody else was served who shows that it is
-/// not the service.
+/// longer has the item or this file of it, or nothing arrived and nobody else was served who
+/// shows that it is not the service.
 const fn needs_lookup(error: &debrid::Error, others_served: bool) -> bool {
     match error {
-        debrid::Error::Gone => true,
+        debrid::Error::Gone | debrid::Error::Refused(_) => true,
         debrid::Error::Unavailable(_) | debrid::Error::Timeout => !others_served,
         _ => false,
     }

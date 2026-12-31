@@ -205,7 +205,10 @@ async fn a_failed_read_logs_one_readable_warning_and_a_suspended_account_none() 
     send(&app, "GET", FILE, "").await;
     assert!(library.account().resume());
     let host = library.fake.host();
-    host.fault(Target::default(), When::Always, HostFault::Page);
+    // An address that the client refuses before it connects. A refused link would make it
+    // wait half a minute for a better one.
+    let elsewhere = HostFault::Redirect("https://169.254.1.1/a".into());
+    host.fault(Target::default(), When::Always, elsewhere);
     send(&app, "GET", FILE, "").await;
     let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
     let lines: Vec<&str> = text.lines().collect();
