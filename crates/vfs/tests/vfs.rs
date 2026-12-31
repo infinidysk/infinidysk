@@ -17,7 +17,7 @@ use infinidysk_db::{
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_stream::{Budget, Cache, Fault};
 use infinidysk_testkit::{Article, Corpus, LoopbackServer, post};
-use infinidysk_vfs::{Delivery, Kind, Node, Origin, Tracing, Vfs};
+use infinidysk_vfs::{Delivery, Kind, LegacyAliases, Node, Origin, Tracing, Vfs};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const ARTICLE: usize = 4096;
@@ -886,6 +886,50 @@ async fn legacy_paths_resolve_lookup_only_with_usage_counting_and_native_precede
     // Turning the flag off disables legacy lookup live.
     vfs.set_legacy_paths(None);
     assert!(!vfs.legacy_paths_enabled());
+}
+
+#[tokio::test]
+async fn folders_that_showed_the_same_files_resolve_only_by_their_own_names() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut file = Item::child(&content, "1.mkv", ItemKind::NzbFile).unwrap();
+    file.size = Some(5);
+    db.import_items_with_legacy_paths(
+        &[(file.clone(), HealthStatus::default())],
+        &[],
+        &[("all/1/1.mkv".to_owned(), file.id)],
+    )
+    .await
+    .unwrap();
+    let client = Arc::new(Client::new([]));
+    let vfs = Vfs::new(db, client, Budget::new(1 << 20), 0, "/mnt");
+    let uses = Arc::new(AtomicU64::new(0));
+    let aliases = LegacyAliases {
+        folder: "all".to_owned(),
+        // One has the name of a folder of ours, which always wins.
+        names: vec!["view".to_owned(), "nzbs".to_owned()],
+    };
+    vfs.set_aliased_legacy_paths(Some(Arc::clone(&uses)), aliases);
+
+    for (path, name) in [("/view", "view"), ("/view/1", "1"), ("/all/1", "1")] {
+        let node = vfs.lookup(path).await.unwrap();
+        assert_eq!(node, Some(Node::LegacyDir(name.to_owned())), "{path}");
+    }
+    assert_eq!(uses.load(Ordering::Relaxed), 0);
+    for path in ["/view/1/1.mkv", "/all/1/1.mkv"] {
+        let node = vfs.lookup(path).await.unwrap();
+        assert!(
+            matches!(node, Some(Node::LegacyFile(f)) if f.id == file.id),
+            "{path}"
+        );
+    }
+    assert_eq!(uses.load(Ordering::Relaxed), 2);
+    // A file manager asks for many names that never existed.
+    for path in ["/.DS_Store", "/other/1/1.mkv", "/view/2", "/nzbs/1/1.mkv"] {
+        assert_eq!(vfs.lookup(path).await.unwrap(), None, "{path}");
+    }
 }
 
 #[tokio::test]

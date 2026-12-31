@@ -95,9 +95,9 @@ async fn golden_v25_and_v272_fixtures_survey_identically_and_never_mutate_source
             "{version}"
         );
         assert!(!report.strm_enabled, "{version}");
-        assert_eq!(report.debrid_accounts, 1, "{version}");
-        assert!(report.is_mixed_library(), "{version}");
-        assert!(!report.has_direct_mount_mode(), "{version}");
+        // The debrid entry names no item, so Decypharr cannot serve it either.
+        assert!(!report.needs_source_mount(), "{version}");
+        assert_eq!(report.direct_mount_problem(), None, "{version}");
 
         assert_eq!(report.entries_total, 9, "{version}");
         assert_eq!(report.entries_nzb, 8, "{version}");

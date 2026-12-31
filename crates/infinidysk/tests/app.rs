@@ -4134,6 +4134,7 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
         mount_dir: "/mnt/altmount".to_owned(),
         uses: 0,
         last_used_ms: None,
+        ..AltmountPaths::default()
     })
     .unwrap();
     let strm_flag = serde_json::to_string(&AltmountStrm {

@@ -490,6 +490,7 @@ mod tests {
             mount_dir: alias.join("old").display().to_string(),
             uses: 0,
             last_used_ms: None,
+            ..crate::upgrade::AltmountPaths::default()
         })
         .unwrap();
         let strm_json = serde_json::to_string(&crate::upgrade::AltmountStrm {
