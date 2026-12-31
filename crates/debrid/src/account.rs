@@ -24,6 +24,7 @@ use crate::net::{Fault, HostLimits, Hosts, api_client};
 use crate::reader::{Open, RangeReader, ReadEvents, ReadLimits, ReadMode};
 use crate::remote::{
     Added, Cursor, FileRef, FileState, Lookup, Page, Profile, RemoteFileId, RemoteId, RemoteState,
+    Says,
 };
 use crate::{real_debrid, torbox};
 
@@ -602,13 +603,28 @@ impl Account {
     ///
     /// It fails with [`Error::Changed`] when the item holds another file in its place.
     pub async fn check(&self, file: &FileRef) -> Result<FileState, Error> {
+        let said = self.check_item(std::slice::from_ref(file)).await?;
+        // The first file always has an answer.
+        said.into_iter()
+            .next()
+            .flatten()
+            .unwrap_or(Ok(FileState::Unknown))
+    }
+
+    /// [`Self::check`] for the first of `files`, all of one item, with what the same answers
+    /// say about the others. `None` for a file they say nothing about: nobody asked further
+    /// than the first one needs. An error is about the account or the service.
+    pub async fn check_item(&self, files: &[FileRef]) -> Result<Vec<Option<Says>>, Error> {
+        let Some(first) = files.first() else {
+            return Ok(Vec::new());
+        };
         let urgency = self.urgency();
         let api = self.inner.api(&urgency);
         self.inner
             .run(async {
                 match self.inner.service {
-                    Service::TorBox => torbox::check(api, file).await,
-                    Service::RealDebrid => real_debrid::check(api, file).await,
+                    Service::TorBox => torbox::check(api, &first.remote, files).await,
+                    Service::RealDebrid => real_debrid::check(api, first, files).await,
                 }
             })
             .await

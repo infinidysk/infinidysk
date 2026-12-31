@@ -174,6 +174,9 @@ pub enum FileState {
     Unknown,
 }
 
+/// What a service says about one file, or why its answer is about another one.
+pub type Says = Result<FileState, Error>;
+
 /// What came of an add.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Added {

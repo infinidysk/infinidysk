@@ -19,7 +19,7 @@ use crate::listing::{Entries, Listed, whole};
 use crate::net::{Fault, header};
 use crate::remote::{
     FileRef, FileState, Lookup, Profile, Remote, RemoteFile, RemoteFileId, RemoteId, RemoteState,
-    compatible, split_path,
+    Says, compatible, split_path,
 };
 
 pub(crate) const ORIGIN: &str = "https://api.real-debrid.com/rest/1.0/";
@@ -31,6 +31,8 @@ pub(crate) const RATES: Rates = Rates {
         every: Duration::from_millis(333),
         burst: 40,
     },
+    // No limit for one path is known, but for new links.
+    path: Limits::rate(Duration::from_millis(333), 40),
     links: (
         "unrestrict/link",
         Limits::rate(Duration::from_millis(1200), 25),
@@ -427,6 +429,7 @@ fn linked<'a>(
     Ok((selected, place))
 }
 
+/// Where a link leads.
 #[derive(Deserialize)]
 struct Checked {
     filename: String,
@@ -434,27 +437,24 @@ struct Checked {
     supported: u8,
 }
 
-/// Where a link of an item leads, seen from one file.
-enum Leads {
-    ToFile,
-    Elsewhere,
-    /// Nowhere now, or nobody knows, with what that says about the file it belongs to.
-    Nowhere(FileState),
+impl Checked {
+    fn is(&self, file: &RemoteFile) -> bool {
+        self.filesize == file.size && compatible(&self.filename, base(file))
+    }
 }
 
-/// Asks where `link` leads. Makes no delivery link and uses no traffic.
-async fn ask(api: Api<'_>, link: &str, file: &RemoteFile) -> Result<Leads, Error> {
+/// Asks where `link` leads. Makes no delivery link and uses no traffic. An error is what a
+/// link that leads nowhere says about the file it belongs to.
+async fn ask(api: Api<'_>, link: &str) -> Result<Result<Checked, FileState>, Error> {
     let path = "unrestrict/check";
     let request = api.request(Method::POST, path)?.form(&[("link", link)]);
     let answer = api.send(path, request).await?;
     if answer.status.is_success() {
         let found: Checked = read(&answer)?;
         return Ok(if found.supported == 0 || found.filesize == 0 {
-            Leads::Nowhere(FileState::Unknown)
-        } else if found.filesize == file.size && compatible(&found.filename, base(file)) {
-            Leads::ToFile
+            Err(FileState::Unknown)
         } else {
-            Leads::Elsewhere
+            Ok(found)
         });
     }
     let state = match answer.json::<Problem>().and_then(|p| p.error_code) {
@@ -463,58 +463,88 @@ async fn ask(api: Api<'_>, link: &str, file: &RemoteFile) -> Result<Leads, Error
         Some(7 | 19 | 35) => FileState::Unavailable,
         Some(17 | 25) => FileState::Unknown,
         None if answer.status != StatusCode::TOO_MANY_REQUESTS => FileState::Unknown,
-        _ => return settled(api, answer).map(|_| Leads::Nowhere(FileState::Unknown)),
+        _ => return settled(api, answer).map(|_| Err(FileState::Unknown)),
     };
-    Ok(Leads::Nowhere(state))
+    Ok(Err(state))
 }
 
-/// Whether the file behind a link of `file`'s item is still there.
-///
-/// The order of the links is only a hint. So a dead link proves something about this very
-/// file only once every other link is known to lead to another file.
-pub(crate) async fn check(api: Api<'_>, file: &FileRef) -> Result<FileState, Error> {
-    let Some((remote, links)) = info(api, &file.remote).await? else {
-        return Ok(FileState::Missing);
-    };
-    let listed = file.listed(&remote)?;
-    if listed != FileState::Present {
-        return Ok(listed);
+/// The weaker of two statements about links that may be the one of a file.
+const fn weaker(one: FileState, other: FileState) -> FileState {
+    match (one, other) {
+        (FileState::Unknown, _) | (_, FileState::Unknown) => FileState::Unknown,
+        (FileState::Unavailable, _) | (_, FileState::Unavailable) => FileState::Unavailable,
+        _ => one,
     }
-    let Ok((selected, place)) = linked(&remote, &links, file) else {
-        return Ok(FileState::Unknown);
+}
+
+/// Whether the file behind a link of `first`'s item is still there, and what that showed about
+/// the others of `files`.
+///
+/// The order of the links is only a hint. So a dead link proves something about a file only
+/// once every other link is known to lead elsewhere. That takes a call for each link, and
+/// then they tell about every file: links of one torrent have one age and die together.
+pub(crate) async fn check(
+    api: Api<'_>,
+    first: &FileRef,
+    files: &[FileRef],
+) -> Result<Vec<Option<Says>>, Error> {
+    let only = |state: FileState| -> Vec<Option<Says>> {
+        let said = |file| (file == first).then_some(Ok(state));
+        files.iter().map(said).collect()
+    };
+    let Some((remote, links)) = info(api, &first.remote).await? else {
+        return Ok(files.iter().map(|_| Some(Ok(FileState::Missing))).collect());
+    };
+    let listed: Vec<Says> = files.iter().map(|file| file.listed(&remote)).collect();
+    if first.listed(&remote) != Ok(FileState::Present) {
+        // The detail says it. A file that it calls present needs a look at its link.
+        let present = |says: &Says| *says == Ok(FileState::Present);
+        let says = listed
+            .into_iter()
+            .map(|says| (!present(&says)).then_some(says));
+        return Ok(says.collect());
+    }
+    let Ok((selected, place)) = linked(&remote, &links, first) else {
+        return Ok(only(FileState::Unknown));
     };
     let ours = selected[place];
-    if has_twin(ours, selected.iter().copied()) {
-        return Ok(FileState::Unknown);
+    let twin = |file: &RemoteFile| has_twin(file, selected.iter().copied());
+    if twin(ours) {
+        return Ok(only(FileState::Unknown));
     }
-    let expected = match ask(api, &links[place], ours).await? {
-        Leads::ToFile => return Ok(FileState::Present),
-        Leads::Elsewhere => None,
-        Leads::Nowhere(state) => Some(state),
-    };
+    let mut living = Vec::new();
+    let mut dead = None;
+    match ask(api, &links[place]).await? {
+        Ok(found) if found.is(ours) => return Ok(only(FileState::Present)),
+        Ok(found) => living.push(found),
+        Err(state) => dead = Some(state),
+    }
     if links.len() > MAX_SEARCH {
         // Too many calls for a proof, so it stays a suspicion.
-        return Ok(match expected {
+        return Ok(only(match dead {
             Some(FileState::Missing | FileState::Unavailable) => FileState::Unavailable,
             _ => FileState::Unknown,
-        });
+        }));
     }
-    // The weakest statement about a link that may be the one of this file.
-    let mut weakest = expected;
     for link in others(&links, place) {
-        let state = match ask(api, link, ours).await? {
-            Leads::ToFile => return Ok(FileState::Present),
-            Leads::Elsewhere => continue,
-            Leads::Nowhere(state) => state,
-        };
-        weakest = Some(match (weakest, state) {
-            (Some(FileState::Unknown), _) | (_, FileState::Unknown) => FileState::Unknown,
-            (Some(FileState::Unavailable), _) => FileState::Unavailable,
-            (_, state) => state,
-        });
+        match ask(api, link).await? {
+            Ok(found) if found.is(ours) => return Ok(only(FileState::Present)),
+            Ok(found) => living.push(found),
+            Err(state) => dead = Some(dead.map_or(state, |before| weaker(before, state))),
+        }
     }
-    // Without a dead link, every link lives and none is this file.
-    Ok(weakest.unwrap_or(FileState::Unknown))
+    let says = files.iter().zip(listed).map(|(file, listed)| {
+        let file = selected.iter().find(|f| f.id == file.file);
+        Some(match file.filter(|_| listed == Ok(FileState::Present)) {
+            None => listed,
+            Some(file) if twin(file) => Ok(FileState::Unknown),
+            Some(file) if living.iter().any(|found| found.is(file)) => Ok(FileState::Present),
+            // Any of the dead links may be its own. Without one, every link lives and none is
+            // this file.
+            Some(_) => Ok(dead.unwrap_or(FileState::Unknown)),
+        })
+    });
+    Ok(says.collect())
 }
 
 fn others(links: &[String], place: usize) -> impl Iterator<Item = &String> {
@@ -583,14 +613,14 @@ pub(crate) async fn link(api: Api<'_>, file: &FileRef) -> Result<Url, Fault> {
     // Links that nobody looked at prove nothing.
     let mut lost = links.len() > MAX_SEARCH + 1;
     for link in others(&links, place).take(MAX_SEARCH) {
-        match ask(api, link, ours).await? {
-            Leads::ToFile => {
+        match ask(api, link).await? {
+            Ok(found) if found.is(ours) => {
                 if let Some(url) = unrestrict(api, link, ours).await? {
                     return Ok(url);
                 }
             }
-            Leads::Elsewhere => {}
-            Leads::Nowhere(_) => lost = true,
+            Ok(_) => {}
+            Err(_) => lost = true,
         }
     }
     Err(Fault::Final(if lost {
