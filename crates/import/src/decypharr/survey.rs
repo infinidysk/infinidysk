@@ -15,9 +15,7 @@ use infinidysk_core::format_decimal_bytes;
 use super::appendstore::{StoreIndex, read_value_from};
 use super::apply::{Candidate, Manifest};
 use super::codec::{self, DecodeError};
-use super::config::{
-    ArrSummary, Config, FolderNaming, OWN_NAMES, ProviderCatalogSummary, custom_url_base_of,
-};
+use super::config::{ArrSummary, Config, FolderNaming, ProviderCatalogSummary, custom_url_base_of};
 use super::debrid::{self, DebridSurvey, HostedFile, Logins, Shown};
 use super::meta::{self, Outcome, Skip};
 use super::proto::{self, EntryItemProto, EntryProto, FileProto};
@@ -650,7 +648,9 @@ pub(super) fn survey_blocking(
 
     let mount = Path::new(&s.mount_dir);
     if !library_dirs.is_empty() && mount.is_absolute() {
-        s.library_links = Some(scan_library_dirs(library_dirs, mount, &importable_paths));
+        let groups = config.mount_groups();
+        let links = scan_library_dirs(library_dirs, mount, &groups, &importable_paths);
+        s.library_links = Some(links);
     }
 
     if let Some(m) = manifest {
@@ -1149,6 +1149,7 @@ fn classify_job(
 fn scan_library_dirs(
     roots: &[PathBuf],
     mount: &Path,
+    groups: &[String],
     importable: &HashSet<(String, String)>,
 ) -> LibraryLinks {
     let mut out = LibraryLinks::default();
@@ -1214,10 +1215,11 @@ fn scan_library_dirs(
                         out.other_mount_links += 1;
                         continue;
                     };
-                    // Every folder at the top of the mount shows entries by the same names.
+                    // These folders of the mount show entries by the same names.
                     let (group, below) = rel.split_once('/').unwrap_or((rel, ""));
                     if let Some((folder, file)) = split_two(Some(below))
-                        && !OWN_NAMES.contains(&group)
+                        && (matches!(group, "__all__" | "nzbs")
+                            || groups.iter().any(|g| g == group))
                         && importable.contains(&(folder.to_owned(), file.to_owned()))
                     {
                         match group {

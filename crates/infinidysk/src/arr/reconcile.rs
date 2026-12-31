@@ -1426,6 +1426,7 @@ mod tests {
             let (library, old_mount) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
             let paths = AltmountPaths {
                 mount_dir: old_mount.path().display().to_string(),
+                groups: install.config().mount_groups(),
                 ..AltmountPaths::default()
             };
             let paths = serde_json::to_string(&paths).unwrap();

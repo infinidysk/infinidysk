@@ -62,6 +62,8 @@ const ALTMOUNT_QUERY_PATH: &AsciiSet = &NON_ALPHANUMERIC
 pub(crate) struct AltmountMatcher {
     mount_dirs: Vec<String>,
     decypharr_mount: Option<String>,
+    /// The folders at the top of that mount which showed the same files as `__all__`.
+    decypharr_groups: Vec<String>,
     decypharr_streams: Option<std::sync::Arc<infinidysk_webdav::DecypharrStreams>>,
     strm_key_hashes: Vec<String>,
     legacy_paths: HashMap<String, ItemId>,
@@ -102,6 +104,7 @@ impl AltmountMatcher {
         Self {
             mount_dirs,
             decypharr_mount: None,
+            decypharr_groups: Vec::new(),
             decypharr_streams: None,
             strm_key_hashes,
             legacy_paths,
@@ -113,6 +116,7 @@ impl AltmountMatcher {
     fn with_source(mut self, source: PathSource, paths: Option<&AltmountPaths>) -> Self {
         if source == PathSource::Decypharr {
             self.decypharr_mount = paths.map(|p| p.mount_dir.trim_end_matches('/').to_owned());
+            self.decypharr_groups = paths.map_or_else(Vec::new, |p| p.groups.clone());
         }
         self
     }
@@ -133,12 +137,13 @@ impl AltmountMatcher {
             if vpath.is_empty() || vpath.starts_with(".ids/") || vpath == ".ids" {
                 return None;
             }
-            // Every folder at the top of Decypharr's mount (`nzbs`, `torrents`, one for each
-            // account and filter) showed an entry by the same names as `__all__`. Only old
-            // symlinks get this alias, never VFS lookups: /nzbs is native on the new mount.
+            // Decypharr's mount showed an entry by the same names in `nzbs` as in `__all__`, and
+            // in `torrents` and the folder of each account and filter. Any other folder can be
+            // one of local copies. Only old symlinks get the alias `nzbs`, never VFS lookups:
+            // /nzbs is native on the new mount.
             if self.decypharr_mount.as_ref() == Some(mount)
                 && let Some((group, rest)) = vpath.split_once('/')
-                && !infinidysk_import::decypharr::OWN_NAMES.contains(&group)
+                && (group == "nzbs" || self.decypharr_groups.iter().any(|g| g == group))
                 && let Some(&item) = self.legacy_paths.get(&format!("__all__/{rest}"))
             {
                 return Some(item);
@@ -2960,6 +2965,7 @@ mod tests {
         let item = add_hosted(&h).await;
         let state = serde_json::to_string(&AltmountPaths {
             mount_dir: h.old_mount_dir.display().to_string(),
+            groups: vec!["torbox-main".to_owned(), "torrents".to_owned()],
             ..AltmountPaths::default()
         })
         .unwrap();
@@ -3020,6 +3026,54 @@ mod tests {
                 restored.display()
             );
         }
+    }
+
+    /// The old settings can still name a mount path that the download folder is below. The
+    /// export then plays a file that is also there as a copy, under the same names.
+    #[tokio::test]
+    async fn a_link_to_a_local_copy_never_becomes_a_link_to_the_service() {
+        let h = Harness::new("", Some(Arc::new(AtomicU64::new(0))), None).await;
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../import/tests/fixtures/decypharr/debrid-v272");
+        let install = infinidysk_import::decypharr::prepare(&source, |_| {});
+        let install = install.await.unwrap();
+        let client = Client::new(Vec::new());
+        install.apply(&h.db, &client, |_| {}).await.unwrap();
+        let came_along = h.db.legacy_path("__all__/215/215.mkv").await.unwrap();
+        assert!(came_along.is_some());
+        let state = serde_json::to_string(&AltmountPaths {
+            mount_dir: h.old_mount_dir.display().to_string(),
+            groups: install.config().mount_groups(),
+            ..AltmountPaths::default()
+        })
+        .unwrap();
+        h.db.write_config(&[(DECYPHARR_PATHS_KEY, &state)], &[])
+            .await
+            .unwrap();
+        // `<download folder>/<category>/<folder>/<file>`
+        let copy = h.old_mount_dir.join("tv-1/215/215.mkv");
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::write(&copy, "x").unwrap();
+        let link = h.lib_dir.join("1.mkv");
+        symlink(&copy, &link).unwrap();
+
+        let settings = h.config.read().await.settings().clone();
+        let resolver = PointerResolver::load(&h.db, &settings).await.unwrap();
+        assert_eq!(resolver.pointed(&link).unwrap(), None);
+        let library = Library::load(Parts {
+            path_source: PathSource::Decypharr,
+            ..h.library.parts
+        })
+        .await;
+        library.sweep_altmount(&CancellationToken::new()).await;
+        assert_eq!(fs::read_link(&link).unwrap(), copy);
+        let opts = RollbackOptions {
+            source: PathSource::Decypharr,
+            ..RollbackOptions::default()
+        };
+        let report = rollback_imported(&h.db, &settings, &opts).await.unwrap();
+        assert_eq!(report.symlinks_restored, 0);
+        assert_eq!(fs::read_link(&link).unwrap(), copy);
     }
 
     #[tokio::test]

@@ -147,6 +147,8 @@ async fn the_survey_finds_library_links_through_every_folder_of_the_old_mount() 
         // AllDebrid, and a folder that does not exist.
         ("4.mkv", "__all__/205/205.mkv"),
         ("5.mkv", "torrents/299/1.mkv"),
+        // A category of the download folder, which no mount shows.
+        ("6.mkv", "tv-1/202/1.mkv"),
     ] {
         let target = Path::new(MOUNT).join(target);
         std::os::unix::fs::symlink(target, library.path().join(name)).unwrap();
@@ -157,7 +159,7 @@ async fn the_survey_finds_library_links_through_every_folder_of_the_old_mount() 
         .unwrap();
     let links = report.library_links.unwrap();
     assert_eq!((links.matched_all_links, links.matched_group_links), (1, 2));
-    assert_eq!((links.matched_files, links.other_mount_links), (2, 2));
+    assert_eq!((links.matched_files, links.other_mount_links), (2, 3));
 }
 
 async fn apply(install: &Install, db: &Db) -> infinidysk_import::Imported {
