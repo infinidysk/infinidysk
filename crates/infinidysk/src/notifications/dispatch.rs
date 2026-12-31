@@ -1363,7 +1363,7 @@ mod tests {
         );
         assert_eq!(
             body["message"],
-            "3 files imported from 2 NZBs.\n• job 1 — tv · 1.2 GB · 2 files\n• job 2 — tv · 1.2 GB · 1 file"
+            "3 files imported from 2 downloads.\n• job 1 — tv · 1.2 GB · 2 files\n• job 2 — tv · 1.2 GB · 1 file"
         );
         assert_eq!(app.status().dropped, 0);
         app.configure(&[]);
