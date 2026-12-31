@@ -950,7 +950,7 @@ async fn one_of_two_items_is_enough() {
         assert_eq!(job.state, TorrentState::Downloading, "{job:?}");
         assert!(items.contains(job.remote_id.as_ref().unwrap()));
         assert_eq!(rig.fake.calls(Call::Add), 0);
-        assert!(rig.fake.touched().is_empty());
+        assert_eq!(rig.fake.touched(), []);
         rig.database.close().await;
     }
 }
