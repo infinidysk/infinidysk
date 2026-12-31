@@ -138,7 +138,7 @@ impl AltmountMatcher {
             // symlinks get this alias, never VFS lookups: /nzbs is native on the new mount.
             if self.decypharr_mount.as_ref() == Some(mount)
                 && let Some((group, rest)) = vpath.split_once('/')
-                && !matches!(group, "content" | "completed-symlinks")
+                && !infinidysk_import::decypharr::OWN_NAMES.contains(&group)
                 && let Some(&item) = self.legacy_paths.get(&format!("__all__/{rest}"))
             {
                 return Some(item);

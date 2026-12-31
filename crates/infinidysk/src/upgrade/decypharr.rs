@@ -19,8 +19,7 @@ fn settings(install: &Install, notes: &mut Vec<String>) -> Settings {
     let config = install.config();
     let mut settings = Settings::default();
     settings.health.unowned_action = UnownedAction::ActionNeeded;
-    // Decypharr can keep files without having a mount that we would take away.
-    if !install.survey.needs_source() && !config.mount_dir().is_empty() {
+    if install.survey.has_mount() && !install.survey.needs_source() {
         config
             .mount_dir()
             .trim_end_matches('/')
@@ -371,6 +370,10 @@ mod tests {
         let mut saved = settings(&install, &mut notes);
         // Nothing stays with Decypharr, so its mount is carried over.
         assert_eq!(saved.mount.dir, install.survey.mount_dir);
+        let mut unmounted = install;
+        unmounted.survey.mount_type = "none".to_owned();
+        let default = Settings::default().mount.dir;
+        assert_eq!(settings(&unmounted, &mut Vec::new()).mount.dir, default);
         let cache = "/mnt/decypharr/new-config/cache";
         super::super::keep_valid(&mut saved, &mut notes, cache);
         saved.validate_in(cache).unwrap();

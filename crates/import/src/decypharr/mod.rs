@@ -23,7 +23,9 @@ use std::path::{Component, Path, PathBuf};
 
 pub use self::apply::{Install, prepare};
 pub use self::codec::{Encryption, NzbFileMeta, NzbSegmentMeta};
-pub use self::config::{ArrSummary, Config, Debrid, FolderNaming, ProviderCatalogSummary};
+pub use self::config::{
+    ArrSummary, Config, Debrid, FolderNaming, OWN_NAMES, ProviderCatalogSummary,
+};
 pub use self::convert::{ConversionError, convert};
 pub use self::debrid::{Counts, DebridSurvey, Home};
 pub use self::meta::{Outcome, Skip};

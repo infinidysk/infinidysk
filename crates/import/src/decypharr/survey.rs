@@ -15,7 +15,9 @@ use infinidysk_core::format_decimal_bytes;
 use super::appendstore::{StoreIndex, read_value_from};
 use super::apply::{Candidate, Manifest};
 use super::codec::{self, DecodeError};
-use super::config::{ArrSummary, Config, FolderNaming, ProviderCatalogSummary, custom_url_base_of};
+use super::config::{
+    ArrSummary, Config, FolderNaming, OWN_NAMES, ProviderCatalogSummary, custom_url_base_of,
+};
 use super::debrid::{self, DebridSurvey, HostedFile, Logins, Shown};
 use super::meta::{self, Outcome, Skip};
 use super::proto::{self, EntryItemProto, EntryProto, FileProto};
@@ -116,42 +118,43 @@ impl Survey {
         self.offline_untrusted_tail_bytes + self.needs_probe_bytes + self.debrid.importable().bytes
     }
 
-    /// Whether Decypharr keeps serving debrid files that the import leaves behind.
+    /// Whether Decypharr had a mount. Without one, a path in its settings is a leftover.
+    #[must_use]
+    pub fn has_mount(&self) -> bool {
+        !self.mount_type.eq_ignore_ascii_case("none") && !self.mount_dir.is_empty()
+    }
+
+    /// Whether Decypharr has to go on: for debrid files that the import leaves behind, or for
+    /// a library that may read debrid files straight from its mount.
     #[must_use]
     pub fn needs_source(&self) -> bool {
-        self.debrid.needs_source()
+        self.debrid.needs_source() || (self.has_mount() && self.debrid.direct > 0)
     }
 
-    /// Whether its mount has to stay where it is for them. An install without a mount has
-    /// no path that we could take away.
+    /// Whether its mount has to stay where it is for that.
     #[must_use]
     pub fn needs_source_mount(&self) -> bool {
-        let mounts = !self.mount_type.eq_ignore_ascii_case("none") && !self.mount_dir.is_empty();
-        mounts && self.needs_source()
+        self.has_mount() && self.needs_source()
     }
 
-    /// Downloads with the action `none`. Their files are read straight from the old mount,
-    /// so there are no links to carry over.
-    fn direct_downloads(&self) -> u64 {
-        self.entries_by_action.get("none").copied().unwrap_or(0) + self.debrid.direct
-    }
-
-    /// Why the library cannot be imported when it is read straight from the old mount, and
-    /// what to do about it.
+    /// Why a library that is read straight from the old mount cannot be imported, and what
+    /// to do about it. A single debrid download is no reason: it is imported, and
+    /// [`needs_source_mount`](Self::needs_source_mount) keeps the mount for it.
     #[must_use]
     pub fn direct_mount_problem(&self) -> Option<String> {
+        if !self.has_mount() {
+            return None;
+        }
         if self.default_download_action.eq_ignore_ascii_case("none") {
             return Some(
                 "Decypharr direct mount mode is unsupported. Switch to symlinks before importing"
                     .to_owned(),
             );
         }
-        // Only a person can have chosen it for a single download. Decypharr has no way to
-        // remove a finished one that leaves the debrid account alone.
-        let count = self.direct_downloads();
+        let count = self.entries_by_action.get("none").copied().unwrap_or(0);
         (count > 0).then(|| {
             format!(
-                "Decypharr has downloads with the action \"none\" ({count}), whose files are read straight from its mount. Add them again there with symlinks, or remove them there, which also deletes torrents from the debrid account. Then import again"
+                "Decypharr has Usenet downloads with the action \"none\" ({count}), whose files are read straight from its mount. Add them again there with symlinks, or remove them there. Then import again"
             )
         })
     }
@@ -535,6 +538,11 @@ pub(super) fn survey_blocking(
             let added = added(&rec.entry, row.added_on_unix, entry_file.added_on_unix);
 
             let ranged = row.has_byte_range || entry_file.has_byte_range;
+            // One folder name repeats for all its files, so it is measured before it is copied.
+            if debrid && folder.len() + filename.len() > debrid::MAX_PATH {
+                *s.debrid.skipped.entry(Skip::InvalidNames).or_default() += 1;
+                continue;
+            }
             if debrid {
                 let legacy = format!("__all__/{folder}/{filename}");
                 // An earlier folder setting can have left the same file in a second folder.
@@ -669,6 +677,7 @@ impl DebridEntries<'_> {
     ) {
         (s.accounts, s.accounts_without_token) = self.logins.counts();
         s.more_tokens = self.config.debrids.iter().any(debrid::has_more_tokens);
+        s.own_names = self.config.has_own_names();
         let mut categories = BTreeSet::new();
         for (hash, slot) in self.slots {
             let EntrySlot::Debrid(rec) = slot else {
@@ -745,7 +754,13 @@ impl DebridEntries<'_> {
 /// shows. Decypharr writes and serves those links from the entry alone, also when a newer
 /// entry has the same folder and file name.
 fn hidden(entry: &EntryProto) -> impl Iterator<Item = Shown> {
-    let signed = |(_, file): &(&String, &FileProto)| !file.deleted && !file.id.is_empty();
+    // Each path repeats the hash, so nothing else may stand in its place.
+    let valid = matches!(
+        debrid::info_hash(&entry.info_hash),
+        Ok(_) | Err(Skip::Version2)
+    );
+    let signed =
+        move |(_, file): &(&String, &FileProto)| valid && !file.deleted && !file.id.is_empty();
     entry.files.iter().filter(signed).map(|(name, file)| Shown {
         name: name.clone(),
         size: file.size,
@@ -1190,6 +1205,7 @@ fn scan_library_dirs(
                     // Every folder at the top of the mount shows entries by the same names.
                     let (group, below) = rel.split_once('/').unwrap_or((rel, ""));
                     if let Some((folder, file)) = split_two(Some(below))
+                        && !OWN_NAMES.contains(&group)
                         && importable.contains(&(folder.to_owned(), file.to_owned()))
                     {
                         match group {
@@ -1412,12 +1428,22 @@ impl fmt::Display for Survey {
 
         // Actionable notes and migration caveats.
         let mut notes: Vec<&str> = Vec::new();
-        if self.needs_source_mount() {
+        if self.debrid.needs_source() {
+            notes.push(if self.has_mount() {
+                "some debrid files stay with Decypharr: keep it on its existing mount path and use a separate infinidysk mount path"
+            } else {
+                "some debrid files stay with Decypharr: keep it running for them"
+            });
+        }
+        if self.has_mount() && self.debrid.direct > 0 {
             notes.push(
-                "some debrid files stay with Decypharr: keep it on its existing mount path and use a separate infinidysk mount path",
+                "debrid downloads with the action none made no links. They are imported too, but a library that reads them straight from Decypharr's mount still needs it: keep that mount until the library uses the new one",
             );
-        } else if self.needs_source() {
-            notes.push("some debrid files stay with Decypharr: keep it running for them");
+        }
+        if self.debrid.own_names {
+            notes.push(
+                "an account or filtered folder of Decypharr is named content, completed-symlinks, .ids or README, like a folder of infinidysk: links through it are not carried over",
+            );
         }
         if self.debrid.importable().files > 0 {
             notes.push(

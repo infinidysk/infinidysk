@@ -24,7 +24,7 @@ const MAX_TOKEN: usize = 1000;
 /// file system allows.
 const MAX_FOLDER: usize = 248;
 /// Longest old path that is taken over.
-const MAX_PATH: usize = 4096;
+pub(super) const MAX_PATH: usize = 4096;
 /// Longest new path or name. PostgreSQL refuses a row with a longer one, because its
 /// indexes hold at most 2,704 bytes.
 const MAX_INDEXED: usize = 2600;
@@ -105,7 +105,8 @@ pub struct DebridSurvey {
     /// Files that Decypharr serves although its records contradict each other, or share a
     /// key that differs only in case.
     pub inconsistent: u64,
-    /// Jobs whose files are read straight from the old mount, without links.
+    /// Jobs that made no links, so a library may read their files straight from the old
+    /// mount.
     pub direct: u64,
     /// Files that were deleted in the mount.
     pub deleted: u64,
@@ -120,6 +121,8 @@ pub struct DebridSurvey {
     pub clients: u64,
     /// An account has tokens besides its main one.
     pub more_tokens: bool,
+    /// An account or filtered view is named like a folder of our own mount.
+    pub own_names: bool,
 }
 
 impl DebridSurvey {
@@ -476,7 +479,7 @@ fn placement(entry: &EntryProto) -> Result<(&String, &ProviderEntryProto), Skip>
 }
 
 /// Only hex, as Decypharr writes it. Text of 32 characters could also read as base32.
-fn info_hash(key: &str) -> Result<InfoHash, Skip> {
+pub(super) fn info_hash(key: &str) -> Result<InfoHash, Skip> {
     let hex = key.bytes().all(|b| b.is_ascii_hexdigit());
     match key.len() {
         40 if hex => key.parse().map_err(|_| Skip::NoInfoHash),

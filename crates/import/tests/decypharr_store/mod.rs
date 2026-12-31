@@ -41,11 +41,11 @@ pub struct File {
 #[derive(Clone, PartialEq, Message)]
 pub struct ProviderFile {
     #[prost(string, tag = "1")]
-    id: String,
+    pub id: String,
     #[prost(string, tag = "2")]
-    link: String,
+    pub link: String,
     #[prost(string, tag = "3")]
-    path: String,
+    pub path: String,
 }
 
 #[derive(Clone, PartialEq, Message)]

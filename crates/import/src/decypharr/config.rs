@@ -15,6 +15,10 @@ use crate::model::{ArrInstance, ArrKind, Provider, ProviderKind};
 const DEFAULT_NNTP_PORT: i64 = 119;
 const DEFAULT_MAX_CONNECTIONS: i64 = 20;
 
+/// Names at the root of our own mount. A folder of Decypharr's with one of them cannot be
+/// told apart from ours.
+pub const OWN_NAMES: [&str; 4] = ["content", "completed-symlinks", ".ids", "README"];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FolderNaming {
     #[default]
@@ -309,23 +313,34 @@ impl Config {
     }
 
     /// The folders at the top of Decypharr's mount that showed entries again, by the same
-    /// names as `__all__`. `nzbs` is not among them: it is a folder of our own.
+    /// names as `__all__`, without those that have one of [`OWN_NAMES`]. `nzbs` is not among
+    /// them either: it is a folder of our own.
     #[must_use]
     pub fn mount_groups(&self) -> Vec<String> {
-        let accounts = self.debrids.iter().map(|d| d.name.as_str());
-        let views = self.virtual_folders.iter().map(|f| f.name.trim());
-        let old_views = self.custom_folders.keys().map(|name| name.trim());
         let mut groups: Vec<String> = ["torrents", "__bad__"]
             .into_iter()
-            .chain(accounts)
-            .chain(views)
-            .chain(old_views)
+            .chain(self.named_groups())
             .filter(|name| super::is_safe_component(name) && !matches!(*name, "__all__" | "nzbs"))
+            .filter(|name| !OWN_NAMES.contains(name))
             .map(str::to_owned)
             .collect();
         groups.sort();
         groups.dedup();
         groups
+    }
+
+    /// Whether an account or a filtered view has one of [`OWN_NAMES`].
+    #[must_use]
+    pub fn has_own_names(&self) -> bool {
+        self.named_groups().any(|name| OWN_NAMES.contains(&name))
+    }
+
+    /// The accounts and filtered views, whose names a person chose.
+    fn named_groups(&self) -> impl Iterator<Item = &str> {
+        let accounts = self.debrids.iter().map(|d| d.name.as_str());
+        let views = self.virtual_folders.iter().map(|f| f.name.trim());
+        let old_views = self.custom_folders.keys().map(|name| name.trim());
+        accounts.chain(views).chain(old_views)
     }
 
     /// Effective `folder_naming`, honoring Decypharr's fallback to `debrids[0].folder_naming`.
@@ -578,6 +593,7 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.mount_dir(), "/mnt/old");
         assert_eq!(cfg.mount_groups(), ["__bad__", "d1", "torrents"]);
+        assert!(!cfg.has_own_names());
         assert_eq!(cfg.folder_naming(), FolderNaming::FilenameNoExt);
         assert_eq!(cfg.custom_url_base(), Some("decypharr"));
         assert!(cfg.has_debrids());
@@ -602,7 +618,8 @@ mod tests {
             Config::parse(&format!(
                 r#"{{"mount": {{"mount_path": "{mount}"}}, "rclone": {{"mount_path": "/mnt/unused"}},
                     "debrids": [{{"name": "torbox", "folder": "{folder}"}}],
-                    "virtual_folders": [{{"name": " new "}}, {{"name": "a/b"}}, {{"name": "nzbs"}}],
+                    "virtual_folders": [{{"name": " new "}}, {{"name": "a/b"}}, {{"name": "nzbs"}},
+                        {{"name": "content"}}],
                     "custom_folders": {{"old": {{"filters": {{"include": "x"}}}}}}}}"#
             ))
             .unwrap()
@@ -617,6 +634,7 @@ mod tests {
             cfg("", old).mount_groups(),
             ["__bad__", "new", "old", "torbox", "torrents"]
         );
+        assert!(cfg("", old).has_own_names());
     }
 
     #[test]

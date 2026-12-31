@@ -508,6 +508,28 @@ async fn only_what_decypharr_still_serves_keeps_its_mount() {
     let install = installed(&store, |_| {}).await;
     assert_eq!(install.survey.debrid.skipped.len(), 3);
     assert!(!install.survey.needs_source());
+    let note = "named content, completed-symlinks, .ids or README";
+    assert!(!install.survey.to_string().contains(note));
+    let install = installed(&store, |config| {
+        config["virtual_folders"] = serde_json::json!([{"name": "README"}]);
+    });
+    assert!(install.await.survey.to_string().contains(note));
+
+    // An account from its environment, and a file with a stored link but no id.
+    for (n, change) in [(8, "account"), (9, "file")] {
+        let mut store = Store::new(Version::V25);
+        let hash = add(&mut store, n, "a", "1.mkv");
+        let entry = store.entry(&hash);
+        let mut held = entry.providers.remove("torbox").unwrap();
+        if change == "account" {
+            entry.active_provider = "other".to_owned();
+        } else {
+            held.files.get_mut("1.mkv").unwrap().id = String::new();
+        }
+        entry.providers.insert(entry.active_provider.clone(), held);
+        let install = installed(&store, |_| {}).await;
+        assert!(install.survey.needs_source_mount(), "{change}");
+    }
 
     add(&mut store, 4, "d", "1.rar");
     let install = installed(&store, |_| {}).await;
@@ -518,33 +540,66 @@ async fn only_what_decypharr_still_serves_keeps_its_mount() {
         assert!(install.survey.needs_source(), "{field}");
         assert!(!install.survey.needs_source_mount(), "{field}");
     }
+}
 
-    assert_eq!(install.survey.direct_mount_problem(), None);
-    for (n, protocol) in [(5, "torrent"), (6, "nzb")] {
-        let direct = add(&mut store, n, "e", "1.mkv");
-        let entry = store.entry(&direct);
-        entry.action = "none".to_owned();
-        entry.protocol = protocol.to_owned();
-    }
-    let install = installed(&store, |_| {}).await;
-    let problem = install.survey.direct_mount_problem().unwrap();
-    for text in [
-        "(2)",
-        "again there with symlinks",
-        "deletes torrents from the debrid account",
-    ] {
-        assert!(problem.contains(text), "{problem}");
-    }
-    assert!(install.survey.to_string().contains(&problem));
-    // With this default there is no single download to change.
+#[tokio::test]
+async fn an_action_without_links_keeps_the_mount_or_stops_the_import() {
+    let mut store = Store::new(Version::V25);
+    let debrid = add(&mut store, 1, "a", "1.mkv");
+    store.entry(&debrid).action = "none".to_owned();
+    let unmounted = |config: &mut serde_json::Value| config["mount"]["type"] = "none".into();
+
+    // One debrid download without links comes along, and its library keeps the old mount.
+    let survey = installed(&store, |_| {}).await.survey;
+    assert_eq!(survey.direct_mount_problem(), None);
+    assert_eq!(survey.debrid.importable().files, 1);
+    assert!(survey.needs_source_mount());
+    // Nobody can have read it from a mount that was not there.
+    let survey = installed(&store, unmounted).await.survey;
+    assert!(!survey.needs_source());
+
+    let usenet = add(&mut store, 2, "b", "1.mkv");
+    let entry = store.entry(&usenet);
+    entry.action = "none".to_owned();
+    entry.protocol = "nzb".to_owned();
+    let survey = installed(&store, |_| {}).await.survey;
+    let problem = survey.direct_mount_problem().unwrap();
+    assert!(problem.contains("\"none\" (1)"), "{problem}");
+    assert!(survey.to_string().contains(&problem));
+    let survey = installed(&store, unmounted).await.survey;
+    assert_eq!(survey.direct_mount_problem(), None);
+
+    // With this default there is no single download to change. An export of signed links
+    // needs it when there is no mount.
     let direct = |config: &mut serde_json::Value| {
         config["default_download_action"] = "none".into();
     };
-    let problem = installed(&store, direct)
-        .await
-        .survey
-        .direct_mount_problem();
-    assert!(problem.unwrap().contains("Switch to symlinks"));
+    let survey = installed(&store, direct).await.survey;
+    let problem = survey.direct_mount_problem().unwrap();
+    assert!(problem.contains("Switch to symlinks"));
+    let export = |config: &mut serde_json::Value| {
+        direct(config);
+        unmounted(config);
+    };
+    let survey = installed(&store, export).await.survey;
+    assert_eq!(survey.direct_mount_problem(), None);
+}
+
+#[tokio::test]
+async fn a_damaged_key_is_not_repeated_for_every_file() {
+    let mut store = Store::new(Version::V272);
+    let damaged = add(&mut store, 1, "a", "1.mkv");
+    let long = "f".repeat(10_000);
+    store.entry(&damaged).info_hash.clone_from(&long);
+    store.row("a", "1.mkv").deleted = true;
+    // The same for a folder name.
+    let folder = add(&mut store, 2, "b", "1.mkv");
+    store.show(&long, &folder);
+    let install = installed(&store, |_| {}).await;
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    assert_eq!(apply(&install, &db).await.files, 1);
+    assert_eq!(sorted(&db).await.len(), 1);
+    assert_eq!(install.survey.debrid.skipped[&Skip::InvalidNames], 1);
 }
 
 #[tokio::test]
