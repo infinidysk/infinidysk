@@ -30,7 +30,6 @@ const LOGGED: &[&str] = &[
     "all",
     "allow_zip",
     "append_name",
-    "as_queued",
     "bypass_cache",
     "cached",
     "file_id",
@@ -43,7 +42,6 @@ const LOGGED: &[&str] = &[
     "offset",
     "operation",
     "page",
-    "queued_id",
     "redirect",
     "seed",
     "torrent_id",
@@ -108,8 +106,11 @@ pub(super) struct Api {
 }
 
 impl Api {
+    /// The account as it is now.
     pub(super) fn account(&self) -> MutexGuard<'_, Account> {
-        self.account.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut account = self.account.lock().unwrap_or_else(PoisonError::into_inner);
+        account.settle(self.clock.now(), self.options.active_limit);
+        account
     }
 
     /// Remembers what a client asked the service to add.
@@ -340,7 +341,7 @@ pub(super) async fn serve(
         log.len() - 1
     };
 
-    let fault = api.faults.take(now, |wanted| *wanted == call);
+    let fault = api.faults.take(now, |wanted, _| *wanted == call);
     let work = |ask: &Ask| match api.options.service {
         Service::TorBox => torbox::answer(&api, ask),
         Service::RealDebrid => real_debrid::answer(&api, ask),
@@ -348,7 +349,7 @@ pub(super) async fn serve(
     let response = match fault {
         None => work(&ask).into_response(),
         Some(ApiFault::Error(which)) => match api.options.service {
-            Service::TorBox => torbox::named_error(&which),
+            Service::TorBox => torbox::fault(&api, &which),
             Service::RealDebrid => real_debrid::numbered_error(&which),
         }
         .into_response(),
@@ -358,7 +359,7 @@ pub(super) async fn serve(
         }
         Some(ApiFault::Throttled { retry_after }) => {
             let reply = match api.options.service {
-                Service::TorBox => torbox::named_error("RATE_LIMIT_EXCEEDED"),
+                Service::TorBox => torbox::fault(&api, "RATE_LIMIT_EXCEEDED"),
                 Service::RealDebrid => real_debrid::numbered_error("34"),
             };
             match retry_after {

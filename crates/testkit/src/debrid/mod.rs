@@ -1,10 +1,13 @@
 //! Simulated `TorBox` and Real-Debrid services, each with the file host its links lead to.
 //!
-//! They are written from the public API documents alone: the `OpenAPI` document of `TorBox`
-//! and the API page of Real-Debrid, both as of December 2026. Nobody has compared them
-//! with the real services. Where a document says something surprising, a comment starts
-//! with `Documented:`. Where it says nothing, the choice made here is marked `MODEL:` and
-//! needs a check on a real account.
+//! They follow the public API documents: the `OpenAPI` document of `TorBox` and the API page
+//! of Real-Debrid, both as of December 2026. Nobody has compared them with the real
+//! services. Comments say where a surprising choice comes from:
+//!
+//! - `Documented:` one of these documents asks for it.
+//! - `Measured:` others published what they saw on real accounts between August and December
+//!   2026, and the documents say less or something else.
+//! - `MODEL:` a guess that needs a check on a real account.
 //!
 //! ```no_run
 //! # async fn example() -> std::io::Result<()> {
@@ -31,8 +34,13 @@
 //!   hold no token, link, tracker or magnet. A [`Submission`] keeps what a client sent, but
 //!   does not print it.
 //!
-//! Known simplifications: one account per service, HTTP/1.1 only, and one server behind
-//! all host names. An endpoint or filter that is documented but not modelled answers 501.
+//! A lost reply to an add only proves something when a second add would do harm and the
+//! first one is hard to see: set [`RepeatAdd::NewItem`] and a [`Timings::appear`].
+//! Otherwise a client that adds again without looking passes too.
+//!
+//! Known simplifications: one user logged in at a time, HTTP/1.1 only, and one server
+//! behind all host names. An endpoint, parameter or filter that is documented but not
+//! modelled answers 501.
 
 mod account;
 mod api;
@@ -85,6 +93,16 @@ pub enum RepeatAdd {
     Refuse,
 }
 
+/// What an uncached add at `TorBox` does while all download slots are taken. Clients
+/// recorded both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhenFull {
+    /// Refuses with `ACTIVE_LIMIT`.
+    Refuse,
+    /// Puts the torrent in the queue, which starts it when a slot is free.
+    Queue,
+}
+
 /// What Real-Debrid's `instantAvailability` says. Its page no longer shows the endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstantAvailability {
@@ -112,21 +130,21 @@ pub struct Options {
     pub timings: Timings,
     /// Downloads at once. Documented as a limit, but not its size.
     pub active_limit: usize,
-    // MODEL: TorBox returns the same item, Real-Debrid makes a second one.
+    /// Measured: `TorBox` returns the same item, Real-Debrid makes a second one.
     pub repeat_add: RepeatAdd,
-    // MODEL: TorBox names include the torrent's top folder, Real-Debrid paths do not.
+    pub when_full: WhenFull,
+    /// Measured: `TorBox` names start with a folder, even for a single file. Real-Debrid's
+    /// paths leave the top folder out.
     pub top_folder: bool,
     // MODEL: padding files are not listed.
     pub lists_padding: bool,
-    // MODEL: TorBox answers 404 for an account without torrents. Its document lists that
-    // error for `mylist`, and an empty list for filters that match nothing.
+    /// Measured: `TorBox` answers 404 for an account without torrents. Documented: filters
+    /// that match nothing give an empty list.
     pub empty_list_is_404: bool,
-    // MODEL: Real-Debrid answers an empty page with 200 and `[]`, not with 204.
+    /// Measured: Real-Debrid answers an empty page with 204 and no body, not with `[]`.
     pub empty_list_is_204: bool,
-    // MODEL: Real-Debrid refuses with the documented error for a disabled endpoint.
+    /// Measured: Real-Debrid refuses with the error for a disabled endpoint.
     pub instant_availability: InstantAvailability,
-    // MODEL: generated links work on after the item is deleted.
-    pub links_outlive_item: bool,
     pub host: HostOptions,
 }
 
@@ -150,7 +168,7 @@ impl Options {
         } else {
             "placeholder-real-debrid-token"
         };
-        let short = Duration::from_millis(200);
+        let day = Duration::from_hours(24);
         Self {
             service,
             api: any,
@@ -160,19 +178,16 @@ impl Options {
             user_id: 1,
             unknown: Supply::NoMetadata,
             timings: Timings {
-                resolve: short,
-                queue: if torbox {
-                    Duration::from_secs(30)
-                } else {
-                    Duration::ZERO
-                },
-                finish: short,
+                resolve: Duration::from_millis(200),
+                queue: Duration::from_hours(if torbox { 3 } else { 0 }),
+                finish: Duration::from_secs(if torbox { 10 } else { 30 }),
                 give_up: if torbox {
                     Duration::MAX
                 } else {
-                    Duration::from_mins(10)
+                    Duration::from_secs(318)
                 },
-                list_delay: Duration::ZERO,
+                appear: Duration::from_millis(200),
+                keep: if torbox { 30 * day } else { Duration::MAX },
             },
             active_limit: 10,
             repeat_add: if torbox {
@@ -180,24 +195,28 @@ impl Options {
             } else {
                 RepeatAdd::NewItem
             },
+            when_full: WhenFull::Queue,
             top_folder: torbox,
             lists_padding: false,
             empty_list_is_404: torbox,
-            empty_list_is_204: false,
+            empty_list_is_204: !torbox,
             instant_availability: InstantAvailability::Disabled,
-            links_outlive_item: true,
             host: HostOptions {
                 names: vec!["127.0.0.1".to_owned()],
-                etag: ETag::Strong,
-                last_modified: true,
-                // MODEL: `TorBox` documents both 3 hours and 1 hour. Real-Debrid says
-                // nothing.
-                link_life: Duration::from_hours(if torbox { 3 } else { 24 }),
-                // Different on purpose, so a client cannot rely on one of them.
-                expired_status: if torbox { 403 } else { 404 },
+                etag: ETag::Missing,
+                last_modified: false,
+                // Measured: `TorBox` links still work after three hours and end within one
+                // to five days. Real-Debrid's last 7 days.
+                link_life: if torbox { day } else { 7 * day },
                 cuts_expired: false,
+                links_outlive_item: true,
+                links_outlive_token: true,
                 redirects: 0,
-                max_transfers: None,
+                // Measured for each host name, by requests and not by bytes. No such limit
+                // was seen at Real-Debrid.
+                requests_per_minute: torbox.then_some(300),
+                lockout: Duration::from_mins(60),
+                max_transfers: Some(if torbox { 20 } else { 32 }),
                 speed: Speed::default(),
             },
         }
@@ -226,19 +245,10 @@ impl FakeDebrid {
         let clock = Clock::start();
         let host = FileHost::start(
             TcpListener::bind(options.files).await?,
-            options.tls.clone(),
-            options.host.clone(),
+            &options,
             clock.clone(),
-            options.token.clone(),
         )?;
-        let mut account = Account::new(
-            options.service == Service::RealDebrid,
-            options.token.clone(),
-            options.user_id,
-            options.timings,
-        );
-        account.unknown = options.unknown.clone();
-        account.lists_padding = options.lists_padding;
+        let account = Account::new(&options, Arc::clone(&host.shared));
         let listener = TcpListener::bind(options.api).await?;
         let tls = options.tls.clone();
         let api = Arc::new(Api {
@@ -312,7 +322,7 @@ impl FakeDebrid {
         account.shape(pack.hash(), shape);
     }
 
-    // --- The user's own doings. Without `bypass_cache`, `TorBox` may show them 10 minutes late.
+    // --- The user's own doings. `TorBox` may show them late, as it does every change.
 
     /// Puts an item in the account as the user would, in any stage. Returns its id.
     /// Changes to it through the API show up in [`touched`](Self::touched).
@@ -327,9 +337,8 @@ impl FakeDebrid {
     }
 
     fn add_users(&self, pack: &Pack, stage: Stage, selected: Option<&[u32]>) -> String {
-        let mut account = self.api.account();
-        account.outdate();
-        account.add_users(pack, stage, selected, self.api.clock.now())
+        let now = self.api.clock.now();
+        self.api.account().add_users(pack, stage, selected, now)
     }
 
     /// Deletes an item as the user would, on the service's website.
@@ -337,11 +346,7 @@ impl FakeDebrid {
     /// # Panics
     /// If there is no such item.
     pub fn remove_item(&self, id: &str) {
-        let mut account = self.api.account();
-        account.outdate();
-        let found = account.remove(id);
-        drop(account);
-        assert!(found, "no item {id}");
+        assert!(self.api.account().remove(id), "no item {id}");
     }
 
     /// Leaves an item out of lists while its own page still shows it.
@@ -356,24 +361,21 @@ impl FakeDebrid {
 
     /// Changes the account after `pages` more list pages.
     pub fn change_list_after(&self, pages: u32, change: ListChange) {
-        self.api.account().list_change = Some((pages, change));
+        self.api.account().user.list_change = Some((pages, change));
     }
 
     // --- The state of the account
 
-    /// Rejects the token from now on. Links made before still work.
+    /// Rejects the token from now on.
     pub fn revoke_token(&self) {
-        self.api.account().token_works = false;
+        self.api.account().revoke_token();
     }
 
     /// Accepts `token` instead of the old one, for the user `user_id`. Another id is
-    /// another person's account.
+    /// another person with their own items, plan and limits. The last user's state waits
+    /// until they log in again. All methods here speak of the user who is logged in.
     pub fn log_in(&self, token: &str, user_id: u64) {
-        let mut account = self.api.account();
-        token.clone_into(&mut account.token);
-        account.token_works = true;
-        account.user_id = user_id;
-        drop(account);
+        self.api.account().log_in(token, user_id);
         let mut watched = self
             .host
             .shared
@@ -385,19 +387,19 @@ impl FakeDebrid {
 
     /// Ends or renews the paid plan.
     pub fn set_subscribed(&self, subscribed: bool) {
-        self.api.account().subscribed = subscribed;
+        self.api.account().user.subscribed = subscribed;
     }
 
-    /// Uses up or resets the traffic allowance. It stops new links, not running reads.
-    // MODEL: where the allowance is enforced.
+    /// Uses up or resets the traffic allowance. `TorBox` then makes no new links (MODEL),
+    /// and Real-Debrid's file host refuses with 503 (measured).
     pub fn set_quota_spent(&self, spent: bool) {
-        self.api.account().quota_spent = spent;
+        self.api.account().set_quota_spent(spent);
     }
 
-    /// Changes how many API requests a minute are allowed. Documented: 300 at `TorBox`,
-    /// 250 at Real-Debrid.
+    /// Changes how many API requests a minute are allowed: 100 for each path at `TorBox`, 250
+    /// in total at Real-Debrid.
     pub fn set_request_limit(&self, per_minute: usize) {
-        self.api.account().requests.limit = per_minute;
+        self.api.account().user.request_limit = per_minute;
     }
 
     /// Skips time for everything but the speed of the file host.
@@ -479,9 +481,6 @@ impl FakeDebrid {
     /// The account's items, the ones hidden from lists included.
     #[must_use]
     pub fn items(&self) -> Vec<ItemView> {
-        let mut account = self.api.account();
-        let now = self.api.clock.now();
-        account.start_queued(now, self.api.options.active_limit);
-        account.views(now)
+        self.api.account().views(self.api.clock.now())
     }
 }

@@ -1,10 +1,10 @@
-//! The server that generated links point at. Neither service documents its file host, so
-//! everything here is an assumption that needs a live check.
+//! The server that generated links point at. Neither service documents its file host.
+//! `Measured:` marks what others saw on real accounts, `MODEL:` what is still a guess.
 
 use std::collections::HashMap;
 use std::io;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -15,16 +15,17 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::Response;
 use bytes::Bytes;
 use futures_util::stream;
-use rustls::ServerConfig;
 use serde::Serialize;
 use tokio::time::{sleep, sleep_until};
 use url::form_urlencoded;
 
+use super::bencode::sha1_hex;
 use super::clock::{Clock, seconds};
 use super::content::{Content, Pack, media_type};
 use super::faults::{HostFault, Script, Target, When};
-use super::pace::{Pace, Speed};
+use super::pace::{Pace, Speed, Window};
 use super::serve::{Gauge, Inside, Server, Wire};
+use super::{Options, Service};
 use crate::corpus::mix;
 use crate::net::TcpListener;
 
@@ -34,24 +35,33 @@ const BLOCK: u64 = 64 * 1024;
 /// How the file host behaves. A test may change it at any time with
 /// [`FileHost::configure`].
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)] // Independent open questions, not a state machine.
 pub struct HostOptions {
     /// Host names or addresses for the links, used in turn. All of them must lead to this
     /// server. The port is added.
     pub names: Vec<String>,
-    // MODEL: a strong ETag that is the same for the same bytes on every host and link.
+    /// Nobody has reported an `ETag` or a `Last-Modified` from either file host, so the
+    /// default has neither.
     pub etag: ETag,
-    // MODEL: whether there is a Last-Modified.
     pub last_modified: bool,
     /// How long a new link can start downloads.
     pub link_life: Duration,
-    // MODEL: what an expired link answers.
-    pub expired_status: u16,
     /// Whether a response ends when its link expires. `TorBox` documents that a started
     /// download may go on.
     pub cuts_expired: bool,
+    /// Whether generated links work on after their item is deleted, and new ones can still
+    /// be made. Measured: yes, at both services.
+    pub links_outlive_item: bool,
+    // MODEL: generated links work on after the token is revoked.
+    pub links_outlive_token: bool,
     // MODEL: how many redirects stand between a link and its file.
     pub redirects: u8,
-    // MODEL: how many responses may run at once, and that one more answers 429.
+    /// Requests a minute to one host name. One more closes that name for `lockout`: it
+    /// falls silent, and after a minute it refuses connections.
+    pub requests_per_minute: Option<usize>,
+    pub lockout: Duration,
+    /// Responses with a body at once from one host name. `TorBox` answers one more with 429,
+    /// Real-Debrid closes its connection.
     pub max_transfers: Option<usize>,
     pub speed: Speed,
 }
@@ -66,6 +76,21 @@ pub enum ETag {
     /// Strong, but each host name has its own.
     PerHost,
     Missing,
+}
+
+impl ETag {
+    fn of(self, served: &Served, version: Version, host: &str) -> Option<String> {
+        let digest = served.content.changed(version.tag).digest();
+        match self {
+            Self::Strong => Some(format!("\"{digest}\"")),
+            Self::Weak => Some(format!("W/\"{digest}\"")),
+            Self::PerHost => {
+                let host = sha1_hex(host.as_bytes());
+                Some(format!("\"{digest}-{}\"", &host[..8]))
+            }
+            Self::Missing => None,
+        }
+    }
 }
 
 /// One request to the file host.
@@ -83,15 +108,17 @@ pub struct HostRequest {
     pub range: Option<Range<u64>>,
     /// `None` when the connection closed without an answer.
     pub status: Option<u16>,
-    /// Body bytes that left for the client so far.
+    /// Bytes of the file that left for the client so far.
     pub sent: u64,
-    /// Whether the client gave the file host its API token, an `Authorization` header or a
-    /// cookie. It never should.
+    /// Whether the client gave away more than the link itself does: an `Authorization`
+    /// header, a cookie, or its API token in a header or to a host the link did not name.
     pub credentials: bool,
+    /// The fault that shaped the answer.
+    pub fault: Option<HostFault>,
 }
 
 /// What a link leads to.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Served {
     pub(super) hash: String,
     /// The file in the pack. `None` for an archive.
@@ -108,26 +135,50 @@ impl Served {
 }
 
 struct Link {
+    item: String,
     served: Served,
+    url: String,
     born: Duration,
     dead: bool,
+    /// The service hands this link out until then, even when it is dead.
+    repeats_until: Duration,
 }
 
 /// How often a test changed a file.
 #[derive(Clone, Copy, Debug, Default)]
 struct Version {
     bytes: u64,
-    etag: u64,
+    tag: u64,
+}
+
+/// What one host name has seen lately.
+struct Door {
+    transfers: Arc<Gauge>,
+    requests: Window,
+    /// When it closed, if it is closed.
+    closed: Option<Duration>,
 }
 
 struct Record {
     request: HostRequest,
     status: OnceLock<u16>,
-    sent: AtomicU64,
+    fault: OnceLock<HostFault>,
+    /// The body: what its connection has written so far, how much of that came before the
+    /// body, and how long the body is.
+    body: OnceLock<(Arc<AtomicU64>, u64, u64)>,
+}
+
+impl Record {
+    fn sent(&self) -> u64 {
+        self.body.get().map_or(0, |(written, before, len)| {
+            (written.load(Ordering::SeqCst) - before).min(*len)
+        })
+    }
 }
 
 pub(super) struct Host {
     clock: Clock,
+    service: Service,
     /// Scheme and port of every link.
     scheme: &'static str,
     port: u16,
@@ -136,6 +187,9 @@ pub(super) struct Host {
     made: AtomicUsize,
     refuse_new: AtomicUsize,
     versions: Mutex<HashMap<(String, u32), Version>>,
+    doors: Mutex<HashMap<String, Door>>,
+    /// Real-Debrid: the user's traffic is used up.
+    spent: AtomicBool,
     faults: Script<Target, HostFault>,
     log: Mutex<Vec<Arc<Record>>>,
     transfers: Arc<Gauge>,
@@ -158,25 +212,27 @@ pub struct FileHost {
 impl FileHost {
     pub(super) fn start(
         listener: TcpListener,
-        tls: Option<Arc<ServerConfig>>,
-        options: HostOptions,
+        options: &Options,
         clock: Clock,
-        token: String,
     ) -> io::Result<Self> {
+        let tls = options.tls.clone();
         let shared = Arc::new(Host {
             clock,
+            service: options.service,
             scheme: if tls.is_some() { "https" } else { "http" },
             port: listener.local_addr()?.port(),
-            options: Mutex::new(options),
+            options: Mutex::new(options.host.clone()),
             links: Mutex::default(),
             made: AtomicUsize::new(0),
             refuse_new: AtomicUsize::new(0),
             versions: Mutex::default(),
+            doors: Mutex::default(),
+            spent: AtomicBool::new(false),
             faults: Script::default(),
             log: Mutex::default(),
             transfers: Arc::default(),
             pace: Pace::new(),
-            token: Mutex::new(token),
+            token: Mutex::new(options.token.clone()),
         });
         let app = Router::new()
             .fallback(answer)
@@ -212,15 +268,20 @@ impl FileHost {
         self.shared.faults.clear();
     }
 
-    /// Expires every link made so far. Responses already running go on, unless
-    /// [`HostOptions::cuts_expired`] is set.
+    /// Ends every link made so far. Responses already running go on, unless
+    /// [`HostOptions::cuts_expired`] is set. At Real-Debrid this is what deleting the list
+    /// of downloads does. Measured: it hands out the same dead links for 80 seconds more.
     pub fn expire_links(&self) {
-        for link in lock(&self.shared.links).values_mut() {
-            link.dead = true;
+        self.shared.end_links(|_| true);
+        if self.shared.service == Service::RealDebrid {
+            let until = self.shared.clock.now() + Duration::from_secs(80);
+            for link in lock(&self.shared.links).values_mut() {
+                link.repeats_until = until;
+            }
         }
     }
 
-    /// Makes the next `count` links expired from the start.
+    /// Makes the next `count` new links expired from the start.
     pub fn refuse_new_links(&self, count: usize) {
         self.shared.refuse_new.store(count, Ordering::SeqCst);
     }
@@ -230,13 +291,13 @@ impl FileHost {
     pub fn change_bytes(&self, pack: &Pack, index: u32, new_etag: bool) {
         self.change(pack, index, |version| {
             version.bytes += 1;
-            version.etag += u64::from(new_etag);
+            version.tag += u64::from(new_etag);
         });
     }
 
     /// Changes a file's `ETag` and `Last-Modified` although its bytes stay the same.
     pub fn change_etag(&self, pack: &Pack, index: u32) {
-        self.change(pack, index, |version| version.etag += 1);
+        self.change(pack, index, |version| version.tag += 1);
     }
 
     fn change(&self, pack: &Pack, index: u32, change: impl FnOnce(&mut Version)) {
@@ -256,7 +317,8 @@ impl FileHost {
             .iter()
             .map(|record| HostRequest {
                 status: record.status.get().copied(),
-                sent: record.sent.load(Ordering::SeqCst),
+                sent: record.sent(),
+                fault: record.fault.get().cloned(),
                 ..record.request.clone()
             })
             .collect()
@@ -270,7 +332,7 @@ impl FileHost {
             .collect()
     }
 
-    /// The body bytes sent of one file, repeats included.
+    /// The bytes sent of one file, repeats included.
     #[must_use]
     pub fn bytes_sent(&self, pack: &Pack, index: u32) -> u64 {
         self.requests_for(pack, index)
@@ -315,57 +377,92 @@ impl FileHost {
 }
 
 impl Host {
-    /// A new link to `served`.
-    pub(super) fn link(&self, served: Served) -> String {
+    /// A link to a file of `item`.
+    pub(super) fn link(&self, item: &str, served: Served) -> String {
+        let (names, life) = {
+            let options = lock(&self.options);
+            (options.names.clone(), options.link_life)
+        };
+        let now = self.clock.now();
+        let mut links = lock(&self.links);
+        // Measured: both services give the same link for the same file for a while.
+        let known = links
+            .values()
+            .find(|link| link.item == item && link.served == served && link.is_given(now, life));
+        if let Some(link) = known {
+            return link.url.clone();
+        }
         let number = self.made.fetch_add(1, Ordering::SeqCst);
         let dead = self
             .refuse_new
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
-        let id = format!("{:016x}", mix(number as u64 + 1));
-        let url = self.url(number, &id, &served.name, 0);
-        lock(&self.links).insert(
-            id,
-            Link {
-                served,
-                born: self.clock.now(),
-                dead,
-            },
+        let digest = sha1_hex(&number.to_le_bytes());
+        let origin = format!(
+            "{}://{}:{}",
+            self.scheme,
+            names[number % names.len()],
+            self.port
         );
+        // Measured: the shape of both links, and that `TorBox` puts the API token in its own.
+        let (id, url) = if self.service == Service::TorBox {
+            let id = &digest[..36];
+            (id, format!("{origin}/dl/{id}?token={}", lock(&self.token)))
+        } else {
+            let id = &digest[..13];
+            let name = form_urlencoded::byte_serialize(served.name.as_bytes());
+            (id, format!("{origin}/d/{id}/{}", name.collect::<String>()))
+        };
+        let link = Link {
+            item: item.to_owned(),
+            served,
+            url: url.clone(),
+            born: now,
+            dead,
+            repeats_until: now,
+        };
+        links.insert(id.to_owned(), link);
         url
     }
 
-    /// Ends the links to a pack, for a service that ends them with the item.
-    pub(super) fn end_links(&self, hash: &str) {
-        for link in lock(&self.links).values_mut() {
-            link.dead |= link.served.hash == hash;
+    fn end_link(&self, id: &str) {
+        if let Some(link) = lock(&self.links).get_mut(id) {
+            link.dead = true;
         }
     }
 
-    // MODEL: the shape of a link.
-    fn url(&self, turn: usize, id: &str, name: &str, hop: u8) -> String {
-        let names = lock(&self.options).names.clone();
-        let host = &names[turn % names.len()];
-        let name: String = form_urlencoded::byte_serialize(name.as_bytes()).collect();
-        let hop = if hop == 0 {
-            String::new()
-        } else {
-            format!("?hop={hop}")
-        };
-        format!("{}://{host}:{}/dl/{id}/{name}{hop}", self.scheme, self.port)
+    fn has_ended(&self, id: &str, options: &HostOptions) -> bool {
+        let now = self.clock.now();
+        let links = lock(&self.links);
+        links
+            .get(id)
+            .is_none_or(|link| !link.works(now, options.link_life))
     }
 
-    fn etag(&self, served: &Served, host: &str, kind: ETag) -> Option<String> {
-        let version = self.version(served);
-        let digest = served.content.changed(version.etag).digest();
-        match kind {
-            ETag::Strong => Some(format!("\"{digest}\"")),
-            ETag::Weak => Some(format!("W/\"{digest}\"")),
-            ETag::PerHost => {
-                let host = super::bencode::sha1_hex(host.as_bytes());
-                Some(format!("\"{digest}-{}\"", &host[..8]))
-            }
-            ETag::Missing => None,
+    fn end_links(&self, which: impl Fn(&Link) -> bool) {
+        for link in lock(&self.links).values_mut() {
+            link.dead |= which(link);
+        }
+    }
+
+    /// Call when an item is deleted or its files are gone. Tells whether links to it stay.
+    pub(super) fn item_ended(&self, item: &str) -> bool {
+        let outlive = lock(&self.options).links_outlive_item;
+        if !outlive {
+            self.end_links(|link| link.item == item);
+        }
+        outlive
+    }
+
+    /// Whether the user's traffic is used up. Measured: at Real-Debrid the file host says so.
+    pub(super) fn set_spent(&self, spent: bool) {
+        let spent = spent && self.service == Service::RealDebrid;
+        self.spent.store(spent, Ordering::SeqCst);
+    }
+
+    pub(super) fn token_ended(&self) {
+        if !lock(&self.options).links_outlive_token {
+            self.end_links(|_| true);
         }
     }
 
@@ -376,25 +473,117 @@ impl Host {
             .unwrap_or_default()
     }
 
-    fn leaks(&self, request: &Request) -> bool {
+    /// The file a request means, and whether its link still works.
+    fn find(&self, request: &Request, life: Duration) -> Option<(Served, bool)> {
+        let (id, now) = (link_id(request), self.clock.now());
+        let links = lock(&self.links);
+        let link = links.get(id)?;
+        // A link is worth nothing without its token. A redirect target goes without one.
+        let token = link.url.split_once('?').map_or("", |(_, query)| query);
+        let query = request.uri().query().unwrap_or_default();
+        let whole = hop(request) > 0 || query.starts_with(token);
+        let found = (link.served.clone(), whole && link.works(now, life));
+        drop(links);
+        Some(found)
+    }
+
+    /// Whether the request gives away more than the link does.
+    fn leaks(&self, request: &Request, host: &str) -> bool {
         let token = lock(&self.token).clone();
         let headers = request.headers();
+        let asked = format!("{}://{host}{}", self.scheme, request.uri());
+        let as_given = || {
+            let links = lock(&self.links);
+            links
+                .get(link_id(request))
+                .is_some_and(|link| asked.starts_with(&link.url))
+        };
         headers.contains_key(header::AUTHORIZATION)
             || headers.contains_key(header::COOKIE)
-            || request.uri().to_string().contains(&token)
             || headers
                 .values()
                 .any(|v| String::from_utf8_lossy(v.as_bytes()).contains(&token))
+            || (asked.contains(&token) && !as_given())
     }
 
-    /// The link's file, and whether the link still works.
-    fn find(&self, id: &str, life: Duration) -> Option<(Served, bool)> {
+    /// Counts a request to a host name. When the name is closed, says for how long already.
+    fn closed_for(&self, host: &str, options: &HostOptions) -> Option<Duration> {
         let now = self.clock.now();
-        lock(&self.links).get(id).map(|link| {
-            let alive = !link.dead && now.saturating_sub(link.born) < life;
-            (link.served.clone(), alive)
-        })
+        let limit = options.requests_per_minute.unwrap_or(usize::MAX);
+        let mut doors = lock(&self.doors);
+        let door = doors.entry(host.to_owned()).or_insert_with(|| Door {
+            transfers: Arc::default(),
+            requests: Window::new(limit, Duration::from_mins(1), false),
+            closed: None,
+        });
+        door.requests.limit = limit;
+        door.closed = door.closed.filter(|closed| now < *closed + options.lockout);
+        if door.closed.is_none() && door.requests.hit(now).is_err() {
+            door.closed = Some(now);
+        }
+        let closed = door.closed;
+        drop(doors);
+        closed.map(|closed| now.saturating_sub(closed))
     }
+
+    /// A place for one more response with a body.
+    fn seat(&self, host: &str, options: &HostOptions) -> Option<[Inside; 2]> {
+        let most = options.max_transfers.unwrap_or(usize::MAX);
+        let seat = lock(&self.doors).get(host)?.transfers.try_enter(most)?;
+        Some([seat, self.transfers.enter()])
+    }
+
+    /// The next fault for a request, either of its body or of the rest.
+    fn fault(&self, record: &Record, of_body: bool) -> Option<HostFault> {
+        let request = &record.request;
+        let start = request.range.as_ref().map_or(0, |range| range.start);
+        let fault = self.faults.take(self.clock.now(), |target, fault| {
+            fault.is_of_body() == of_body
+                && target.covers(&request.host, request.file.as_ref(), start)
+        })?;
+        Some(record.fault.get_or_init(|| fault).clone())
+    }
+
+    /// Measured: what an ended link answers.
+    fn ended(&self) -> Response {
+        match self.service {
+            Service::TorBox => plain(400, "text/html", "<h1>Invalid Presigned Token</h1>"),
+            Service::RealDebrid => x_error(404, "invalid_download_code"),
+        }
+    }
+}
+
+/// How Real-Debrid's file host refuses.
+fn x_error(status: u16, code: &'static str) -> Response {
+    let mut response = plain(status, "text/plain", "");
+    let code = header::HeaderValue::from_static(code);
+    response.headers_mut().insert("x-error", code);
+    response
+}
+
+impl Link {
+    fn works(&self, now: Duration, life: Duration) -> bool {
+        !self.dead && now.saturating_sub(self.born) < life
+    }
+
+    /// Whether the service still hands it out.
+    fn is_given(&self, now: Duration, life: Duration) -> bool {
+        self.works(now, life) || now < self.repeats_until
+    }
+}
+
+/// The link id in a request's path, which follows the first folder.
+fn link_id(request: &Request) -> &str {
+    request.uri().path().split('/').nth(2).unwrap_or_default()
+}
+
+/// How many redirects a request has behind it.
+fn hop(request: &Request) -> u8 {
+    let query = request.uri().query().unwrap_or_default();
+    query
+        .strip_prefix("hop=")
+        .and_then(|hop| hop.parse().ok())
+        .unwrap_or_default()
 }
 
 /// A `Range` header with one byte range.
@@ -508,70 +697,63 @@ async fn answer(
     request: Request,
 ) -> Response {
     let options = lock(&host.options).clone();
-    let id = request.uri().path().split('/').nth(2).unwrap_or_default();
-    let found = host.find(id, options.link_life);
-    let wanted = Wanted::read(request.headers());
-    let name = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    let key = found.as_ref().and_then(|(served, _)| served.key());
-    let range = found
-        .as_ref()
-        .and_then(|(served, _)| wanted?.within(served.size));
+    let header = request.headers().get(header::HOST);
+    let name = header.and_then(|name| name.to_str().ok()).unwrap_or("");
+    let found = host.find(&request, options.link_life);
+    let served = found.as_ref().map(|(served, _)| served);
     let record = Arc::new(Record {
         request: HostRequest {
             at: host.clock.now(),
             method: request.method().to_string(),
             host: name.to_owned(),
-            file: key.clone(),
-            range: range.clone(),
+            file: served.and_then(Served::key),
+            range: served.and_then(|file| Wanted::read(request.headers())?.within(file.size)),
             status: None,
             sent: 0,
-            credentials: host.leaks(&request),
+            credentials: host.leaks(&request, name),
+            fault: None,
         },
         status: OnceLock::new(),
-        sent: AtomicU64::new(0),
+        fault: OnceLock::new(),
+        body: OnceLock::new(),
     });
     lock(&host.log).push(Arc::clone(&record));
 
-    let start = range.as_ref().map_or(0, |range| range.start);
-    let fault = host.faults.take(host.clock.now(), |target| {
-        target.covers(key.as_ref(), start)
-    });
-    match fault {
-        Some(HostFault::Hang) => std::future::pending::<()>().await,
-        Some(HostFault::Drop) => {
-            wire.cut.cancel();
-            return plain(500, "text/plain", "");
-        }
-        _ => {}
-    }
-
-    let jitter = match options.speed.jitter_ms {
-        0 => 0,
-        most => mix(lock(&host.log).len() as u64) % (most + 1),
+    let closed = host.closed_for(name, &options);
+    let fault = if closed.is_none() {
+        host.fault(&record, false)
+    } else {
+        None
     };
-    let wait = options.speed.first_byte_ms + jitter;
-    if wait > 0 {
-        sleep(Duration::from_millis(wait)).await;
+    // Measured: a closed host name does not answer at first.
+    let silent = closed.is_some_and(|since| since < Duration::from_mins(1));
+    if silent || fault == Some(HostFault::Hang) {
+        std::future::pending::<()>().await;
     }
-
-    let response = respond(
-        &host,
-        &wire,
-        &request,
-        &record,
-        options,
-        found,
-        fault.as_ref(),
-    );
+    let response = if closed.is_some() {
+        None
+    } else {
+        let speed = options.speed;
+        let jitter = match speed.jitter_ms {
+            0 => 0,
+            most => mix(lock(&host.log).len() as u64) % (most + 1),
+        };
+        let connect = if wire.is_new() { speed.connect_ms } else { 0 };
+        let wait = connect + speed.first_byte_ms + jitter;
+        if wait > 0 {
+            sleep(Duration::from_millis(wait)).await;
+        }
+        respond(&host, &wire, &request, &record, options, found, fault)
+    };
+    let Some(response) = response else {
+        wire.cut.cancel();
+        return plain(500, "text/plain", "");
+    };
     let _ = record.status.set(response.status().as_u16());
     response
 }
 
-/// The response once its first byte is due.
+/// The response once its first byte is due. `None` closes the connection.
 fn respond(
     host: &Arc<Host>,
     wire: &Wire,
@@ -579,68 +761,74 @@ fn respond(
     record: &Arc<Record>,
     options: HostOptions,
     found: Option<(Served, bool)>,
-    fault: Option<&HostFault>,
-) -> Response {
-    let method = request.method();
-    if method != Method::GET && method != Method::HEAD {
-        return plain(405, "text/plain", "method not allowed");
+    fault: Option<HostFault>,
+) -> Option<Response> {
+    let get = request.method() == Method::GET;
+    if !get && request.method() != Method::HEAD {
+        return Some(plain(405, "text/plain", "method not allowed"));
     }
-    let id = request.uri().path().split('/').nth(2).unwrap_or_default();
     match fault {
         Some(HostFault::Status { code, retry_after }) => {
-            let mut response = plain(*code, "text/plain", "refused");
+            let mut response = plain(code, "text/plain", "refused");
             if let Some(seconds) = retry_after {
-                response
-                    .headers_mut()
-                    .insert(header::RETRY_AFTER, (*seconds).into());
+                let headers = response.headers_mut();
+                headers.insert(header::RETRY_AFTER, seconds.into());
             }
-            return response;
+            return Some(response);
         }
         Some(HostFault::Page) => {
-            return plain(200, "text/html", "<html><body>Please log in</body></html>");
+            let page = "<html><body>Please log in</body></html>";
+            return Some(plain(200, "text/html", page));
         }
-        Some(HostFault::Redirect(to)) => return redirect(to),
-        Some(HostFault::Expired) => {
-            if let Some(link) = lock(&host.links).get_mut(id) {
-                link.dead = true;
-            }
-            return plain(options.expired_status, "text/plain", "link expired");
-        }
+        Some(HostFault::Redirect(to)) => return Some(redirect(&to)),
+        Some(HostFault::Expired) => host.end_link(link_id(request)),
+        Some(HostFault::Drop) => return None,
         _ => {}
     }
-    let Some((served, alive)) = found else {
-        return plain(404, "text/plain", "no such link");
+    let served = match found {
+        Some((served, true)) if record.fault.get() != Some(&HostFault::Expired) => served,
+        _ => return Some(host.ended()),
     };
-    if !alive {
-        return plain(options.expired_status, "text/plain", "link expired");
+    if host.spent.load(Ordering::SeqCst) {
+        return Some(x_error(503, "bytes_limit_reached"));
     }
-    let hop: u8 = request
-        .uri()
-        .query()
-        .and_then(|query| query.strip_prefix("hop=")?.parse().ok())
-        .unwrap_or_default();
+    let hop = hop(request);
     if hop < options.redirects {
-        return redirect(&host.url(usize::from(hop) + 1, id, &served.name, hop + 1));
+        let turn = usize::from(hop) + 1;
+        let next = &options.names[turn % options.names.len()];
+        let (scheme, port, path) = (host.scheme, host.port, request.uri().path());
+        let to = format!("{scheme}://{next}:{port}{path}?hop={turn}");
+        return Some(redirect(&to));
     }
-    let headers = request.headers();
-    let name = record.request.host.as_str();
-    let etag = host.etag(&served, name, options.etag);
+
+    // Tag, date and bytes come from one look at the file, even while a test changes it.
+    let version = host.version(&served);
+    let etag = options.etag.of(&served, version, &record.request.host);
     // An If-Range that does not match asks for the whole file (RFC 9110, 13.1.5).
-    let same = headers
-        .get(header::IF_RANGE)
-        .is_none_or(|known| Some(known.as_bytes()) == etag.as_deref().map(str::as_bytes));
-    let wanted = Wanted::read(headers).filter(|_| same && method == Method::GET);
+    let known = request.headers().get(header::IF_RANGE);
+    let same =
+        known.is_none_or(|known| etag.as_deref().map(str::as_bytes) == Some(known.as_bytes()));
+    let wanted = Wanted::read(request.headers()).filter(|_| same && get);
     let range = wanted.map(|wanted| wanted.within(served.size));
     if range == Some(None) {
         let mut response = plain(416, "text/plain", "range not satisfiable");
         if let Ok(value) = format!("bytes */{}", served.size).parse() {
             response.headers_mut().insert(header::CONTENT_RANGE, value);
         }
-        return response;
+        return Some(response);
     }
     let mut answer = Answer::new(range.flatten(), served.size);
-    if let Some(fault) = fault {
-        answer.apply(fault, served.size);
+    let mut seat = None;
+    if get {
+        seat = host.seat(&record.request.host, &options);
+        if seat.is_none() {
+            // Measured: 429 from `TorBox`, a closed connection from Real-Debrid.
+            let busy = || plain(429, "text/plain", "too many connections");
+            return (host.service == Service::TorBox).then(busy);
+        }
+        if let Some(fault) = host.fault(record, true) {
+            answer.apply(&fault, served.size);
+        }
     }
 
     let mut response = Response::builder()
@@ -656,38 +844,31 @@ fn respond(
     if let Some(etag) = etag {
         response = response.header(header::ETAG, etag);
     }
-    let version = host.version(&served);
     if options.last_modified {
-        let changed = UNIX_EPOCH + Duration::from_hours(480_000 + version.etag);
+        let changed = UNIX_EPOCH + Duration::from_hours(480_000 + version.tag);
         response = response.header(header::LAST_MODIFIED, httpdate::fmt_http_date(changed));
     }
     if answer.encoded {
         response = response.header(header::CONTENT_ENCODING, "gzip");
     }
-    let body = if method == Method::HEAD {
-        Body::empty()
-    } else {
-        let most = options.max_transfers.unwrap_or(usize::MAX);
-        let Some(inside) = host.transfers.try_enter(most) else {
-            return plain(429, "text/plain", "too many connections");
-        };
-        Transfer {
+    let body = seat.map_or_else(Body::empty, |seat| {
+        let transfer = Transfer {
             content: served.content.changed(version.bytes),
-            id: id.to_owned(),
+            id: link_id(request).to_owned(),
             done: 0,
+            booked: 0,
             answer,
             options,
             pace: Pace::new(),
             host: Arc::clone(host),
             wire: wire.clone(),
             record: Arc::clone(record),
-            _inside: inside,
-        }
-        .into_body()
-    };
-    response
-        .body(body)
-        .unwrap_or_else(|_| plain(500, "text/plain", "the simulation made a bad response"))
+            _seat: seat,
+        };
+        transfer.into_body()
+    });
+    let broken = |_| plain(500, "text/plain", "the simulation made a bad response");
+    Some(response.body(body).unwrap_or_else(broken))
 }
 
 // MODEL: 302 for a redirect on the file host.
@@ -704,7 +885,9 @@ struct Transfer {
     content: Content,
     /// The link it came from.
     id: String,
+    /// Bytes handed to the HTTP server, and bytes the pace has a time for.
     done: u64,
+    booked: u64,
     answer: Answer,
     options: HostOptions,
     /// The pace of this connection.
@@ -712,7 +895,7 @@ struct Transfer {
     host: Arc<Host>,
     wire: Wire,
     record: Arc<Record>,
-    _inside: Inside,
+    _seat: [Inside; 2],
 }
 
 impl Transfer {
@@ -725,30 +908,25 @@ impl Transfer {
 
     /// The next block when it is due, or the error that closes the connection.
     async fn next(&mut self) -> Option<io::Result<Bytes>> {
-        // The last block must have left before this one counts, or before the cut.
-        if self.done > 0 {
-            self.wire.flushed().await;
-        }
+        // The response head or the last block must have left first. Then a cut is exact,
+        // and what the connection wrote from here on is the body.
+        self.wire.flushed().await;
+        self.record.body.get_or_init(|| {
+            let written = Arc::clone(&self.wire.written);
+            let before = written.load(Ordering::SeqCst);
+            (written, before, self.answer.len)
+        });
         if let Some((_, pause)) = self.answer.stall.take_if(|(after, _)| *after <= self.done) {
             match pause {
                 Some(pause) => self.pause(pause).await,
                 None => self.wire.cut.cancelled().await,
             }
         }
-        if self.answer.cut_after.is_some_and(|cut| cut <= self.done) {
-            if self.answer.expires
-                && let Some(link) = lock(&self.host.links).get_mut(&self.id)
-            {
-                link.dead = true;
-            }
+        let cut = self.answer.cut_after.is_some_and(|cut| cut <= self.done);
+        if cut || (self.options.cuts_expired && self.host.has_ended(&self.id, &self.options)) {
             return Some(Err(io::ErrorKind::ConnectionReset.into()));
         }
-        let alive = |(_, alive)| alive;
-        let life = self.options.link_life;
-        if self.options.cuts_expired && !self.host.find(&self.id, life).is_some_and(alive) {
-            return Some(Err(io::ErrorKind::ConnectionReset.into()));
-        }
-        let left = self.answer.len - self.done.min(self.answer.len);
+        let left = self.answer.len - self.done;
         if left == 0 {
             return None;
         }
@@ -764,6 +942,7 @@ impl Transfer {
                     .stall
                     .map_or(u64::MAX, |(after, _)| until(after)),
             );
+        self.booked += size;
         if let Some(rate) = speed.per_connection {
             sleep_until(self.pace.book(size, rate)).await;
         }
@@ -771,8 +950,9 @@ impl Transfer {
             sleep_until(self.host.pace.book(size, rate)).await;
         }
         if let Some(stall) = speed.stall {
-            let count = |done: u64| done / stall.every_bytes.max(1);
-            if count(self.done + size) > count(self.done) {
+            let position = self.answer.claim.start + self.done;
+            let count = |position: u64| position / stall.every_bytes.max(1);
+            if count(position + size) > count(position) {
                 self.pause(Duration::from_millis(stall.millis)).await;
             }
         }
@@ -780,7 +960,6 @@ impl Transfer {
         let mut block = vec![0; usize::try_from(size).unwrap_or(0)];
         self.content.fill(self.answer.from + self.done, &mut block);
         self.done += size;
-        self.record.sent.fetch_add(size, Ordering::SeqCst);
         Some(Ok(block.into()))
     }
 
@@ -788,6 +967,21 @@ impl Transfer {
         tokio::select! {
             () = sleep(pause) => {}
             () = self.wire.cut.cancelled() => {}
+        }
+    }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        // A body that is complete here may still have its last block in the HTTP server.
+        if let Some(rate) = self.options.speed.total
+            && self.done < self.answer.len
+        {
+            let unsent = self.booked - self.record.sent();
+            self.host.pace.refund(unsent, rate);
+        }
+        if self.answer.expires {
+            self.host.end_link(&self.id);
         }
     }
 }

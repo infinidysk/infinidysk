@@ -1,15 +1,16 @@
-//! `TorBox`, from its `OpenAPI` document. Comments say `Documented:` where the document
-//! asks for something surprising, and `MODEL:` where it does not say.
+//! `TorBox`, from its `OpenAPI` document and what others measured.
 
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::RepeatAdd;
-use super::account::{Account, Item, Phase, RemoteFile, Snapshot, Source, Supply, Waiting};
+use super::account::{Account, Item, Phase, RemoteFile, Shape, Supply};
 use super::api::{Api, Ask, Reply, not_modelled};
+use super::bencode::sha1_hex;
 use super::content::{Pack, media_type, parse_hash, parse_magnet};
 use super::faults::Call;
+use super::{RepeatAdd, WhenFull};
+use crate::corpus::mix;
 
 /// Every documented endpoint under `/v1/api/` this simulation answers.
 const ROUTES: &[(&str, &[&str], Call)] = &[
@@ -23,11 +24,11 @@ const ROUTES: &[(&str, &[&str], Call)] = &[
     ("torrents/getqueued", &["GET"], Call::Queued),
     ("torrents/controlqueued", &["POST"], Call::Queued),
     ("queued/getqueued", &["GET"], Call::Queued),
-    ("queued/controlqueued", &["POST"], Call::Queued),
 ];
 
 /// Documented endpoints next to those, which this simulation does not answer.
 const NOT_MODELLED: &[&str] = &[
+    "queued/controlqueued",
     "torrents/asynccreatetorrent",
     "torrents/requestdl/batch",
     "torrents/exportdata",
@@ -72,7 +73,8 @@ const FILTERS_NOT_MODELLED: &[&str] = &[
     "upload_speed",
 ];
 
-/// The documented errors of these endpoints with their status and text.
+/// The documented errors of these endpoints with their status and text. Measured: a wrong
+/// token is a 403, not the documented 401.
 #[rustfmt::skip] // One error per line reads as the table it is.
 const ERRORS: &[(&str, u16, &str)] = &[
     ("BAD_REQUEST", 400, "The request could not be read. See data for the reason."),
@@ -84,7 +86,7 @@ const ERRORS: &[(&str, u16, &str)] = &[
     ("BOZO_TORRENT", 400, "Torrent file is not valid. Please provide a valid torrent file."),
     ("DIFF_ISSUE", 400, "Download already queued."),
     ("NO_AUTH", 401, "Please provide a valid API token."),
-    ("BAD_TOKEN", 401, "Your token is invalid or has expired. Please log in again or reset your token."),
+    ("BAD_TOKEN", 403, "Your token is invalid or has expired. Please log in again or reset your token."),
     ("AUTH_ERROR", 403, "An error occurred while verifying your token. Please try again."),
     ("PLAN_RESTRICTED_FEATURE", 403, "API feature not available on your plan. Please upgrade to a paid plan to access the API."),
     ("ITEM_NOT_ALLOWED", 403, "Your torrent could not be added because it is not allowed for download. Reason: ILLICIT"),
@@ -96,9 +98,9 @@ const ERRORS: &[(&str, u16, &str)] = &[
     ("NOT_OWNER", 409, "You are not the owner of this torrent."),
     ("DEPRECATED", 410, "This endpoint is now deprecated. Please use /v1/api/queued/getqueued instead."),
     ("VALIDATION_ERROR", 422, "The request contains invalid values. See data for each problem."),
-    ("RATE_LIMIT_EXCEEDED", 429, "300 per 1 minute"),
+    ("RATE_LIMIT_EXCEEDED", 429, "100 per 1 minute"),
     ("MONTHLY_LIMIT", 429, "You have reached your monthly download limit. Please upgrade your plan to add more torrents."),
-    ("COOLDOWN_LIMIT", 429, "You have a cooldown until 2026-01-01T00:00:00Z. Please upgrade your plan to get unlimited torrent."),
+    ("COOLDOWN_LIMIT", 429, "You have a cooldown. Please upgrade your plan to get unlimited torrent."),
     ("ACTIVE_LIMIT", 429, "You have reached your active download limit. Please upgrade your plan to add more torrents."),
     ("DAILY_BANDWIDTH_LIMIT_EXCEEDED", 429, "You have exceeded your daily bandwidth limit."),
     ("DATABASE_ERROR", 500, "There was an error processing your request. Please try again later."),
@@ -114,15 +116,41 @@ const ERRORS: &[(&str, u16, &str)] = &[
 const LARGEST: u64 = 214_748_364_800;
 /// Documented: bytes a day in the example of the daily limit.
 const DAILY_BYTES: u64 = 1_649_267_441_664;
-/// Documented: a list may be this old, or this old with `bypass_cache`.
+/// Documented: a list may be this old without `bypass_cache`.
 const LIST_AGE: Duration = Duration::from_mins(10);
-const FRESH_AGE: Duration = Duration::from_secs(3);
 /// Documented: `checkcached` "stores a cache for an hour".
 const ANSWER_AGE: Duration = Duration::from_hours(1);
-/// The support pages say files stay for at least 30 days.
-const KEPT: Duration = Duration::from_hours(30 * 24);
+/// Measured: the time left of a download that shows no end.
+const UNKNOWN_ETA: u64 = 8_640_000;
 
-pub(super) fn named_error(name: &str) -> Reply {
+/// An error a test asked for, with the `data` the document gives it.
+pub(super) fn fault(api: &Api, name: &str) -> Reply {
+    limit_error(api, &api.account(), name)
+}
+
+/// A named error, with the numbers of the account when it is about a limit.
+fn limit_error(api: &Api, account: &Account, name: &str) -> Reply {
+    let now = api.clock.now();
+    let data = match name {
+        "ACTIVE_LIMIT" => json!({
+            "active_limit": api.options.active_limit,
+            "current_active_downloads": account.active(now),
+        }),
+        "MONTHLY_LIMIT" => json!({ "monthly_limit": 10, "current_downloads": 10 }),
+        "COOLDOWN_LIMIT" => json!({
+            "cooldown_until": api.clock.utc(now + Duration::from_hours(24)),
+            "current_time": api.clock.utc(now),
+        }),
+        "DAILY_BANDWIDTH_LIMIT_EXCEEDED" => json!({
+            "daily_bandwidth_limit": DAILY_BYTES,
+            "daily_bandwidth_usage": DAILY_BYTES,
+        }),
+        _ => Value::Null,
+    };
+    named_error(name).with_data(data)
+}
+
+fn named_error(name: &str) -> Reply {
     match ERRORS.iter().find(|(known, ..)| *known == name) {
         Some((_, _, detail)) => error(name, detail),
         None => not_modelled(&format!("the error {name}")),
@@ -186,24 +214,24 @@ pub(super) fn answer(api: &Api, ask: &Ask) -> Reply {
 
     let mut account = api.account();
     // MODEL: requests with a bad token count against the same limit.
-    let limited = account.requests.hit(now);
+    let (left, limited) = account.user.request(path, now);
     let reply = match limited {
-        Ok(()) => match authorize(&account, ask, path) {
-            Ok(()) => {
-                account.start_queued(now, api.options.active_limit);
-                handle(api, &mut account, ask, path, now)
-            }
-            Err(refusal) => refusal,
-        },
-        Err(wait) => named_error("RATE_LIMIT_EXCEEDED").with("retry-after", &wait.as_secs().max(1)),
+        Ok(()) => authorize(&account, ask, path)
+            .and_then(|()| handle(api, &mut account, ask, path, now))
+            .unwrap_or_else(|refusal| refusal),
+        Err(wait) => too_many(wait),
     };
-    // Documented: these headers. MODEL: they come with every reply, and the reset is the
-    // Unix time at which the whole limit is free again.
-    let reset = api.clock.unix(now + account.requests.period);
+    // Documented: these headers. Measured: the reset is the end of the window, with a
+    // fraction. MODEL: they come with every reply.
+    let reset = api.clock.unix(now + Duration::from_mins(1));
     reply
-        .with("x-ratelimit-limit", &account.requests.limit)
-        .with("x-ratelimit-remaining", &account.requests.left())
-        .with("x-ratelimit-reset", &reset)
+        .with("x-ratelimit-limit", &account.user.request_limit)
+        .with("x-ratelimit-remaining", &left)
+        .with("x-ratelimit-reset", &format!("{reset}.5"))
+}
+
+fn too_many(wait: Duration) -> Reply {
+    named_error("RATE_LIMIT_EXCEEDED").with("retry-after", &wait.as_secs().max(1))
 }
 
 fn authorize(account: &Account, ask: &Ask, path: &str) -> Result<(), Reply> {
@@ -222,28 +250,33 @@ fn authorize(account: &Account, ask: &Ask, path: &str) -> Result<(), Reply> {
     if token != account.token || !account.token_works {
         return Err(named_error("BAD_TOKEN"));
     }
-    // MODEL: without a plan the account page still answers and everything else says this.
-    if !account.subscribed && path != "user/me" {
+    // Measured: these two still answer without a plan.
+    let free = ["user/me", "torrents/checkcached"].contains(&path);
+    if !account.user.subscribed && !free {
         return Err(named_error("PLAN_RESTRICTED_FEATURE"));
     }
     Ok(())
 }
 
-fn handle(api: &Api, account: &mut Account, ask: &Ask, path: &str, now: Duration) -> Reply {
-    let reply = match path {
+fn handle(
+    api: &Api,
+    account: &mut Account,
+    ask: &Ask,
+    path: &str,
+    now: Duration,
+) -> Result<Reply, Reply> {
+    match path {
         "user/me" => Ok(user(api, account, now)),
         "torrents/createtorrent" => create(api, account, ask, now),
         "torrents/mylist" => list(api, account, ask, now),
         "torrents/myitem" => item(api, account, ask, now),
         "torrents/checkcached" => cached(account, ask, now),
         "torrents/requestdl" => link(api, account, ask, now),
-        "torrents/controltorrent" => control(api, account, ask),
+        "torrents/controltorrent" => control(account, ask),
         "queued/getqueued" => queued(api, account, ask),
-        "queued/controlqueued" => control_queued(account, ask, now),
         // Documented: both old endpoints for the queue always answer this.
-        _ => Ok(named_error("DEPRECATED")),
-    };
-    reply.unwrap_or_else(|refusal| refusal)
+        _ => Err(named_error("DEPRECATED")),
+    }
 }
 
 /// A boolean parameter as the API's framework reads it.
@@ -279,29 +312,29 @@ fn number(ask: &Ask, name: &str) -> Result<Option<u64>, Reply> {
 
 fn user(api: &Api, account: &Account, now: Duration) -> Reply {
     let month = Duration::from_hours(30 * 24);
-    let expires = if account.subscribed {
+    let expires = if account.user.subscribed {
         api.clock.utc(now + month)
     } else {
         api.clock.utc(Duration::ZERO)
     };
     let data = json!({
-        "id": account.user_id,
+        "id": account.user.id,
         "user_referral": "placeholder-referral",
         "created_at": api.clock.utc(Duration::ZERO),
         "updated_at": api.clock.utc(now),
         "email": "user@example.com",
         // Documented: 0 is Free, 1 Essential, 2 Pro and 3 Standard.
-        "plan": u8::from(account.subscribed),
+        "plan": u8::from(account.user.subscribed),
         "total_downloaded": 0,
         "customer": "placeholder-customer",
-        "is_subscribed": account.subscribed,
+        "is_subscribed": account.user.subscribed,
         "premium_expires_at": expires,
         "cooldown_until": null,
         "auth_id": auth_id(account),
         "base_email": "user@example.com",
         "total_bytes_downloaded": 0,
         "total_bytes_uploaded": 0,
-        "torrents_downloaded": account.items.len(),
+        "torrents_downloaded": account.user.items.len(),
         "web_downloads_downloaded": 0,
         "usenet_downloads_downloaded": 0,
         "additional_concurrent_slots": 0,
@@ -315,19 +348,23 @@ fn user(api: &Api, account: &Account, now: Duration) -> Reply {
 }
 
 fn auth_id(account: &Account) -> String {
-    format!("placeholder-user-{}", account.user_id)
+    format!("placeholder-user-{}", account.user.id)
 }
 
 fn create(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<Reply, Reply> {
     if ask.broken_form || ask.form.is_empty() {
         return Err(named_error("BAD_REQUEST").with_data(json!("Missing boundary in multipart.")));
     }
-    if ask.form.contains_key("name") {
-        return Err(not_modelled("a name for the item"));
+    // `as_queued` beats `add_only_if_cached` at the real service. No client of ours may
+    // send it.
+    if let Some(name) = ["name", "as_queued"]
+        .iter()
+        .find(|name| ask.form.contains_key(**name))
+    {
+        return Err(not_modelled(&format!("the createtorrent field {name}")));
     }
     let set = |name| flag("body", name, ask.field(name), false);
     let only_if_cached = set("add_only_if_cached")?;
-    let as_queued = set("as_queued")?;
     let details = set("details")?;
     let mut source = match (ask.field("magnet"), ask.form.get("file")) {
         (Some(_), Some(_)) => return Err(named_error("TOO_MANY_OPTIONS")),
@@ -350,6 +387,12 @@ fn create(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<
         }
     };
     source.allow_zip = flag("body", "allow_zip", ask.field("allow_zip"), true)?;
+    // Documented: 3 is "don't seed". MODEL: 1, the default, lets a torrent seed.
+    source.seeds = match ask.field("seed") {
+        None | Some("1" | "2") => true,
+        Some("3") => false,
+        Some(_) => return Err(invalid("body", "seed", "Input should be 1, 2 or 3", "enum")),
+    };
     if source
         .pack
         .as_ref()
@@ -359,46 +402,54 @@ fn create(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<
     }
 
     let cached = source.supply == Supply::Cached;
-    // Documented: `as_queued` beats `add_only_if_cached`. A queued torrent is added
-    // whether it is cached or not.
-    if only_if_cached && !as_queued && !cached {
-        return Err(named_error("DOWNLOAD_NOT_CACHED"));
-    }
-    // Documented: only uncached adds count here.
-    if !cached && let Err(wait) = account.uncached_adds.hit(now) {
+    // Documented: only uncached adds count here. Measured: refused strict adds count too,
+    // which the document denies.
+    if !cached && let Err(wait) = account.user.adds.hit(now) {
         return Err(error("RATE_LIMIT_EXCEEDED", "60 per 1 hour")
             .with("retry-after", &wait.as_secs().max(1)));
     }
-    if account.queue.iter().any(|w| w.source.hash == source.hash) {
+    if only_if_cached && !cached {
+        return Err(named_error("DOWNLOAD_NOT_CACHED"));
+    }
+    let mut waiting = account.user.queue.iter();
+    if waiting.any(|w| w.source.hash == source.hash) {
         return Err(named_error("DIFF_ISSUE"));
     }
-    let known = account.items.iter().find(|item| item.hash == source.hash);
-    // MODEL: what an add of a hash does that is in the account already.
-    match (api.options.repeat_add, known) {
-        (RepeatAdd::SameItem, Some(item)) => {
-            let detail = "Found Cached Torrent. Using Cached Torrent.";
-            let item = item.clone();
-            return Ok(success(detail, added(api, account, &item, details, now)));
+    let mut items = account.user.items.iter();
+    match api.options.repeat_add {
+        RepeatAdd::NewItem => {}
+        repeat => {
+            if let Some(item) = items.find(|item| item.hash == source.hash) {
+                if repeat == RepeatAdd::Refuse {
+                    return Err(named_error("DUPLICATE_ITEM"));
+                }
+                let detail = "Found Cached Torrent. Using Cached Torrent.";
+                return Ok(success(detail, added(api, account, item, details, now)));
+            }
         }
-        (RepeatAdd::Refuse, Some(_)) => return Err(named_error("DUPLICATE_ITEM")),
-        _ => {}
     }
-    if as_queued {
-        return Ok(enqueue(account, source, now));
-    }
-    if !cached && account.active(now) >= api.options.active_limit {
-        return Err(named_error("ACTIVE_LIMIT").with_data(json!({
-            "active_limit": api.options.active_limit,
-            "current_active_downloads": account.active(now),
-        })));
+    let hash = source.hash.clone();
+    if !cached {
+        let full = account.active(now) >= api.options.active_limit;
+        if full && api.options.when_full == WhenFull::Refuse {
+            return Err(limit_error(api, account, "ACTIVE_LIMIT"));
+        }
+        account.downloads_started.push(hash.clone());
+        if full {
+            let name = source.pack.as_ref().map(|pack| pack.name().to_owned());
+            let name = name.unwrap_or_else(|| source.label.clone());
+            let id = account.enqueue(source, now, false);
+            let data = json!({ "hash": hash, "name": name, "queued_id": id.parse::<u64>().ok() });
+            account.created.push(id);
+            // Documented: this reply has no `error` field.
+            let detail = "Torrent queued successfully.";
+            let body = json!({ "success": true, "detail": detail, "data": data });
+            return Ok(Reply::json(200, body));
+        }
     }
 
     let item = account.add(source, now).clone();
-    account.snapshots.clear();
     account.created.push(item.id.clone());
-    if !cached {
-        account.downloads_started.push(item.hash.clone());
-    }
     let detail = if cached {
         "Found Cached Torrent. Using Cached Torrent."
     } else {
@@ -407,9 +458,11 @@ fn create(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<
     Ok(success(detail, added(api, account, &item, details, now)))
 }
 
-/// What an add answers. Documented: `details` has fewer fields than a list entry, and its
-/// `files` are empty rather than null while the torrent downloads.
+/// What an add answers. Documented: `details` has fewer fields than a list entry, its
+/// `files` are empty rather than null while the torrent downloads, and it can be null.
 fn added(api: &Api, account: &Account, item: &Item, details: bool, now: Duration) -> Value {
+    const FIELDS: &str = "id auth_id hash name size active created_at updated_at download_state \
+                          progress download_present download_finished files cached cached_at tags";
     let id: u64 = item.id.parse().unwrap_or_default();
     let mut data = json!({
         "hash": item.hash,
@@ -418,58 +471,17 @@ fn added(api: &Api, account: &Account, item: &Item, details: bool, now: Duration
     });
     if details {
         let full = entry(api, account, item, now, true);
-        let mut short = serde_json::Map::new();
-        for key in [
-            "id",
-            "auth_id",
-            "hash",
-            "name",
-            "size",
-            "active",
-            "created_at",
-            "updated_at",
-            "download_state",
-            "progress",
-            "download_present",
-            "download_finished",
-            "files",
-            "cached",
-            "cached_at",
-            "tags",
-        ] {
-            short.insert(key.to_owned(), full[key].clone());
+        let field = |key: &str| (key.to_owned(), full[key].clone());
+        data["details"] = FIELDS.split_whitespace().map(field).collect();
+        if full["files"].is_null() {
+            data["details"]["files"] = json!([]);
         }
-        if short["files"].is_null() {
-            short["files"] = json!([]);
+        // MODEL: it is null while the service only has a magnet.
+        if item.phase(now, &account.timings) == Phase::Resolving {
+            data["details"] = Value::Null;
         }
-        data["details"] = Value::Object(short);
     }
     data
-}
-
-fn enqueue(account: &mut Account, source: Source, now: Duration) -> Reply {
-    let id = account.new_id();
-    let name = source
-        .pack
-        .as_ref()
-        .map_or_else(|| source.label.clone(), |pack| pack.name().to_owned());
-    let data = json!({ "hash": source.hash, "name": name, "queued_id": id });
-    account.created.push(id.to_string());
-    if source.supply != Supply::Cached {
-        // It starts as soon as a slot is free, so it counts from here.
-        account.downloads_started.push(source.hash.clone());
-    }
-    account.queue.push(Waiting {
-        id,
-        source,
-        since: now,
-        users: false,
-    });
-    // Documented: this reply has no `error` field.
-    Reply::json(
-        200,
-        json!({ "success": true, "detail": "Torrent queued successfully.", "data": data }),
-    )
 }
 
 /// An item as `mylist` and `myitem` show it, seen at `now`.
@@ -477,37 +489,58 @@ fn entry(api: &Api, account: &Account, item: &Item, now: Duration, with_files: b
     let timings = &account.timings;
     let phase = item.phase(now, timings);
     let total = item.total();
-    // MODEL: a magnet has no size until its files are known.
-    let size = if phase == Phase::Resolving { 0 } else { total };
+    let known = phase != Phase::Resolving;
+    // Measured: first `metaDL` without a size, and after about 10 seconds `checking` with a
+    // size of -1. The name is the hash.
+    let searching = now.saturating_sub(item.added) >= Duration::from_secs(10);
     let (state, done, speed, seeds) = match &phase {
+        Phase::Resolving if searching => ("checking", 0, 0, 0),
         Phase::Resolving => ("metaDL", 0, 0, 0),
         // MODEL: qBittorrent's word for a torrent that waits.
         Phase::Queued | Phase::Waiting => ("queuedDL", 0, 0, 0),
         Phase::Downloading { done, speed: 0, .. } => ("stalled (no seeds)", *done, 0, 0),
         Phase::Downloading { done, speed, seeds } => ("downloading", *done, *speed, *seeds),
-        // Documented: `completed` does not mean that the files can be fetched.
-        Phase::Finishing => ("completed", total, 0, 0),
+        // Measured: `download_finished` is true in all three, and there are no files yet.
+        // The word and the progress go back once.
+        Phase::Finishing { done: 0..400 } => ("processing", total, 0, 0),
+        Phase::Finishing { done: 400..700 } => ("downloading", total - total / 100, 0, 0),
+        Phase::Finishing { .. } => ("uploading (no peers)", total, 0, 0),
         Phase::Ready if item.cached() => ("cached", total, 0, 0),
-        // MODEL: a finished download seeds.
-        Phase::Ready => ("uploading", total, 0, 0),
+        Phase::Ready if item.seeds => ("uploading", total, 0, 0),
+        // Measured: a complete item that does not seed can say this.
+        Phase::Ready => ("stalled (no seeds)", total, 0, 0),
         Phase::Failed { done, state } => (state.as_str(), *done, 0, 0),
-        // MODEL: the word for an item whose files are gone.
         Phase::Expired => ("expired", total, 0, 0),
     };
+    let size = match (known, searching) {
+        (true, _) => json!(total),
+        (false, false) => json!(0),
+        (false, true) => json!(-1),
+    };
+    let name = if known { item.name() } else { &item.hash };
     let ready = phase == Phase::Ready;
-    let whole = matches!(phase, Phase::Ready | Phase::Finishing | Phase::Expired);
-    let progress = if whole { 1.0 } else { ratio(done, total) };
+    // Measured: an item that lost its files still says that its download has finished.
+    let whole = matches!(
+        phase,
+        Phase::Ready | Phase::Finishing { .. } | Phase::Expired
+    ) || state == "reported missing";
+    let progress = ratio(done, total);
     let left = total.saturating_sub(done);
     let since = item.ready_at(timings);
+    let (hash, others) = if item.has_shape(Shape::OtherHash) {
+        (sha1_hex(item.hash.as_bytes()), vec![item.hash.as_str()])
+    } else {
+        (item.hash.clone(), Vec::new())
+    };
     let mut entry = json!({
         "id": item.id.parse::<u64>().unwrap_or_default(),
         "auth_id": auth_id(account),
         "server": 1,
-        "hash": item.hash,
-        "name": item.name(),
+        "hash": hash,
+        "name": name,
         "magnet": item.magnet,
         "size": size,
-        "active": phase.is_active(),
+        "active": item.is_active(now, timings),
         "created_at": api.clock.utc(item.added),
         "updated_at": api.clock.utc(now),
         "download_state": state,
@@ -517,7 +550,7 @@ fn entry(api: &Api, account: &Account, item: &Item, now: Duration, with_files: b
         "progress": progress,
         "download_speed": speed,
         "upload_speed": 0,
-        "eta": left.checked_div(speed).unwrap_or(0),
+        "eta": if whole { Some(0) } else { left.checked_div(speed) }.unwrap_or(UNKNOWN_ETA),
         "torrent_file": item.magnet.is_none(),
         "download_present": ready,
         "download_path": ready.then(|| item.name()),
@@ -526,15 +559,16 @@ fn entry(api: &Api, account: &Account, item: &Item, now: Duration, with_files: b
         "tracker": null,
         "total_uploaded": 0,
         "total_downloaded": done,
-        "cached": item.cached(),
+        // Measured: true once the files are there, whoever fetched them.
+        "cached": ready || item.cached(),
         "owner": auth_id(account),
-        "seed_torrent": false,
+        "seed_torrent": item.seeds,
         "allow_zipped": true,
         "long_term_seeding": false,
         "tracker_message": null,
         "cached_at": ready.then(|| api.clock.utc(since)),
         "private": item.pack.as_ref().is_some_and(Pack::is_private),
-        "alternative_hashes": [],
+        "alternative_hashes": others,
         "tags": [],
         "airlocked": false,
     });
@@ -542,13 +576,17 @@ fn entry(api: &Api, account: &Account, item: &Item, now: Duration, with_files: b
         let top = item
             .pack
             .as_ref()
-            .filter(|pack| pack.has_folder() && api.options.top_folder)
+            .filter(|_| api.options.top_folder)
             .map(Pack::name);
         // Documented: `files` is null until the download has finished.
-        let files: Option<Vec<Value>> =
-            ready.then(|| item.files.iter().map(|f| file(item, f, top)).collect());
-        entry["files"] = json!(files);
-        entry["expires_at"] = json!(ready.then(|| api.clock.utc(since + KEPT)));
+        // Measured: they do not come in the order of their ids.
+        let mut files: Vec<&RemoteFile> = item.files.iter().collect();
+        files.sort_by_key(|file| mix(u64::from(file.id)));
+        let files = files.into_iter().map(|f| file(item, f, top));
+        entry["files"] = json!(ready.then(|| files.collect::<Vec<_>>()));
+        // Measured: null for an item from the cache.
+        let ends = (ready && !item.cached()).then(|| api.clock.utc(since + timings.keep));
+        entry["expires_at"] = json!(ends);
     }
     entry
 }
@@ -562,7 +600,7 @@ fn ratio(done: u64, total: u64) -> f64 {
 }
 
 fn file(item: &Item, file: &RemoteFile, top: Option<&str>) -> Value {
-    // MODEL: `name` starts with the torrent's top folder, and an archive has none.
+    // MODEL: an archive has no folder.
     let name = match top {
         Some(top) if !file.zipped => format!("{top}/{}", file.path),
         _ => file.path.clone(),
@@ -570,8 +608,8 @@ fn file(item: &Item, file: &RemoteFile, top: Option<&str>) -> Value {
     json!({
         "id": file.id,
         "md5": null,
-        // MODEL: stable for the same content. The algorithm is not documented.
-        "hash": file.content.digest(),
+        // Measured: the info hash, for every file. It says nothing about the file.
+        "hash": item.hash,
         "name": name,
         "size": file.size,
         "zipped": file.zipped,
@@ -584,7 +622,8 @@ fn file(item: &Item, file: &RemoteFile, top: Option<&str>) -> Value {
     })
 }
 
-/// The items as last read, or as they are now when that is too old.
+/// The items as last read, or as they are now when that is too old. Measured:
+/// `bypass_cache` is up to date, and nothing refreshes the old answer for anybody else.
 fn snapshot(
     account: &mut Account,
     key: &str,
@@ -592,22 +631,13 @@ fn snapshot(
     now: Duration,
     read: impl Fn(&Account) -> Vec<Item>,
 ) -> (Duration, Vec<Item>) {
-    let most = if fresh { FRESH_AGE } else { LIST_AGE };
-    if let Some(known) = account.snapshots.get(key)
-        && now.saturating_sub(known.taken) < most
-        && !(fresh && known.outdated)
-    {
-        return (known.taken, known.items.clone());
+    let known = account.user.snapshots.get(key).filter(|_| !fresh);
+    if let Some((taken, items)) = known.filter(|(taken, _)| now.saturating_sub(*taken) < LIST_AGE) {
+        return (*taken, items.clone());
     }
-    // MODEL: a change through the API ends the cached answers. Progress does not.
-    let items = read(account);
-    let snapshot = Snapshot {
-        taken: now,
-        items: items.clone(),
-        outdated: false,
-    };
-    account.snapshots.insert(key.to_owned(), snapshot);
-    (now, items)
+    let seen = (now, read(account));
+    account.user.snapshots.insert(key.to_owned(), seen.clone());
+    seen
 }
 
 fn list(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<Reply, Reply> {
@@ -636,7 +666,7 @@ fn list(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<Re
         .map(|(_, value)| value.to_lowercase())
         .collect();
     let offset = number(ask, "offset")?.unwrap_or(0);
-    // MODEL: 1000 is the most as well as the default.
+    // Measured: 1000 is the most as well as the documented default.
     let limit = number(ask, "limit")?.unwrap_or(1000).min(1000);
 
     let (seen, items) = snapshot(account, "list", fresh, now, |account| account.listed(now));
@@ -670,7 +700,10 @@ fn item(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<Re
     };
     let fresh = flag("query", "bypass_cache", ask.param("bypass_cache"), false)?;
     let files = flag("query", "files", ask.param("files"), true)?;
-    let read = |account: &Account| account.item(&id).cloned().into_iter().collect();
+    let read = |account: &Account| {
+        let item = account.user.item(&id).filter(|item| item.appears <= now);
+        item.cloned().into_iter().collect()
+    };
     let (seen, items) = snapshot(account, &id, fresh, now, read);
     Ok(match items.first() {
         None => nothing("No torrents found for this user."),
@@ -758,7 +791,7 @@ fn link(api: &Api, account: &Account, ask: &Ask, now: Duration) -> Result<Reply,
     let redirect = flag("query", "redirect", ask.param("redirect"), false)?;
     let append_name = flag("query", "append_name", ask.param("append_name"), false)?;
 
-    let Some(item) = account.item(&id.to_string()) else {
+    let Some(item) = account.user.item_or_gone(&id.to_string()) else {
         return Err(named_error("ITEM_NOT_FOUND"));
     };
     if item.phase(now, &account.timings) != Phase::Ready {
@@ -772,19 +805,13 @@ fn link(api: &Api, account: &Account, ask: &Ask, now: Duration) -> Result<Reply,
         let detail = "File not found in this torrent. Please check the file ID and try again.";
         return Err(error("ITEM_NOT_FOUND", detail));
     };
-    if account.quota_spent {
-        return Err(
-            named_error("DAILY_BANDWIDTH_LIMIT_EXCEEDED").with_data(json!({
-                "daily_bandwidth_limit": DAILY_BYTES,
-                "daily_bandwidth_usage": DAILY_BYTES,
-            })),
-        );
+    if account.user.quota_spent {
+        return Err(limit_error(api, account, "DAILY_BANDWIDTH_LIMIT_EXCEEDED"));
     }
-    // MODEL: every call makes a new link.
-    let mut url = api.host.link(file.served(&item.hash));
+    let mut url = api.host.link(&item.id, file.served(&item.hash));
     if append_name {
         let name = url::form_urlencoded::byte_serialize(file.name().as_bytes());
-        url = format!("{url}?filename={}", name.collect::<String>());
+        url = format!("{url}&filename={}", name.collect::<String>());
     }
     if redirect {
         return Ok(Reply::new(307, None).with("location", &url));
@@ -795,7 +822,7 @@ fn link(api: &Api, account: &Account, ask: &Ask, now: Duration) -> Result<Reply,
     ))
 }
 
-fn control(api: &Api, account: &mut Account, ask: &Ask) -> Result<Reply, Reply> {
+fn control(account: &mut Account, ask: &Ask) -> Result<Reply, Reply> {
     let Some(body) = &ask.json else {
         return Err(invalid("body", "operation", "Field required", "missing"));
     };
@@ -809,7 +836,12 @@ fn control(api: &Api, account: &mut Account, ask: &Ask) -> Result<Reply, Reply> 
     }
     let all = body["all"] == json!(true);
     let ids: Vec<String> = if all {
-        account.items.iter().map(|item| item.id.clone()).collect()
+        account
+            .user
+            .items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect()
     } else {
         let Some(id) = body["torrent_id"].as_u64() else {
             let detail = "You must provide a torrent ID.";
@@ -818,16 +850,13 @@ fn control(api: &Api, account: &mut Account, ask: &Ask) -> Result<Reply, Reply> 
         vec![id.to_string()]
     };
     for id in ids {
-        let Some(item) = account.change(&id, Call::Control) else {
-            return Err(named_error("NOT_OWNER"));
-        };
-        let hash = item.hash.clone();
+        if account.change(&id, Call::Control).is_none() {
+            // Measured: not the documented `NOT_OWNER`.
+            return Err(named_error("DATABASE_ERROR"));
+        }
         if operation == "delete" {
             account.remove(&id);
             account.deleted.push(id);
-            if !api.options.links_outlive_item {
-                api.host.end_links(&hash);
-            }
         }
     }
     Ok(success(
@@ -847,6 +876,7 @@ fn queued(api: &Api, account: &Account, ask: &Ask) -> Result<Reply, Reply> {
     let limit = number(ask, "limit")?.unwrap_or(1000);
     let torrents = ask.param("type").is_none_or(|kind| kind == "torrent");
     let mut entries: Vec<Value> = account
+        .user
         .queue
         .iter()
         .filter(|w| torrents && wanted.is_none_or(|id| id == w.id))
@@ -882,42 +912,5 @@ fn queued(api: &Api, account: &Account, ask: &Ask) -> Result<Reply, Reply> {
     Ok(success(
         "Queued downloads list retrieved successfully.",
         data,
-    ))
-}
-
-fn control_queued(account: &mut Account, ask: &Ask, now: Duration) -> Result<Reply, Reply> {
-    let body = ask.json.clone().unwrap_or_default();
-    let operation = body["operation"].as_str().unwrap_or_default();
-    if !["delete", "start"].contains(&operation) {
-        let detail = "Invalid operation. Please use one of the following: 'delete', 'start'.";
-        return Err(error("INVALID_OPTION", detail));
-    }
-    let all = body["all"] == json!(true);
-    let id = body["queued_id"].as_u64();
-    let (chosen, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut account.queue)
-        .into_iter()
-        .partition(|w| all || id == Some(w.id));
-    account.queue = rest;
-    if chosen.is_empty() {
-        let detail = "Requested Queued Download does not exist for this user.";
-        return Err(error("ITEM_NOT_FOUND", detail));
-    }
-    for waiting in chosen {
-        if waiting.users {
-            account.touched.push(super::Touch {
-                id: waiting.id.to_string(),
-                call: Call::Queued,
-            });
-        }
-        if operation == "start" {
-            account.add(waiting.source, now);
-            account.snapshots.clear();
-        } else {
-            account.deleted.push(waiting.id.to_string());
-        }
-    }
-    Ok(success(
-        "Queued download deleted successfully.",
-        Value::Null,
     ))
 }

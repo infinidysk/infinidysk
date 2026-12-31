@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use infinidysk_testkit::debrid::{
     ApiFault, Call, FakeDebrid, ListChange, Options, Pack, RepeatAdd, Shape, Stage, Supply, When,
+    WhenFull,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::client::{Client, reply};
+use crate::client::{Client, files, reply};
 
 const LIST: &str = "/v1/api/torrents/mylist?bypass_cache=true";
 const NONE: [String; 0] = [];
@@ -23,7 +24,7 @@ fn ids(list: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_strict_add_starts_nothing_unless_it_is_also_queued() {
+async fn a_strict_add_starts_nothing() {
     let service = FakeDebrid::torbox().await.unwrap();
     let client = Client::new(&service);
     let pack = pack();
@@ -42,99 +43,137 @@ async fn a_strict_add_starts_nothing_unless_it_is_also_queued() {
         (service.created(), service.downloads_started()),
         (NONE.into(), NONE.into())
     );
-
-    // Documented: `as_queued` wins.
+    // It would start a download at the real service. Nobody here may send it.
     let queued = [strict[0], strict[1], ("as_queued", b"true")];
-    let (status, body) = client.create(&queued).await.unwrap();
-    assert_eq!(status, 200);
-    assert!(body.get("error").is_none() && body["data"]["queued_id"].is_u64());
-    assert_eq!(service.downloads_started(), [pack.hash()]);
+    assert_eq!(client.create(&queued).await.unwrap().0, 501);
+    // Nobody can have the content of a magnet that nobody knows.
+    let mut options = Options::torbox();
+    options.unknown = Supply::Cached;
+    let service = FakeDebrid::start(options).await.unwrap();
+    let answer = Client::new(&service).create(&strict).await.unwrap();
+    assert_eq!(answer.0, 404);
+}
+
+#[tokio::test]
+async fn an_add_waits_or_is_refused_while_all_slots_are_taken() {
+    let mut options = Options::torbox();
+    options.active_limit = 1;
+    let service = FakeDebrid::start(options.clone()).await.unwrap();
+    let client = Client::new(&service);
+    let packs = [Pack::single("a.mkv", 1_000), Pack::single("b.mkv", 1_000)];
+    let [first, second] = &packs;
+    let add = async |client: &Client<'_>, pack: &Pack, seed: &str| {
+        let fields = [("file", pack.torrent()), ("seed", seed.as_bytes())];
+        client.create(&fields).await.unwrap()
+    };
+    for pack in &packs {
+        service.hold(pack, Supply::Download { rate: 1_000 });
+    }
+    add(&client, first, "1").await;
+    let (status, body) = add(&client, second, "3").await;
+    assert_eq!((status, body.get("error")), (200, None));
+    assert!(body["data"]["queued_id"].is_u64() && body["data"].get("torrent_id").is_none());
+    assert_eq!(service.downloads_started(), [first.hash(), second.hash()]);
     let (_, list) = client.get("/v1/api/queued/getqueued").await;
-    assert_eq!(list["data"][0]["hash"], pack.hash());
-    service.advance(Duration::from_secs(30));
+    assert_eq!(list["data"][0]["hash"], second.hash());
+    assert_eq!(add(&client, second, "3").await.1["error"], "DIFF_ISSUE");
+
+    // The first one seeds, so it keeps its slot until it ends after 30 days.
+    let state = async |position: usize| {
+        let item = client.item(&service.items()[position].id).await;
+        let word = item["download_state"].as_str().unwrap().to_owned();
+        let present = item["download_present"] == true;
+        (
+            word,
+            item["active"] == true,
+            item["seed_torrent"] == true,
+            present,
+        )
+    };
+    service.advance(Duration::from_hours(4));
     assert_eq!(service.items().len(), 1);
+    assert_eq!(state(0).await, ("uploading".to_owned(), true, true, true));
+    service.advance(Duration::from_hours(30 * 24));
+    assert_eq!(state(1).await.0, "expired");
+    service.advance(Duration::from_secs(20));
+    let complete = ("stalled (no seeds)".to_owned(), false, false, true);
+    assert_eq!(state(0).await, complete);
     let (status, body) = client.get("/v1/api/queued/getqueued").await;
     assert_eq!((status, &body["success"]), (404, &json!(true)));
     let (status, body) = client.get("/v1/api/torrents/getqueued").await;
     assert_eq!((status, &body["error"]), (410, &json!("DEPRECATED")));
+
+    options.when_full = WhenFull::Refuse;
+    let service = FakeDebrid::start(options).await.unwrap();
+    let client = Client::new(&service);
+    service.hold(first, Supply::NoMetadata);
+    add(&client, first, "3").await;
+    let (status, body) = add(&client, second, "3").await;
+    assert_eq!((status, &body["error"]), (429, &json!("ACTIVE_LIMIT")));
+    let data = json!({ "active_limit": 1, "current_active_downloads": 1 });
+    assert_eq!(body["data"], data);
 }
 
 #[tokio::test]
-async fn a_download_shows_no_files_until_they_can_be_fetched() {
+async fn a_download_goes_back_and_forth_before_its_files_are_there() {
     let service = FakeDebrid::torbox().await.unwrap();
     let client = Client::new(&service);
     let pack = Pack::single("placeholder-file.mkv", 1_000_000);
     service.hold(&pack, Supply::Download { rate: 10_000 });
     let magnet = pack.magnet();
-    let (status, body) = client
-        .create(&[("magnet", magnet.as_bytes()), ("details", b"true")])
-        .await
-        .unwrap();
-    assert_eq!(
-        (status, &body["data"]["details"]["files"]),
-        (200, &json!([]))
-    );
+    let fields: [(&str, &[u8]); 2] = [("magnet", magnet.as_bytes()), ("details", b"true")];
+    let (status, body) = client.create(&fields).await.unwrap();
+    assert_eq!((status, &body["data"]["details"]), (200, &Value::Null));
     let id = body["data"]["torrent_id"].to_string();
     assert_eq!(service.downloads_started(), [pack.hash()]);
     let seen = async |seconds: u64| {
         service.advance(Duration::from_secs(seconds));
-        client.item(&id).await
+        let item = client.item(&id).await;
+        let word = item["download_state"].as_str().unwrap().to_owned();
+        (word, item["progress"].as_f64().unwrap(), item)
     };
 
-    let item = client.item(&id).await;
-    assert_eq!(
-        (&item["download_state"], &item["size"]),
-        (&json!("metaDL"), &json!(0))
+    let (word, progress, item) = seen(50).await;
+    assert!(
+        word == "downloading" && (0.45..0.55).contains(&progress),
+        "{word} {progress}"
     );
-    let item = seen(50).await;
-    assert_eq!(item["download_state"], "downloading");
     assert_eq!(
-        (&item["files"], &item["download_present"]),
+        (&item["files"], &item["download_finished"]),
         (&Value::Null, &json!(false))
     );
-    let progress = item["progress"].as_f64().unwrap();
-    assert!((0.45..0.55).contains(&progress), "{progress}");
-    let (status, body) = client.link(&id, 0).await;
-    assert_eq!(
-        (status, &body["error"]),
-        (404, &json!("DOWNLOAD_NOT_CACHED"))
-    );
+    for (seconds, expected, done) in [
+        (51, "processing", 1.0),
+        (4, "downloading", 0.99),
+        (3, "uploading (no peers)", 1.0),
+    ] {
+        let (word, progress, item) = seen(seconds).await;
+        assert_eq!((word.as_str(), progress), (expected, done));
+        assert_eq!(
+            (&item["files"], &item["download_present"]),
+            (&Value::Null, &json!(false))
+        );
+        assert_eq!(item["download_finished"], true);
+        let (status, body) = client.link(&id, 0).await;
+        assert_eq!(
+            (status, &body["error"]),
+            (404, &json!("DOWNLOAD_NOT_CACHED"))
+        );
+    }
 
-    let item = seen(60).await;
-    assert_eq!(item["download_state"], "uploading");
+    let (word, _, item) = seen(5).await;
     assert_eq!(
-        (&item["cached"], &item["progress"]),
-        (&json!(false), &json!(1.0))
+        (word.as_str(), &item["cached"]),
+        ("uploading", &json!(true))
     );
-    assert_eq!(item["files"][0]["name"], "placeholder-file.mkv");
+    let file = &item["files"][0];
+    assert_eq!(file["name"], "placeholder-file.mkv/placeholder-file.mkv");
+    assert_eq!(file["hash"], pack.hash(), "it says nothing about the file");
     let read = client.read(&client.url(&id, 0).await, 0..9).await;
     assert!(pack.matches(0, 0, &read.bytes));
-}
-
-#[tokio::test]
-async fn completed_is_not_ready() {
-    let mut options = Options::torbox();
-    options.timings.finish = Duration::from_hours(1);
-    let service = FakeDebrid::start(options).await.unwrap();
-    let client = Client::new(&service);
-    let pack = pack();
-    service.hold(
-        &pack,
-        Supply::Download {
-            rate: 1_000_000_000,
-        },
-    );
-    let (_, body) = client.create(&[("file", pack.torrent())]).await.unwrap();
-    let id = body["data"]["torrent_id"].to_string();
-    service.advance(Duration::from_secs(5));
-    let item = client.item(&id).await;
-    assert_eq!(item["download_state"], "completed");
-    assert_eq!(
-        (&item["files"], &item["download_present"]),
-        (&Value::Null, &json!(false))
-    );
-    service.advance(Duration::from_hours(1));
-    assert!(client.item(&id).await["files"].is_array());
+    // From now on everybody can have it.
+    let path = format!("/v1/api/torrents/checkcached?hash={}", pack.hash());
+    assert!(client.get(&path).await.1["data"][pack.hash()].is_object());
 }
 
 #[tokio::test]
@@ -149,7 +188,7 @@ async fn slow_and_failed_downloads_never_become_ready() {
             },
             "stalled (no seeds)",
         ),
-        (Supply::NoMetadata, "metaDL"),
+        (Supply::NoMetadata, "checking"),
         (
             Supply::Fails {
                 rate: 1_000,
@@ -173,6 +212,12 @@ async fn slow_and_failed_downloads_never_become_ready() {
         let item = client.item(&id).await;
         assert_eq!(item["download_state"], state);
         assert_eq!(item["files"], Value::Null);
+        // Measured: a magnet without its files has a size of -1 and the hash as its name.
+        let unknown = state == "checking";
+        assert_eq!(
+            (item["size"] == -1, item["name"] == pack.hash()),
+            (unknown, unknown)
+        );
     }
     // Nobody told the service about this one. Its torrent file says what is in it.
     let unknown = Pack::single("placeholder-file.mkv", 700);
@@ -269,36 +314,33 @@ async fn lists_page_age_and_change() {
 }
 
 #[tokio::test]
-async fn a_list_without_bypass_cache_can_be_ten_minutes_old() {
+async fn an_answer_without_bypass_cache_can_be_ten_minutes_old() {
     let service = FakeDebrid::torbox().await.unwrap();
     let client = Client::new(&service);
     let pack = Pack::single("placeholder-file.mkv", 1_000_000);
     service.hold(&pack, Supply::Download { rate: 1_000 });
-    client.create(&[("file", pack.torrent())]).await.unwrap();
-    let done = async |bypass: bool| {
+    let count = async |bypass: bool| {
         let path = format!("/v1/api/torrents/mylist?bypass_cache={bypass}");
         let (_, body) = client.get(&path).await;
-        body["data"][0]["total_downloaded"].as_u64().unwrap() / 100_000
+        let done = body["data"][0]["total_downloaded"].as_u64();
+        (
+            body["data"].as_array().map_or(0, Vec::len),
+            done.map(|done| done / 100_000),
+        )
     };
-    assert_eq!(done(false).await, 0);
+    let other = service.users_item(&Pack::single("placeholder-other.mkv", 5), Stage::Ready);
+    assert_eq!(count(false).await.0, 1);
+    // Neither an add, nor progress, nor a delete by anybody refreshes it.
+    client.create(&[("file", pack.torrent())]).await.unwrap();
     service.advance(Duration::from_secs(300));
-    assert_eq!(done(false).await, 0);
-    assert_eq!(done(true).await, 3);
-    assert_eq!(done(false).await, 3);
-    service.advance(Duration::from_secs(600));
-    assert_eq!(done(false).await, 9);
-
-    // The user deletes the item on the website. Only a client that insists sees it.
-    let id = service.items()[0].id.clone();
-    let page = async |bypass: bool| {
-        let path = format!("/v1/api/torrents/myitem?id={id}&bypass_cache={bypass}");
-        client.get(&path).await.0
-    };
-    assert_eq!(page(true).await, 200);
-    service.remove_item(&id);
-    assert_eq!(done(false).await, 9);
-    assert_eq!((page(false).await, page(true).await), (200, 404));
-    assert_eq!(client.get(LIST).await.0, 404);
+    assert_eq!(count(false).await.0, 1);
+    assert_eq!(count(true).await, (2, Some(3)));
+    service.remove_item(&other);
+    service.advance(Duration::from_secs(300));
+    assert_eq!(count(false).await, (2, Some(3)));
+    assert_eq!(count(true).await, (1, Some(6)));
+    service.advance(Duration::from_mins(11));
+    assert_eq!(count(false).await, (1, Some(10)));
 }
 
 #[tokio::test]
@@ -311,24 +353,30 @@ async fn names_can_have_no_top_folder_and_padding_can_be_listed() {
     let pack = pack();
     service.hold(&pack, Supply::Cached);
     let item = client.item(&client.add(&pack).await).await;
-    let files = item["files"].as_array().unwrap();
-    assert_eq!(files.len(), pack.files().len());
-    assert_eq!(files[0]["name"], "Season 01/episode-01.mkv");
-    assert_eq!(files[1]["name"], pack.files()[1].joined());
+    let all = files(&item);
+    assert_eq!(all.len(), pack.files().len());
+    assert_eq!(all[0]["name"], "Season 01/episode-01.mkv");
+    assert_eq!(all[1]["name"], pack.files()[1].joined());
+    assert_ne!(item["files"], json!(all), "a position is not an id");
 }
 
 #[tokio::test]
-async fn a_new_item_can_reach_the_list_late() {
+async fn a_new_item_is_unknown_at_first() {
     let mut options = Options::torbox();
-    options.timings.list_delay = Duration::from_mins(1);
+    options.timings.appear = Duration::from_mins(1);
     let service = FakeDebrid::start(options).await.unwrap();
     let client = Client::new(&service);
     let pack = pack();
     service.hold(&pack, Supply::Cached);
-    let id = client.add(&pack).await;
-    assert_eq!(client.get(LIST).await.0, 404);
-    assert!(client.item(&id).await.is_object());
+    let (_, body) = client.create(&[("file", pack.torrent())]).await.unwrap();
+    let id = body["data"]["torrent_id"].to_string();
+    let page = format!("/v1/api/torrents/myitem?bypass_cache=true&id={id}");
+    assert_eq!(
+        (client.get(LIST).await.0, client.get(&page).await.0),
+        (404, 404)
+    );
     service.advance(Duration::from_mins(1));
+    assert_eq!(client.get(&page).await.0, 200);
     assert_eq!(ids(&client.get(LIST).await.1), [id]);
 }
 
@@ -356,7 +404,7 @@ async fn a_lost_reply_is_not_a_lost_change() {
     assert!(request.send().await.is_err());
     assert_eq!((service.items(), service.deleted()), (vec![], vec![id]));
     let (status, body) = client.post(path, body).await;
-    assert_eq!((status, &body["error"]), (409, &json!("NOT_OWNER")));
+    assert_eq!((status, &body["error"]), (500, &json!("DATABASE_ERROR")));
 }
 
 #[tokio::test]
@@ -371,6 +419,9 @@ async fn faults_replace_the_answer_and_then_end() {
     let (status, body) = get(ApiFault::error("AUTH_UNAVAILABLE")).await;
     assert_eq!((status, &body["error"]), (503, &json!("AUTH_UNAVAILABLE")));
     assert_eq!(get(ApiFault::error("NO_SUCH_NAME")).await.0, 501);
+    let (_, body) = get(ApiFault::error("COOLDOWN_LIMIT")).await;
+    let date = |name: &str| body["data"][name].as_str().unwrap().to_owned();
+    assert!(date("cooldown_until") > date("current_time"));
     let (status, body) = get(ApiFault::Status(502)).await;
     assert!(status == 502 && body.is_string());
     let (status, body) = get(ApiFault::Malformed).await;
@@ -393,45 +444,39 @@ async fn faults_replace_the_answer_and_then_end() {
 async fn limits_say_when_to_come_back() {
     let service = FakeDebrid::torbox().await.unwrap();
     let client = Client::new(&service);
-    service.set_request_limit(2);
-    let me = async || {
-        let request = client.request(Method::GET, "/v1/api/user/me");
-        request.send().await.unwrap()
-    };
-    assert_eq!(me().await.headers()["x-ratelimit-remaining"], "1");
-    assert_eq!(me().await.status(), 200);
-    let refused = me().await;
-    let wait: u64 = refused.headers()["retry-after"]
-        .to_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert!((55..=60).contains(&wait), "{wait}");
+    let pack = pack();
+    let id = service.users_item(&pack, Stage::Ready);
+    // Each path has its own hundred a minute.
+    for _ in 0..100 {
+        assert_eq!(client.link(&id, 0).await.0, 200);
+    }
+    let path = format!("/v1/api/torrents/requestdl?token=x&torrent_id={id}");
+    let refused = client.request(Method::GET, &path).send().await.unwrap();
+    let header = |name: &str| refused.headers()[name].to_str().unwrap().to_owned();
+    let wait: u64 = header("retry-after").parse().unwrap();
+    assert!((30..=60).contains(&wait), "{wait}");
+    assert_eq!(header("x-ratelimit-remaining"), "0");
     let (status, body) = reply(refused).await;
     assert_eq!(
         (status, &body["error"]),
         (429, &json!("RATE_LIMIT_EXCEEDED"))
     );
+    assert_eq!(client.get("/v1/api/user/me").await.0, 200);
     service.advance(Duration::from_secs(wait + 1));
-    assert_eq!(me().await.status(), 200);
+    assert_eq!(client.link(&id, 0).await.0, 200);
 
-    // 60 uncached adds an hour. Cached and strict adds do not count.
+    // 60 uncached adds an hour, and a refused strict one counts. Cached ones do not.
     service.set_request_limit(1_000);
-    let cached = pack();
-    service.hold(&cached, Supply::Cached);
-    let mut last = (0, Value::Null);
-    for n in 0..61 {
+    for n in 0..60 {
         let new = Pack::single(&format!("placeholder-{n}.mkv"), 5);
         let strict: [(&str, &[u8]); 2] = [("file", new.torrent()), ("add_only_if_cached", b"true")];
         assert_eq!(client.create(&strict).await.unwrap().0, 404);
-        client.add(&cached).await;
-        last = client.create(&strict[..1]).await.unwrap();
-        for item in service.items().iter().filter(|item| !item.ready) {
-            service.remove_item(&item.id);
-        }
+        client.create(&[("file", pack.torrent())]).await.unwrap();
     }
-    assert_eq!((last.0, &last.1["detail"]), (429, &json!("60 per 1 hour")));
-    assert_eq!(service.downloads_started().len(), 60);
+    let new = Pack::single("placeholder-60.mkv", 5);
+    let (status, body) = client.create(&[("file", new.torrent())]).await.unwrap();
+    assert_eq!((status, &body["detail"]), (429, &json!("60 per 1 hour")));
+    assert_eq!(service.downloads_started(), NONE);
 }
 
 #[tokio::test]
@@ -441,7 +486,6 @@ async fn the_account_can_lose_its_token_plan_and_quota() {
     let pack = pack();
     service.hold(&pack, Supply::Cached);
     let id = client.add(&pack).await;
-    let url = client.url(&id, 0).await;
 
     service.set_quota_spent(true);
     let (status, body) = client.link(&id, 0).await;
@@ -451,24 +495,24 @@ async fn the_account_can_lose_its_token_plan_and_quota() {
 
     service.set_subscribed(false);
     let (status, body) = client.get(LIST).await;
-    assert_eq!(
-        (status, &body["error"]),
-        (403, &json!("PLAN_RESTRICTED_FEATURE"))
-    );
+    let error = json!("PLAN_RESTRICTED_FEATURE");
+    assert_eq!((status, &body["error"]), (403, &error));
     assert_eq!(client.get("/v1/api/user/me").await.1["data"]["plan"], 0);
     service.set_subscribed(true);
 
     service.revoke_token();
     for (status, body) in [client.get(LIST).await, client.link(&id, 0).await] {
-        assert_eq!((status, &body["error"]), (401, &json!("BAD_TOKEN")));
+        assert_eq!((status, &body["error"]), (403, &json!("BAD_TOKEN")));
     }
-    assert_eq!(
-        client.read(&url, 0..5).await.status,
-        206,
-        "issued links work on"
-    );
-    service.log_in("placeholder-new-token", 2);
+
+    // Another user has another library. The first one finds theirs again.
+    service.log_in("placeholder-second-token", 2);
     assert_eq!(client.get("/v1/api/user/me").await.1["data"]["id"], 2);
+    assert_eq!((client.get(LIST).await.0, service.items()), (404, vec![]));
+    let theirs = client.add(&pack).await;
+    assert_ne!(theirs, id);
+    service.log_in("placeholder-new-token", 1);
+    assert_eq!(ids(&client.get(LIST).await.1), [id]);
 }
 
 #[tokio::test]
@@ -494,7 +538,7 @@ async fn large_packs_become_a_zip_unless_the_client_says_no() {
 #[tokio::test]
 async fn shapes_misrepresent_a_pack() {
     let file = |item: &Value, n: usize| {
-        let file = &item["files"][n];
+        let file = &files(item)[n];
         (
             file["name"].as_str().unwrap_or("").to_owned(),
             file["size"].as_u64(),
@@ -509,6 +553,7 @@ async fn shapes_misrepresent_a_pack() {
         Shape::FileMissing,
         Shape::FileExtra,
         Shape::Flattened,
+        Shape::OtherHash,
         Shape::Zipped,
         Shape::Rar,
     ] {
@@ -532,9 +577,14 @@ async fn shapes_misrepresent_a_pack() {
             Shape::Flattened => {
                 assert_eq!(file(&after, 0).0, "placeholder-pack/episode-01.mkv");
             }
+            Shape::OtherHash => {
+                assert_ne!(after["hash"], pack.hash());
+                assert_eq!(after["alternative_hashes"], json!([pack.hash()]));
+            }
             _ => {
                 assert_eq!(files, 1);
                 assert_eq!(after["files"][0]["zipped"], true);
+                assert!(file(&after, 0).1.unwrap() > pack.size());
             }
         }
     }
@@ -548,7 +598,7 @@ async fn users_items_are_watched() {
     let client = Client::new(&service);
     let pack = pack();
     let stages = [
-        (Stage::Resolving, "metaDL"),
+        (Stage::Resolving, "checking"),
         (Stage::Downloading, "downloading"),
         (Stage::Stalled, "stalled (no seeds)"),
         (Stage::Ready, "cached"),
@@ -557,12 +607,21 @@ async fn users_items_are_watched() {
             "failed (uploading)",
         ),
         (Stage::Expired, "expired"),
+        (
+            Stage::Failed("reported missing".to_owned()),
+            "reported missing",
+        ),
     ];
     let mut mine = Vec::new();
     for (stage, state) in stages {
         let id = service.users_item(&pack, stage);
         service.advance(Duration::from_hours(1));
-        assert_eq!(client.item(&id).await["download_state"], state);
+        let item = client.item(&id).await;
+        assert_eq!(item["download_state"], state);
+        // Measured: an item without its files still says that its download has finished.
+        let finished = ["cached", "expired", "reported missing"].contains(&state);
+        assert_eq!(item["download_finished"], finished);
+        assert_eq!(item["download_present"], state == "cached");
         mine.push(id);
     }
     let queued = service.users_item(&pack, Stage::Queued);
@@ -621,7 +680,7 @@ async fn requests_that_are_wrong_fail_as_documented() {
     let response = client.request(Method::GET, &path).send().await.unwrap();
     assert_eq!(response.status(), 307);
     let to = response.headers()["location"].to_str().unwrap().to_owned();
-    assert!(to.ends_with("?filename=episode-01.mkv"));
+    assert!(to.ends_with("&filename=episode-01.mkv"));
     assert_eq!(client.read(&to, 0..5).await.status, 206);
 
     let url = format!("{}/v1/api/user/me", service.url());
@@ -660,7 +719,7 @@ async fn the_evidence_holds_no_secrets() {
     let id = client.add(&pack).await;
     let url = client.url(&id, 0).await;
     client.read(&url, 0..5).await;
-    let link = url.split('/').nth(4).unwrap();
+    let link = url.split(['/', '?']).nth(4).unwrap();
     let evidence = format!(
         "{:?} {:?} {:?}",
         service.log(),

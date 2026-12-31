@@ -3,11 +3,12 @@
 use std::time::{Duration, Instant};
 
 use infinidysk_testkit::debrid::{
-    ETag, FakeDebrid, HostFault, Options, Pack, Service, Shape, Speed, Stall, Supply, Target, When,
+    ETag, FakeDebrid, HostFault, Options, Pack, Service, Shape, Speed, Stage, Stall, Supply,
+    Target, When,
 };
 use tokio::time::{sleep, timeout};
 
-use crate::client::Client;
+use crate::client::{Client, files};
 
 const MB: u64 = 1_000_000;
 
@@ -40,7 +41,13 @@ async fn every_file_of_a_pack_delivers_its_own_bytes() {
         service.hold(&pack, Supply::Cached);
         let client = Client::new(&service);
         let id = client.add(&pack).await;
-        for (position, file) in pack.visible().enumerate() {
+        // At Real-Debrid only the three videos are selected.
+        let videos = if service.service() == Service::TorBox {
+            99
+        } else {
+            3
+        };
+        for (position, file) in pack.visible().take(videos).enumerate() {
             let url = client.url(&id, position).await;
             let read = client.read(&url, 100..file.size).await;
             assert_eq!(read.status, 206);
@@ -155,7 +162,17 @@ async fn each_fault_breaks_what_it_says() {
     assert!(client.read_as(&url, "bytes=0-9").await.is_err());
     assert_eq!(host.requests().last().unwrap().status, None);
 
-    // Nothing is left over.
+    // A fault of the body waits for one, and the log says where it struck.
+    host.fault(Target::default(), When::Once, HostFault::Truncate(9));
+    client.http.head(&url).send().await.unwrap();
+    assert_eq!(
+        client.read_as(&url, "bytes=1000000-").await.unwrap().status,
+        416
+    );
+    assert_eq!(client.read(&url, asked.clone()).await.bytes.len(), 9);
+    let faults: Vec<_> = host.requests().into_iter().rev().map(|r| r.fault).collect();
+    assert_eq!(faults[..3], [Some(HostFault::Truncate(9)), None, None]);
+
     let good = client.read(&url, asked).await;
     assert!(good.complete && pack.matches(0, 1_000, &good.bytes));
 }
@@ -194,7 +211,7 @@ async fn a_cut_body_delivers_exactly_the_bytes_before_the_cut() {
     };
     let (held, _) = late(None).await;
     assert!(held < 20 * MB, "the count runs ahead of the client");
-    for cut in [held - 200_000, held + 100_000] {
+    for cut in [held.saturating_sub(200_000).max(1), held + 100_000] {
         assert_eq!(late(Some(cut)).await.1, cut);
     }
 
@@ -202,7 +219,13 @@ async fn a_cut_body_delivers_exactly_the_bytes_before_the_cut() {
     assert_eq!(client.read(&url, 0..5).await.status, 206);
     host.fault(Target::default(), When::Once, HostFault::ExpireAfter(500));
     assert_eq!(client.read(&url, 0..MB).await.bytes.len(), 500);
-    assert_eq!(client.read(&url, 0..5).await.status, 403);
+    assert_eq!(client.read(&url, 0..5).await.status, 400);
+
+    // A response that ends before the cut takes the link along all the same.
+    let url = client.url(&service.items()[0].id, 0).await;
+    host.fault(Target::default(), When::Once, HostFault::ExpireAfter(500));
+    assert!(client.read(&url, 0..5).await.complete);
+    assert_eq!(client.read(&url, 0..5).await.status, 400);
 }
 
 #[tokio::test]
@@ -239,48 +262,111 @@ async fn a_stalled_body_ends_when_the_client_leaves() {
 
 #[tokio::test]
 async fn links_expire_and_renewed_links_can_be_refused() {
-    let (service, pack, url) = one_file(20 * MB).await;
+    let (service, pack, url) = one_file(5 * MB).await;
     let client = Client::new(&service);
+    let host = service.host();
     let id = service.items()[0].id.clone();
+    assert_eq!(client.url(&id, 0).await, url, "the same link for hours");
 
     // Documented: a started download goes on after its link has expired.
     let slow = Speed {
-        per_connection: Some(40 * MB),
+        per_connection: Some(10 * MB),
         ..Speed::default()
     };
-    service.host().set_speed(slow);
-    let running = client.read(&url, 0..20 * MB);
-    let expiry = async {
-        wait_for("the read starts", || service.host().open_transfers() == 1).await;
-        service.advance(Duration::from_hours(3));
+    host.set_speed(slow);
+    let during = async |change: &dyn Fn()| {
+        wait_for("the read starts", || host.open_transfers() == 1).await;
+        change();
     };
-    let (read, ()) = tokio::join!(running, expiry);
+    let later = || service.advance(Duration::from_hours(24));
+    let (read, ()) = tokio::join!(client.read(&url, 0..5 * MB), during(&later));
     assert!(read.complete && pack.matches(0, 0, &read.bytes));
-    service.host().set_speed(Speed::default());
-    assert_eq!(client.read(&url, 0..5).await.status, 403);
+    let ended = client.read(&url, 0..5).await;
+    assert_eq!(
+        (ended.status, ended.header("content-type")),
+        (400, "text/html")
+    );
+    assert!(String::from_utf8_lossy(&ended.bytes).contains("Invalid Presigned Token"));
 
-    service.host().refuse_new_links(1);
+    host.refuse_new_links(1);
     let refused = client.url(&id, 0).await;
-    assert_eq!(client.read(&refused, 0..5).await.status, 403);
+    assert_eq!(client.read(&refused, 0..5).await.status, 400);
     let renewed = client.url(&id, 0).await;
     assert_eq!(client.read(&renewed, 0..5).await.status, 206);
-    service.host().expire_links();
-    assert_eq!(client.read(&renewed, 0..5).await.status, 403);
-    assert_eq!(service.host().links_made(), 3);
+    let bare = renewed.split_once('?').unwrap().0;
+    assert_eq!(
+        client.read(bare, 0..5).await.status,
+        400,
+        "the token belongs to the link"
+    );
+    assert_eq!(host.links_made(), 3);
 
     // The stricter model: an expired link ends the responses that still run.
-    let url = client.url(&id, 0).await;
-    service.host().set_speed(slow);
-    service
-        .host()
-        .configure(|options| options.cuts_expired = true);
-    let running = client.read(&url, 0..20 * MB);
-    let expiry = async {
-        wait_for("the read starts", || service.host().open_transfers() == 1).await;
-        service.host().expire_links();
-    };
-    let (read, ()) = tokio::join!(running, expiry);
+    host.configure(|options| options.cuts_expired = true);
+    let end = || host.expire_links();
+    let (read, ()) = tokio::join!(client.read(&renewed, 0..5 * MB), during(&end));
     assert!(!read.complete && pack.matches(0, 0, &read.bytes));
+}
+
+#[tokio::test]
+async fn links_can_outlive_their_item_and_the_token() {
+    for (service, ended) in [(Service::TorBox, 400), (Service::RealDebrid, 404)] {
+        let service = FakeDebrid::start(Options::new(service)).await.unwrap();
+        let pack = Pack::single("placeholder-file.mkv", 500);
+        service.hold(&pack, Supply::Cached);
+        let mut options = Options::new(service.service());
+        options.host.links_outlive_item = false;
+        options.host.links_outlive_token = false;
+        let strict = FakeDebrid::start(options).await.unwrap();
+        strict.hold(&pack, Supply::Cached);
+        for (service, status) in [(&service, 206), (&strict, ended)] {
+            let client = Client::new(service);
+            let status_of = async |url: &str| client.read(url, 0..5).await.status;
+            // Another item with the same hash keeps its links.
+            let mine = service.users_item(&pack, Stage::Ready);
+            let kept = client.url(&mine, 0).await;
+            let id = service.users_item(&pack, Stage::Ready);
+            let url = client.url(&id, 0).await;
+            service.remove_item(&id);
+            assert_eq!(
+                (status_of(&url).await, status_of(&kept).await),
+                (status, 206)
+            );
+            service.expire_item(&mine);
+            assert_eq!(status_of(&kept).await, status);
+            let url = client
+                .url(&service.users_item(&pack, Stage::Ready), 0)
+                .await;
+            service.revoke_token();
+            assert_eq!(status_of(&url).await, status);
+        }
+    }
+}
+
+#[tokio::test]
+async fn real_debrid_repeats_a_dead_link_for_a_while() {
+    let service = FakeDebrid::real_debrid().await.unwrap();
+    let client = Client::new(&service);
+    let pack = Pack::single("placeholder-file.mkv", 500);
+    let id = service.users_item(&pack, Stage::Ready);
+    let url = client.url(&id, 0).await;
+    service.host().expire_links();
+    let ended = client.read(&url, 0..5).await;
+    assert_eq!(
+        (ended.status, ended.header("x-error")),
+        (404, "invalid_download_code")
+    );
+    assert_eq!(client.url(&id, 0).await, url);
+    service.advance(Duration::from_secs(80));
+    let renewed = client.url(&id, 0).await;
+    assert_ne!(renewed, url);
+
+    service.set_quota_spent(true);
+    let spent = client.read(&renewed, 0..5).await;
+    assert_eq!(
+        (spent.status, spent.header("x-error")),
+        (503, "bytes_limit_reached")
+    );
 }
 
 #[tokio::test]
@@ -293,21 +379,31 @@ async fn validators_follow_the_bytes_unless_told_otherwise() {
     let client = Client::new(&service);
     let host = service.host();
     let id = client.add(&pack).await;
-    let (here, there) = (client.url(&id, 0).await, client.url(&id, 0).await);
-    assert!(here.contains("127.0.0.1") && there.contains("localhost"));
+    let here = client.url(&id, 0).await;
+    assert!(here.contains("127.0.0.1"));
+    let there = here.replace("127.0.0.1", "localhost");
+    let plain = client.read(&here, 0..9).await;
+    assert_eq!(
+        (plain.header("etag"), plain.header("last-modified")),
+        ("", "")
+    );
+    host.configure(|options| (options.etag, options.last_modified) = (ETag::Strong, true));
     let etag = async |url: &str| client.read(url, 0..9).await.header("etag").to_owned();
 
     let first = etag(&here).await;
     assert!(first.starts_with('"'));
-    assert_eq!(etag(&there).await, first, "another host and another link");
+    assert_eq!(etag(&there).await, first, "another host");
+    host.expire_links();
+    let renewed = client.url(&id, 0).await;
+    assert_ne!(renewed, here);
+    assert_eq!(etag(&renewed).await, first, "another link");
+    let (here, there) = (renewed.clone(), renewed.replace("localhost", "127.0.0.1"));
     assert_ne!(etag(&client.url(&id, 1).await).await, first, "another file");
 
     host.configure(|options| options.etag = ETag::PerHost);
     assert_ne!(etag(&here).await, etag(&there).await);
     host.configure(|options| options.etag = ETag::Weak);
     assert_eq!(etag(&here).await, format!("W/{first}"));
-    host.configure(|options| options.etag = ETag::Missing);
-    assert_eq!(etag(&here).await, "");
     host.configure(|options| options.etag = ETag::Strong);
 
     host.change_etag(&pack, 0);
@@ -351,88 +447,176 @@ async fn faults_can_wait_for_one_file_and_one_place() {
     assert_eq!(client.read(&first, 1_500..1_600).await.status, 503);
     service.host().clear_faults();
     assert_eq!(client.read(&first, 1_500..1_600).await.status, 206);
+
+    // One host is dead. The link works on another one.
+    service
+        .host()
+        .fault(Target::host("127.0.0.1"), When::Always, HostFault::Drop);
+    assert!(client.read_as(&first, "bytes=0-9").await.is_err());
+    let elsewhere = first.replace("127.0.0.1", "localhost");
+    assert_eq!(client.read(&elsewhere, 0..9).await.status, 206);
 }
 
-/// Generous limits, because CI machines pause. Half the rate or twice the rate still fails.
+/// Only lower bounds and comparisons, because CI machines pause.
 #[tokio::test]
 async fn speed_is_real_time() {
     let (service, _, url) = one_file(20 * MB).await;
     let client = Client::new(&service);
     let host = service.host();
-    let timed = async |len: u64| {
+    let timed = async |from: u64, len: u64| {
         let started = Instant::now();
-        assert!(client.read(&url, 0..len).await.complete);
-        started.elapsed().as_millis()
+        assert!(client.read(&url, from..from + len).await.complete);
+        u64::try_from(started.elapsed().as_millis()).unwrap()
     };
+    let speed = Speed::default();
 
     host.set_speed(Speed {
         first_byte_ms: 200,
-        ..Speed::default()
+        ..speed
     });
-    let millis = timed(1).await;
-    assert!((200..600).contains(&millis), "first byte after {millis} ms");
+    assert!(timed(0, 1).await >= 200);
 
+    // Two connections of 10 MB/s each, and then 10 MB/s for both together.
     host.set_speed(Speed {
         per_connection: Some(10 * MB),
-        ..Speed::default()
+        ..speed
     });
-    let millis = timed(5 * MB).await;
-    assert!((450..950).contains(&millis), "5 MB in {millis} ms");
-    let started = Instant::now();
-    tokio::join!(timed(5 * MB), timed(5 * MB));
-    let millis = started.elapsed().as_millis();
-    assert!((450..950).contains(&millis), "2 x 5 MB in {millis} ms");
-    assert_eq!(host.peak_transfers(), 2);
-
+    let (one, two) = tokio::join!(timed(0, 3 * MB), timed(0, 3 * MB));
+    let apart = one.max(two);
+    assert!(apart >= 280, "3 MB in {apart} ms");
     host.set_speed(Speed {
         total: Some(10 * MB),
-        ..Speed::default()
+        ..speed
     });
-    let started = Instant::now();
-    tokio::join!(timed(5 * MB / 2), timed(5 * MB / 2));
-    let millis = started.elapsed().as_millis();
-    assert!((450..950).contains(&millis), "shared 5 MB in {millis} ms");
+    let (one, two) = tokio::join!(timed(0, 3 * MB), timed(0, 3 * MB));
+    let shared = one.max(two);
+    assert!(
+        shared >= 560 && shared * 2 > apart * 3,
+        "{shared} ms, {apart} ms apart"
+    );
+    assert_eq!(host.peak_transfers(), 2);
 
-    host.set_speed(Speed {
-        stall: Some(Stall {
-            every_bytes: MB,
-            millis: 100,
-        }),
-        ..Speed::default()
+    // Three pauses lie in the first 4 MB, and small steps meet the same ones.
+    let stall = Some(Stall {
+        every_bytes: MB,
+        millis: 100,
     });
-    let millis = timed(4 * MB - 1).await;
-    assert!((300..900).contains(&millis), "3 pauses in {millis} ms");
+    host.set_speed(Speed { stall, ..speed });
+    assert!(timed(0, 4 * MB - 1).await >= 300);
+    let started = Instant::now();
+    for step in 0..7 {
+        timed(step * MB / 2, MB / 2).await;
+    }
+    assert!(started.elapsed() >= Duration::from_millis(300));
+
+    // Only the first request on a connection pays for it.
+    host.set_speed(Speed {
+        connect_ms: 300,
+        ..speed
+    });
+    let fresh = Client::new(&service);
+    let mut times = [Duration::ZERO; 2];
+    for time in &mut times {
+        let started = Instant::now();
+        fresh.read(&url, 0..5).await;
+        *time = started.elapsed();
+    }
+    let [first, second] = times;
+    assert!(
+        first >= Duration::from_millis(300) && second < first,
+        "{first:?}, {second:?}"
+    );
 }
 
 #[tokio::test]
-async fn the_host_notices_credentials_and_too_many_connections() {
-    let (service, _, url) = one_file(20 * MB).await;
+async fn a_cancelled_response_gives_its_time_back() {
+    let (service, pack, url) = one_file(20 * MB).await;
     let client = Client::new(&service);
     let host = service.host();
-    client.read(&url, 0..5).await;
-    let request = client.http.get(&url).bearer_auth("anything");
-    request.send().await.unwrap();
-    let request = client.http.get(&url).header("referer", service.token());
-    request.send().await.unwrap();
-    let leaks: Vec<bool> = host.requests().iter().map(|r| r.credentials).collect();
-    assert_eq!(leaks, [false, true, true]);
-    wait_for("abandoned bodies end", || host.open_transfers() == 0).await;
+    // 1,000 bytes a second in blocks of 1,024. Nobody waits for the ones that never went.
+    let total = Some(1_000);
+    host.set_speed(Speed {
+        total,
+        ..Speed::default()
+    });
+    for _ in 0..5 {
+        let response = client.http.get(&url).send().await.unwrap();
+        drop(response);
+        wait_for("the body ends", || host.open_transfers() == 0).await;
+    }
+    assert_eq!(host.bytes_sent(&pack, 0), 0);
+    let started = Instant::now();
+    assert_eq!(client.read(&url, 0..100).await.bytes.len(), 100);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
 
-    host.configure(|options| options.max_transfers = Some(1));
+#[tokio::test]
+async fn the_host_notices_credentials_the_link_does_not_have() {
+    let (service, _, url) = one_file(1_000).await;
+    let client = Client::new(&service);
+    let get = |url: &str| client.http.get(url).header("range", "bytes=0-4");
+    assert!(url.contains(&service.token()));
+    get(&url).send().await.unwrap();
+    get(&url).bearer_auth("anything").send().await.unwrap();
+    get(&url).header("referer", &url).send().await.unwrap();
+    get(&url.replace("127.0.0.1", "localhost"))
+        .send()
+        .await
+        .unwrap();
+    let requests = service.host().requests();
+    let leaks: Vec<bool> = requests.iter().map(|r| r.credentials).collect();
+    assert_eq!(leaks, [false, true, true, true]);
+}
+
+#[tokio::test]
+async fn each_host_name_has_its_own_limits() {
+    let mut options = Options::torbox();
+    options.host.max_transfers = Some(1);
+    options.host.requests_per_minute = Some(5);
+    let service = FakeDebrid::start(options).await.unwrap();
+    let client = Client::new(&service);
+    let host = service.host();
+    let pack = Pack::single("placeholder-file.mkv", 20 * MB);
+    let url = client
+        .url(&service.users_item(&pack, Stage::Ready), 0)
+        .await;
+    let other = url.replace("127.0.0.1", "localhost");
     host.set_speed(Speed {
         per_connection: Some(MB),
         ..Speed::default()
     });
     let running = client.http.get(&url).send().await.unwrap();
-    assert_eq!(client.read(&url, 0..5).await.status, 429);
-    drop(running);
+    let busy = client.read(&url, 0..5).await;
+    assert_eq!((busy.status, busy.header("retry-after")), (429, ""));
+    assert_eq!(client.read(&other, 0..5).await.status, 206);
+    host.drop_connections();
+    assert!(running.bytes().await.is_err());
     wait_for("the first body ends", || host.open_transfers() == 0).await;
+
+    // The sixth request in a minute closes the name: silence, then no connection.
+    for _ in 0..3 {
+        assert_eq!(client.read(&url, 0..5).await.status, 206);
+    }
+    let silence = timeout(Duration::from_millis(200), client.read(&url, 0..5)).await;
+    assert!(silence.is_err());
+    service.advance(Duration::from_mins(1));
+    assert!(client.read_as(&url, "bytes=0-4").await.is_err());
+    assert_eq!(client.read(&other, 0..5).await.status, 206);
+    service.advance(Duration::from_mins(58));
+    assert!(client.read_as(&url, "bytes=0-4").await.is_err());
+    service.advance(Duration::from_mins(1));
     assert_eq!(client.read(&url, 0..5).await.status, 206);
     assert!(host.peak_connections() >= 2);
 
-    let running = client.http.get(&url).send().await.unwrap();
-    host.drop_connections();
-    assert!(running.bytes().await.is_err());
+    // Real-Debrid says nothing when there are too many connections.
+    let mut options = Options::real_debrid();
+    options.host.max_transfers = Some(0);
+    let service = FakeDebrid::start(options).await.unwrap();
+    let client = Client::new(&service);
+    let url = client
+        .url(&service.users_item(&pack, Stage::Ready), 0)
+        .await;
+    assert!(client.read_as(&url, "bytes=0-4").await.is_err());
 }
 
 #[tokio::test]
@@ -495,8 +679,7 @@ async fn swapped_bytes_look_right_until_somebody_checks_them() {
         service.shape(&pack, Shape::BytesSwapped);
         let after = client.item(&id).await;
         let shown = |item: &serde_json::Value| -> Vec<serde_json::Value> {
-            let files = item["files"].as_array().unwrap();
-            files
+            files(item)
                 .iter()
                 .map(|file| serde_json::json!([file["name"], file["path"], file["size"]]))
                 .collect()

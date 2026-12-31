@@ -2,14 +2,18 @@
 //! what happened to both. Nothing runs in the background. The stage of an item follows
 //! from the clock whenever somebody asks.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::mem;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use super::content::{Content, Pack};
 use super::faults::Call;
-use super::host::Served;
+use super::host::{Host, Served};
+use super::pace::Window;
+use super::{Options, Service};
 
 /// What the service can do with a torrent.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -53,6 +57,9 @@ pub enum Shape {
     Zipped,
     /// One RAR archive stands in for all files.
     Rar,
+    /// `TorBox` only: items show another info hash, and the one that was added stands in
+    /// `alternative_hashes`. Measured in December 2026.
+    OtherHash,
     /// Real-Debrid only: `links` in reverse.
     LinksReversed,
     /// Real-Debrid only: the first link repeats for every file.
@@ -93,8 +100,11 @@ pub(super) enum Phase {
         speed: u64,
         seeds: u32,
     },
-    /// Everything is there, but the files cannot be fetched yet.
-    Finishing,
+    /// Everything is there, but the files cannot be fetched yet. `done` of 1000 parts of
+    /// this step are over.
+    Finishing {
+        done: u32,
+    },
     Ready,
     Failed {
         done: u64,
@@ -104,8 +114,8 @@ pub(super) enum Phase {
 }
 
 impl Phase {
-    /// Whether the item takes one of the account's download slots.
-    // MODEL: which stages count.
+    /// Whether the service still works on the item.
+    // MODEL: that Real-Debrid counts every one of these as active.
     pub(super) const fn is_active(&self) -> bool {
         matches!(
             self,
@@ -113,24 +123,32 @@ impl Phase {
                 | Self::Waiting
                 | Self::Queued
                 | Self::Downloading { .. }
-                | Self::Finishing
+                | Self::Finishing { .. }
         )
     }
 }
 
-/// How long the service takes for steps no document gives a time for.
+/// How long the service takes.
 #[derive(Clone, Copy, Debug)]
 pub struct Timings {
-    // MODEL: a magnet needs this long until its files are known.
+    // MODEL: finding the files of an uncached magnet takes this long.
     pub resolve: Duration,
-    // MODEL: a torrent stays queued this long. At TorBox only one added with `as_queued`.
+    /// How long a torrent stays queued. `TorBox` looks at its queue about every 3 hours.
+    /// MODEL: a selected torrent starts at once at Real-Debrid.
     pub queue: Duration,
-    // MODEL: a finished download needs this long until its files can be fetched.
+    /// Measured: 10 to 17 seconds pass at `TorBox` between a complete download and its
+    /// files, about 30 at Real-Debrid.
     pub finish: Duration,
-    // MODEL: Real-Debrid gives up on a magnet without metadata after this long.
+    /// Measured: Real-Debrid gives up on a magnet without metadata after 318 seconds,
+    /// `TorBox` never does.
     pub give_up: Duration,
-    // MODEL: a new item shows up in lists after this long. Its own page knows it at once.
-    pub list_delay: Duration,
+    /// How long the lists and the item's own page do not know a new item. Clients report
+    /// a second at Real-Debrid and up to 3.5 at `TorBox`. The default is short, so that
+    /// tests stay fast.
+    pub appear: Duration,
+    /// How long `TorBox` keeps a download. Documented: 30 days. Measured: an item from the
+    /// cache shows no end.
+    pub keep: Duration,
 }
 
 /// A file as the service presents it.
@@ -165,6 +183,7 @@ impl RemoteFile {
 
 /// An item of the account.
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)] // Independent facts, not a state machine.
 pub(super) struct Item {
     pub(super) id: String,
     pub(super) hash: String,
@@ -175,6 +194,10 @@ pub(super) struct Item {
     pub(super) magnet: Option<String>,
     pub(super) supply: Supply,
     pub(super) added: Duration,
+    /// When the API knows it.
+    pub(super) appears: Duration,
+    /// When the file list is known. `None` is never.
+    resolved: Option<Duration>,
     /// When the download starts: with the add at `TorBox`, with the selection at
     /// Real-Debrid.
     pub(super) started: Option<Duration>,
@@ -186,6 +209,10 @@ pub(super) struct Item {
     users: bool,
     /// The stage of such an item until somebody changes it.
     fixed: Option<Phase>,
+    /// `TorBox`: whether it seeds once it is complete, which keeps its slot.
+    pub(super) seeds: bool,
+    /// Whether the service has noted that it has the content now.
+    noted: bool,
     expired: bool,
     hidden: bool,
 }
@@ -214,8 +241,31 @@ impl Item {
         let start = self.started.unwrap_or(self.added);
         match self.supply {
             Supply::Download { rate } => start + transfer_time(self.total(), rate) + timings.finish,
-            _ => start,
+            Supply::Cached => start,
+            _ => Duration::MAX,
         }
+    }
+
+    /// Whether these file ids are what the cache holds.
+    // Measured: the cache is per selection, and a part of a cached pack is downloaded
+    // anew. MODEL: other users chose everything, or everything that streams.
+    pub(super) fn is_usual_choice(&self, ids: &[u32]) -> bool {
+        let chosen = |file: &RemoteFile| ids.contains(&file.id);
+        self.files.iter().all(chosen)
+            || self
+                .files
+                .iter()
+                .all(|file| chosen(file) == can_stream(file.name()))
+    }
+
+    pub(super) fn has_shape(&self, shape: Shape) -> bool {
+        self.shapes.contains(&shape)
+    }
+
+    /// Whether the item takes one of the account's download slots.
+    pub(super) fn is_active(&self, now: Duration, timings: &Timings) -> bool {
+        let phase = self.phase(now, timings);
+        phase.is_active() || (self.seeds && phase == Phase::Ready)
     }
 
     pub(super) fn phase(&self, now: Duration, timings: &Timings) -> Phase {
@@ -225,23 +275,25 @@ impl Item {
         if let Some(fixed) = &self.fixed {
             return fixed.clone();
         }
-        // A torrent file brings its file list along. A magnet has to find it first.
-        let found = now >= self.added + timings.resolve && self.supply != Supply::NoMetadata;
-        let resolved = self.pack.is_some() && (self.magnet.is_none() || found);
-        if !resolved && now >= self.added.saturating_add(timings.give_up) {
-            return Phase::Failed {
-                done: 0,
-                state: "magnet_error".to_owned(),
+        if self.resolved.is_none_or(|at| now < at) {
+            return if now < self.added.saturating_add(timings.give_up) {
+                Phase::Resolving
+            } else {
+                Phase::Failed {
+                    done: 0,
+                    state: "magnet_error".to_owned(),
+                }
             };
-        }
-        if !resolved {
-            return Phase::Resolving;
         }
         let Some(started) = self.started else {
             return Phase::Waiting;
         };
+        let ready = self.ready_at(timings);
         if self.supply == Supply::Cached {
             return Phase::Ready;
+        }
+        if now >= ready.saturating_add(timings.keep) {
+            return Phase::Expired;
         }
         if now < started {
             return Phase::Queued;
@@ -256,10 +308,13 @@ impl Item {
         match &self.supply {
             Supply::Download { rate } => {
                 let done = fetched(*rate, total);
-                if now >= self.ready_at(timings) {
+                if now >= ready {
                     Phase::Ready
                 } else if done == total {
-                    Phase::Finishing
+                    let left = ready.saturating_sub(now).as_millis() * 1000;
+                    let left = left / timings.finish.as_millis().max(1);
+                    let done = 1000 - u32::try_from(left).unwrap_or(1000).min(1000);
+                    Phase::Finishing { done }
                 } else {
                     Phase::Downloading {
                         done,
@@ -321,22 +376,22 @@ impl Item {
             file.selected = ids.contains(&file.id);
         }
         self.started = Some(start);
-        if self.fixed.take().is_some() {
-            self.supply = Supply::Cached;
-        }
+        self.fixed = None;
         self.relink();
     }
 
     /// Gives every selected file its link again.
     fn relink(&mut self) {
-        // MODEL: the ids inside links, that they last as long as the item, and that they
-        // follow the order of the selected files.
-        self.links = self
-            .files
-            .iter()
-            .filter(|file| file.selected)
+        let chosen = self.files.iter().filter(|file| file.selected);
+        // Measured: one link for each selected file, in their order. If one of them cannot
+        // be streamed, a single RAR archive holds them all.
+        let streams = chosen.clone().all(|file| can_stream(file.name()));
+        self.links = chosen
             .map(|file| (link_id(&self.id, file.id), file.served(&self.hash)))
             .collect();
+        if !streams {
+            self.reshape_links(Shape::Rar);
+        }
         for shape in self.shapes.clone() {
             self.reshape_links(shape);
         }
@@ -353,7 +408,6 @@ impl Item {
             Shape::LinkMissing => {
                 self.links.pop();
             }
-            // MODEL: an archive replaces the links at Real-Debrid. The file list stays.
             Shape::Zipped | Shape::Rar if !self.links.is_empty() => {
                 let extension = if shape == Shape::Rar { "rar" } else { "zip" };
                 if let Some(archive) = self.archive(extension) {
@@ -427,7 +481,18 @@ fn transfer_time(bytes: u64, rate: u64) -> Duration {
 /// A stable id for the link to one file of one item.
 fn link_id(item: &str, file: u32) -> String {
     let digest = super::bencode::sha1_hex(format!("{item}/{file}").as_bytes());
-    digest[..16].to_uppercase()
+    // Measured: 13 characters.
+    digest[..13].to_uppercase()
+}
+
+/// Whether Real-Debrid leaves a file as it is instead of packing it.
+fn can_stream(name: &str) -> bool {
+    // Measured: exactly these.
+    const PLAYABLE: &str = "avi flv m2ts m4v mkv mov mp4 mpg mpeg ts webm wmv mp3 flac m4a";
+    let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+    PLAYABLE
+        .split(' ')
+        .any(|known| known.eq_ignore_ascii_case(extension))
 }
 
 /// A torrent waiting in `TorBox`'s queue.
@@ -448,8 +513,9 @@ pub(super) struct Source {
     pub(super) magnet: Option<String>,
     pub(super) pack: Option<Pack>,
     pub(super) supply: Supply,
-    /// `TorBox`: whether the client accepts a zip for a large pack.
+    /// `TorBox`: whether the client accepts a zip for a large pack, and lets it seed.
     pub(super) allow_zip: bool,
+    pub(super) seeds: bool,
 }
 
 /// What the service knows about a torrent.
@@ -458,60 +524,6 @@ struct Known {
     pack: Pack,
     supply: Supply,
     shapes: Vec<Shape>,
-}
-
-/// Items as they were at one moment.
-#[derive(Clone, Debug)]
-pub(super) struct Snapshot {
-    pub(super) taken: Duration,
-    pub(super) items: Vec<Item>,
-    /// Something changed since, and not through the API.
-    pub(super) outdated: bool,
-}
-
-/// Counts requests over the last `period`.
-#[derive(Clone, Debug)]
-pub(super) struct Window {
-    pub(super) limit: usize,
-    pub(super) period: Duration,
-    /// Real-Debrid documents that refused requests count as well.
-    refused_count: bool,
-    hits: VecDeque<Duration>,
-}
-
-impl Window {
-    pub(super) fn new(limit: usize, period: Duration, refused_count: bool) -> Self {
-        Self {
-            limit,
-            period,
-            refused_count,
-            hits: VecDeque::new(),
-        }
-    }
-
-    /// Counts a request. An error says how long to wait for a free place.
-    pub(super) fn hit(&mut self, now: Duration) -> Result<(), Duration> {
-        while self.hits.front().is_some_and(|&at| at + self.period <= now) {
-            self.hits.pop_front();
-        }
-        let free = self.hits.len() < self.limit;
-        if free || self.refused_count {
-            self.hits.push_back(now);
-        }
-        if free {
-            return Ok(());
-        }
-        // A place is free once fewer than `limit` of the hits are left in the period.
-        let blocking = self.hits.len().saturating_sub(self.limit);
-        Err(self
-            .hits
-            .get(blocking)
-            .map_or(self.period, |&at| (at + self.period).saturating_sub(now)))
-    }
-
-    pub(super) fn left(&self) -> usize {
-        self.limit.saturating_sub(self.hits.len())
-    }
 }
 
 /// What a change during a listing does.
@@ -542,33 +554,94 @@ pub struct ItemView {
     pub users: bool,
 }
 
-/// Everything about the account that requests and tests change.
-#[allow(clippy::struct_excessive_bools)] // Independent switches, not a state machine.
-pub(super) struct Account {
-    pub(super) real_debrid: bool,
-    pub(super) timings: Timings,
-    pub(super) lists_padding: bool,
-    pub(super) unknown: Supply,
-    known: HashMap<String, Known>,
-    /// Newest first.
-    // MODEL: the order of both services' lists.
+/// What belongs to one user of the service.
+pub(super) struct User {
+    pub(super) id: u64,
+    /// Measured: newest first at both services.
     pub(super) items: Vec<Item>,
+    /// Deleted items. Measured: both services still make links to their files.
+    pub(super) gone: Vec<Item>,
     pub(super) queue: Vec<Waiting>,
+    pub(super) subscribed: bool,
+    pub(super) quota_spent: bool,
+    /// Requests a minute. At `TorBox` each path has its own count.
+    pub(super) request_limit: usize,
+    requests: HashMap<String, Window>,
+    /// Uncached adds in an hour at `TorBox`, all adds in a minute at Real-Debrid.
+    pub(super) adds: Window,
+    /// `TorBox`: the list and the item pages as last read, and when.
+    pub(super) snapshots: HashMap<String, (Duration, Vec<Item>)>,
+    /// How many more list pages to serve before the change.
+    pub(super) list_change: Option<(u32, ListChange)>,
+}
+
+impl User {
+    fn new(id: u64, service: Service) -> Self {
+        let minute = Duration::from_mins(1);
+        let torbox = service == Service::TorBox;
+        Self {
+            id,
+            items: Vec::new(),
+            gone: Vec::new(),
+            queue: Vec::new(),
+            subscribed: true,
+            quota_spent: false,
+            // Measured in November 2026: 100 for each path at `TorBox`, which documents 300
+            // in total. Real-Debrid documents 250.
+            request_limit: if torbox { 100 } else { 250 },
+            requests: HashMap::new(),
+            // Documented by `TorBox`. Measured at Real-Debrid.
+            adds: if torbox {
+                Window::new(60, minute * 60, false)
+            } else {
+                Window::new(30, minute, true)
+            },
+            snapshots: HashMap::new(),
+            list_change: None,
+        }
+    }
+
+    /// Counts a request to `path` and returns what is left, or how long to wait.
+    pub(super) fn request(&mut self, path: &str, now: Duration) -> (usize, Result<(), Duration>) {
+        let window = self.requests.entry(path.to_owned()).or_insert_with(|| {
+            // Documented: refused requests count at Real-Debrid, which has one count.
+            Window::new(0, Duration::from_mins(1), path.is_empty())
+        });
+        window.limit = self.request_limit;
+        let answer = window.hit(now);
+        (window.left(), answer)
+    }
+
+    /// The item with this id, or a deleted one.
+    pub(super) fn item_or_gone(&self, id: &str) -> Option<&Item> {
+        self.item(id)
+            .or_else(|| self.gone.iter().find(|item| item.id == id))
+    }
+
+    pub(super) fn item(&self, id: &str) -> Option<&Item> {
+        self.items.iter().find(|item| item.id == id)
+    }
+
+    pub(super) fn item_mut(&mut self, id: &str) -> Option<&mut Item> {
+        self.items.iter_mut().find(|item| item.id == id)
+    }
+}
+
+/// What the service knows, and the user who is logged in.
+pub(super) struct Account {
+    service: Service,
+    pub(super) timings: Timings,
+    lists_padding: bool,
+    unknown: Supply,
+    host: Arc<Host>,
+    known: HashMap<String, Known>,
     next_id: u64,
     pub(super) token: String,
     pub(super) token_works: bool,
-    pub(super) user_id: u64,
-    pub(super) subscribed: bool,
-    pub(super) quota_spent: bool,
-    pub(super) requests: Window,
-    /// `TorBox`: uncached adds per hour.
-    pub(super) uncached_adds: Window,
+    pub(super) user: User,
+    others: HashMap<u64, User>,
     /// `TorBox`: what `checkcached` answered, and when.
     pub(super) cache_answers: HashMap<String, (Duration, bool)>,
-    /// `TorBox`: the list and the item pages as last read.
-    pub(super) snapshots: HashMap<String, Snapshot>,
-    /// How many more list pages to serve before the change.
-    pub(super) list_change: Option<(u32, ListChange)>,
     pub(super) downloads_started: Vec<String>,
     pub(super) created: Vec<String>,
     pub(super) deleted: Vec<String>,
@@ -576,33 +649,48 @@ pub(super) struct Account {
 }
 
 impl Account {
-    pub(super) fn new(real_debrid: bool, token: String, user_id: u64, timings: Timings) -> Self {
-        let minute = Duration::from_mins(1);
+    pub(super) fn new(options: &Options, host: Arc<Host>) -> Self {
         Self {
-            real_debrid,
-            timings,
-            lists_padding: false,
-            unknown: Supply::NoMetadata,
+            service: options.service,
+            timings: options.timings,
+            lists_padding: options.lists_padding,
+            unknown: options.unknown.clone(),
+            host,
             known: HashMap::new(),
-            items: Vec::new(),
-            queue: Vec::new(),
             next_id: 1,
-            token,
+            token: options.token.clone(),
             token_works: true,
-            user_id,
-            subscribed: true,
-            quota_spent: false,
-            // Both limits are documented: 250 and 300 requests per minute.
-            requests: Window::new(if real_debrid { 250 } else { 300 }, minute, real_debrid),
-            uncached_adds: Window::new(60, minute * 60, false),
+            user: User::new(options.user_id, options.service),
+            others: HashMap::new(),
             cache_answers: HashMap::new(),
-            snapshots: HashMap::new(),
-            list_change: None,
             downloads_started: Vec::new(),
             created: Vec::new(),
             deleted: Vec::new(),
             touched: Vec::new(),
         }
+    }
+
+    /// Makes `token` the only one that works, and `user_id` its owner.
+    pub(super) fn log_in(&mut self, token: &str, user_id: u64) {
+        token.clone_into(&mut self.token);
+        self.token_works = true;
+        if user_id != self.user.id {
+            let new = User::new(user_id, self.service);
+            let next = self.others.remove(&user_id).unwrap_or(new);
+            let last = mem::replace(&mut self.user, next);
+            self.others.insert(last.id, last);
+        }
+        self.host.set_spent(self.user.quota_spent);
+    }
+
+    pub(super) fn set_quota_spent(&mut self, spent: bool) {
+        self.user.quota_spent = spent;
+        self.host.set_spent(spent);
+    }
+
+    pub(super) fn revoke_token(&mut self) {
+        self.token_works = false;
+        self.host.token_ended();
     }
 
     pub(super) fn hold(&mut self, pack: &Pack, supply: Supply) {
@@ -620,15 +708,14 @@ impl Account {
         self.known.contains_key(hash)
     }
 
-    /// Whether the service really has the content of `hash`.
-    pub(super) fn is_cached(&self, hash: &str) -> bool {
-        self.known
-            .get(hash)
-            .is_some_and(|known| known.supply == Supply::Cached)
-    }
-
     pub(super) fn pack(&self, hash: &str) -> Option<&Pack> {
         self.known.get(hash).map(|known| &known.pack)
+    }
+
+    /// Whether the service really has the content of `hash`.
+    pub(super) fn is_cached(&self, hash: &str) -> bool {
+        let known = self.known.get(hash);
+        known.is_some_and(|known| known.supply == Supply::Cached)
     }
 
     /// Presents a pack differently, in the account and in later adds.
@@ -636,36 +723,59 @@ impl Account {
         if let Some(known) = self.known.get_mut(hash) {
             known.shapes.push(shape);
         }
-        let real_debrid = self.real_debrid;
-        for item in self.items.iter_mut().filter(|item| item.hash == hash) {
+        for item in self.user.items.iter_mut().filter(|item| item.hash == hash) {
             item.shapes.push(shape);
-            item.reshape_files(shape, real_debrid);
+            item.reshape_files(shape, self.service == Service::RealDebrid);
             if !item.links.is_empty() {
                 item.relink();
             }
         }
-        self.outdate();
+    }
+
+    /// Brings the account up to `now`: what has finished is cached for everybody, and what
+    /// waits starts while slots are free.
+    pub(super) fn settle(&mut self, now: Duration, slots: usize) {
+        for item in self.user.items.iter_mut().filter(|item| !item.noted) {
+            if item.phase(now, &self.timings) == Phase::Ready {
+                item.noted = true;
+                if let Some(known) = self.known.get_mut(&item.hash) {
+                    known.supply = Supply::Cached;
+                }
+            }
+        }
+        while self.active(now) < slots {
+            let due = |w: &Waiting| !w.users && w.since + self.timings.queue <= now;
+            let Some(next) = self.user.queue.iter().position(due) else {
+                break;
+            };
+            let waiting = self.user.queue.remove(next);
+            self.add(waiting.source, now);
+        }
     }
 
     /// What a client's magnet or torrent file means to this service.
     pub(super) fn source(
-        &self,
+        &mut self,
         hash: String,
         label: Option<String>,
         magnet: Option<String>,
         torrent: Option<Pack>,
     ) -> Source {
+        if let Some(pack) = torrent
+            && !self.knows(&hash)
+        {
+            self.hold(&pack, self.unknown.clone());
+        }
         let known = self.known.get(&hash);
-        let supply = known.map_or(&self.unknown, |known| &known.supply).clone();
-        let pack = known.map(|known| known.pack.clone()).or(torrent);
         Source {
-            // MODEL: the name of a magnet that has none.
             label: label.unwrap_or_else(|| hash.clone()),
             hash,
             magnet,
-            pack,
-            supply,
+            pack: known.map(|known| known.pack.clone()),
+            // Nobody can have the content of a magnet that nobody can name.
+            supply: known.map_or(Supply::NoMetadata, |known| known.supply.clone()),
             allow_zip: true,
+            seeds: true,
         }
     }
 
@@ -676,61 +786,77 @@ impl Account {
 
     /// Puts a new item in front of the others. At `TorBox` it starts at once.
     pub(super) fn add(&mut self, source: Source, now: Duration) -> &mut Item {
+        let real_debrid = self.service == Service::RealDebrid;
         let number = self.new_id();
-        let id = if self.real_debrid {
+        let id = if real_debrid {
             // MODEL: 13 capital letters and digits.
             super::bencode::sha1_hex(&number.to_le_bytes())[..13].to_uppercase()
         } else {
             number.to_string()
         };
+        let cached = source.supply == Supply::Cached;
+        // Measured: a cached add knows its files at once. Real-Debrid looks for the others
+        // even when it got a torrent file, `TorBox` only when it got a magnet.
+        let resolved = if cached || !(real_debrid || source.magnet.is_some()) {
+            Some(now)
+        } else {
+            (source.supply != Supply::NoMetadata).then_some(now + self.timings.resolve)
+        };
+        let shapes = self.known.get(&source.hash);
         let mut item = Item {
             id,
             // MODEL: files are numbered in torrent order, from 1 at Real-Debrid and from 0
             // at TorBox. Both leave padding files out.
-            files: files_of(
-                source.pack.as_ref(),
-                u32::from(self.real_debrid),
-                self.lists_padding,
-            ),
+            files: self.files_of(source.pack.as_ref()),
             links: Vec::new(),
-            shapes: self
-                .known
-                .get(&source.hash)
-                .map_or_default(|known| known.shapes.clone()),
+            shapes: shapes.map_or_default(|known| known.shapes.clone()),
             hash: source.hash,
             label: source.label,
             pack: source.pack,
-            magnet: source.magnet,
+            // Documented: an item from the cache has no magnet.
+            magnet: source.magnet.filter(|_| !cached),
+            seeds: source.seeds && !real_debrid && !cached,
             supply: source.supply,
             added: now,
-            started: None,
+            appears: now + self.timings.appear,
+            resolved,
+            started: resolved.filter(|_| !real_debrid),
             users: false,
             fixed: None,
+            noted: cached,
             expired: false,
             hidden: false,
         };
         for shape in item.shapes.clone() {
-            item.reshape_files(shape, self.real_debrid);
+            item.reshape_files(shape, real_debrid);
         }
-        if !self.real_debrid {
-            // Documented: only packs of 100 files or more, unless the client says no.
-            if source.allow_zip && item.files.len() >= 100 {
-                item.files = item.archive("zip").into_iter().collect();
-            }
-            for file in &mut item.files {
-                file.selected = true;
-            }
-            let resolve = if item.magnet.is_some() && !item.cached() {
-                self.timings.resolve
-            } else {
-                // A cached add is complete at once, magnet or not.
-                item.magnet = None;
-                Duration::ZERO
-            };
-            item.started = Some(now + resolve);
+        // Documented: only packs of 100 files or more, unless the client says no.
+        if !real_debrid && source.allow_zip && item.files.len() >= 100 {
+            item.files = item.archive("zip").into_iter().collect();
         }
-        self.items.insert(0, item);
-        &mut self.items[0]
+        self.user.items.insert(0, item);
+        &mut self.user.items[0]
+    }
+
+    fn files_of(&self, pack: Option<&Pack>) -> Vec<RemoteFile> {
+        let torbox = self.service == Service::TorBox;
+        let Some(pack) = pack else {
+            return Vec::new();
+        };
+        pack.files()
+            .iter()
+            .filter(|file| self.lists_padding || !file.padding)
+            .zip(u32::from(!torbox)..)
+            .map(|(file, id)| RemoteFile {
+                id,
+                path: file.joined(),
+                size: file.size,
+                zipped: false,
+                selected: torbox,
+                index: Some(file.index),
+                content: Content::of(pack, file.index),
+            })
+            .collect()
     }
 
     /// Adds an item as the user, in `stage`. `selected` holds indexes in the torrent, or
@@ -746,232 +872,141 @@ impl Account {
             self.hold(pack, Supply::Cached);
         }
         let mut source = self.source(pack.hash().to_owned(), None, None, None);
-        source.supply = Supply::Cached;
         source.allow_zip = false;
-        if stage == Stage::Queued && !self.real_debrid {
-            let id = self.new_id();
-            self.queue.push(Waiting {
-                id,
-                source,
-                since: now,
-                users: true,
-            });
-            return id.to_string();
+        if matches!(stage, Stage::Ready | Stage::Expired) {
+            source.supply = Supply::Cached;
         }
-        let half = pack.size() / 2;
-        let item = self.add(source, now);
-        let ids: Vec<u32> = item
-            .files
-            .iter()
-            .filter(|file| {
-                selected.is_none_or(|wanted| file.index.is_some_and(|i| wanted.contains(&i)))
-            })
-            .map(|file| file.id)
-            .collect();
-        if item.started.is_none() && !matches!(stage, Stage::Resolving | Stage::WaitingForSelection)
-        {
-            item.select(&ids, now);
+        let real_debrid = self.service == Service::RealDebrid;
+        if stage == Stage::Queued && !real_debrid {
+            return self.enqueue(source, now, true);
         }
-        item.users = true;
-        item.expired = stage == Stage::Expired;
-        item.fixed = match stage {
+        let downloading = |speed, seeds| Phase::Downloading {
+            done: pack.size() / 2,
+            speed,
+            seeds,
+        };
+        let fixed = match stage {
             Stage::Resolving => Some(Phase::Resolving),
             Stage::WaitingForSelection => Some(Phase::Waiting),
             Stage::Queued => Some(Phase::Queued),
-            Stage::Downloading => Some(Phase::Downloading {
-                done: half,
-                speed: 1_000_000,
-                seeds: 12,
+            Stage::Downloading => Some(downloading(1_000_000, 12)),
+            Stage::Stalled => Some(downloading(0, 0)),
+            Stage::Failed(state) => Some(Phase::Failed {
+                done: pack.size() / 2,
+                state,
             }),
-            Stage::Stalled => Some(Phase::Downloading {
-                done: half,
-                speed: 0,
-                seeds: 0,
-            }),
-            Stage::Failed(state) => Some(Phase::Failed { done: half, state }),
-            Stage::Ready | Stage::Expired => None,
+            Stage::Expired => Some(Phase::Expired),
+            Stage::Ready => None,
         };
+        let item = self.add(source, now);
+        let chosen = |file: &&RemoteFile| {
+            selected.is_none_or(|wanted| file.index.is_some_and(|i| wanted.contains(&i)))
+        };
+        let ids: Vec<u32> = item.files.iter().filter(chosen).map(|f| f.id).collect();
+        if real_debrid && !matches!(fixed, Some(Phase::Resolving | Phase::Waiting)) {
+            item.select(&ids, now);
+        }
+        if fixed != Some(Phase::Resolving) {
+            item.resolved = Some(now);
+        }
+        item.users = true;
+        item.appears = now;
+        item.fixed = fixed;
         item.id.clone()
     }
 
-    /// Starts queued torrents that are due while slots are free.
-    pub(super) fn start_queued(&mut self, now: Duration, slots: usize) {
-        while self.active(now) < slots {
-            let due = |w: &Waiting| !w.users && w.since + self.timings.queue <= now;
-            let Some(position) = self.queue.iter().position(due) else {
-                break;
-            };
-            let waiting = self.queue.remove(position);
-            self.add(waiting.source, now);
-            self.outdate();
-        }
+    /// Puts a torrent in `TorBox`'s queue and returns its id there.
+    pub(super) fn enqueue(&mut self, source: Source, since: Duration, users: bool) -> String {
+        let id = self.new_id();
+        self.user.queue.push(Waiting {
+            id,
+            source,
+            since,
+            users,
+        });
+        id.to_string()
     }
 
     /// Items that take a download slot.
     pub(super) fn active(&self, now: Duration) -> usize {
-        self.items
-            .iter()
-            .filter(|item| item.phase(now, &self.timings).is_active())
+        let items = self.user.items.iter();
+        items
+            .filter(|item| item.is_active(now, &self.timings))
             .count()
-    }
-
-    pub(super) fn item(&self, id: &str) -> Option<&Item> {
-        self.items.iter().find(|item| item.id == id)
     }
 
     /// The item for a call that changes it. Remembers when the item is the user's.
     pub(super) fn change(&mut self, id: &str, call: Call) -> Option<&mut Item> {
-        let item = self.items.iter_mut().find(|item| item.id == id)?;
+        let item = self.user.items.iter_mut().find(|item| item.id == id)?;
         if item.users {
             self.touched.push(Touch {
                 id: id.to_owned(),
                 call,
             });
         }
-        self.snapshots.clear();
         Some(item)
     }
 
     /// Takes an item out of the account. Tells whether it was there.
     pub(super) fn remove(&mut self, id: &str) -> bool {
-        let before = self.items.len();
-        self.items.retain(|item| item.id != id);
-        self.items.len() < before
-    }
-
-    /// Call after a change that did not come through the API. A client that accepts old
-    /// answers goes on without it.
-    // MODEL: `bypass_cache` shows such a change at once, not after 3 seconds.
-    pub(super) fn outdate(&mut self) {
-        for snapshot in self.snapshots.values_mut() {
-            snapshot.outdated = true;
+        let mut items = self.user.items.iter();
+        let Some(position) = items.position(|item| item.id == id) else {
+            return false;
+        };
+        let item = self.user.items.remove(position);
+        if self.host.item_ended(id) {
+            self.user.gone.push(item);
         }
+        true
     }
 
     pub(super) fn hide(&mut self, id: &str, hidden: bool) {
-        for item in self.items.iter_mut().filter(|item| item.id == id) {
+        if let Some(item) = self.user.item_mut(id) {
             item.hidden = hidden;
         }
-        self.outdate();
     }
 
     pub(super) fn expire(&mut self, id: &str) {
-        for item in self.items.iter_mut().filter(|item| item.id == id) {
+        if let Some(item) = self.user.item_mut(id) {
             item.expired = true;
+            self.host.item_ended(id);
         }
-        self.outdate();
     }
 
     /// The items a list shows now.
     pub(super) fn listed(&self, now: Duration) -> Vec<Item> {
-        self.items
-            .iter()
-            .filter(|item| !item.hidden && item.added + self.timings.list_delay <= now)
-            .cloned()
-            .collect()
+        let shown = |item: &&Item| !item.hidden && item.appears <= now;
+        self.user.items.iter().filter(shown).cloned().collect()
     }
 
     /// Call after each list page: makes the planned change when it is due.
     pub(super) fn page_served(&mut self, now: Duration) {
-        match self.list_change.take() {
-            None => {}
-            Some((0 | 1, ListChange::RemoveFirst)) => {
-                if let Some(first) = self.items.first().map(|item| item.id.clone()) {
+        match self.user.list_change.take() {
+            None => return,
+            Some((pages @ 2.., change)) => {
+                self.user.list_change = Some((pages - 1, change));
+                return;
+            }
+            Some((_, ListChange::RemoveFirst)) => {
+                if let Some(first) = self.user.items.first().map(|item| item.id.clone()) {
                     self.remove(&first);
                 }
-                self.snapshots.clear();
             }
-            Some((0 | 1, ListChange::AddFirst(pack))) => {
+            Some((_, ListChange::AddFirst(pack))) => {
                 self.add_users(&pack, Stage::Ready, None, now);
-                self.snapshots.clear();
             }
-            Some((pages, change)) => self.list_change = Some((pages - 1, change)),
         }
+        // The cached list ends at the same moment, or no page would show the change.
+        self.user.snapshots.clear();
     }
 
     pub(super) fn views(&self, now: Duration) -> Vec<ItemView> {
-        self.items
-            .iter()
-            .map(|item| ItemView {
-                id: item.id.clone(),
-                hash: item.hash.clone(),
-                ready: item.phase(now, &self.timings) == Phase::Ready,
-                users: item.users,
-            })
-            .collect()
-    }
-}
-
-fn files_of(pack: Option<&Pack>, first_id: u32, padding: bool) -> Vec<RemoteFile> {
-    let Some(pack) = pack else {
-        return Vec::new();
-    };
-    pack.files()
-        .iter()
-        .filter(|file| padding || !file.padding)
-        .zip(first_id..)
-        .map(|(file, id)| RemoteFile {
-            id,
-            path: file.joined(),
-            size: file.size,
-            zipped: false,
-            selected: false,
-            index: Some(file.index),
-            content: Content::of(pack, file.index),
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SECOND: Duration = Duration::from_secs(1);
-
-    #[test]
-    fn refused_requests_keep_a_strict_limit_closed() {
-        let mut strict = Window::new(2, 10 * SECOND, true);
-        let mut fair = Window::new(2, 10 * SECOND, false);
-        for (window, wait) in [(&mut strict, 7 * SECOND), (&mut fair, 6 * SECOND)] {
-            assert!(window.hit(Duration::ZERO).is_ok());
-            assert!(window.hit(SECOND).is_ok());
-            assert_eq!(window.hit(4 * SECOND), Err(wait));
-        }
-        // The first two requests have left the period. Only the refused one can still count.
-        assert!(fair.hit(11 * SECOND).is_ok());
-        assert!(fair.hit(11 * SECOND).is_ok());
-        assert!(strict.hit(11 * SECOND).is_ok());
-        assert!(strict.hit(11 * SECOND).is_err());
-    }
-
-    #[test]
-    fn a_download_goes_through_its_stages() {
-        let pack = Pack::builder("placeholder-pack")
-            .file("a.mkv", 1_000)
-            .build();
-        let at = |millis| Duration::from_millis(millis);
-        let timings = Timings {
-            resolve: at(200),
-            queue: Duration::ZERO,
-            finish: at(200),
-            give_up: Duration::MAX,
-            list_delay: Duration::ZERO,
+        let view = |item: &Item| ItemView {
+            id: item.id.clone(),
+            hash: item.hash.clone(),
+            ready: item.phase(now, &self.timings) == Phase::Ready,
+            users: item.users,
         };
-        let mut account = Account::new(false, String::new(), 1, timings);
-        account.hold(&pack, Supply::Download { rate: 1_000 });
-        let source = account.source(pack.hash().to_owned(), None, Some(pack.magnet()), None);
-        let item = account.add(source, Duration::ZERO).clone();
-        let phase = |millis| item.phase(at(millis), &account.timings);
-        assert_eq!(phase(0), Phase::Resolving);
-        assert_eq!(
-            phase(700),
-            Phase::Downloading {
-                done: 500,
-                speed: 1_000,
-                seeds: 12
-            }
-        );
-        assert_eq!(phase(1_200), Phase::Finishing);
-        assert_eq!(phase(1_400), Phase::Ready);
+        self.user.items.iter().map(view).collect()
     }
 }
