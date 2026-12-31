@@ -2,7 +2,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { CircleCheck, CircleMinus, Info, Loader2, Pause, Play, Plus, RotateCcw, Search, Trash2, TriangleAlert, Upload, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { addBlurbs, type Policy, policyId, policyTitles, serviceNames, suggestedPolicy } from "../debrid";
@@ -37,7 +37,7 @@ import {
   RowActions,
   Status,
 } from "../ui";
-import { Name, QueueTabs, Ring } from "./queue";
+import { ArrIssues, Name, QueueTabs, Ring } from "./queue";
 
 type Job = Schemas["TorrentJobView"];
 type State = Schemas["TorrentState"];
@@ -71,7 +71,9 @@ export function Torrents() {
   const settings = useSettings().data?.settings;
   const [offset, setOffset] = useState(0);
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<Filter>("any");
+  // The Download client page links to what was refused.
+  const [params] = useSearchParams();
+  const [filter, setFilter] = useState<Filter>(params.get("status") === "refused" ? "refused" : "any");
   const [adding, setAdding] = useState(false);
   const [shown, setShown] = useState<string>();
   const term = search.trim() || undefined;
@@ -187,6 +189,7 @@ export function Torrents() {
         </Alert>
       )}
       {failure && <Failure error={failure} className="mb-6" />}
+      <ArrIssues />
       {loading && !filtered ? (
         <Loading />
       ) : !error && nothing && !filtered && offset === 0 ? (
@@ -516,6 +519,9 @@ const outcomes: Record<Result["outcome"], MessageKey> = {
   invalid: "torrents.add.outcome.invalid",
 };
 
+/** Keeps the buttons of a dialog that scrolls in view. The ground is that of the footer, without what scrolls below it. */
+const inView = "sticky bottom-0 z-10 bg-[color-mix(in_oklch,var(--popover),var(--muted))]";
+
 /** Adds magnet links and torrent files to one account, and shows what became of each. */
 function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; settings: Settings; onClose: () => void; onAdded: () => void }) {
   const { t } = useTranslation();
@@ -533,7 +539,7 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
   // Without one, never more than the user allowed: a download can cost a slot and quota. Real-Debrid refuses nearly
   // everything then, so there a person has to choose.
   const policy = choice && choice.account === chosen?.id ? choice.policy : service === "torbox" ? "strict" : null;
-  const magnets = links.split("\n").map((line) => line.trim()).filter(Boolean);
+  const magnets = [...new Set(links.split("\n").map((line) => line.trim()).filter(Boolean))];
   const count = magnets.length + files.length;
   const add = useMutation({
     mutationFn: () => {
@@ -577,7 +583,7 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
 
   return (
     <Dialog open={open} onOpenChange={(next) => !next && !add.isPending && close()}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="scroll-pb-32 sm:max-w-lg sm:scroll-pb-20">
         <DialogHeader>
           <DialogTitle>{t("torrents.add.title")}</DialogTitle>
           <DialogDescription>{results ? t("torrents.add.results") : t("torrents.add.description")}</DialogDescription>
@@ -606,7 +612,7 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
                 </li>
               ))}
             </ul>
-            <DialogFooter>
+            <DialogFooter className={inView}>
               <Button variant="outline" onClick={back}>
                 {t("torrents.add.back")}
               </Button>
@@ -726,7 +732,7 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
               </p>
             )}
             {add.isError && <Failure error={add.error} />}
-            <DialogFooter>
+            <DialogFooter className={inView}>
               <Button type="button" variant="outline" disabled={add.isPending} onClick={close}>
                 {t("common.cancel")}
               </Button>

@@ -36,6 +36,19 @@ test("a Usenet-only install has no Torrents tab and asks nothing about torrents"
     await settled(page);
   }
   expect(asked).toEqual([]);
+  // Health looks for files of a removed account, and keeps a failure of that to itself.
+  const failing = /\/api\/v1\/health\/(hosted|kept)/;
+  let failed = 0;
+  await page.route(failing, (route) => {
+    failed++;
+    return route.fulfill({ status: 500, json: { error: "placeholder-failure" } });
+  });
+  await page.goto(MAIN.health.path);
+  await settled(page);
+  await expect.poll(() => failed).toBe(2);
+  await expect(page.getByRole("heading", { name: msg("health.schedule.title") })).toBeVisible();
+  await expect(page.getByText("placeholder-failure")).toHaveCount(0);
+  await page.unroute(failing);
   await page.goto(MAIN.queue.path);
   await settled(page);
   await expect(page.getByRole("navigation", { name: msg("queue.tabs.label") })).toHaveCount(0);
@@ -106,6 +119,10 @@ test("links and files are added together, and each says what became of it", asyn
     await expect(file_sheet.getByText(msg(usenet), { exact: true }).filter({ visible: true })).toHaveCount(0);
   }
   await expect(file_sheet.getByRole("alert")).toHaveCount(0);
+  await file_sheet.getByRole("button", { name: msg("explorer.action.remove") }).click();
+  const removal = page.getByRole("dialog", { name: msg("explorer.remove.title") });
+  await expect(removal).toContainText(msg("explorer.remove.stays_at_service", { service: "TorBox" }));
+  await removal.getByRole("button", { name: msg("common.cancel") }).click();
 
   // Check access reads a little of it and says so. The server writes the answer.
   const check = file_sheet.getByRole("button", { name: msg("hosted.check.button") });
@@ -137,12 +154,15 @@ test("what was added leaves the form, and Real-Debrid waits for a choice", async
   await page.getByRole("button", { name: msg("torrents.add.button") }).first().click();
   const dialog = page.getByRole("dialog", { name: msg("torrents.add.title") });
   const submit = dialog.getByRole("button", { name: msg("torrents.add.button") });
-  await dialog.getByLabel(msg("torrents.add.links"), { exact: true }).fill(`${first.magnet}\nmagnet:?xt=urn:btih:broken`);
+  await dialog.getByLabel(msg("torrents.add.links"), { exact: true }).fill(`${first.magnet}\nmagnet:?xt=urn:btih:broken\n ${first.magnet}`);
   for (const choice of await dialog.getByRole("radio").all()) await expect(choice).not.toBeChecked();
   await expect(dialog.getByText(msg("torrents.add.choose"))).toBeVisible();
   await expect(submit).toBeDisabled();
   await dialog.getByRole("radio", { name: msg("torrent_clients.policy.downloads") }).click();
+  // On a phone the choices are longer than the screen, and the button stays in view.
+  await expect(submit).toBeInViewport({ ratio: 1 });
   await submit.click();
+  // The line that was pasted twice counts once.
   await expect(dialog.getByRole("listitem")).toHaveCount(2, { timeout: 15_000 });
   await dialog.getByRole("button", { name: msg("torrents.add.back") }).click();
   await expect(dialog.getByLabel(msg("torrents.add.links"), { exact: true })).toHaveValue("magnet:?xt=urn:btih:broken");
@@ -171,6 +191,10 @@ test("the tab stays with its jobs when the account is gone, and one switched off
   await page.goto(MAIN.queue.path);
   await tab(page, msg("queue.tabs.torrents")).click();
   await expect(row(page, "kept")).toBeVisible();
+  // A link can ask for the refused ones.
+  await page.goto(`${PATH}?status=refused`);
+  await expect(page.getByRole("combobox", { name: msg("queue.filter.label") })).toHaveText(msg("torrents.state.refused"));
+  await expect(page.getByText(msg("torrents.no_results"))).toBeVisible();
 });
 
 test("a failed poll keeps the list, and a failed search keeps the box", async ({ signedIn: page, simulator }) => {
@@ -240,6 +264,10 @@ test("Health lists a torrent file that cannot be read once, with Check access as
   const item = section.getByRole("row").filter({ hasText: file!.name });
   await expect(item.getByText(msg("hosted.state.read_failed"), { exact: true }).filter({ visible: true })).toBeVisible();
   await expect(item).toContainText(report.health.summary);
+  // The same answer again is said once, with the time of the check.
+  await item.getByRole("button", { name: msg("hosted.check.button") }).click();
+  await expect(item.getByRole("status")).toHaveText(/^Checked at .+, nothing changed\.$/);
+  await expect(item.getByText(report.health.summary)).toHaveCount(1);
   await page.goto(MAIN.overview.path);
   await expect(page.getByRole("link", { name: msg("overview.attention.torrent_files", { count: 1 }) })).toHaveAttribute("href", "/health");
 
@@ -325,6 +353,9 @@ test("a file kept for its replacement says so, and a person can end that", async
     kept = [];
     return route.fulfill({ status: 204 });
   });
+  // It outlives the account and the login.
+  const { revision } = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+  expect((await api(page).patch("/api/v1/settings", { data: { revision, changes: { debrid: { accounts: [] } } } })).status).toBe(200);
   await page.goto(MAIN.health.path);
   await expect(page.getByRole("heading", { name: msg("kept.overdue", { count: 1 }) })).toBeVisible();
   await page.getByRole("link", { name: file!.name }).click();

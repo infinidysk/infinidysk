@@ -44,7 +44,7 @@ export const accountTones: Record<AccountState, Tone> = {
   removed: "muted",
 };
 
-/** Whether the files of an account in this state play. A spent allowance only holds new torrents. */
+/** Whether the files of an account in this state can play. A spent allowance holds new torrents, and maybe files. */
 export const serves = (state: AccountState) => state === "ready" || state === "quota";
 
 /** Whether trying the account again can bring it back without a change to its settings. A rejected token stays rejected. */

@@ -69,7 +69,7 @@ export const categoryDescriptions: Record<Slug, MessageKey> = {
   webdav: "settings.category.webdav.overview",
   mount: "settings.category.mount.description",
   performance: "settings.category.performance.description",
-  arr: "settings.category.arr.description",
+  arr: "settings.category.arr.purpose",
   library: "settings.category.library.description",
   imports: "settings.category.imports.description",
   health: "settings.category.health.description",
