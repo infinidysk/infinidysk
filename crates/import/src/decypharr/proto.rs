@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use prost::Message as _;
 
+const CORRUPT: &str = "corrupt protobuf record";
 /// Maximum protobuf fields walked across a single decoded record.
 const MAX_PROTO_FIELDS: usize = 250_000;
 
@@ -27,7 +28,6 @@ fn check_proto_budget(buf: &[u8], nested: &Nested) -> Result<(), &'static str> {
 }
 
 fn count_fields(mut buf: &[u8], nested: &Nested, fields: &mut usize) -> Result<(), &'static str> {
-    const CORRUPT: &str = "corrupt protobuf record";
     let ctx = prost::encoding::DecodeContext::default();
     while !buf.is_empty() {
         let (tag, wire_type) = prost::encoding::decode_key(&mut buf).map_err(|_| CORRUPT)?;
@@ -172,7 +172,34 @@ pub struct EntryItemProto {
     pub size: i64,
 }
 
+/// The first field of an entry.
+#[derive(Clone, PartialEq, prost::Message)]
+struct Protocol {
+    #[prost(string, tag = "1")]
+    name: String,
+}
+
+/// The message without its fields `dropped`.
+fn without(mut buf: &[u8], dropped: u32) -> Result<Vec<u8>, &'static str> {
+    let ctx = prost::encoding::DecodeContext::default();
+    let mut kept = Vec::new();
+    while !buf.is_empty() {
+        let field = buf;
+        let (tag, wire_type) = prost::encoding::decode_key(&mut buf).map_err(|_| CORRUPT)?;
+        prost::encoding::skip_field(wire_type, tag, &mut buf, ctx.clone()).map_err(|_| CORRUPT)?;
+        if tag != dropped {
+            kept.extend_from_slice(&field[..field.len() - buf.len()]);
+        }
+    }
+    Ok(kept)
+}
+
+/// A Usenet entry comes without accounts: Decypharr stores one for each of its files, and
+/// each has all of the files again.
 pub fn decode_entry(buf: &[u8]) -> Result<EntryProto, &'static str> {
+    let protocol = Protocol::decode(buf).map_err(|_| CORRUPT)?.name;
+    let usenet = protocol.eq_ignore_ascii_case("nzb");
+    let buf = if usenet { &without(buf, 11)? } else { buf };
     check_proto_budget(buf, &ENTRY)?;
     let mut entry = EntryProto::decode(buf).map_err(|_| "corrupt entry protobuf")?;
     let files = entry
@@ -220,6 +247,29 @@ mod tests {
         let entry = decode_entry(&entry.encode_to_vec()).unwrap();
         assert!(entry.has_link("1") && !entry.has_link("2") && !entry.has_link("3"));
         assert!(!format!("{entry:?}").contains("placeholder"));
+    }
+
+    #[test]
+    fn a_large_usenet_pack_is_read_without_its_accounts() {
+        let names = || (0..400).map(|n: u32| n.to_string());
+        let account = ProviderEntryProto {
+            files: names().map(|n| (n, ProviderFileProto::default())).collect(),
+            ..ProviderEntryProto::default()
+        };
+        let mut entry = EntryProto {
+            protocol: "nzb".to_owned(),
+            files: names().map(|n| (n, FileProto::default())).collect(),
+            providers: names().map(|n| (n, account.clone())).collect(),
+            category: "tv".to_owned(),
+            ..EntryProto::default()
+        };
+        let stored = entry.encode_to_vec();
+        entry.providers.clear();
+        assert_eq!(decode_entry(&stored), Ok(entry.clone()));
+        // One of a service needs them, so there the limit counts them.
+        entry.protocol = "torrent".to_owned();
+        entry.providers = names().map(|n| (n, account.clone())).collect();
+        assert!(decode_entry(&entry.encode_to_vec()).is_err());
     }
 
     #[test]
