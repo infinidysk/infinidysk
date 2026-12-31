@@ -279,8 +279,8 @@ pub struct FileRef {
     pub remote: RemoteId,
     pub file: RemoteFileId,
     /// The path of [`RemoteFile::path`], not the one in the torrent. It can also be only the
-    /// end of it, such as the file name alone. Letter case and Unicode composition do not
-    /// count.
+    /// end of it, such as the file name alone. Letter case, Unicode composition and `&` in
+    /// place of `and` do not count.
     pub path: Vec<String>,
     pub size: u64,
 }
@@ -364,8 +364,8 @@ impl FileRef {
 }
 
 /// Finds the remote file of every file of a torrent, in the order given: by full path and
-/// size, with or without the torrent's top folder. Letter case and Unicode composition do
-/// not count.
+/// size, with or without the torrent's top folder. Letter case, Unicode composition and `&`
+/// in place of `and` do not count.
 ///
 /// Pass every file of the torrent, not only the wanted ones: the whole layout shows
 /// whether the service dropped the top folder. Anything missing, left over or listed twice
@@ -404,7 +404,9 @@ struct Entry(Vec<String>, u64);
 
 impl Entry {
     fn new(path: &[String], size: u64) -> Self {
-        Self(path.iter().map(|part| folded(part)).collect(), size)
+        // `TorBox` writes an `&` in a file name as `and`.
+        let part = |part: &String| folded(&part.replace('&', "and"));
+        Self(path.iter().map(part).collect(), size)
     }
 }
 

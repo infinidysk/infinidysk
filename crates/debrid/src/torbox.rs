@@ -1,20 +1,21 @@
 //! `TorBox`, from <https://api.torbox.app/openapi.json>.
 
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use infinidysk_core::InfoHash;
 use infinidysk_core::torrent::Source;
+use reqwest::header::{HeaderMap, HeaderName};
 use reqwest::multipart::{Form, Part};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Number, Value};
 
-use crate::api::{Answer, Api, Rates, count, unix};
+use crate::api::{Answer, Api, MINUTE, Rates, count, unix};
 use crate::error::{Error, explanation};
 use crate::gate::Limits;
 use crate::listing::{Entries, Listed, whole};
-use crate::net::Fault;
+use crate::net::{Fault, header};
 use crate::remote::{
     FileRef, FileState, Lookup, Profile, Remote, RemoteFile, RemoteId, RemoteState, Says,
     split_path,
@@ -22,7 +23,9 @@ use crate::remote::{
 
 pub(crate) const ORIGIN: &str = "https://api.torbox.app/";
 /// The documented limit is 300 calls a minute. This starts at most 280. New links ran into
-/// a tighter limit once: about 100 in 5 minutes, then 5 minutes of nothing.
+/// a tighter limit in August 2026: about 100 in 5 minutes, then 5 minutes of nothing. Since
+/// November 2026 every answer names the limit of its path, 100 a minute for these too. Once
+/// one does, they get what every other path gets, see `trust_links`.
 pub(crate) const RATES: Rates = Rates {
     total: Limits {
         concurrent: 4,
@@ -33,6 +36,9 @@ pub(crate) const RATES: Rates = Rates {
     path: Limits::rate(Duration::from_secs(1), 28),
     links: ("requestdl", Limits::rate(Duration::from_secs(5), 40)),
 };
+const LIMIT: HeaderName = HeaderName::from_static("x-ratelimit-limit");
+/// When the limit starts over, in Unix seconds with a fraction.
+const RESET: HeaderName = HeaderName::from_static("x-ratelimit-reset");
 /// The most items a list returns by default.
 const LIST: u64 = 1000;
 /// Prefix of our id for a torrent that waits in the service's own queue. It has no item
@@ -43,10 +49,28 @@ const QUEUED: &str = "queued:";
 #[derive(Deserialize)]
 struct Envelope {
     success: bool,
+    #[serde(default, deserialize_with = "text")]
     error: Option<String>,
+    #[serde(default, deserialize_with = "text")]
     detail: Option<String>,
     #[serde(default)]
     data: Value,
+}
+
+/// Anything else than text, such as `false`, says nothing.
+fn text<'de, D: Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(value)? {
+        Value::String(text) => Some(text),
+        _ => None,
+    })
+}
+
+/// The data about one thing: itself, or a list with just it.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum One<T> {
+    Itself(T),
+    List([T; 1]),
 }
 
 /// Sends `request`, which counts for `path`. `None` is the documented answer for "worked,
@@ -57,6 +81,21 @@ async fn call<T: DeserializeOwned>(
     request: RequestBuilder,
 ) -> Result<Option<T>, Error> {
     let answer = api.send(path, request).await?;
+    if path == RATES.links.0 && counts_by_minute(&answer.headers) {
+        api.line.trust_links();
+    }
+    settled(api, &answer)
+}
+
+/// Whether an answer names a limit of its path that starts over within a minute.
+fn counts_by_minute(headers: &HeaderMap) -> bool {
+    let number = |name: HeaderName| header(headers, &name)?.parse::<f64>().ok();
+    let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_secs_f64();
+    number(LIMIT).is_some_and(|limit| limit >= 100.0)
+        && number(RESET).is_some_and(|reset| reset - now <= MINUTE.as_secs_f64())
+}
+
+fn settled<T: DeserializeOwned>(api: Api<'_>, answer: &Answer) -> Result<Option<T>, Error> {
     match answer.json::<Envelope>() {
         Some(e) if e.success && answer.status.is_success() && e.error.is_none() => {
             api.line.verified();
@@ -73,8 +112,8 @@ async fn call<T: DeserializeOwned>(
             api.line.verified();
             Ok(None)
         }
-        Some(e) => Err(refusal(api, &answer, &e)),
-        None if answer.status == StatusCode::TOO_MANY_REQUESTS => Err(api.throttled(&answer)),
+        Some(e) => Err(refusal(api, answer, &e)),
+        None if answer.status == StatusCode::TOO_MANY_REQUESTS => Err(api.throttled(answer)),
         None => Err(answer.unexplained()),
     }
 }
@@ -292,7 +331,8 @@ pub(crate) async fn lookup(api: Api<'_>, id: &RemoteId) -> Result<Lookup, Error>
     }
     let number = number(id.as_str())?.to_string();
     let query = [("id", number.as_str()), ("bypass_cache", "true")];
-    let Some(item) = ask::<Item>(api, "v1/api/torrents/myitem", &query).await? else {
+    let item = ask::<One<Item>>(api, "v1/api/torrents/myitem", &query).await?;
+    let Some(One::Itself(item) | One::List([item])) = item else {
         return api.line.unknown(id);
     };
     if item.id.to_string() != number {
@@ -426,14 +466,6 @@ struct Created {
     queued_id: Option<u64>,
 }
 
-/// The data of an add: one result, or a list with one.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Outcome {
-    One(Created),
-    List([Created; 1]),
-}
-
 pub(crate) async fn add(api: Api<'_>, source: &Source, downloads: bool) -> Result<RemoteId, Error> {
     let hash = source.magnet().hash;
     if !downloads && !is_cached(api, hash).await? {
@@ -454,7 +486,7 @@ pub(crate) async fn add(api: Api<'_>, source: &Source, downloads: bool) -> Resul
     let path = "v1/api/torrents/createtorrent";
     let request = api.request(Method::POST, path)?.multipart(form);
     let created = match call(api, path, request).await {
-        Ok(Some(Outcome::One(created) | Outcome::List([created]))) => created,
+        Ok(Some(One::Itself(created) | One::List([created]))) => created,
         Ok(None) => return Err(Error::Malformed("an add without a result")),
         Err(Error::Plan(why)) => {
             // The same name covers one torrent and the whole account. A listing tells which:
@@ -467,9 +499,21 @@ pub(crate) async fn add(api: Api<'_>, source: &Source, downloads: bool) -> Resul
         }
         Err(error) => return Err(error),
     };
+    made(created, hash, downloads)
+}
+
+/// The id of what an add of `hash` made.
+fn made(created: Created, hash: InfoHash, downloads: bool) -> Result<RemoteId, Error> {
     // The answer names the torrent we sent, even where the item then shows another hash.
-    if created.hash.and_then(|h| h.parse().ok()) != Some(hash) {
-        return Err(Error::Malformed("an add of another torrent"));
+    match created.hash.and_then(|h| h.parse::<InfoHash>().ok()) {
+        Some(named) if named == hash => {}
+        Some(_) => {
+            return Err(Error::Refused(
+                "TorBox holds these files under another torrent, which infinidysk cannot use yet."
+                    .to_owned(),
+            ));
+        }
+        None => return Err(Error::Malformed("an add of another torrent")),
     }
     match (created.torrent_id, created.queued_id) {
         (Some(id), _) => Ok(id.to_string().into()),
@@ -528,8 +572,12 @@ pub(crate) async fn link(api: Api<'_>, file: &FileRef) -> Result<Url, Fault> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use reqwest::header::RETRY_AFTER;
     use serde_json::json;
+
+    use super::*;
+    use crate::api::tests::line;
+    use crate::gate::{Class, Urgency};
 
     /// An item as the service sends it, with some fields changed.
     fn item(changes: &Value) -> Item {
@@ -596,6 +644,73 @@ mod tests {
         assert!(!why.contains("placeholder"), "{why}");
     }
 
+    /// Shapes others recorded, with invented values.
+    #[test]
+    fn recorded_answers_are_understood() {
+        let (line, urgency) = (line(), Urgency::call(Class::Health));
+        let api = Api {
+            line: &line,
+            urgency: &urgency,
+            always: false,
+        };
+        let read = |status, body: Value| {
+            settled::<Value>(api, &Answer::recorded(status, "", &body.to_string()))
+        };
+        let good = json!({ "success": true, "error": false, "detail": 7, "data": [1] });
+        assert_eq!(read(200, good), Ok(Some(json!([1]))));
+        let none = |data| {
+            let detail = "No torrents found for this user.";
+            json!({ "success": true, "error": "ITEM_NOT_FOUND", "detail": detail, "data": data })
+        };
+        assert_eq!(read(404, none(json!({}))), Ok(None));
+        let odd = read(404, none(json!({ "id": 7 })));
+        assert!(matches!(odd, Err(Error::Unavailable(_))), "{odd:?}");
+
+        // A lookup by id, as a list of one.
+        let one =
+            |count| serde_json::from_value::<One<Item>>(vec![json!({ "id": 7 }); count].into());
+        assert!(matches!(one(1), Ok(One::List([Item { id: 7, .. }]))));
+        assert!(one(2).is_err());
+
+        // An add that names an equivalent torrent.
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let add = |named: &str| {
+            let data = json!({ "torrent_id": 7, "hash": named });
+            made(
+                serde_json::from_value(data).unwrap(),
+                hash.parse().unwrap(),
+                true,
+            )
+        };
+        assert_eq!(add(hash), Ok("7".to_owned().into()));
+        let other = add(&hash.replace('0', "f"));
+        assert!(matches!(other, Err(Error::Refused(_))), "{other:?}");
+    }
+
+    #[test]
+    fn a_long_pause_brings_the_careful_limit_for_links_back() {
+        let (line, urgency) = (line(), Urgency::call(Class::Health));
+        let api = Api {
+            line: &line,
+            urgency: &urgency,
+            always: false,
+        };
+        let path = RATES.links.0;
+        let throttled = |seconds: u64| {
+            let mut answer = Answer::recorded(429, path, "");
+            answer.headers.insert(RETRY_AFTER, seconds.into());
+            line.trust_links();
+            api.throttled(&answer);
+            line.gate(path).limits.every
+        };
+        assert_eq!(line.gate(path).limits.every, RATES.links.1.every);
+        assert_eq!(throttled(29), RATES.path.every);
+        assert!(line.gate(path).is_paused());
+        for seconds in [300, 29] {
+            assert_eq!(throttled(seconds), RATES.links.1.every, "for good");
+        }
+    }
+
     #[test]
     fn nothing_comes_in_three_shapes() {
         assert!([json!(null), json!({}), json!([])].iter().all(is_empty));
@@ -610,7 +725,7 @@ mod tests {
     fn adds_answer_in_several_shapes() {
         let read = |data: Value| {
             serde_json::from_value(data).map(|outcome| match outcome {
-                Outcome::One(created) | Outcome::List([created]) => {
+                One::<Created>::Itself(created) | One::List([created]) => {
                     (created.torrent_id, created.queued_id)
                 }
             })

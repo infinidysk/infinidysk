@@ -13,15 +13,17 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{Rig, skip};
+use common::{Rig, bind, skip};
 use infinidysk_core::trace::{Causes, Event, HostedStep, Trace};
 use infinidysk_debrid::{
-    Error, FileRef, Proof, RangeReader, ReadEvent, ReadEvents, ReadLimits, ReadMode, Suspension,
+    Account, Error, FileRef, Proof, RangeReader, ReadEvent, ReadEvents, ReadLimits, ReadMode,
+    Suspension,
 };
 use infinidysk_testkit::debrid::{
     ApiFault, Call, ETag, HostFault, Options, Pack, Shape, Speed, Supply, Target, When,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 const MB: u64 = 1_000_000;
@@ -80,14 +82,20 @@ async fn read_at(reader: &mut RangeReader, pack: &Pack, at: u64, len: u64) -> Re
 /// result and how many seconds went by on the client's clock.
 async fn read_while_time_flies(mut reader: RangeReader, pack: &Pack, at: u64) -> (Read, u64) {
     let pack = pack.clone();
-    let begun = Instant::now();
     let task = tokio::spawn(async move { read(&mut reader, &pack, at, u64::MAX).await });
+    let took = time_flies(&task).await;
+    (task.await.unwrap(), took)
+}
+
+/// Lets time pass in small steps until `task` is done. Returns how many seconds that were.
+async fn time_flies<T>(task: &JoinHandle<T>) -> u64 {
+    let begun = Instant::now();
     while !task.is_finished() {
         // Long enough for everything that needs no waiting.
         sleep(Duration::from_millis(20)).await;
         skip(Duration::from_secs(1)).await;
     }
-    (task.await.unwrap(), begun.elapsed().as_secs())
+    begun.elapsed().as_secs()
 }
 
 /// Waits until `check` holds.
@@ -490,6 +498,47 @@ async fn a_lasting_fault_ends_in_an_error_after_the_good_bytes() {
                 assert_eq!(again, Ok(1000), "{fault:?}: a later read may work");
             }
         }
+    }
+}
+
+/// A scan opens one file after the other, and each needs a new link.
+#[tokio::test]
+async fn new_links_go_out_as_fast_as_torbox_says() {
+    for (limit_headers, seconds) in [(true, 45..=90), (false, 185..=230)] {
+        let options = Options {
+            limit_headers,
+            ..Options::torbox()
+        };
+        let rig = Rig::new(options, ReadLimits::BALANCED).await;
+        let pack = Pack::season("placeholder-pack", 82, 5_000);
+        rig.fake.hold(&pack, Supply::Cached);
+        let item = rig.item(&rig.ready(&pack)).await;
+        let indexes: Vec<u32> = pack.visible().map(|f| f.index).collect();
+        let open = |account: &Account, n: usize, mode| {
+            let file = bind(&item, &pack, indexes[n]).unwrap();
+            account.open(file, mode, None).unwrap()
+        };
+        let player = |index| open(&rig.account, index, ReadMode::Playback);
+        let mut files: Vec<_> = (0..80).map(player).collect();
+        let scan = tokio::spawn(async move {
+            for file in &mut files {
+                file.read_u8().await.unwrap();
+            }
+        });
+        let took = time_flies(&scan).await;
+        scan.await.unwrap();
+        assert!(seconds.contains(&took), "{limit_headers}: {took} s");
+        assert_eq!(rig.fake.calls(Call::Link), 80);
+
+        // A player goes before a check that waited first.
+        let mut check = open(&rig.account.for_health(), 80, ReadMode::Probe);
+        let check = tokio::spawn(async move { check.read_u8().await });
+        settle().await;
+        let mut player = player(81);
+        let player = tokio::spawn(async move { player.read_u8().await.unwrap() });
+        assert!(time_flies(&player).await <= 7);
+        assert!(!check.is_finished());
+        check.abort();
     }
 }
 
