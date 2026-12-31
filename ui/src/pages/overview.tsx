@@ -674,7 +674,7 @@ function Now({ live }: { live: Live }) {
           [t("overview.now.throughput"), old ? "–" : rate(live.read_bps), !old && `${bytes(live.read_minute)} / min`],
           [
             t("overview.now.article_memory"),
-            <span className={cn(nearCap && "text-warning-text")}>{bytes(live.article_bytes)}</span>,
+            <span className={cn(nearCap && !old && "text-warning-text")}>{bytes(live.article_bytes)}</span>,
             live.article_cap > 0 ? t("overview.now.article_cap", { size: bytes(live.article_cap) }) : undefined,
           ],
           [
