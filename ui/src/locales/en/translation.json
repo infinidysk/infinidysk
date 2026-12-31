@@ -4102,8 +4102,9 @@
       "too_many_other": "Add at most {{count, number}} torrents at once."
     },
     "all_disabled": "Every debrid account is disabled, so torrents cannot be added and running ones wait. Enable one under <settings_link>Debrid</settings_link>.",
-    "checking_one": "Checking file {{done, number}} of {{count, number}}",
-    "checking_other": "Checking files, {{done, number}} of {{count, number}} done",
+    "amount": "{{done}} of {{total}}",
+    "checking_one": "Checking {{done, number}} of {{count, number}} file",
+    "checking_other": "Checking {{done, number}} of {{count, number}} files",
     "description": "Torrents on their way into the library, then finished and refused ones, newest first",
     "details": {
       "added": "Added",
@@ -4122,6 +4123,7 @@
       "seeds": "Seeds",
       "title": "Torrent"
     },
+    "downloading_at": "Downloading at {{service}}",
     "empty": {
       "description": "Torrents from Sonarr and Radarr show up here, also refused ones with the reason. You can add torrents yourself too.",
       "title": "No torrents yet"
@@ -4136,13 +4138,12 @@
     },
     "no_account": "Torrents need a debrid account, and none is set up. Add one under <settings_link>Debrid</settings_link>.",
     "no_results": "No torrent has this status.",
-    "no_speed": "no data right now",
     "pause_all": "Pause torrents",
     "paused": {
       "description": "New torrents wait here and none is added to the library. Downloads that run at a debrid service keep running there. Usenet imports are not affected.",
       "title": "Torrents are paused"
     },
-    "progress": "Download progress",
+    "progress": "Progress of {{name}}",
     "remove": {
       "finished": "It leaves this list, and the Arr no longer sees it. Files in your library stay.",
       "finished_by_hand": "It leaves this list. Files in your library stay.",
@@ -4163,6 +4164,10 @@
       "resolving": "Waiting for the service",
       "submitted": "Waiting to start",
       "verifying": "Checking files"
+    },
+    "status": {
+      "adding": "Adding",
+      "checking": "Checking"
     },
     "toast": {
       "retried": "Trying the torrent again"

@@ -11,10 +11,10 @@ export const IDLE_MS = 60_000;
 /**
  * The one progress bar. Without `percent` the amount of work is unknown: the whole track is tinted, so no edge reads as
  * an amount, and a segment travels along it unless the user prefers reduced motion. It says that work goes on, so it is
- * for work that runs, and it stops while the server is away.
+ * for work that runs, and it stops while the server is away or the last read of the job failed (`old`).
  */
-export function ProgressBar({ label, percent, idle }: { label: string; percent?: number; idle?: boolean }) {
-  const outdated = useOutdated();
+export function ProgressBar({ label, percent, idle, old }: { label: string; percent?: number; idle?: boolean; old?: boolean }) {
+  const outdated = useOutdated() || old;
   return (
     <div
       data-slot="progress"
@@ -53,6 +53,7 @@ export function JobProgress({
   aside,
   idleMs = 0,
   waiting,
+  old,
   className,
   children,
 }: {
@@ -70,6 +71,8 @@ export function JobProgress({
   idleMs?: number;
   /** It stands still because it waits for its turn, so nothing is wrong. */
   waiting?: boolean;
+  /** The last read of the job failed, so nobody knows whether it goes on. */
+  old?: boolean;
   className?: string;
   /** The counted amounts, in one muted line. */
   children?: ReactNode;
@@ -98,7 +101,7 @@ export function JobProgress({
           {detail}
         </div>
       </div>
-      <ProgressBar label={label} percent={percent} idle={idle} />
+      <ProgressBar label={label} percent={percent} idle={idle} old={old} />
       {children && (
         <div aria-live="off" className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 tabular-nums">
           {children}

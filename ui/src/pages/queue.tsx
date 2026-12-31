@@ -100,36 +100,6 @@ export function QueueTabs() {
   );
 }
 
-const RING = 2 * Math.PI * 6;
-
-/** How far something got, as a ring beside its percentage. */
-export function Ring({ percent, label }: { percent: number; label: string }) {
-  return (
-    <svg
-      viewBox="0 0 16 16"
-      className="size-3.5 shrink-0 -rotate-90"
-      role="progressbar"
-      aria-label={label}
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-valuenow={percent}
-    >
-      <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2.5" className="stroke-muted" />
-      <circle
-        cx="8"
-        cy="8"
-        r="6"
-        fill="none"
-        strokeWidth="2.5"
-        stroke="currentColor"
-        strokeDasharray={RING}
-        strokeDashoffset={RING * (1 - percent / 100)}
-        className="transition-[stroke-dashoffset] duration-500"
-      />
-    </svg>
-  );
-}
-
 /** What a running import is doing, how far it is and how long it still takes. */
 function ImportProgress({ job }: { job: Schemas["QueueJob"] }) {
   const { t } = useTranslation();

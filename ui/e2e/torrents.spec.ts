@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { TOKENS } from "./debrid";
 import { type Schemas, addMagnet, api, compact, expect, settled, test } from "./fixtures";
 import { msg } from "./messages";
@@ -24,6 +24,27 @@ const row = (page: Page, name: string) => page.getByRole("row").filter({ hasText
 /** Both layouts hold the status; one shows at each width. */
 const status = (page: Page, name: string, key: string) => row(page, name).getByText(msg(key), { exact: true }).filter({ visible: true });
 const files = (name: string) => ({ name, files: [{ path: "one.mkv", size: 3_000_000 }, { path: "notes/two.mkv", size: 2_000_000 }] });
+/** A job for a faked answer. */
+const job = (n: number, state: Schemas["TorrentState"]): Schemas["TorrentJobView"] => ({
+  id: `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`,
+  name: `job-${n}`,
+  category: "tv",
+  state,
+  paused: false,
+  waiting: false,
+  refused: false,
+  attempts: 0,
+  added_by: "person",
+  downloads: false,
+  total_bytes: 1_000_000,
+  done_bytes: 0,
+  speed_bps: 0,
+  idle_ms: 0,
+  seeds: 0,
+  checked_files: 0,
+  files_to_check: 0,
+  created_at: Date.now() - n * 1000,
+});
 
 test("a Usenet-only install has no Torrents tab and asks nothing about torrents", async ({ signedIn: page }) => {
   const asked: string[] = [];
@@ -339,7 +360,7 @@ test("a running torrent shows its progress, and only its own pause holds it", as
   await dialog.getByRole("radio", { name: msg("torrent_clients.policy.downloads") }).click();
   await dialog.getByRole("button", { name: msg("torrents.add.button") }).click();
   await expect(dialog).toBeHidden();
-  const progress = row(page, "slow").getByRole("progressbar", { name: msg("torrents.progress") }).filter({ visible: true });
+  const progress = row(page, "slow").getByRole("progressbar", { name: msg("torrents.progress", { name: "slow" }) }).filter({ visible: true });
   await expect(progress).toBeVisible({ timeout: 15_000 });
 
   await row(page, "slow").getByRole("button", { name: msg("queue.action.pause") }).click();
@@ -356,6 +377,94 @@ test("a running torrent shows its progress, and only its own pause holds it", as
   await confirm.getByRole("button", { name: msg("queue.action.remove") }).click();
   await expect(page.getByText(msg("torrents.empty.title"))).toBeVisible();
   expect(await jobs(page, "active")).toEqual([]);
+});
+
+/** Opens the tab with one running torrent, which is as `state` says at each read. `null` is a read that fails. */
+async function openJob(page: Page, state: () => Partial<Schemas["TorrentJobView"]> | null) {
+  await connect(page);
+  const answer = () => ({ ...job(1, "downloading"), service: "torbox" as const, total_bytes: 4_000_000_000, done_bytes: 1_640_000_000, ...state() });
+  await page.route((url) => url.pathname === "/api/v1/torrents", (route) => {
+    if (!state()) return route.fulfill({ status: 500, json: { error: "placeholder-failure" } });
+    const active = new URL(route.request().url()).searchParams.get("list") === "active";
+    return route.fulfill({ json: { torrents: active ? [answer()] : [], total: active ? 1 : 0 } });
+  });
+  await page.route(`/api/v1/torrents/${job(1, "downloading").id}`, (route) =>
+    route.fulfill({ json: { ...answer(), in_account: true, notes: [], files: [], file_count: 0 } satisfies Schemas["TorrentDetails"] }),
+  );
+  await page.goto(PATH);
+  return row(page, "job-1");
+}
+
+test("a running torrent shows its step, how far it is, the time left and the speed, also in its details", async ({ signedIn: page }) => {
+  const item = await openJob(page, () => ({ speed_bps: 20_000_000 }));
+  await expect(status(page, "job-1", "torrents.state.downloading")).toBeVisible();
+  const complete = async (place: Locator) => {
+    await expect(place.getByText(msg("torrents.downloading_at", { service: "TorBox" }), { exact: true })).toBeVisible();
+    await expect(place.getByText("41%")).toBeVisible();
+    await expect(place.getByText(msg("progress.time_left", { time: "1 min 58 s" }))).toBeVisible();
+    await expect(place.getByText(msg("torrents.amount", { done: "1.6 GB", total: "4.0 GB" }))).toBeVisible();
+    await expect(place.getByText("20.0 MB/s")).toBeVisible();
+    await expect(place.getByRole("progressbar", { name: msg("torrents.progress", { name: "job-1" }) })).toHaveAttribute("aria-valuenow", "41");
+  };
+  await complete(item);
+  await item.getByRole("button", { name: msg("common.more_actions", { name: "job-1" }) }).click();
+  await page.getByRole("menuitem", { name: msg("torrents.action.details") }).click();
+  await complete(page.getByRole("dialog", { name: "job-1" }));
+});
+
+test("a torrent that stands still says for how long, and one that waits does not look stuck", async ({ signedIn: page }) => {
+  let state: Partial<Schemas["TorrentJobView"]> = { idle_ms: 240_000 };
+  const item = await openJob(page, () => state);
+  const left = item.getByText(/ left$/);
+  await expect(item.getByText(msg("progress.idle", { time: "4 min" }))).toBeVisible();
+  await expect(left).toHaveCount(0);
+
+  // A short pause of the download is no problem, but without a speed there is no time.
+  state = { idle_ms: 20_000 };
+  await page.reload();
+  await expect(item.getByText("41%")).toBeVisible();
+  await expect(left).toHaveCount(0);
+  await expect(item.getByText(/No progress/)).toHaveCount(0);
+
+  const reason = "The account is disabled.";
+  for (const [waits, key] of [
+    [{ waiting: true, reason }, "queue.status.waiting"],
+    [{ state: "submitted" }, "torrents.state.submitted"],
+    [{ state: "resolving" }, "torrents.state.resolving"],
+  ] as const) {
+    state = waits;
+    await page.reload();
+    await expect(status(page, "job-1", key)).toBeVisible();
+    await expect(item.getByRole("progressbar")).toHaveCount(0);
+    await expect(item.getByText(reason)).toHaveCount("reason" in waits ? 1 : 0);
+  }
+});
+
+test("the check of a torrent counts its files, and nothing moves once a read fails", async ({ signedIn: page }) => {
+  let state: Partial<Schemas["TorrentJobView"]> | null = { state: "verifying", checked_files: 3, files_to_check: 12 };
+  const item = await openJob(page, () => state);
+  const bar = item.getByRole("progressbar");
+  await expect(item.getByText(msg("torrents.checking", { done: 3, count: 12 }))).toBeVisible();
+  await expect(bar).toHaveAttribute("aria-valuenow", "25");
+
+  state = { speed_bps: 20_000_000 };
+  await page.reload();
+  await expect(item.getByText(/ left$/)).toBeVisible();
+  state = null;
+  await expect(page.getByText("placeholder-failure")).toBeVisible({ timeout: 10_000 });
+  await expect(item.getByText("41%")).toBeVisible();
+  await expect(item.getByText(/ left$/)).toHaveCount(0);
+  await expect(item.getByText(/B\/s/)).toHaveCount(0);
+
+  // The amount is not known, so the bar moves, but only while the reads work.
+  const moving = bar.locator('[data-slot="progress-fill"] > div');
+  state = { state: "publishing" };
+  await page.reload();
+  await expect(bar).not.toHaveAttribute("aria-valuenow");
+  await expect(moving).toHaveCount(1);
+  state = null;
+  await expect(page.getByText("placeholder-failure")).toBeVisible({ timeout: 10_000 });
+  await expect(moving).toHaveCount(0);
 });
 
 test("the Torrents tab leaves the seen marker of the Usenet tab alone", async ({ signedIn: page }) => {
@@ -471,25 +580,6 @@ test("an install without Usenet counts what comes from debrid, apart from provid
 
 test("running and finished torrents page as one list, which stays in view when it gets shorter", async ({ signedIn: page }) => {
   await connect(page);
-  const job = (n: number, state: Schemas["TorrentState"]): Schemas["TorrentJobView"] => ({
-    id: `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`,
-    name: `job-${n}`,
-    category: "tv",
-    state,
-    paused: false,
-    waiting: false,
-    refused: false,
-    attempts: 0,
-    added_by: "person",
-    downloads: false,
-    total_bytes: 1_000_000,
-    done_bytes: 0,
-    speed_bps: 0,
-    seeds: 0,
-    checked_files: 0,
-    files_to_check: 0,
-    created_at: Date.now() - n * 1000,
-  });
   const running = Array.from({ length: 3 }, (_, n) => job(n + 1, "resolving"));
   let finished = Array.from({ length: 48 }, (_, n) => job(n + 4, "completed"));
   await page.route((url) => url.pathname === "/api/v1/torrents", (route) => {
