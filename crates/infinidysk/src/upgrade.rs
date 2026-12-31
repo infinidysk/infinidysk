@@ -1347,7 +1347,7 @@ pub(crate) async fn imported_aliases(db: &Db) -> Result<LegacyAliases, infinidys
     let state = stored_imported_paths(db.config().await?);
     Ok(LegacyAliases {
         folder: "__all__".to_owned(),
-        names: state.map(|state| state.groups).unwrap_or_default(),
+        names: state.map_or_else(Vec::new, |state| state.groups),
     })
 }
 

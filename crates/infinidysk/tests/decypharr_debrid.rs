@@ -210,12 +210,16 @@ async fn an_imported_library_plays_from_every_old_link_and_nothing_is_added() {
         // The copy of the export that a media server reads.
         let mut signed = Vec::new();
         if version == Version::V272 {
-            for (n, (path, pack, index)) in services.played.iter().enumerate() {
+            let shown = services.played.iter().map(|(path, pack, index)| {
                 let name = path.rsplit('/').next().unwrap();
+                (name, pack, *index)
+            });
+            let hidden = services.hidden.iter().map(|pack| ("305.mkv", pack, 0));
+            for (n, (name, pack, index)) in shown.chain(hidden).enumerate() {
                 let url = services.store.signed(pack.hash(), name);
                 let file = home.join(&format!("library/{n}.strm"));
                 fs::write(&file, format!("http://old.example{url}")).unwrap();
-                signed.push((file, url, pack, *index));
+                signed.push((file, url, pack, index));
             }
         }
 

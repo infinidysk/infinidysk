@@ -677,7 +677,8 @@ async fn check_playback(version: Version, other_hash: bool, db: &Db) {
     let install = prepare(source.path(), |_| {}).await.unwrap();
     assert!(!install.survey.needs_source_mount(), "{}", install.survey);
     let result = apply(&install, db).await;
-    assert_eq!(result.files, services.played.len() as u64);
+    let hidden = services.hidden.iter().count();
+    assert_eq!(result.files, (services.played.len() + hidden) as u64);
     assert_eq!(result.skipped_count, 0);
     assert_eq!(services.requests(), asked, "the import asked a service");
     assert_eq!(before, snapshot(source.path()));

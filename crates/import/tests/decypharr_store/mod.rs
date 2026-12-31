@@ -333,6 +333,9 @@ pub struct Services {
     pub store: Store,
     /// Old path, content, and the file's index in it.
     pub played: Vec<(String, Pack, u32)>,
+    /// A video that the mount hides behind a newer torrent of the same names. Only a signed
+    /// link leads to it, so 2.5 has none.
+    pub hidden: Option<Pack>,
     /// The path and account name of the item to lose, and its id.
     pub lost: (String, String),
 }
@@ -371,6 +374,16 @@ impl Services {
             (
                 &real_debrid,
                 "realdebrid",
+                Pack::builder("305.mkv")
+                    .seed(1)
+                    .file("305.mkv", 600_000)
+                    .build(),
+                Origin::Grabbed,
+                "movies",
+            ),
+            (
+                &real_debrid,
+                "realdebrid",
                 Pack::single("305.mkv", 1_500_000),
                 Origin::Synced,
                 "movies",
@@ -390,7 +403,11 @@ impl Services {
                 "movies",
             ),
         ];
+        let mut hidden = None;
         for (fake, service, pack, origin, category) in cases {
+            if version == Version::V272 && pack.size() == 600_000 {
+                hidden = Some(pack.clone());
+            }
             if other_hash && pack.name() == "303.mkv" {
                 fake.hold(&pack, Supply::Cached);
                 fake.shape(&pack, Shape::OtherHash);
@@ -431,6 +448,7 @@ impl Services {
                 if pack.name() == "307.mkv" {
                     lost = Some((path.clone(), id.clone()));
                 }
+                played.retain(|(older, _, _)| *older != path);
                 played.push((path, pack.clone(), file.index));
             }
         }
@@ -439,6 +457,7 @@ impl Services {
             real_debrid,
             store,
             played,
+            hidden,
             lost: lost.unwrap(),
         }
     }
