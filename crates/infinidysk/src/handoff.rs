@@ -23,7 +23,7 @@ use infinidysk_vfs::Vfs;
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;
 use tokio::io::AsyncReadExt as _;
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedMutexGuard, oneshot};
 use tracing::{info, warn};
 
 use crate::config::{ImportStrategy, Settings};
@@ -78,6 +78,8 @@ pub struct Writer {
     busy: Arc<tokio::sync::Mutex<()>>,
     /// `busy` for a folder settings would switch to, so a hung one leaves handoffs alone.
     probing: Arc<tokio::sync::Mutex<()>>,
+    /// `busy` for looks at written files, which must not get in the way of a handoff.
+    reading: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Writer {
@@ -88,6 +90,7 @@ impl Writer {
             config: RwLock::new(Config::new(settings)),
             busy: Arc::default(),
             probing: Arc::default(),
+            reading: Arc::default(),
         }
     }
 
@@ -272,8 +275,11 @@ impl Writer {
     pub async fn plays(&self, root: &str, path: &str, item: ItemId) -> Result<(), String> {
         let c = self.config();
         let (root, path) = (PathBuf::from(root), PathBuf::from(path));
-        bounded(
-            &self.busy,
+        // Another look ends soon, unless the file system hangs.
+        let gate = Arc::clone(&self.reading).lock_owned();
+        let held = tokio::time::timeout(FS_TIMEOUT, gate).await;
+        bounded_while(
+            held.map_err(|_| BUSY.to_owned())?,
             FS_TIMEOUT,
             move |_| {
                 let text = Root::open(&root)
@@ -593,11 +599,19 @@ async fn bounded<T: Send + 'static>(
     work: impl FnOnce(&AtomicUsize) -> Result<T, String> + Send + 'static,
     undo: impl FnOnce(T) + Send + 'static,
 ) -> Result<T, String> {
-    let Ok(held) = Arc::clone(busy).try_lock_owned() else {
-        return Err(
-            "the completed STRM directory has not answered an earlier request yet".to_owned(),
-        );
-    };
+    let held = Arc::clone(busy).try_lock_owned();
+    bounded_while(held.map_err(|_| BUSY.to_owned())?, timeout, work, undo).await
+}
+
+const BUSY: &str = "the completed STRM directory has not answered an earlier request yet";
+
+/// [`bounded`] for a caller that holds the gate already.
+async fn bounded_while<T: Send + 'static>(
+    held: OwnedMutexGuard<()>,
+    timeout: Duration,
+    work: impl FnOnce(&AtomicUsize) -> Result<T, String> + Send + 'static,
+    undo: impl FnOnce(T) + Send + 'static,
+) -> Result<T, String> {
     let progress = Arc::new(AtomicUsize::new(0));
     let (tx, mut rx) = oneshot::channel();
     tokio::task::spawn_blocking({
@@ -977,6 +991,18 @@ mod tests {
         fs::remove_file(&srt).unwrap();
         writer.withdraw(root, outputs).await.unwrap();
         assert!(!strm_dir.join("tv/job").exists(), "no empty folder stays");
+
+        // Looks at written files wait for each other, and not for a handoff.
+        let plan = writer.plan(request()).await.unwrap();
+        writer.write(plan, Existing::Keep).await.unwrap();
+        let handing_off = writer.busy.try_lock().unwrap();
+        let (root, path) = (strm_dir.to_str().unwrap(), strm.to_str().unwrap());
+        let looks = [(); 8].map(|()| writer.plays(root, path, ids[0]));
+        assert_eq!(
+            futures_util::future::join_all(looks).await,
+            [const { Ok(()) }; 8]
+        );
+        drop(handing_off);
 
         // The whole completed STRM directory is gone: nothing is left to take back.
         let plan = writer.plan(request()).await.unwrap();

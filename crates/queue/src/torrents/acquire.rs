@@ -19,7 +19,7 @@ use infinidysk_debrid::{
 };
 use uuid::Uuid;
 
-use super::select::Choice;
+use super::select::{Choice, NEEDS_FILE};
 use super::submit::{is_unnamed, layout_from};
 use super::{Step, Stop, Torrents, doubled, moved, ms, sentence};
 
@@ -42,6 +42,8 @@ impl Torrents {
             // Refused before anything is sent.
             let choice = self.choose(job, layout, service).await;
             choice.map_err(Stop::End)?;
+        } else if job.selection.is_some() {
+            return Err(Stop::End(NEEDS_FILE.to_owned()));
         }
         let sent = match job.intent {
             Some((TorrentIntent::Add, at)) => Some(at),
@@ -89,8 +91,8 @@ impl Torrents {
             if now_ms() - at < ms(self.timing.search) {
                 return Err(Stop::Wait(
                     self.glance(job),
-                    "Real-Debrid did not answer clearly. Looking in the account for the torrent \
-                     before adding it again."
+                    "Real-Debrid did not answer clearly. Looking in the account whether the \
+                     torrent arrived."
                         .to_owned(),
                 ));
             }
@@ -612,23 +614,23 @@ impl Torrents {
         self.advance(job, &step, None).await
     }
 
-    /// Looks after the downloads of one account with a listing instead of a request each. All
-    /// of them are due together again after it. What the listing does not settle is looked up
-    /// by itself.
-    pub(super) async fn ask_together(&self, jobs: Vec<TorrentJob>) {
-        let Some(account) = jobs.first().and_then(|job| self.account(job).ok()) else {
-            return self.all_rest(&jobs, self.timing.held);
+    /// Looks after the downloads of one account with a listing instead of a request each. It
+    /// is read until it told about every job of `due`, and the others profit from what was
+    /// read. What it does not settle is looked up by itself.
+    pub(super) async fn ask_together(&self, due: Vec<TorrentJob>, others: Vec<TorrentJob>) {
+        let Some(account) = due.first().and_then(|job| self.account(job).ok()) else {
+            return self.all_rest(&due, self.timing.held);
         };
         let mut seen: HashMap<String, Remote> = HashMap::new();
         let mut cursor = None;
-        // New items come first, so the jobs' own are usually on the first page. More pages
-        // than this would cost more than asking about each.
-        for _ in 0..jobs.len().div_ceil(super::LISTING_FROM) {
+        // New items come first, and new jobs are due most often, so the first page is usually
+        // enough. More pages than this would cost more than asking about each.
+        for _ in 0..due.len().div_ceil(super::LISTING_FROM) {
             let page = match account.page(cursor).await {
                 Ok(page) => page,
                 Err(error) => {
-                    let after = self.listing_failed(account.id(), &error);
-                    return self.all_rest(&jobs, after);
+                    let after = self.listing_failed(&account, &due[0], &error).await;
+                    return self.all_rest(&due, after);
                 }
             };
             let items = page.items.into_iter();
@@ -639,62 +641,61 @@ impl Torrents {
                     .as_ref()
                     .is_some_and(|id| seen.contains_key(id))
             };
-            if cursor.is_none() || jobs.iter().all(listed) {
+            if cursor.is_none() || due.iter().all(listed) {
                 break;
             }
         }
         self.listings().remove(&account.id());
-        let mut resting = Vec::new();
-        for mut job in jobs {
-            let listed = job.remote_id.as_ref().and_then(|id| seen.get(id));
-            let running = listed.filter(|r| matches!(r.state, RemoteState::Downloading { .. }));
-            let Some(remote) = running else {
-                let alone = super::Watched {
-                    alone: true,
-                    live: self.live(job.id),
-                    next: 0,
-                };
-                self.watched().insert(job.id, alone);
-                continue;
-            };
-            match self.note(&mut job, remote).await {
-                Ok(()) => self.watched().entry(job.id).or_default().next = 0,
-                Err(Stop::Rest) => {
-                    self.answered(&job).await;
-                    resting.push(job);
+        let due = due.into_iter().map(|job| (job, true));
+        for (mut job, is_due) in due.chain(others.into_iter().map(|job| (job, false))) {
+            let remote = job.remote_id.as_ref().and_then(|id| seen.get(id));
+            match remote.map(|r| (r, &r.state)) {
+                Some((remote, RemoteState::Downloading { .. } | RemoteState::Resolving)) => {
+                    match self.note(&mut job, remote).await {
+                        Ok(()) => self.watched().entry(job.id).or_default().next = 0,
+                        Err(stop) => self.stopped(&job, stop, None).await,
+                    }
                 }
-                Err(stop) => self.stopped(&job, stop, None).await,
+                None if !is_due => {}
+                _ => {
+                    let alone = super::Watched {
+                        alone: true,
+                        live: self.live(job.id),
+                        next: 0,
+                    };
+                    self.watched().insert(job.id, alone);
+                }
             }
         }
-        let soonest = resting.iter().map(|job| self.between_looks(job)).min();
-        self.all_rest(&resting, soonest.unwrap_or_default());
     }
 
     /// How long the downloads of an account wait after a listing failed: longer each time.
-    /// After some failures in a row they are looked up by themselves for a while, each with
-    /// its own waits and reason. What is finished must not hide behind a broken list.
-    fn listing_failed(&self, account: Uuid, error: &Error) -> Duration {
+    /// After some failures in a row `job` is looked up by itself. When that works, only the
+    /// list is broken, and for a while each download is looked up so. What is finished must
+    /// not hide behind it.
+    async fn listing_failed(&self, account: &Account, job: &TorrentJob, error: &Error) -> Duration {
         match error {
             Error::Throttled { after } => return *after,
             Error::Suspended(_) | Error::Unauthorized | Error::Plan(_) => return self.timing.held,
             _ => {}
         }
-        let mut listings = self.listings();
-        let listing = listings.entry(account).or_default();
+        let known = self.listings().get(&account.id()).copied();
+        let mut listing = known.unwrap_or_default();
         listing.failures = listing.failures.saturating_add(1);
         let failures = listing.failures;
-        let most = self.timing.backoff_most;
-        let again = failures >= super::LISTING_TRIES;
-        if again {
-            listing.next = now_ms().saturating_add(ms(most));
-        }
-        drop(listings);
         if failures == 1 {
             tracing::warn!(reason = %error, "could not list the downloads of a debrid account; trying again later");
         }
-        if again {
+        let most = self.timing.backoff_most;
+        if failures >= super::LISTING_TRIES
+            && let Some(id) = job.remote_id.clone()
+            && account.remote(&id.into()).await.is_ok()
+        {
+            listing.next = now_ms().saturating_add(ms(most));
+            self.listings().insert(account.id(), listing);
             return Duration::ZERO;
         }
+        self.listings().insert(account.id(), listing);
         doubled(self.timing.backoff, failures - 1, most)
     }
 

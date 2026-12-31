@@ -61,6 +61,25 @@ async fn files_are_written_with_the_bytes_of_the_torrent() {
     }
 }
 
+/// With STRMs, only a file that has one shows whether an Arr can import the job.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_read_back_goes_through_strms() {
+    for rig in Rig::each(Options::torbox).await {
+        rig.hand_off_to(Some("strm"));
+        let mut pack = Pack::builder("Pack").file("Part One.mkv", 500_000);
+        for n in 0..6 {
+            pack = pack.file(&format!("Notes {n}.txt"), 100);
+        }
+        let pack = pack.build();
+        ready(&rig, &pack, &[]);
+        let torrents = rig.boot();
+        let id = torrents.submit(strict(&pack)).await.unwrap().job.id;
+        // The reader refuses a file without a STRM.
+        assert_eq!(torrents.finish_job(id).await.state, TorrentState::Completed);
+        rig.database.close().await;
+    }
+}
+
 /// Without the torrent file, the service's list is all there is to go by.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_magnet_link_publishes_what_the_service_lists() {
@@ -367,6 +386,7 @@ async fn a_detached_job_is_read_back_where_it_still_is() {
 
         let reads = Arc::new(Reads {
             db: rig.db().clone(),
+            files: Arc::clone(&rig.files),
             accounts: Arc::clone(&accounts),
             packs: Arc::clone(&rig.packs),
             seen: Mutex::default(),

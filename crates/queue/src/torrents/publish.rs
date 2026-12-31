@@ -5,7 +5,7 @@
 //! the fingerprint of its content. A restart plans the same handoff with the same item ids.
 //! What is there already with that content counts as written.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use infinidysk_core::torrent::{Reservation, ReservedFile, ReservedOutput};
@@ -349,6 +349,10 @@ impl Torrents {
             reservation.outputs.iter().map(|o| (o.item, o)).collect();
         // A copy holds the bytes itself.
         files.retain(|f| written.get(&f.item).is_none_or(|o| o.size.is_none()));
+        // With STRMs, a file without one lies beside the videos and no Arr imports it.
+        if files.iter().any(|f| written.contains_key(&f.item)) {
+            files.retain(|f| written.contains_key(&f.item));
+        }
         // The links of the files that were read before are still at hand.
         if files.iter().any(|f| f.access.proof.is_some()) {
             files.retain(|f| f.access.proof.is_some());
@@ -458,18 +462,16 @@ impl Queue {
     /// Removes the handoff files of torrent jobs that no Arr can import any more, where they
     /// still hold what was written.
     pub async fn sweep_torrent_handoffs(&self) -> Result<(), infinidysk_db::Error> {
-        let mut jobs: BTreeMap<JobId, Vec<Handoff>> = BTreeMap::new();
-        for handoff in self.db().stale_torrent_handoffs().await? {
-            if let Some(job) = handoff.job {
-                jobs.entry(job).or_default().push(handoff);
-            }
-        }
-        for (job, handoffs) in jobs {
-            // For each job by itself, so an import waits for one of them at most. No torrent
-            // takes over a path between the look at a file and its removal. A record that
-            // moved to another job since names that job, and stays.
+        let stale = self.db().stale_torrent_handoffs().await?;
+        let jobs: BTreeSet<JobId> = stale.iter().filter_map(|h| h.job).collect();
+        for job in jobs {
+            // For each job by itself, so an import waits for one of them at most.
             let _writing = self.db().write_permit().await;
             let _hold = self.hold_publishing().await;
+            // Read again: another job may have taken a path over since. None can under the
+            // lock.
+            let mut handoffs = self.db().stale_torrent_handoffs().await?;
+            handoffs.retain(|h| h.job == Some(job));
             let stored = self.db().torrent_reservation(job).await?;
             let Some(reservation) = stored.and_then(|data| Reservation::decode(&data).ok()) else {
                 continue;
