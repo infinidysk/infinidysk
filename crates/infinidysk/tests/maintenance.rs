@@ -699,7 +699,7 @@ async fn removes_dead_links_and_has_the_arr_search_again() {
     assert_eq!(code, "HTTP/1.1 200 OK");
 
     // One live link; links and a STRM file to deleted items; a link to a torrent file that
-    // is gone; a link into someone else's mount and a real file, which are not ours.
+    // is gone and one to a torrent file; a link into someone else's mount and a real file, which are not ours.
     let db = Db::connect(&format!(
         "sqlite:{}",
         root.join("infinidysk.sqlite").display()
@@ -719,6 +719,11 @@ async fn removes_dead_links_and_has_the_arr_search_again() {
     db.insert(std::slice::from_ref(&hosted), &[]).await.unwrap();
     db.delete_item(hosted.id).await.unwrap();
     link("hosted.mkv", &pointer(hosted.id));
+    let playing = Item::child(&content, "playing.mkv", ItemKind::TorrentFile).unwrap();
+    db.insert(std::slice::from_ref(&playing), &[])
+        .await
+        .unwrap();
+    link("playing.mkv", &pointer(playing.id));
     link(
         "foreign.mkv",
         &format!("/elsewhere/{}", ItemId::new().ids_path()),
@@ -733,13 +738,14 @@ async fn removes_dead_links_and_has_the_arr_search_again() {
     fs::write(show.join("real.mkv"), "x").unwrap();
     let present = |name: &str| fs::symlink_metadata(show.join(name)).is_ok();
 
-    // Three of five links are dead: far more than a usual run, so it holds for review. The
+    // Three of four links are dead: far more than a usual run, so it holds for review. The
     // torrent file's link is named and nothing else.
     let report = run(addr, &format!("{DEAD}/run"), json!({ "dry_run": true })).await;
     assert_eq!(report["outcome"], "held", "{report}");
     assert_eq!(
         (report["checked"].as_u64(), report["unlinked"].as_u64()),
-        (Some(5), Some(3))
+        (Some(4), Some(3)),
+        "without the links to torrent files"
     );
     let warning = report["warnings"][0].as_str().unwrap();
     assert!(warning.starts_with("1 library link(s) lead to torrent files"));
@@ -773,7 +779,13 @@ async fn removes_dead_links_and_has_the_arr_search_again() {
     for name in ["a.mkv", "b.mkv", "c.strm"] {
         assert!(!present(name), "{name} is still there");
     }
-    for name in ["live.mkv", "foreign.mkv", "real.mkv", "hosted.mkv"] {
+    for name in [
+        "live.mkv",
+        "foreign.mkv",
+        "real.mkv",
+        "hosted.mkv",
+        "playing.mkv",
+    ] {
         assert!(present(name), "{name} was removed");
     }
     // File 10's record moved to another path, so Sonarr keeps it.

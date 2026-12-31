@@ -1,7 +1,7 @@
 //! Lookups, listings, reads and faults of hosted files.
 
 use super::{completed, fixtures, torrent};
-use infinidysk_core::ByteRange;
+use infinidysk_core::{ByteRange, ItemId};
 use infinidysk_db::torrents::{
     AccessCheck, CheckResult, FailedRead, FaultKind, HOSTED_MISS_GAP_MS, HOSTED_RETRY_MS,
     HOSTED_UNAVAILABLE_MS, ListedMember, Presence, VerifiedRead,
@@ -92,6 +92,8 @@ async fn a_file_is_missing_after_two_lookups_and_back_after_a_read() {
         );
 
         let second = 1001 + HOSTED_MISS_GAP_MS;
+        // Two lookups ran side by side; the one that proved nothing ended last.
+        assert_eq!(check(2500, CheckResult::Present).await, None);
         let missing = check(second, CheckResult::Absent).await.expect("applied");
         assert_eq!(
             (missing.presence, missing.next_check_at),
@@ -144,17 +146,18 @@ async fn a_listing_only_asks_about_what_it_left_out() {
         db.verify_debrid_account(account, "torbox", &"a".repeat(64), 1)
             .await
             .expect("account");
-        let (_, out) = completed(
-            db,
-            &torrent(Some(Uuid::now_v7()), account, 1, 100),
-            "Pack",
-            &["a.mkv", "b.mkv", "c.mkv"],
-        )
-        .await;
+        let client = Uuid::now_v7();
+        let new = torrent(Some(client), account, 1, 100);
+        let (job, out) = completed(db, &new, "Pack", &["a.mkv", "b.mkv", "c.mkv"]).await;
         let [a, b, c] = out.hosted()[..] else {
             panic!("three files")
         };
-        assert_eq!(db.close_torrent_handoffs(&[c]).await.expect("close"), 1);
+        let close = async || db.close_torrent_handoffs(&[c]).await.expect("close");
+        assert_eq!(close().await, 0, "its client is still offered it");
+        db.detach_torrents(client, &[job.id], 200)
+            .await
+            .expect("detach");
+        assert_eq!(close().await, 1);
         let member = |file| ListedMember {
             remote_id: "remote",
             remote_file_id: Some(file),
@@ -202,6 +205,22 @@ async fn a_listing_only_asks_about_what_it_left_out() {
             [b],
             "not the listed one, nor the closed one"
         );
+        // Paged, the files of one remote item stay together.
+        let mut paged = Vec::new();
+        let mut after: Option<(String, ItemId)> = None;
+        loop {
+            let from = after
+                .as_ref()
+                .map(|(remote, item)| (remote.as_str(), *item));
+            let page = db
+                .account_torrent_files(account, from, 2)
+                .await
+                .expect("page");
+            let Some(last) = page.last() else { break };
+            after = Some((last.remote_id.clone(), last.item));
+            paged.extend(page.into_iter().map(|f| f.item));
+        }
+        assert_eq!(paged, [a, b, c]);
         let account = db
             .debrid_account(account)
             .await
@@ -362,6 +381,76 @@ async fn a_file_nobody_can_serve_for_a_day_is_missing() {
         );
         let back = check(again + 2 * HOSTED_UNAVAILABLE_MS, CheckResult::Present).await;
         assert_eq!(back.presence, Presence::Returned);
+        f.close().await;
+    }
+}
+
+/// Reports come from many readers and in any order. Older ones add what they know and take
+/// nothing back.
+#[tokio::test]
+async fn late_reports_never_turn_the_evidence_back() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let new = torrent(Some(Uuid::now_v7()), Uuid::now_v7(), 1, 100);
+        let (job, out) = completed(db, &new, "Pack", &["a.mkv"]).await;
+        let id = out.hosted()[0];
+        let fail = async |failed, proof, reason, at| {
+            let failed = FailedRead {
+                generation: job.generation,
+                range: failed,
+                proof,
+                kind: FaultKind::Unavailable,
+                reason,
+                at,
+            };
+            assert!(db.record_torrent_fault(id, &failed).await.expect("fault"));
+        };
+        let read = async |start, end, proof, at| {
+            let read = VerifiedRead {
+                generation: job.generation,
+                range: range(start, end),
+                proof,
+                started_at: at,
+                at,
+            };
+            db.record_torrent_read(id, &read).await.expect("read")
+        };
+        let known = async || db.torrent_file(id).await.expect("query").expect("stored");
+
+        fail(Some(range(0, 100)), Some("v2"), "new", 5000).await;
+        assert!(read(0, 50, "v2", 6000).await);
+        fail(Some(range(200, 300)), Some("v1"), "old", 4000).await;
+        let file = known().await;
+        let fault = file.fault.expect("a fault");
+        assert_eq!(
+            (fault.reason.as_str(), fault.at, fault.seen_at),
+            ("new", 4000, 5000)
+        );
+        assert_eq!(
+            fault.left,
+            [range(50, 100), range(200, 300)],
+            "what v2 proved stands"
+        );
+        assert_eq!(file.access.read_ok_at, Some(6000));
+
+        // A slow read of the version before counts for nothing; one of this version does.
+        assert!(!read(0, 300, "v1", 5500).await);
+        assert!(read(200, 300, "v2", 5500).await);
+        let file = known().await;
+        assert_eq!(file.fault.expect("a fault").left, [range(50, 100)]);
+        assert_eq!(file.access.read_ok_at, Some(6000));
+        assert_eq!(file.access.proof.as_deref(), Some("v2"));
+
+        // A failure without a range takes the ranges with it, and no later one brings the
+        // end of it within reach of a read.
+        fail(None, None, "nothing at all", 7000).await;
+        fail(Some(range(0, 10)), Some("v2"), "again", 8000).await;
+        assert_eq!(known().await.fault.expect("a fault").found, []);
+        read(0, u64::MAX, "v2", 9000).await;
+        assert!(known().await.fault.is_some());
+        let clear = db.clear_torrent_fault(id, job.generation, 9000);
+        assert!(clear.await.expect("clear"));
+        assert_eq!(known().await.fault, None);
         f.close().await;
     }
 }

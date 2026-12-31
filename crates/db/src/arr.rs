@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use infinidysk_core::{ItemId, JobId};
 use uuid::Uuid;
 
-use crate::torrents::{follow_owner, lock_handoff};
+use crate::torrents::{follow_owner, lock_owned};
 use crate::{
     Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, LOCK_SUBTREE, ListingChange, Pool,
     RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, kept_from_cleanup, now_ms, on, release_nzb,
@@ -256,7 +256,7 @@ impl Db {
                    AND arr_owners.file_id IS NOT DISTINCT FROM excluded.file_id";
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            lock_handoff!(self, tx, item.0);
+            lock_owned!(self, tx, &[item.0]);
             sqlx::query(sql)
                 .bind(instance)
                 .bind(item.0)
@@ -290,7 +290,7 @@ impl Db {
                    ON CONFLICT (instance_id, item_id) DO NOTHING";
         let inserted = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            lock_handoff!(self, tx, item.0);
+            lock_owned!(self, tx, &[item.0]);
             let inserted = sqlx::query(sql)
                 .bind(instance)
                 .bind(item.0)
@@ -341,11 +341,14 @@ impl Db {
                      path = excluded.path, job_id = COALESCE(excluded.job_id, arr_owners.job_id)";
         let recorded = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            // Serialize validation and publication with the subtree lock in unowned_delete.
-            if matches!(self.pool, Pool::Postgres(_)) {
-                sqlx::query("SELECT id FROM items WHERE id = $1 FOR UPDATE")
-                    .bind(item.id.0).execute(&mut *tx).await?;
-            }
+            // The item, and the files this path is taken from. Locking the item alone
+            // serializes validation and publication with other claims on it and with the
+            // subtree lock in unowned_delete.
+            let mut touched: std::collections::BTreeSet<Uuid> = sqlx::query_scalar(
+                "SELECT item_id FROM arr_owners WHERE instance_id = $1 AND path = $2")
+                .bind(instance).bind(path).fetch_all(&mut *tx).await?.into_iter().collect();
+            touched.insert(item.id.0);
+            lock_owned!(self, tx, &touched, alone = item.id.0);
             let verified: Option<(Option<Uuid>, bool)> = sqlx::query_as(verify)
                 .bind(instance).bind(dir.trim_end_matches('/')).bind(item.id.0)
                 .bind(&item.path).bind(expected.map(|j| j.0))
@@ -369,9 +372,8 @@ impl Db {
                 let displaced: Vec<Uuid> = sqlx::query_scalar("DELETE FROM arr_owners \
                     WHERE instance_id = $1 AND path = $2 AND item_id <> $3 RETURNING item_id")
                     .bind(instance).bind(path).bind(item.id.0).fetch_all(&mut *tx).await?;
-                follow_owner!(tx, item.id.0);
-                for item in displaced {
-                    lock_handoff!(self, tx, item);
+                touched.extend(displaced);
+                for item in touched {
                     follow_owner!(tx, item);
                 }
             }
@@ -388,36 +390,59 @@ impl Db {
         instance: Uuid,
         which: &OwnedFile,
     ) -> Result<Vec<ItemId>, Error> {
-        const BY_FILE: &str = "DELETE FROM arr_owners WHERE instance_id = $1 \
-                               AND (file_id = $2 OR (file_id IS NULL AND path = $3)) \
-                               RETURNING item_id";
-        const BY_PATH: &str = "DELETE FROM arr_owners WHERE instance_id = $1 AND path = $2 \
-                               RETURNING item_id";
-        const BY_UNDER: &str = "DELETE FROM arr_owners WHERE instance_id = $1 \
-                                AND substr(path, 1, length($2)) = $2 RETURNING item_id";
-        let unowned = on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            let items: Vec<Uuid> = match which {
-                OwnedFile::File { id, path } => sqlx::query_scalar(BY_FILE)
-                    .bind(instance)
-                    .bind(*id)
-                    .bind(path.as_str())
-                    .fetch_all(&mut *tx)
-                    .await?,
-                OwnedFile::Path(p) => sqlx::query_scalar(BY_PATH)
-                    .bind(instance)
-                    .bind(p.as_str())
-                    .fetch_all(&mut *tx)
-                    .await?,
-                OwnedFile::Under(p) => sqlx::query_scalar(BY_UNDER)
-                    .bind(instance)
-                    .bind(under(p))
-                    .fetch_all(&mut *tx)
-                    .await?,
+        // The owners `which` names, for a statement with this start and end.
+        macro_rules! named {
+            ($tx:ident, $start:literal, $end:literal) => {
+                match which {
+                    OwnedFile::File { id, path } => {
+                        sqlx::query_scalar(concat!(
+                            $start,
+                            " FROM arr_owners WHERE instance_id = $1 \
+                         AND (file_id = $2 OR (file_id IS NULL AND path = $3))",
+                            $end
+                        ))
+                        .bind(instance)
+                        .bind(*id)
+                        .bind(path.as_str())
+                        .fetch_all(&mut *$tx)
+                        .await?
+                    }
+                    OwnedFile::Path(p) => {
+                        sqlx::query_scalar(concat!(
+                            $start,
+                            " FROM arr_owners WHERE instance_id = $1 AND path = $2",
+                            $end
+                        ))
+                        .bind(instance)
+                        .bind(p.as_str())
+                        .fetch_all(&mut *$tx)
+                        .await?
+                    }
+                    OwnedFile::Under(p) => {
+                        sqlx::query_scalar(concat!(
+                            $start,
+                            " FROM arr_owners WHERE instance_id = $1 \
+                         AND substr(path, 1, length($2)) = $2",
+                            $end
+                        ))
+                        .bind(instance)
+                        .bind(under(p))
+                        .fetch_all(&mut *$tx)
+                        .await?
+                    }
+                }
             };
+        }
+        let unowned = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            // The items lock before their owners go, so they are read first.
+            let mut items: Vec<Uuid> = named!(tx, "SELECT item_id", "");
+            items.sort_unstable();
+            lock_owned!(self, tx, &items);
+            let mut items: Vec<Uuid> = named!(tx, "DELETE", " RETURNING item_id");
+            items.sort_unstable();
             let mut unowned = Vec::new();
             for item in items {
-                lock_handoff!(self, tx, item);
                 let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM arr_owners WHERE item_id = $1")
                     .bind(item)
                     .fetch_one(&mut *tx)
@@ -532,7 +557,8 @@ impl Db {
         let sql = "DELETE FROM arr_owners WHERE instance_id = $1 AND item_id = $2 \
                    AND file_id IS NOT DISTINCT FROM $3 AND path = $4 AND remap_pending = FALSE";
         let unowned = on!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            lock_owned!(self, tx, &[owner.item.0]);
             let gone = sqlx::query(sql)
                 .bind(instance)
                 .bind(owner.item.0)
@@ -541,7 +567,6 @@ impl Db {
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-            lock_handoff!(self, tx, owner.item.0);
             let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM arr_owners WHERE item_id = $1")
                 .bind(owner.item.0)
                 .fetch_one(&mut *tx)

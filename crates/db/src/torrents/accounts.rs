@@ -49,7 +49,8 @@ pub struct DebridAccount {
     pub state_reason: Option<String>,
     /// Since when it is in `state`.
     pub state_at: i64,
-    /// When a held account may be used again without anyone's doing.
+    /// When a quota returns, which ends that hold by itself. In any other state when the
+    /// account is looked at next, which ends nothing.
     pub retry_at: Option<i64>,
     /// When the last complete listing ended.
     pub listed_at: Option<i64>,
@@ -279,10 +280,11 @@ impl Db {
         now: i64,
     ) -> Result<Option<u64>, Error> {
         // A file closed as unowned is not looked after; a confirmed loss needs a person.
-        const UNLISTED: &str = "UPDATE torrent_files SET next_check_at = $3 \
+        const UNLISTED: &str = "SELECT item_id FROM torrent_files \
              WHERE account_id = $1 AND COALESCE(listed_at, 0) < $2 \
              AND COALESCE(presence_at, 0) < $2 AND presence <> 3 AND handoff_state <> 3 \
-             AND (next_check_at IS NULL OR next_check_at > $3)";
+             AND (next_check_at IS NULL OR next_check_at > $3) ORDER BY item_id";
+        const DUE: &str = "UPDATE torrent_files SET next_check_at = $2 WHERE item_id = $1";
         let unlisted = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             let ended = sqlx::query(
@@ -299,13 +301,22 @@ impl Db {
                 tx.rollback().await?;
                 return Ok(None);
             }
-            let unlisted = sqlx::query(UNLISTED)
+            // One by one in id order, as every writer of several files.
+            let items: Vec<Uuid> = sqlx::query_scalar(UNLISTED)
                 .bind(id)
                 .bind(started)
                 .bind(now)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
+                .fetch_all(&mut *tx)
+                .await?;
+            let mut unlisted = 0;
+            for item in items {
+                unlisted += sqlx::query(DUE)
+                    .bind(item)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            }
             tx.commit().await?;
             unlisted
         });

@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use infinidysk_core::{ByteRange, InfoHash, ItemId, JobId};
 use uuid::Uuid;
 
-use super::{info_hash, lock_handoff, stored};
+use super::{account_held, info_hash, lock_owned, stored};
 use crate::{
     Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, Item, ItemRow, LOCK_SUBTREE, ListingChange,
     Pool, RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, item_columns, now_ms, on, release_nzb,
@@ -105,7 +105,8 @@ pub struct Fault {
     /// When it was first and last seen.
     pub at: i64,
     pub seen_at: i64,
-    /// What failed, ascending; empty when that is not known.
+    /// What failed, ascending; empty when that is not known for a failure since `at`. Only
+    /// [`Db::clear_torrent_fault`] ends a fault without ranges.
     pub found: Vec<ByteRange>,
     /// What no verified read under `proof` has covered since.
     pub left: Vec<ByteRange>,
@@ -194,7 +195,9 @@ pub struct ListedMember<'a> {
 impl Access {
     /// The evidence after `check`; `None` when something newer is known already.
     fn after(&self, check: &AccessCheck<'_>) -> Option<Self> {
-        if self.presence_at.is_some_and(|at| check.started_at < at) {
+        // An inconclusive check counts as well: the two ran side by side.
+        let known = self.presence_at.max(self.checked_at);
+        if known.is_some_and(|at| check.started_at < at) {
             return None;
         }
         let mut next = Self {
@@ -258,41 +261,65 @@ impl Access {
 }
 
 impl Fault {
+    /// The fault of a file that had none.
+    fn first(failed: &FailedRead<'_>) -> Self {
+        let found: Vec<ByteRange> = failed.range.filter(|r| !r.is_empty()).into_iter().collect();
+        Self {
+            kind: failed.kind,
+            reason: failed.reason.to_owned(),
+            at: failed.at,
+            seen_at: failed.at,
+            left: found.clone(),
+            found,
+            proof: failed.proof.map(str::to_owned),
+        }
+    }
+
     /// The fault after another failure. Bytes read since no longer count once the file is
-    /// served under another validator.
+    /// served under another validator. A failure reported late only adds its range.
     fn with(mut self, failed: &FailedRead<'_>) -> Self {
-        let other = failed.proof.is_some() && self.proof.as_deref() != failed.proof;
-        if other || failed.kind == FaultKind::Changed {
-            self.left.clone_from(&self.found);
-            self.proof = failed.proof.map(str::to_owned);
+        self.at = self.at.min(failed.at);
+        if failed.at >= self.seen_at {
+            let other = failed.proof.is_some() && self.proof.as_deref() != failed.proof;
+            if other || failed.kind == FaultKind::Changed {
+                self.left.clone_from(&self.found);
+                self.proof = failed.proof.map(str::to_owned);
+            }
+            self.kind = failed.kind;
+            failed.reason.clone_into(&mut self.reason);
+            self.seen_at = failed.at;
         }
-        if let Some(range) = failed.range {
-            add_range(&mut self.found, range);
-            add_range(&mut self.left, range);
+        match failed.range.filter(|r| !r.is_empty()) {
+            // Without ranges already, one more says nothing about the rest.
+            Some(_) if self.found.is_empty() => {}
+            Some(range) => {
+                add_range(&mut self.found, range);
+                add_range(&mut self.left, range);
+            }
+            None => {
+                self.found.clear();
+                self.left.clear();
+            }
         }
-        self.kind = failed.kind;
-        failed.reason.clone_into(&mut self.reason);
-        self.seen_at = failed.at;
         self
     }
 
-    /// The fault after verified bytes; `None` once they cover all of it. A fault without a
-    /// known range is not ended by any one read, see [`Db::clear_torrent_fault`].
+    /// The fault after verified bytes; `None` once they cover all of it.
     fn without(mut self, read: &VerifiedRead<'_>) -> Option<Self> {
+        if self.found.is_empty() {
+            return Some(self);
+        }
         if self.proof.as_deref() != Some(read.proof) {
             self.left.clone_from(&self.found);
             self.proof = Some(read.proof.to_owned());
         }
         subtract_range(&mut self.left, read.range);
-        (self.found.is_empty() || !self.left.is_empty()).then_some(self)
+        (!self.left.is_empty()).then_some(self)
     }
 }
 
 /// Adds `range` to ascending, disjoint `ranges`.
 fn add_range(ranges: &mut Vec<ByteRange>, range: ByteRange) {
-    if range.is_empty() {
-        return;
-    }
     ranges.push(range);
     ranges.sort_unstable_by_key(|r| r.start);
     let mut joined: Vec<ByteRange> = Vec::with_capacity(ranges.len());
@@ -435,7 +462,7 @@ impl TryFrom<FileRow> for TorrentFile {
 }
 
 macro_rules! select_files {
-    ($filter:literal) => {
+    ($filter:expr) => {
         concat!(
             "SELECT f.item_id, f.job_id, f.manifest_id, f.account_id, f.info_hash, f.file_index, \
              f.path AS torrent_path, f.size AS torrent_size, f.remote_id, f.remote_file_id, \
@@ -452,13 +479,18 @@ const FILE: &str = select_files!("WHERE f.item_id = $1");
 /// [`FILE`], keeping other writers of it out until the transaction ends (PostgreSQL).
 const FILE_LOCKED: &str = select_files!("WHERE f.item_id = $1 FOR UPDATE");
 
-/// Up to `$2` files whose own lookup is due at `$1`.
-pub(super) const DUE: &str = select_files!(
-    "WHERE f.next_check_at IS NOT NULL AND f.next_check_at <= $1 \
-     AND NOT EXISTS (SELECT 1 FROM debrid_accounts a WHERE a.id = f.account_id \
-         AND a.state NOT IN (0, 3) AND (a.retry_at IS NULL OR a.retry_at > $1)) \
-     ORDER BY f.next_check_at, f.item_id LIMIT $2"
+/// Up to `$4` files of account `$1` after remote item `$2` and id `$3`.
+pub(super) const OF_ACCOUNT: &str = select_files!(
+    "WHERE f.account_id = $1 AND (f.remote_id, f.item_id) > ($2, $3) \
+     ORDER BY f.remote_id, f.item_id LIMIT $4"
 );
+
+/// Up to `$2` files whose own lookup is due at `$1`.
+pub(super) const DUE: &str = select_files!(concat!(
+    "WHERE f.next_check_at IS NOT NULL AND f.next_check_at <= $1 AND NOT ",
+    account_held!("f.account_id"),
+    " ORDER BY f.next_check_at, f.item_id LIMIT $2"
+));
 
 const SET_ACCESS: &str = "UPDATE torrent_files SET presence = $2, presence_at = $3, \
      missed_at = $4, checked_at = $5, check_reason = $6, next_check_at = $7, unavailable_at = $8 \
@@ -532,20 +564,20 @@ impl Db {
         files(on!(self, pool => sqlx::query_as(sql).bind(job.0).fetch_all(pool).await?))
     }
 
-    /// Up to `limit` hosted items of account `account` after `after`, in id order.
+    /// Up to `limit` hosted items of account `account` after `after`, the remote item and id
+    /// of the last one before. The files of one remote item come together.
     pub async fn account_torrent_files(
         &self,
         account: Uuid,
-        after: Option<ItemId>,
+        after: Option<(&str, ItemId)>,
         limit: i64,
     ) -> Result<Vec<TorrentFile>, Error> {
-        let sql = select_files!(
-            "WHERE f.account_id = $1 AND ($2 IS NULL OR f.item_id > $2) \
-             ORDER BY f.item_id LIMIT $3"
-        );
-        files(on!(self, pool => sqlx::query_as(sql)
+        // Every stored pair sorts after the empty text and the nil id.
+        let (remote_id, item) = after.unwrap_or(("", ItemId::ROOT));
+        files(on!(self, pool => sqlx::query_as(OF_ACCOUNT)
             .bind(account)
-            .bind(after.map(|id| id.0))
+            .bind(remote_id)
+            .bind(item.0)
             .bind(limit)
             .fetch_all(pool)
             .await?))
@@ -613,22 +645,33 @@ impl Db {
         members: &[ListedMember<'_>],
         now: i64,
     ) -> Result<u64, Error> {
-        const LISTED: &str = "UPDATE torrent_files SET listed_at = $5, \
-             presence_at = CASE WHEN presence = 0 THEN $5 ELSE presence_at END, \
+        const NAMED: &str = "SELECT item_id FROM torrent_files \
+             WHERE account_id = $1 AND remote_id = $2 AND ($3 IS NULL OR remote_file_id = $3)";
+        const LISTED: &str = "UPDATE torrent_files SET listed_at = $4, \
+             presence_at = CASE WHEN presence = 0 THEN $4 ELSE presence_at END, \
              presence = CASE WHEN presence = 0 THEN 1 ELSE presence END \
-             WHERE account_id = $1 AND remote_id = $3 \
-             AND ($4 IS NULL OR remote_file_id = $4) \
+             WHERE item_id = $1 AND account_id = $2 \
              AND EXISTS (SELECT 1 FROM debrid_accounts a \
-                 WHERE a.id = $1 AND a.listing_started_at = $2)";
+                 WHERE a.id = $2 AND a.listing_started_at = $3)";
         let mut named = 0;
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
+            // In id order, as every writer of several files.
+            let mut items = std::collections::BTreeSet::new();
             for member in members {
-                named += sqlx::query(LISTED)
+                let found: Vec<Uuid> = sqlx::query_scalar(NAMED)
                     .bind(account)
-                    .bind(started)
                     .bind(member.remote_id)
                     .bind(member.remote_file_id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                items.extend(found);
+            }
+            for item in items {
+                named += sqlx::query(LISTED)
+                    .bind(item)
+                    .bind(account)
+                    .bind(started)
                     .bind(now)
                     .execute(&mut *tx)
                     .await?
@@ -695,6 +738,7 @@ impl Db {
     /// Applies verified bytes of hosted item `id`: ends the part of a fault they cover, and
     /// proves a file that returned after a loss if the read began after it was found again.
     /// It never ends a suspected or confirmed absence, as an old link can outlive the file.
+    /// A read older than the last one proves its bytes and nothing about the file now.
     /// Returns whether anything a person sees changed.
     pub async fn record_torrent_read(
         &self,
@@ -731,16 +775,28 @@ impl Db {
                 return Ok(false);
             };
             let presence = if proves(&file) { Presence::Present } else { file.access.presence };
-            // A failure seen after this read began is newer evidence.
+            let newest = file.access.read_ok_at.is_none_or(|at| read.at >= at);
+            // A failure seen after this read began is newer evidence, and so is a newer read
+            // of another version.
             let fault = match &file.fault {
-                Some(fault) if fault.seen_at <= read.started_at => fault.clone().without(read),
+                Some(fault)
+                    if fault.seen_at <= read.started_at
+                        && (newest || fault.proof.as_deref() == Some(read.proof)) =>
+                {
+                    fault.clone().without(read)
+                }
                 fault => fault.clone(),
+            };
+            let (read_ok_at, proof) = if newest {
+                (Some(read.at), Some(read.proof))
+            } else {
+                (file.access.read_ok_at, file.access.proof.as_deref())
             };
             sqlx::query(SET_READ)
                 .bind(id.0)
                 .bind(presence as i16)
-                .bind(read.at)
-                .bind(read.proof)
+                .bind(read_ok_at)
+                .bind(proof)
                 .execute(&mut *tx)
                 .await?;
             if fault != file.fault {
@@ -755,8 +811,8 @@ impl Db {
         Ok(changed)
     }
 
-    /// Records a range of hosted item `id` that a reader waited for and did not get.
-    /// `false`, changing nothing, when the file is gone or bound anew.
+    /// Records a range of hosted item `id` that a reader waited for and did not get. One
+    /// without a range makes the whole fault one without ranges. `false`, changing nothing, when the file is gone or bound anew.
     pub async fn record_torrent_fault(
         &self,
         id: ItemId,
@@ -773,16 +829,10 @@ impl Db {
                 tx.rollback().await?;
                 return Ok(false);
             };
-            let first = Fault {
-                kind: failed.kind,
-                reason: String::new(),
-                at: failed.at,
-                seen_at: failed.at,
-                found: Vec::new(),
-                left: Vec::new(),
-                proof: failed.proof.map(str::to_owned),
+            let fault = match file.fault {
+                Some(fault) => fault.with(failed),
+                None => Fault::first(failed),
             };
-            let fault = file.fault.unwrap_or(first).with(failed);
             bind_fault!(id, Some(&fault)).execute(&mut *tx).await?;
             tx.commit().await?;
         });
@@ -818,11 +868,13 @@ impl Db {
     }
 
     /// Closes hosted items no Arr will take as unowned: those still pending without an
-    /// owner, a link hold or a replacement hold. Their lookups stop; a later proved import
-    /// resumes them. Returns how many it closed.
+    /// owner, a link hold or a replacement hold, whose job ended and is no longer offered.
+    /// Their lookups stop; a later proved import resumes them. Returns how many it closed.
     pub async fn close_torrent_handoffs(&self, ids: &[ItemId]) -> Result<u64, Error> {
         const CLOSE: &str = "UPDATE torrent_files SET handoff_state = 3, next_check_at = NULL \
              WHERE item_id = $1 AND handoff_state = 0 \
+             AND EXISTS (SELECT 1 FROM torrent_jobs j WHERE j.id = torrent_files.job_id \
+                 AND j.state >= 6 AND NOT j.client_visible) \
              AND NOT EXISTS (SELECT 1 FROM arr_owners o WHERE o.item_id = $1) \
              AND NOT EXISTS (SELECT 1 FROM arr_link_holds h WHERE h.item_id = $1) \
              AND NOT EXISTS (SELECT 1 FROM replacement_holds h WHERE h.item_id = $1)";
@@ -830,8 +882,8 @@ impl Db {
         let ids: std::collections::BTreeSet<Uuid> = ids.iter().map(|id| id.0).collect();
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
+            lock_owned!(self, tx, &ids);
             for id in ids {
-                lock_handoff!(self, tx, id);
                 closed += sqlx::query(CLOSE).bind(id).execute(&mut *tx).await?.rows_affected();
             }
             tx.commit().await?;
@@ -892,6 +944,16 @@ impl Db {
             self.notify(Change::Torrents);
         }
         Ok(deleted)
+    }
+
+    /// Ids of the hosted items in the tree.
+    pub async fn hosted_items(&self) -> Result<Vec<ItemId>, Error> {
+        let ids: Vec<Uuid> = on!(self, pool => sqlx::query_scalar(
+            "SELECT id FROM items WHERE kind = 4",
+        )
+        .fetch_all(pool)
+        .await?);
+        Ok(ids.into_iter().map(ItemId).collect())
     }
 
     /// Ids of hosted items that are gone. A library pointer to one is left for a person: it

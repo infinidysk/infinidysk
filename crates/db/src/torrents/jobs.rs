@@ -5,10 +5,14 @@ use infinidysk_core::{InfoHash, JobId, name::fold};
 use uuid::Uuid;
 
 use super::{
-    JobRow, TorrentIntent, TorrentJob, TorrentOrigin, TorrentStamp, TorrentState, info_hash,
-    job_columns, select_jobs, stamped, stored_selection,
+    JobRow, TorrentIntent, TorrentJob, TorrentOrigin, TorrentStamp, TorrentState, account_held,
+    account_out_of_quota, info_hash, job_columns, select_jobs, stamped, stored_selection,
 };
 use crate::{Change, Db, Error, ListingChange, Pool, like_escape, on};
+
+/// How long a change that was just sent keeps its job from being due again: the call that
+/// sent it still waits for the answer. A worker that stopped meanwhile looks after it.
+pub const TORRENT_LEASE_MS: i64 = 60 * 1000;
 
 /// A torrent to store. Its text never reaches a log: `source` can name trackers.
 pub struct NewTorrentJob<'a> {
@@ -30,7 +34,8 @@ pub struct NewTorrentJob<'a> {
     pub source: &'a [u8],
     /// The remote change to make right after. The job starts with it recorded and holds
     /// the claim on its torrent, unless another job holds that: then it starts as
-    /// [`TorrentState::Submitted`] and the worker takes the claim later.
+    /// [`TorrentState::Submitted`] and the worker takes the claim later. As after
+    /// [`Db::begin_torrent_change`], it is not due for [`TORRENT_LEASE_MS`].
     pub change: Option<TorrentChange<'a>>,
 }
 
@@ -171,15 +176,18 @@ pub(super) const OFFERED: &str =
 pub(super) const CLIENT: &str =
     select_jobs!("WHERE client_id = $1 AND client_visible ORDER BY created_at, id");
 
-/// Up to `$2` jobs to work on at `$1`. Account states: 0 is ready and 3 out of quota; see
-/// [`super::AccountState`].
-pub(super) const DUE: &str = select_jobs!(
-    "WHERE state < 6 AND NOT paused AND (retry_at IS NULL OR retry_at <= $1) \
-     AND NOT EXISTS (SELECT 1 FROM debrid_accounts a WHERE a.id = account_id \
-         AND (a.state NOT IN (0, 3) OR (a.state = 3 AND torrent_jobs.state < 2)) \
-         AND (a.retry_at IS NULL OR a.retry_at > $1)) \
-     ORDER BY COALESCE(retry_at, created_at), id LIMIT $2"
-);
+/// Up to `$2` jobs to work on at `$1`.
+pub(super) const DUE: &str = select_jobs!(concat!(
+    "WHERE state < 6 AND NOT paused AND (retry_at IS NULL OR retry_at <= $1) AND NOT ",
+    account_held!("account_id"),
+    " AND NOT (state < 2 AND ",
+    account_out_of_quota!("account_id", "$1"),
+    ") ORDER BY COALESCE(retry_at, created_at), id LIMIT $2"
+));
+
+/// Whether a job used remote item `$2` of account `$1`.
+pub(super) const OURS: &str =
+    "SELECT EXISTS (SELECT 1 FROM torrent_jobs WHERE account_id = $1 AND remote_id = $2)";
 
 /// The job other than `$3` whose unanswered change holds torrent `$2` on account `$1`.
 const CLAIMED_BY: &str = "SELECT id FROM torrent_jobs \
@@ -201,7 +209,8 @@ macro_rules! next_generation {
 
 /// Cancels a job at `$2` that has no committed folder and still works, or failed with
 /// outputs reserved that someone has to clean. Any other job keeps its state: a published
-/// one is only read back once more.
+/// one is only read back once more. The call of an unanswered change may still run, so the
+/// search for what became of it keeps waiting.
 macro_rules! cancel_unpublished {
     () => {
         concat!(
@@ -211,7 +220,7 @@ macro_rules! cancel_unpublished {
             next_generation!("$2"),
             " ELSE generation END, finished_at = CASE WHEN ",
             cancel_unpublished!(when),
-            " THEN $2 ELSE finished_at END, retry_at = CASE WHEN ",
+            " THEN $2 ELSE finished_at END, retry_at = CASE WHEN intent IS NULL AND ",
             cancel_unpublished!(when),
             " THEN NULL ELSE retry_at END, state = CASE WHEN ",
             cancel_unpublished!(when),
@@ -243,9 +252,9 @@ impl Db {
             "INSERT INTO torrent_jobs (id, created_at, updated_at, origin, client_id, \
              arr_instance, info_hash, generation, account_id, downloads, category, \
              submitted_category, name, name_folded, selection, state, intent, intent_at, \
-             intent_known, total_bytes, client_visible, history_visible) \
+             intent_known, retry_at, total_bytes, client_visible, history_visible) \
              VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, $14, $15, \
-             $16, $17, $18, TRUE, TRUE) ON CONFLICT DO NOTHING RETURNING ",
+             $16, $17, $18, $19, TRUE, TRUE) ON CONFLICT DO NOTHING RETURNING ",
             job_columns!()
         );
         /// Each round but the last lost to a submission that committed meanwhile.
@@ -324,6 +333,7 @@ impl Db {
                     .bind(change.map(|c| c.intent() as i16))
                     .bind(change.map(|_| new.created_at))
                     .bind(change.and(known.as_deref()))
+                    .bind(change.map(|_| new.created_at.saturating_add(TORRENT_LEASE_MS)))
                     .bind(new.total_bytes.cast_signed())
                     .fetch_optional(&mut *tx)
                     .await?;
@@ -344,7 +354,8 @@ impl Db {
     }
 
     /// Records a remote change before it is sent and claims the torrent on its account.
-    /// Starts a new generation, so replies to an earlier change are refused.
+    /// Starts a new generation, so replies to an earlier change are refused. The job is not
+    /// due again for [`TORRENT_LEASE_MS`], unless an answer or a delay is stored before.
     pub async fn begin_torrent_change(
         &self,
         stamp: &TorrentStamp,
@@ -353,7 +364,7 @@ impl Db {
     ) -> Result<TorrentClaim, Error> {
         const BEGIN: &str = concat!(
             "UPDATE torrent_jobs SET state = $4, intent = $5, intent_at = $6, updated_at = $6, \
-             intent_known = $7, retry_at = NULL, generation = ",
+             intent_known = $7, retry_at = $8, generation = ",
             next_generation!("$6"),
             " WHERE ",
             stamped!(),
@@ -390,6 +401,7 @@ impl Db {
                 .bind(change.intent() as i16)
                 .bind(now)
                 .bind(&known)
+                .bind(now.saturating_add(TORRENT_LEASE_MS))
                 .fetch_optional(&mut *tx)
                 .await;
             match begun {
@@ -514,8 +526,9 @@ impl Db {
     }
 
     /// Counts an attempt that did not get further and holds the job until `until`. An
-    /// unanswered remote change stays recorded. `false`, changing nothing, when the job
-    /// moved on.
+    /// unanswered remote change stays recorded. A job that ended takes it while
+    /// [`Db::unsettled_torrents`] can return it, and keeps the reason it ended for. `false`,
+    /// changing nothing, when the job moved on.
     pub async fn delay_torrent(
         &self,
         stamp: &TorrentStamp,
@@ -524,10 +537,11 @@ impl Db {
         now: i64,
     ) -> Result<bool, Error> {
         const DELAY: &str = concat!(
-            "UPDATE torrent_jobs SET retry_at = $4, last_error = $5, updated_at = $6, \
+            "UPDATE torrent_jobs SET retry_at = $4, updated_at = $6, \
+             last_error = CASE WHEN state < 6 THEN $5 ELSE last_error END, \
              attempts = CASE WHEN attempts < 2147483647 THEN attempts + 1 ELSE attempts END WHERE ",
             stamped!(),
-            " AND state < 6"
+            " AND (state < 6 OR intent IS NOT NULL OR reserved_parent IS NOT NULL)"
         );
         let changed = on!(self, pool => sqlx::query(DELAY)
             .bind(stamp.id.0)
@@ -560,15 +574,69 @@ impl Db {
             "UPDATE torrent_jobs SET state = 7, finished_at = $4, updated_at = $4, \
              last_error = $5, retry_at = NULL, client_visible = client_visible AND NOT $6 WHERE ",
             stamped!(),
-            " AND state < 6"
+            " AND state < 6 RETURNING download_dir IS NOT NULL"
         );
-        let changed = on!(self, pool => sqlx::query(FAIL)
+        let published: Option<bool> = on!(self, pool => sqlx::query_scalar(FAIL)
             .bind(stamp.id.0)
             .bind(stamp.state as i16)
             .bind(stamp.generation)
             .bind(now)
             .bind(reason)
             .bind(refused)
+            .fetch_optional(pool)
+            .await?);
+        if published == Some(true) {
+            // Its folder is listed only while it publishes or once it completed.
+            self.listing_changed(|| ListingChange::Completed);
+        }
+        if published.is_some() {
+            self.notify(Change::Torrents);
+        }
+        Ok(published.is_some())
+    }
+
+    /// Forgets the unanswered change of a job and ends its claim, once it is known what the
+    /// service made of it or the search for that ended. The job stays in its state, also one
+    /// that ended; the lease of the change ends, a later delay stays. `false` when the job
+    /// moved on.
+    pub async fn settle_torrent_change(&self, stamp: &TorrentStamp) -> Result<bool, Error> {
+        const SETTLE: &str = concat!(
+            "UPDATE torrent_jobs SET intent = NULL, intent_at = NULL, intent_known = NULL, \
+             retry_at = CASE WHEN retry_at = intent_at + $4 THEN NULL ELSE retry_at END WHERE ",
+            stamped!()
+        );
+        let changed = on!(self, pool => sqlx::query(SETTLE)
+            .bind(stamp.id.0)
+            .bind(stamp.state as i16)
+            .bind(stamp.generation)
+            .bind(TORRENT_LEASE_MS)
+            .execute(pool)
+            .await?
+            .rows_affected());
+        Ok(changed > 0)
+    }
+
+    /// Ends a job as failed because the account lost its remote item for good, and forgets
+    /// that item, so a retry asks for the torrent anew. An unanswered change stays recorded.
+    /// `false`, changing nothing, when the job moved on or has reserved a folder.
+    pub async fn lose_torrent(
+        &self,
+        stamp: &TorrentStamp,
+        reason: &str,
+        now: i64,
+    ) -> Result<bool, Error> {
+        const LOSE: &str = concat!(
+            "UPDATE torrent_jobs SET state = 7, finished_at = $4, updated_at = $4, \
+             last_error = $5, retry_at = NULL, remote_id = NULL WHERE ",
+            stamped!(),
+            " AND state < 5"
+        );
+        let changed = on!(self, pool => sqlx::query(LOSE)
+            .bind(stamp.id.0)
+            .bind(stamp.state as i16)
+            .bind(stamp.generation)
+            .bind(now)
+            .bind(reason)
             .execute(pool)
             .await?
             .rows_affected());
@@ -578,22 +646,40 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Forgets the unanswered change of a job and ends its claim, once it is known what the
-    /// service made of it or the search for that ended. The job stays in its state, also one
-    /// that ended. `false` when the job moved on.
-    pub async fn settle_torrent_change(&self, stamp: &TorrentStamp) -> Result<bool, Error> {
-        const SETTLE: &str = concat!(
-            "UPDATE torrent_jobs SET intent = NULL, intent_at = NULL, intent_known = NULL WHERE ",
-            stamped!()
-        );
-        let changed = on!(self, pool => sqlx::query(SETTLE)
-            .bind(stamp.id.0)
-            .bind(stamp.state as i16)
-            .bind(stamp.generation)
-            .execute(pool)
-            .await?
-            .rows_affected());
+    /// Settles the change job `id` sent at `sent_at` after the job ended: what a late reply
+    /// or a search found, with the remote item an add made. Recording that item lets a later
+    /// job of the same torrent use it. `false` when the job goes on, or that change was
+    /// settled already.
+    pub async fn settle_ended_torrent(
+        &self,
+        id: JobId,
+        sent_at: i64,
+        remote_id: Option<&str>,
+    ) -> Result<bool, Error> {
+        let changed = on!(self, pool => sqlx::query(
+            "UPDATE torrent_jobs SET intent = NULL, intent_at = NULL, intent_known = NULL, \
+             retry_at = NULL, remote_id = COALESCE($3, remote_id) \
+             WHERE id = $1 AND intent_at = $2 AND state >= 6",
+        )
+        .bind(id.0)
+        .bind(sent_at)
+        .bind(remote_id)
+        .execute(pool)
+        .await?
+        .rows_affected());
         Ok(changed > 0)
+    }
+
+    /// Starts the clocks of all remote downloads anew, after all torrent work was held: that
+    /// time does not count as a download that stands still.
+    pub async fn restart_torrent_clocks(&self, now: i64) -> Result<(), Error> {
+        on!(self, pool => {
+            sqlx::query("UPDATE torrent_jobs SET progress_at = $1 WHERE state = 3 AND NOT paused")
+                .bind(now)
+                .execute(pool)
+                .await?;
+        });
+        Ok(())
     }
 
     /// Starts a failed job again from the furthest point it can resume at: its committed
@@ -618,7 +704,10 @@ impl Db {
             .bind(now)
             .fetch_optional(pool)
             .await?);
-        if row.is_some() {
+        if let Some(row) = &row {
+            if row.download_dir.is_some() {
+                self.listing_changed(|| ListingChange::Completed);
+            }
             self.notify(Change::Torrents);
         }
         row.map(TorrentJob::try_from).transpose()
@@ -922,9 +1011,7 @@ impl Db {
 
     /// Whether one of our jobs ever used item `remote_id` of account `account`.
     pub async fn remote_is_ours(&self, account: Uuid, remote_id: &str) -> Result<bool, Error> {
-        Ok(on!(self, pool => sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM torrent_jobs WHERE account_id = $1 AND remote_id = $2)",
-        )
+        Ok(on!(self, pool => sqlx::query_scalar(OURS)
         .bind(account)
         .bind(remote_id)
         .fetch_one(pool)
@@ -937,7 +1024,8 @@ impl Db {
     }
 
     /// Up to `limit` unfinished jobs to work on at `now`: neither paused nor waiting, and
-    /// their account is not held. An account out of quota still finishes what it has.
+    /// their account is not held. An account out of quota still finishes what it has. A
+    /// change that was just sent is a wait, see [`TORRENT_LEASE_MS`].
     pub async fn due_torrents(&self, now: i64, limit: i64) -> Result<Vec<TorrentJob>, Error> {
         jobs(on!(self, pool => sqlx::query_as(DUE)
             .bind(now)
@@ -946,14 +1034,19 @@ impl Db {
             .await?))
     }
 
-    /// Ended jobs a worker still has to settle: an unanswered change whose claim keeps other
-    /// jobs away from the torrent, or reserved outputs of a cancelled publication.
-    pub async fn unsettled_torrents(&self) -> Result<Vec<TorrentJob>, Error> {
-        let sql = select_jobs!(
-            "WHERE (intent IS NOT NULL AND state >= 6) \
-             OR (reserved_parent IS NOT NULL AND state = 8) ORDER BY id"
-        );
-        jobs(on!(self, pool => sqlx::query_as(sql).fetch_all(pool).await?))
+    /// Ended jobs a worker has to settle at `now`: an unanswered change whose claim keeps
+    /// other jobs away from the torrent, or the reserved outputs of a publication that was
+    /// cancelled, or failed and is on no list anymore. A search for a change waits with the
+    /// account; outputs do not need it.
+    pub async fn unsettled_torrents(&self, now: i64) -> Result<Vec<TorrentJob>, Error> {
+        const UNSETTLED: &str = select_jobs!(concat!(
+            "WHERE ((intent IS NOT NULL AND state >= 6 AND NOT ",
+            account_held!("account_id"),
+            ") OR (reserved_parent IS NOT NULL AND (state = 8 \
+                 OR (state = 7 AND NOT client_visible AND NOT history_visible)))) \
+             AND (retry_at IS NULL OR retry_at <= $1) ORDER BY id"
+        ));
+        jobs(on!(self, pool => sqlx::query_as(UNSETTLED).bind(now).fetch_all(pool).await?))
     }
 
     /// One page of jobs matching `q`, and how many match in total.

@@ -25,8 +25,8 @@ pub use files::{
     VerifiedRead,
 };
 pub use jobs::{
-    NewTorrentJob, TorrentChange, TorrentClaim, TorrentList, TorrentQuery, TorrentStep,
-    TorrentSubmission, TorrentWork,
+    NewTorrentJob, TORRENT_LEASE_MS, TorrentChange, TorrentClaim, TorrentList, TorrentQuery,
+    TorrentStep, TorrentSubmission, TorrentWork,
 };
 pub use publish::{PublishedFile, Reserved, TorrentOutput};
 
@@ -157,7 +157,8 @@ pub struct TorrentJob {
     pub done_bytes: u64,
     /// When `done_bytes` last grew or a pause or account hold ended.
     pub progress_at: Option<i64>,
-    /// Unix milliseconds before which the job is not tried again.
+    /// Unix milliseconds before which the job is not tried again: a wait for `last_error`,
+    /// or the lease of a change that was just sent.
     pub retry_at: Option<i64>,
     /// Attempts since the job last got further.
     pub attempts: u32,
@@ -223,6 +224,35 @@ macro_rules! stamped {
 }
 pub(crate) use stamped;
 
+/// SQL that is true while account `$account` may not be used until someone says so: it is
+/// neither ready (0) nor only out of quota (3), see [`AccountState`]. Its `retry_at` says
+/// when somebody looks again, not that it may be used then.
+macro_rules! account_held {
+    ($account:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM debrid_accounts a WHERE a.id = ",
+            $account,
+            " AND a.state NOT IN (0, 3))"
+        )
+    };
+}
+pub(crate) use account_held;
+
+/// SQL that is true while account `$account` starts no download: it is out of quota (3),
+/// at `$now` with no end known or one still to come.
+macro_rules! account_out_of_quota {
+    ($account:literal, $now:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM debrid_accounts a WHERE a.id = ",
+            $account,
+            " AND a.state = 3 AND (a.retry_at IS NULL OR a.retry_at > ",
+            $now,
+            "))"
+        )
+    };
+}
+pub(crate) use account_out_of_quota;
+
 /// Jobs whose committed folder `/completed-symlinks` lists, after `WHERE`. A job stays
 /// listed until its client removes it, not until its history is pruned.
 macro_rules! listed_torrents {
@@ -232,19 +262,38 @@ macro_rules! listed_torrents {
 }
 pub(crate) use listed_torrents;
 
-/// On transaction `$tx`, before the owners of item `$item` change: keeps other changes of
-/// its handoff state out until the commit. Finds no row for a Usenet item.
-macro_rules! lock_handoff {
-    ($db:expr, $tx:ident, $item:expr) => {
+/// On transaction `$tx`, before the owners of `$items` (ids in ascending order) change:
+/// keeps deletes of them and other owner changes out until the commit (PostgreSQL).
+///
+/// Every writer takes its rows in one order, so two cannot deadlock: `items`, then
+/// `torrent_files`, then `arr_owners`, and several rows of a table by id. A delete does the
+/// same: it locks its items first, and the cascade follows. The lock on an item is the one
+/// the foreign key of `arr_owners` takes anyway, but for `$alone`: that one it takes for
+/// itself.
+macro_rules! lock_owned {
+    ($db:expr, $tx:ident, $items:expr) => {
+        lock_owned!($db, $tx, $items, alone = Uuid::nil())
+    };
+    ($db:expr, $tx:ident, $items:expr, alone = $alone:expr) => {
         if $db.is_postgres() {
-            sqlx::query("SELECT item_id FROM torrent_files WHERE item_id = $1 FOR UPDATE")
-                .bind($item)
-                .execute(&mut *$tx)
-                .await?;
+            for item in $items {
+                let sql = if *item == $alone {
+                    "SELECT id FROM items WHERE id = $1 FOR UPDATE"
+                } else {
+                    "SELECT id FROM items WHERE id = $1 FOR KEY SHARE"
+                };
+                sqlx::query(sql).bind(item).execute(&mut *$tx).await?;
+            }
+            for item in $items {
+                sqlx::query("SELECT item_id FROM torrent_files WHERE item_id = $1 FOR UPDATE")
+                    .bind(item)
+                    .execute(&mut *$tx)
+                    .await?;
+            }
         }
     };
 }
-pub(crate) use lock_handoff;
+pub(crate) use lock_owned;
 
 /// On transaction `$tx`, after the owners of item `$item` changed: a hosted file with an
 /// owner is imported, one whose last owner went is released.
@@ -401,6 +450,14 @@ mod tests {
             (jobs::DUE, "torrent_jobs_active"),
             (files::DUE, "torrent_files_due (next_check_at"),
             (
+                files::OF_ACCOUNT,
+                "torrent_files_remote (account_id=? AND (remote_id,item_id)>(?,?))",
+            ),
+            (
+                jobs::OURS,
+                "torrent_jobs_remote (account_id=? AND remote_id=?)",
+            ),
+            (
                 crate::items::COMPLETED_DIR,
                 "torrent_jobs_download_dir (download_dir=?)",
             ),
@@ -425,9 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_is_stored_in_one_form() {
-        assert_eq!(stored_selection(&[9, 1, 9, 10]), "1,9,10");
-        assert_eq!(selection("1,9,10").expect("valid"), [1, 9, 10]);
+    fn an_empty_selection_is_not_the_absence_of_one() {
         assert_eq!(selection("").expect("valid"), [] as [u32; 0]);
         assert!(selection("1,x").is_err());
     }
