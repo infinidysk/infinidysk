@@ -552,6 +552,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | Search that jumps to a place | `CommandMenu` | `Command` (`components/ui/command.tsx`, on `cmdk`) in a `Dialog`; `SettingsSearch` (`ui/src/settings-search.tsx`) is the one use |
 | Several controls as one place for a link | — | `SettingGroup`, or `Field group` (`ui/src/ui.tsx`) |
 | Copy and reveal a value | Data Input | `SecretField` (`pages/settings.tsx`) |
+| How long something is kept | — | `DurationSelect` (`ui/src/duration-select.tsx`); Choice controls |
 | Repeated values | `SingleValueFieldArray`, `MultiSelect` | `TextList` (`ui.tsx`), `TagInput` (`components/ui/tag-input.tsx`) |
 | Navigation | `Sidebar`, `InnerSideMenu` | `Nav` (`layout.tsx`), `CategoryNav` (`pages/settings.tsx`) |
 | Skip link | `SkipToContent` | The first child of the shell (`layout.tsx`) |
@@ -608,8 +609,10 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | A choice that runs a preview or conversion | Action cards, not a radio: the current option is a static card marked `Current`, each other is a button card ("Switch to …") |
 | One of many, or long labels | `Select` |
 | A value on a stepped scale | `Slider` with the value at the end of the label row (`Field value`), so the values of all rows line up. For units or nonlinear steps, give the thumb the same formatted `aria-valuetext`. Pass uneven steps as `stops`; never keep a place in that list, because the list can change during a drag |
+| A number of days | `DurationSelect` |
 | A few free-form tokens | `TagInput` chips |
 
+- Durations: the list holds the usual answers, the ones with a name of their own ("Never expire", "Delete at once") and "Custom…", and marks what a new install uses with "default". "Custom…" opens a number beside the list and puts the focus in it, and a value that is not listed comes back that way. A special value is always a named choice: never a checkbox beside a number, and never a hint that says 0 or an empty field means something.
 - Segmented control (Supabase Toggle Group › Segmented): never empty (ignore deselection), filters get an explicit "All", `aria-label` names the axis. One look app-wide: `variant="outline"`, selected item `bg-primary/15 text-primary`. Swapping whole panels is navigation or tabs; persisted settings use a switch or option cards.
 - Option cards: `bg-card rounded-lg border p-3 text-left`, title `font-medium`, blurb `text-xs text-muted-foreground`, selected `border-primary ring-1 ring-primary`, hover `bg-accent/60`. Use three columns when the group has at least 36rem available. Otherwise stack the cards. Wrap a badge below the title when space is tight. One Tab stop with arrow keys between options (Accessibility).
 - `Switch`: the off track (`input`) is 1.4:1 on a light card, so the off thumb carries the 3:1: `muted-foreground` in light, `foreground` in dark. `Slider`: a `muted` track with an inset `ring-muted-foreground/80` (3:1 on cards in both themes) that the `primary` range covers.
@@ -1255,6 +1258,7 @@ Report one finding per issue with `file:line`, the rule (section › heading), a
 - [ ] Feedback matches its scope.
 - [ ] Live values follow `useOutdated`; `isError` and `isSuccess` never decide over data that is there; a failed refresh is said before an empty state or a hidden section, and in a sheet or dialog; no failed read looks like zero or "all is well".
 - [ ] Running jobs use `JobProgress`: no hand-drawn bar, no step or time in a tooltip, no numbers in a live region.
+- [ ] Days use `DurationSelect`; no value stands for something else without saying so.
 
 **Copy**
 

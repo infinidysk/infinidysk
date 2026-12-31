@@ -617,15 +617,13 @@ const AdvancedFields = createContext<AdvancedFieldMap>({});
 
 /**
  * Moves the focus to a setting and brings it into view. Returns false when nothing there can take the focus, as in a
- * closed group. A locked or disabled control cannot: then its stand-in does, the control with the ID `<id>-instead`,
- * or else its label, which says that the environment sets it.
+ * closed group. A locked or disabled control cannot: then its label does, which says that the environment sets it.
  */
 export function focusSetting(id: string): boolean {
   const setting = document.getElementById(id);
   const group = setting?.role === "group";
   const places = [
     group ? setting : (setting?.querySelector<HTMLElement>('[role="slider"]') ?? setting),
-    document.getElementById(`${id}-instead`),
     document.querySelector<HTMLElement>(`label[for="${CSS.escape(id)}"]`),
   ];
   return places.some((place) => {

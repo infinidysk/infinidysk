@@ -494,7 +494,7 @@ export const rows: Record<RowKey, Row | Slug | RowKey | null> = {
     id: "queue-retention",
     label: "settings.imports.retention",
     panel: ADVANCED,
-    match: ["settings.imports.nzb_lifetime", "settings.imports.nzb_reuse"],
+    match: ["settings.imports.nzb_counted", "settings.imports.nzb_reuse"],
   },
 
   // Health monitoring
