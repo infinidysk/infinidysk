@@ -233,9 +233,9 @@ impl Db {
         retry_at: Option<i64>,
         now: i64,
     ) -> Result<bool, Error> {
-        // The time an account was held does not count as a download that stands still.
+        // The time an account was held does not count as a torrent that stands still.
         const RESUME: &str = "UPDATE torrent_jobs SET progress_at = $2 \
-             WHERE account_id = $1 AND state = 3";
+             WHERE account_id = $1 AND state IN (2, 3)";
         let changed = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             let changed = sqlx::query(

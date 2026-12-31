@@ -155,7 +155,8 @@ pub struct TorrentJob {
     pub manifest: Option<Uuid>,
     pub total_bytes: u64,
     pub done_bytes: u64,
-    /// When `done_bytes` last grew or a pause or account hold ended.
+    /// When the job got to its state, when `done_bytes` last grew, or when a pause or
+    /// account hold ended.
     pub progress_at: Option<i64>,
     /// Unix milliseconds before which the job is not tried again: a wait for `last_error`,
     /// or the lease of a change that was just sent.

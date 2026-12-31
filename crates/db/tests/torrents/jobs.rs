@@ -836,3 +836,55 @@ async fn a_quota_never_replaces_another_hold() {
         f.close().await;
     }
 }
+
+/// The clock of a step starts with it, and time in which nobody worked does not count.
+#[tokio::test]
+async fn a_clock_starts_with_each_state_and_after_each_hold() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let account = Uuid::now_v7();
+        db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"b".repeat(64), 1)
+            .await
+            .expect("bind");
+        let job = created(db, &torrent(None, account, 1, 100)).await;
+        let clock = async || super::job(db, job.id).await.progress_at;
+        let mut stamp = begin(db, &job.stamp(), 200).await;
+        for (to, now) in [
+            (TorrentWork::Resolving, 300),
+            (TorrentWork::Downloading, 400),
+            (TorrentWork::Resolving, 500),
+        ] {
+            let moved = db.advance_torrent(&stamp, &TorrentStep::to(to), now).await;
+            stamp = moved.expect("query").expect("it did not move");
+            assert_eq!(clock().await, Some(now));
+        }
+        // Waiting moves neither the clock nor the count of failures.
+        assert!(
+            db.wait_torrent(&stamp, 600, "waits", 550)
+                .await
+                .expect("query")
+        );
+        let waiting = super::job(db, job.id).await;
+        assert_eq!((waiting.progress_at, waiting.attempts), (Some(500), 0));
+        assert_eq!(
+            (waiting.retry_at, waiting.last_error.as_deref()),
+            (Some(600), Some("waits"))
+        );
+
+        db.restart_torrent_clocks(700).await.expect("query");
+        assert_eq!(clock().await, Some(700));
+        for (state, now) in [(AccountState::Plan, 800), (AccountState::Ready, 900)] {
+            db.set_debrid_account_state(account, state, None, None, now)
+                .await
+                .expect("query");
+        }
+        assert_eq!(clock().await, Some(900));
+        for (paused, now) in [(true, 1000), (false, 1100)] {
+            db.pause_torrents(&[job.id], paused, now)
+                .await
+                .expect("query");
+        }
+        assert_eq!(clock().await, Some(1100));
+        f.close().await;
+    }
+}
