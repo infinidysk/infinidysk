@@ -5677,6 +5677,33 @@ impl TorrentRepair {
         job
     }
 
+    /// Commits torrent `id` as finished, without files.
+    async fn finish(&self, id: JobId) {
+        use infinidysk_db::torrents::{Reserved, TorrentOutput, TorrentStep, TorrentWork};
+        let (db, now) = (&self.db, infinidysk_db::now_ms());
+        let stamp = async || db.torrent_job(id).await.unwrap().unwrap().stamp();
+        let step = TorrentStep {
+            manifest: Some(b"layout"),
+            ..TorrentStep::to(TorrentWork::Verifying)
+        };
+        let moved = db.advance_torrent(&stamp().await, &step, now).await;
+        assert!(moved.unwrap().is_some());
+        let content = db.item_by_path("/content").await.unwrap().unwrap();
+        let dir = Item::child(&content, "pack", infinidysk_core::ItemKind::Directory).unwrap();
+        let from = stamp().await;
+        let reserved = db.reserve_torrent_folder(&from, &dir, b"reservation", now);
+        assert!(matches!(reserved.await.unwrap(), Reserved::Done(_)));
+        let output = TorrentOutput {
+            items: std::slice::from_ref(&dir),
+            files: &[],
+            handoffs: &[],
+            storage: "/mnt/pack",
+        };
+        let published = db.publish_torrent(&stamp().await, &output, now).await;
+        assert!(published.unwrap());
+        assert!(db.finish_torrent(&stamp().await, now).await.unwrap());
+    }
+
     async fn repair(&self) -> infinidysk_db::HealthStatus {
         repair_once(&self.db, &self.health, self.item.id).await
     }
@@ -5813,6 +5840,35 @@ async fn a_failed_torrent_ends_the_wait_without_another_request() {
     assert_eq!(status.state, HealthState::ActionNeeded);
     assert_eq!(rig.changes(), asked, "nothing more was asked of the Arr");
     assert!(rig.db.is_held(rig.item.id).await.unwrap());
+}
+
+/// A replacement that a person took out of the queue brings nothing any more, although its
+/// torrent did not fail. What the Arr has decides then, as for a Usenet download.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_that_left_the_queue_ends_the_wait() {
+    let rig = TorrentRepair::new().await;
+    rig.repair().await;
+    rig.arr.log.1.store(false, Ordering::Relaxed);
+    let job = rig.torrent(1).await;
+    assert_eq!(rig.look(false).await.state, HealthState::Hidden);
+    let asked = || {
+        let log = rig.arr.log.0.lock().unwrap();
+        log.iter()
+            .filter(|c| c.starts_with("GET /api/v3/command"))
+            .count()
+    };
+    let before = asked();
+    rig.finish(job.id).await;
+    rig.look(false).await;
+    assert_eq!(asked(), before, "its client is still offered it");
+    // Removed with its row.
+    rig.arr.queue.lock().unwrap().clear();
+    rig.db
+        .detach_torrents(uuid::Uuid::from_u128(1), &[job.id], infinidysk_db::now_ms())
+        .await
+        .unwrap();
+    rig.look(false).await;
+    assert!(asked() > before, "{:?}", rig.arr.log.0.lock().unwrap());
 }
 
 /// Once the Arr has a replacement, the broken file stays until that is proved, at most a day

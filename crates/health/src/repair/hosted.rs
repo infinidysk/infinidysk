@@ -30,6 +30,12 @@ fn failed(job: &TorrentJob) -> bool {
     matches!(job.state, TorrentState::Failed | TorrentState::Cancelled)
 }
 
+/// Whether the Arr can still import `job`: it is worked on, or its client is still offered it.
+/// One that a person took out of the queue brings nothing any more.
+fn may_arrive(job: &TorrentJob) -> bool {
+    !failed(job) && (job.state.is_active() || job.client_visible)
+}
+
 /// What a person reads about a replacement that failed.
 fn why_failed(job: &TorrentJob, arr: &Arr) -> String {
     let reason = job.last_error.as_deref().unwrap_or("it was removed");
@@ -191,7 +197,7 @@ impl Health {
             Some(job) => self.db.torrent_job(job).await?,
             None => None,
         };
-        if known.as_ref().is_some_and(|job| !failed(job)) {
+        if known.as_ref().is_some_and(may_arrive) {
             return Ok(Wait::Pending);
         }
         // What else the Arr has for the file decides.
@@ -220,7 +226,7 @@ impl Health {
             None => None,
         };
         match (queued, download, known) {
-            (Some(job), Some(id), _) if !failed(&job) => {
+            (Some(job), Some(id), _) if may_arrive(&job) => {
                 if let Some(attempt) = attempt {
                     let awaited = Awaited(Some(Download {
                         id: &id,
@@ -230,9 +236,11 @@ impl Health {
                 }
                 Ok(Wait::Pending)
             }
-            (Some(job), ..) | (None, None, Some(job)) => Ok(Wait::Failed(why_failed(&job, arr))),
-            // A download of another client, or nothing.
-            (None, Some(_), _) | (None, None, None) => Ok(Wait::NoTorrent),
+            (Some(job), ..) | (None, None, Some(job)) if failed(&job) => {
+                Ok(Wait::Failed(why_failed(&job, arr)))
+            }
+            // A download of another client, one that was taken out of the queue, or nothing.
+            _ => Ok(Wait::NoTorrent),
         }
     }
 }
