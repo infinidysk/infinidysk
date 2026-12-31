@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use infinidysk_core::{ByteRange, ItemId};
-use infinidysk_db::torrents::{FailedRead, FaultKind, Presence, TorrentFile, VerifiedRead};
+use infinidysk_db::torrents::{
+    FailedRead, FaultKind, HOSTED_RETRY_MS, Presence, TorrentFile, VerifiedRead,
+};
 use infinidysk_db::{Db, Item, now_ms};
 use infinidysk_debrid::{
     self as debrid, Accounts, FileRef, Proof, RangeReader, ReadEvent, ReadEvents, ReadMode,
@@ -182,14 +184,15 @@ impl Vfs {
             account: file.account,
             service: account.service(),
         };
-        Ok((account.open(file_ref(file), mode, events)?, hosted))
+        Ok((account.open(file_ref(&file), mode, events)?, hosted))
     }
 }
 
 /// The remote file a record names. The account refuses a file whose listed path does not
 /// end with this one. One service lists the torrent's top folder and the other does not, so
 /// it stays out.
-fn file_ref(file: TorrentFile) -> FileRef {
+#[must_use]
+pub fn file_ref(file: &TorrentFile) -> FileRef {
     let parts: Vec<&str> = file.path.split('/').collect();
     let below = parts.get(1..).filter(|below| !below.is_empty());
     FileRef {
@@ -199,8 +202,8 @@ fn file_ref(file: TorrentFile) -> FileRef {
             .map(|&part| part.to_owned())
             .collect(),
         hash: file.info_hash,
-        remote: file.remote_id.into(),
-        file: file.remote_file_id.into(),
+        remote: file.remote_id.clone().into(),
+        file: file.remote_file_id.clone().into(),
         size: file.size,
     }
 }
@@ -261,7 +264,8 @@ impl Outcome {
 /// How `error` counts against a file. `None` for what is wrong with the account or its
 /// limits: that says nothing about any one file. Neither does a service that did not answer,
 /// unless others were served meanwhile: an outage must not mark a whole library.
-const fn fault_kind(error: &debrid::Error, others_served: bool) -> Option<FaultKind> {
+#[must_use]
+pub const fn fault_kind(error: &debrid::Error, others_served: bool) -> Option<FaultKind> {
     use debrid::Error as E;
     match error {
         E::Changed => Some(FaultKind::Changed),
@@ -280,11 +284,11 @@ const fn fault_kind(error: &debrid::Error, others_served: bool) -> Option<FaultK
 }
 
 /// Whether only a lookup can tell what is wrong with the file: the service said that it no
-/// longer has the item, or nothing arrived and nobody else was served who shows that it is
-/// not the service.
+/// longer has the item or this file of it, or nothing arrived and nobody else was served who
+/// shows that it is not the service.
 const fn needs_lookup(error: &debrid::Error, others_served: bool) -> bool {
     match error {
-        debrid::Error::Gone => true,
+        debrid::Error::Gone | debrid::Error::Refused(_) => true,
         debrid::Error::Unavailable(_) | debrid::Error::Timeout => !others_served,
         _ => false,
     }
@@ -442,6 +446,16 @@ impl Reports {
         if let Some((_, at)) = &gathered.lookup {
             self.db.request_torrent_check(item, *at).await?;
             gathered.lookup = None;
+        }
+        // A file that counts as lost plays again. An old link can outlive its file, so only a
+        // lookup can say that it is back.
+        if file.access.presence == Presence::Missing
+            && let Some(read) = gathered.reports.iter().rfind(|r| r.outcome.is_read())
+        {
+            let rested = file.access.checked_at.map_or(0, |at| at + HOSTED_RETRY_MS);
+            self.db
+                .request_torrent_check(item, read.at.max(rested))
+                .await?;
         }
         // While there is no fault to end and no return to prove, one read says it all.
         let mut open = file.fault.is_some() || file.access.presence == Presence::Returned;

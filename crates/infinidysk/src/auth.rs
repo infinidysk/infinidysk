@@ -7,7 +7,7 @@
 //!
 //! Password sign-in is throttled per client; see [`throttle`].
 
-mod throttle;
+pub(crate) mod throttle;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -87,6 +87,22 @@ fn peer_ip(extensions: &Extensions) -> Option<IpAddr> {
     extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(peer)| peer.ip())
+}
+
+fn client_ip(settings: &Settings, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
+    let trusted: Vec<_> = settings
+        .network
+        .trusted_proxies
+        .iter()
+        .filter_map(|p| infinidysk_webdav::parse_proxy(p))
+        .collect();
+    infinidysk_webdav::client_ip(headers, peer?, &trusted)
+}
+
+/// Who is calling, as a sign-in throttle tells callers apart.
+pub(crate) fn caller(settings: &Settings, headers: &HeaderMap, extensions: &Extensions) -> Client {
+    let peer = peer_ip(extensions);
+    Client::new(client_ip(settings, headers, peer).or(peer))
 }
 
 /// Who is making an authenticated admin request.
@@ -252,18 +268,7 @@ impl Auth {
 
     /// The client's address, read through `network.trusted_proxies`.
     async fn client_ip(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
-        let peer = peer?;
-        let trusted: Vec<_> = self
-            .config
-            .read()
-            .await
-            .settings()
-            .network
-            .trusted_proxies
-            .iter()
-            .filter_map(|p| infinidysk_webdav::parse_proxy(p))
-            .collect();
-        infinidysk_webdav::client_ip(headers, peer, &trusted)
+        client_ip(self.config.read().await.settings(), headers, peer)
     }
 
     async fn issue(&self, headers: &HeaderMap, admin: &Admin) -> [(header::HeaderName, String); 1] {

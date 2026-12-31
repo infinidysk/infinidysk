@@ -13,9 +13,14 @@
 //!                                  then used in turn (the listen address)
 //! --torbox-token TOKEN             (placeholder-torbox-token)
 //! --real-debrid-token TOKEN        (placeholder-real-debrid-token)
-//! --unknown cached|never|RATE      what a torrent file nobody registered does: complete
-//!                                  at once, never, or after a download at RATE bytes per
-//!                                  second (cached). An unknown magnet never resolves
+//! --unknown cached|never|fails|RATE
+//!                                  what a torrent file nobody registered does: complete
+//!                                  at once, never, fail after ten seconds, or complete
+//!                                  after a download at RATE bytes per second (cached). An
+//!                                  unknown magnet never resolves
+//! --start TEXT=FILE                files whose name contains TEXT start with the bytes of
+//!                                  FILE, may repeat. With a video, players and other apps
+//!                                  can open them
 //! --tls DIRECTORY                  serve the APIs and files over HTTPS and write the
 //!                                  certificate for clients to trust to DIRECTORY/cert.pem
 //! ```
@@ -77,7 +82,7 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use infinidysk_testkit::debrid::{
     ApiFault, Call, FakeDebrid, HostFault, Options, Pack, Service, Shape, Speed, Stage, Supply,
-    Target, When,
+    Target, When, start_files_with,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -413,6 +418,7 @@ struct Arguments {
     torbox_token: Option<String>,
     real_debrid_token: Option<String>,
     unknown: Supply,
+    starts: Vec<(String, Vec<u8>)>,
     tls: Option<String>,
 }
 
@@ -432,6 +438,7 @@ impl Arguments {
             torbox_token: None,
             real_debrid_token: None,
             unknown: Supply::Cached,
+            starts: Vec::new(),
             tls: None,
         };
         while let Some(option) = words.next() {
@@ -445,10 +452,20 @@ impl Arguments {
                 "--torbox-token" => arguments.torbox_token = Some(value),
                 "--real-debrid-token" => arguments.real_debrid_token = Some(value),
                 "--tls" => arguments.tls = Some(value),
+                "--start" => {
+                    let (text, file) = value.split_once('=').ok_or_else(bad)?;
+                    let bytes = fs::read(file).map_err(|error| format!("{file}: {error}"))?;
+                    arguments.starts.push((text.to_owned(), bytes));
+                }
                 "--unknown" => {
                     arguments.unknown = match value.as_str() {
                         "cached" => Supply::Cached,
                         "never" => Supply::NoMetadata,
+                        "fails" => Supply::Fails {
+                            rate: 1_000_000,
+                            at: 10_000_000,
+                            state: "error".to_owned(),
+                        },
                         rate => Supply::Download {
                             rate: rate.parse().map_err(|_| bad())?,
                         },
@@ -521,13 +538,14 @@ fn certificate(arguments: &Arguments, directory: &str) -> io::Result<Arc<rustls:
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    let arguments = match Arguments::read(std::env::args().skip(1)) {
+    let mut arguments = match Arguments::read(std::env::args().skip(1)) {
         Ok(arguments) => arguments,
         Err(why) => {
             eprintln!("{why}\nThe options are described at the top of examples/fake-debrid.rs.");
             std::process::exit(2);
         }
     };
+    start_files_with(std::mem::take(&mut arguments.starts));
     let mut torbox = arguments.options(Service::TorBox);
     let mut real_debrid = arguments.options(Service::RealDebrid);
     if let Some(directory) = &arguments.tls {

@@ -8,7 +8,10 @@ import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import { ago, num, stamp } from "../format";
 import type { MessageKey } from "../i18n";
+import { useDebridOnly } from "../debrid-accounts";
 import { useSettings } from "../settings";
+import { HostedFiles } from "./hosted-health";
+import { KeptFiles } from "./kept-files";
 import { Par2Jobs } from "../par2";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -884,110 +887,119 @@ export function Health() {
   const term = search.trim();
   const filtered = term !== "" || result !== "any";
   const enabled = useSettings().data?.settings.health.enabled ?? true;
+  const debridOnly = useDebridOnly();
   const query = { limit: PAGE + 1, offset, search: term || undefined, result: result === "any" ? undefined : result };
   const health = useQuery({
     queryKey: ["health", query],
     queryFn: () => body(api.GET("/api/v1/health", { params: { query } })),
     placeholderData: keepPreviousData,
   });
+  // Without Usenet nothing is on the schedule and nothing gets a check of its articles. Old checks still show.
+  const usenet = !debridOnly || filtered || offset > 0 || !!health.data?.length;
 
   return (
     // No skeleton can match lists of any length, so what follows one stays hidden until its first answer. The page then
     // fills from the top, and nothing on it moves. A failure is an answer too: `isPending` is true again when a query
     // without data loads once more, so each list asks `isFetched`.
     <div className="[&>[aria-busy]~*]:hidden">
-      <PageHeader title={t("health.title")} description={t("health.description")} />
+      <PageHeader title={t("health.title")} description={debridOnly ? t("health.description_hosted") : t("health.description")} />
       <Disabled />
       <Summary />
       <Reconcile />
       <Attention />
-      <Schedule />
+      <HostedFiles />
+      <KeptFiles />
+      {usenet && <Schedule />}
       <Par2Jobs />
       <Rejected />
-      <h2 className="mb-3 font-medium">{t("health.history.title")}</h2>
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        <div className="relative min-w-40 flex-1 sm:max-w-80">
-          <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" aria-hidden />
-          <Input
-            className="pl-8"
-            placeholder={t("health.history.search")}
-            aria-label={t("health.history.search")}
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setOffset(0);
-            }}
-          />
-        </div>
-        <Select
-          value={result}
-          onValueChange={(v) => {
-            setResult(v as typeof result);
-            setOffset(0);
-          }}
-        >
-          <SelectTrigger className="w-44" aria-label={t("health.history.result")}>
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="any">{t("health.history.any_result")}</SelectItem>
-            {Object.entries(checkResults).map(([value, label]) => (
-              <SelectItem key={value} value={value}>
-                {t(label)}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
-      {health.isPending ? (
-        <Loading />
-      ) : health.isError ? (
-        <Failure error={health.error} />
-      ) : (
+      {usenet && (
         <>
-          <Panel>
-            {/* Fixed, so a long result cannot take the file names' width; the result wraps instead. */}
-            <Table className="table-fixed">
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{t("health.column.item")}</TableHead>
-                  <TableHead className="w-36 sm:w-48">{t("health.history.result")}</TableHead>
-                  <TableHead className="hidden w-32 sm:table-cell">{t("health.history.checked")}</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {health.data.length === 0 &&
-                  (filtered ? (
-                    <EmptyRow title={t("common.no_results")}>
-                      {term ? t("health.history.no_match", { term }) : t("health.history.no_result")}
-                    </EmptyRow>
-                  ) : (
-                    <EmptyRow title={t("health.history.empty_title")}>
-                      {enabled ? t("health.history.empty") : t("health.history.empty_disabled")}
-                    </EmptyRow>
-                  ))}
-                {health.data.slice(0, PAGE).map((check) => (
-                  <TableRow key={`${check.item_id}-${check.created_at}`}>
-                    <Item {...parts(check.path)} id={check.in_library ? check.item_id : undefined}>
-                      {check.message && (
-                        <div lang="en" className="text-muted-foreground text-xs break-words whitespace-normal">
-                          {check.message}
-                        </div>
-                      )}
-                    </Item>
-                    <TableCell>
-                      <CheckStatus check={check} />
-                      <div className="text-muted-foreground mt-0.5 text-xs sm:hidden">{ago(check.created_at)}</div>
-                    </TableCell>
-                    <TableCell className="text-muted-foreground hidden sm:table-cell" title={stamp(check.created_at)}>
-                      {ago(check.created_at)}
-                    </TableCell>
-                  </TableRow>
+          <h2 className="mb-3 font-medium">{t("health.history.title")}</h2>
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            <div className="relative min-w-40 flex-1 sm:max-w-80">
+              <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" aria-hidden />
+              <Input
+                className="pl-8"
+                placeholder={t("health.history.search")}
+                aria-label={t("health.history.search")}
+                value={search}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setOffset(0);
+                }}
+              />
+            </div>
+            <Select
+              value={result}
+              onValueChange={(v) => {
+                setResult(v as typeof result);
+                setOffset(0);
+              }}
+            >
+              <SelectTrigger className="w-44" aria-label={t("health.history.result")}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="any">{t("health.history.any_result")}</SelectItem>
+                {Object.entries(checkResults).map(([value, label]) => (
+                  <SelectItem key={value} value={value}>
+                    {t(label)}
+                  </SelectItem>
                 ))}
-              </TableBody>
-            </Table>
-          </Panel>
-          <Pager offset={offset} more={health.data.length > PAGE} onChange={setOffset} />
+              </SelectContent>
+            </Select>
+          </div>
+          {health.isPending ? (
+            <Loading />
+          ) : health.isError ? (
+            <Failure error={health.error} />
+          ) : (
+            <>
+              <Panel>
+                {/* Fixed, so a long result cannot take the file names' width; the result wraps instead. */}
+                <Table className="table-fixed">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>{t("health.column.item")}</TableHead>
+                      <TableHead className="w-36 sm:w-48">{t("health.history.result")}</TableHead>
+                      <TableHead className="hidden w-32 sm:table-cell">{t("health.history.checked")}</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {health.data.length === 0 &&
+                      (filtered ? (
+                        <EmptyRow title={t("common.no_results")}>
+                          {term ? t("health.history.no_match", { term }) : t("health.history.no_result")}
+                        </EmptyRow>
+                      ) : (
+                        <EmptyRow title={t("health.history.empty_title")}>
+                          {enabled ? t("health.history.empty") : t("health.history.empty_disabled")}
+                        </EmptyRow>
+                      ))}
+                    {health.data.slice(0, PAGE).map((check) => (
+                      <TableRow key={`${check.item_id}-${check.created_at}`}>
+                        <Item {...parts(check.path)} id={check.in_library ? check.item_id : undefined}>
+                          {check.message && (
+                            <div lang="en" className="text-muted-foreground text-xs break-words whitespace-normal">
+                              {check.message}
+                            </div>
+                          )}
+                        </Item>
+                        <TableCell>
+                          <CheckStatus check={check} />
+                          <div className="text-muted-foreground mt-0.5 text-xs sm:hidden">{ago(check.created_at)}</div>
+                        </TableCell>
+                        <TableCell className="text-muted-foreground hidden sm:table-cell" title={stamp(check.created_at)}>
+                          {ago(check.created_at)}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </Panel>
+              <Pager offset={offset} more={health.data.length > PAGE} onChange={setOffset} />
+            </>
+          )}
         </>
       )}
     </div>

@@ -24,6 +24,15 @@ pub struct Media {
     pub ids: Vec<i64>,
 }
 
+/// Why an Arr deleted a library file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteReason {
+    /// Somebody asked for it, a person or our own repair.
+    Manual,
+    /// A better release replaces it. The Arr sends this just before the import.
+    Upgrade,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     Test,
@@ -35,8 +44,12 @@ pub enum Event {
         replaced: Vec<File>,
         media: Option<Media>,
     },
-    /// Library files were deleted.
-    Deleted(Vec<File>),
+    /// Library files were deleted; `media` is what they covered, where the delivery says.
+    Deleted {
+        files: Vec<File>,
+        reason: DeleteReason,
+        media: Option<Media>,
+    },
     /// Library files stayed on disk while the Arr replaced their file records in place
     /// (`manualOverride`), giving them new file ids without sending an import webhook.
     Reassigned {
@@ -108,12 +121,14 @@ pub fn parse(body: &[u8]) -> Result<Event, serde_json::Error> {
         // absent reasons (Chaptarr, Sportarr) leave the file to daily reconciliation.
         kind if kind.ends_with("FileDelete") => {
             let delete_files = || files(&["episodeFile", "movieFile", "bookFile", "trackFile"]);
+            let deleted = |reason| Event::Deleted {
+                files: delete_files(),
+                reason,
+                media: media(&v),
+            };
             match v["deleteReason"].as_str() {
-                Some(r)
-                    if r.eq_ignore_ascii_case("manual") || r.eq_ignore_ascii_case("upgrade") =>
-                {
-                    Event::Deleted(delete_files())
-                }
+                Some(r) if r.eq_ignore_ascii_case("manual") => deleted(DeleteReason::Manual),
+                Some(r) if r.eq_ignore_ascii_case("upgrade") => deleted(DeleteReason::Upgrade),
                 Some(r) if r.eq_ignore_ascii_case("manualOverride") => Event::Reassigned {
                     files: delete_files(),
                     within: v["series"]["id"]
@@ -176,9 +191,20 @@ pub struct Hook<'a> {
     pub password: &'a str,
 }
 
+/// What [`register`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Registered {
+    New,
+    Updated,
+}
+
 /// Creates or updates the webhook named `hook.name`; saved even when the Arr cannot reach
 /// it yet.
-pub async fn register(http: &reqwest::Client, arr: &Arr, hook: &Hook<'_>) -> Result<(), Error> {
+pub async fn register(
+    http: &reqwest::Client,
+    arr: &Arr,
+    hook: &Hook<'_>,
+) -> Result<Registered, Error> {
     let s = Session::open(http, arr).await?;
     let list = match s.api {
         Api::Classic => "notification",
@@ -194,6 +220,11 @@ pub async fn register(http: &reqwest::Client, arr: &Arr, hook: &Hook<'_>) -> Res
                 .is_some_and(|name| name.eq_ignore_ascii_case(hook.name))
         })
         .and_then(|n| n["id"].as_i64());
+    let registered = if id.is_some() {
+        Registered::Updated
+    } else {
+        Registered::New
+    };
     let mut body = if arr.profile == Profile::Sportarr {
         let config = json!({
             "webhook": hook.url, "method": "POST", "username": hook.username,
@@ -260,7 +291,8 @@ pub async fn register(http: &reqwest::Client, arr: &Arr, hook: &Hook<'_>) -> Res
         (_, Api::Classic) => request.query(&[("forceSave", "true")]),
         (_, Api::V5) => request.query(&[("skipTesting", "true"), ("skipValidation", "warnings")]),
     };
-    send(request.json(&body)).await
+    send(request.json(&body)).await?;
+    Ok(registered)
 }
 
 /// Whether `arr` still holds an enabled webhook pointing at altmount's `/api/arrs/webhook`.
@@ -396,14 +428,26 @@ mod tests {
                 "eventType": "MovieFileDelete", "deleteReason": "manual",
                 "movieFile": { "id": 3, "path": "/mv/a.mkv" },
             })),
-            Event::Deleted(vec![f(Some(3), "/mv/a.mkv", None)])
+            Event::Deleted {
+                files: vec![f(Some(3), "/mv/a.mkv", None)],
+                reason: DeleteReason::Manual,
+                media: None,
+            }
         );
         assert_eq!(
             read(json!({
                 "eventType": "EpisodeFileDelete", "deleteReason": "Upgrade",
+                "episodes": [{ "id": 5 }, { "id": 6 }],
                 "episodeFile": { "id": 3, "path": "/tv/a.mkv" },
             })),
-            Event::Deleted(vec![f(Some(3), "/tv/a.mkv", None)])
+            Event::Deleted {
+                files: vec![f(Some(3), "/tv/a.mkv", None)],
+                reason: DeleteReason::Upgrade,
+                media: Some(Media {
+                    kind: "episode",
+                    ids: vec![5, 6],
+                }),
+            }
         );
         assert_eq!(
             read(json!({

@@ -45,7 +45,7 @@ const marks: Record<string, Target[]> = {
   // Deleting a file reports a history change only.
   history: ["history", "summary", "needs"],
   health: ["health", "summary", "needs", "par2", "file"],
-  // An account that stops or serves again reports a change of its jobs.
+  // An account that stops or serves again reports a change of its jobs, and so does a file that gets lost.
   torrents: ["torrents", "debrid", "file"],
   resync: ["queue", "history", "health", "summary", "needs", "par2", "file", "torrents", "debrid", "other"],
   // Only list changes are sent as events, so only lists can have been missed.

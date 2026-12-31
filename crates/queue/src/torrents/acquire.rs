@@ -5,7 +5,7 @@
 //! never changes one the user added.
 
 use std::collections::HashMap;
-use std::sync::PoisonError;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use infinidysk_core::torrent::{Manifest, Source};
@@ -19,9 +19,14 @@ use infinidysk_debrid::{
 };
 use uuid::Uuid;
 
-use super::select::Choice;
+use super::select::{Choice, NEEDS_FILE};
 use super::submit::{is_unnamed, layout_from};
-use super::{Step, Stop, Torrents, moved, ms, sentence};
+use super::{Step, Stop, Torrents, doubled, moved, ms, sentence};
+
+/// What a person can do about an item with other files than a job needs. The library may play
+/// from that very item.
+const OTHER_FILES: &str = "If no file in your library plays from it, remove it there and try \
+     again. Otherwise take another release.";
 
 /// Whether an answer to an add or a selection leaves open what the service did.
 const fn is_unclear(error: &Error) -> bool {
@@ -42,6 +47,8 @@ impl Torrents {
             // Refused before anything is sent.
             let choice = self.choose(job, layout, service).await;
             choice.map_err(Stop::End)?;
+        } else if job.selection.is_some() {
+            return Err(Stop::End(NEEDS_FILE.to_owned()));
         }
         let sent = match job.intent {
             Some((TorrentIntent::Add, at)) => Some(at),
@@ -49,24 +56,22 @@ impl Torrents {
         };
         // TorBox answers an add with the item it has. Real-Debrid makes another one each time.
         let makes_items = job.downloads && service == Service::RealDebrid;
-        let first = makes_items && sent.is_none();
-        if first {
-            self.take_turn(job.account)?;
-        }
+        // Whatever ends this before something is sent, the turn is for the next job then.
+        let turn = if makes_items && sent.is_none() {
+            Some(self.take_turn(job.account)?)
+        } else {
+            None
+        };
         let mut known = Vec::new();
         if makes_items || sent.is_some() {
-            match self.search(job, &account, layout.as_ref(), sent).await {
-                Ok(Some(ids)) => known = ids,
-                // Nothing is added now, so the turn is for the next job.
-                done => {
-                    if first {
-                        self.next_turn(job.account, Duration::ZERO);
-                    }
-                    return done.map(drop);
-                }
+            match self.search(job, &account, layout.as_ref(), sent).await? {
+                Some(ids) => known = ids,
+                None => return Ok(()),
             }
         }
-        self.add(job, &account, &source, &known, layout.as_ref())
+        let ids: Vec<&str> = known.iter().map(String::as_str).collect();
+        self.begin(job, TorrentChange::Add { known: &ids }).await?;
+        self.add(job, &account, &source, turn, layout.as_ref())
             .await
     }
 
@@ -91,16 +96,11 @@ impl Torrents {
             if now_ms() - at < ms(self.timing.search) {
                 return Err(Stop::Wait(
                     self.glance(job),
-                    "Real-Debrid did not answer clearly. Looking in the account for the torrent \
-                     before adding it again."
+                    "Real-Debrid did not answer clearly. Looking in the account whether the \
+                     torrent arrived."
                         .to_owned(),
                 ));
             }
-            // The search is over, so nothing is open any more and a retry may add it again.
-            let writing = self.db.write_permit().await;
-            self.db.settle_torrent_change(&job.stamp()).await?;
-            drop(writing);
-            job.intent = None;
             return Err(Stop::End(
                 "Real-Debrid did not answer clearly when the torrent was added, and it does not \
                  show up in the account. Check the account, then try again."
@@ -112,17 +112,23 @@ impl Torrents {
     }
 
     /// Takes the account's turn to add at Real-Debrid. Every other job waits without asking.
-    fn take_turn(&self, account: Uuid) -> Step {
+    fn take_turn(&self, account: Uuid) -> Step<Turn<'_>> {
         let now = now_ms();
-        let after = now.saturating_add(ms(self.timing.between_adds));
+        let between = ms(self.timing.between_adds);
+        let after = now.saturating_add(between);
         let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
-        let next = *turns.get(&account).unwrap_or(&0);
+        let first = self.started.saturating_add(between);
+        let next = *turns.get(&account).unwrap_or(&first);
         if next <= now {
             turns.insert(account, after);
         }
         drop(turns);
         if next <= now {
-            return Ok(());
+            return Ok(Turn {
+                turns: &self.turns,
+                account,
+                next: 0,
+            });
         }
         Err(Stop::Wait(
             Duration::from_millis((next - now).cast_unsigned()),
@@ -130,49 +136,62 @@ impl Torrents {
         ))
     }
 
-    fn next_turn(&self, account: Uuid, after: Duration) {
-        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
-        turns.insert(account, now_ms().saturating_add(ms(after)));
-    }
-
-    /// Records the add, sends it once and records the answer.
+    /// Sends the recorded add once and records the answer.
     async fn add(
         &self,
         job: &mut TorrentJob,
         account: &Account,
         source: &Source,
-        known: &[String],
+        mut turn: Option<Turn<'_>>,
         layout: Option<&Manifest>,
     ) -> Step {
-        let ids: Vec<&str> = known.iter().map(String::as_str).collect();
-        self.begin(job, TorrentChange::Add { known: &ids }).await?;
         #[cfg(test)]
         self.crash.at(super::tests::Point::AddRecorded).await;
+        let between = ms(self.timing.between_adds);
+        if let Some(turn) = &mut turn {
+            turn.next = now_ms().saturating_add(between);
+        }
         let answer = account.add(source, job.downloads).await;
         #[cfg(test)]
         self.crash.at(super::tests::Point::AddAnswered).await;
-        if account.service() == Service::RealDebrid && job.downloads {
+        if let Some(turn) = &mut turn {
+            // The time between two adds counts from the end of the first.
             let after = match &answer {
-                Err(Error::Throttled { after }) => *after,
-                _ => self.timing.between_adds,
+                Err(Error::Throttled { after }) => ms(*after),
+                _ => between,
             };
-            self.next_turn(job.account, after);
+            turn.next = now_ms().saturating_add(after);
         }
+        drop(turn);
         let refused = match answer {
             Ok(Added::Item(id)) => return self.have(job, &id, layout).await,
             Ok(Added::Existing(found)) => {
-                match self.fitting(job, account, &found, layout, true).await? {
+                // Nothing was sent: these are items of the user or of other jobs.
+                self.nothing_changed(job).await?;
+                match self.fitting(job, account, &found, layout, false).await? {
                     Some(remote) => return self.have(job, &remote.id, layout).await,
                     None => Error::NotCached,
                 }
             }
-            Err(error) => error,
+            Err(error) => {
+                self.refused_change(job, &error).await?;
+                error
+            }
         };
-        self.refused_change(job, &refused).await?;
         Err(match refused {
-            Error::NotCached => Stop::End(not_ready(account.service(), source)),
+            Error::NotCached => Stop::End(not_ready(job, account.service(), source)),
             error => self.on_error(job, &error),
         })
+    }
+
+    /// Forgets the change of a job, because the service did nothing.
+    async fn nothing_changed(&self, job: &mut TorrentJob) -> Step {
+        let _writing = self.db.write_permit().await;
+        if !self.db.settle_torrent_change(&job.stamp()).await? {
+            return Err(Stop::Stale);
+        }
+        job.intent = None;
+        Ok(())
     }
 
     /// Stores a change before it is sent.
@@ -204,17 +223,14 @@ impl Torrents {
         if is_unclear(error) {
             return Err(Stop::Backoff(reason));
         }
-        let _writing = self.db.write_permit().await;
-        if !self.db.settle_torrent_change(&job.stamp()).await? {
-            return Err(Stop::Stale);
-        }
-        job.intent = None;
+        self.nothing_changed(job).await?;
         let hold = match error {
             Error::Quota { until } => self.until(*until),
             Error::Busy => self.timing.full,
             _ => return Ok(()),
         };
         // Its other new downloads wait too. The hold ends by itself.
+        let _writing = self.db.write_permit().await;
         let (account, now) = (job.account, now_ms());
         let until = Some(now.saturating_add(ms(hold)));
         self.db
@@ -303,27 +319,17 @@ impl Torrents {
             if unfit && !sent {
                 return Err(Stop::End(format!(
                     "This torrent is in the {} account already, with other files selected. \
-                     Remove it there, then try again.",
+                     {OTHER_FILES}",
                     service.title()
                 )));
             }
             return Ok(None);
         }
-        // Finished items of one torrent hold the same bytes, so any of them will do.
-        let ready = fit.iter().filter(|(_, ready, ..)| *ready);
-        let best = ready.max_by_key(|(r, _, ours, _)| (*ours, r.added_at, r.id.as_str()));
-        if let Some((remote, ..)) = best {
-            return Ok(Some(remote));
-        }
-        let made: Vec<_> = fit.iter().filter(|(.., new)| *new).collect();
-        match (&fit[..], &made[..]) {
-            ([(remote, ..)], _) | (_, [(remote, ..)]) => Ok(Some(remote)),
-            _ => Err(Stop::End(format!(
-                "This torrent is in the {} account more than once. Remove all but one there, \
-                 then try again.",
-                service.title()
-            ))),
-        }
+        // Items of one torrent end up with the same bytes, so any of them will do.
+        let best = fit
+            .into_iter()
+            .max_by_key(|(r, ready, ours, new)| (*ready, *new, *ours, r.added_at, r.id.as_str()));
+        Ok(best.map(|(remote, ..)| remote))
     }
 
     /// Whether the files selected in `remote` are enough for the job, and deliverable.
@@ -357,7 +363,7 @@ impl Torrents {
             ));
         };
         let id = RemoteId::from(id);
-        self.watched().entry(job.id).or_default().direct = now_ms();
+        self.watched().entry(job.id).or_default().alone = false;
         // A generation starts with the time of its add. A new item can be unknown for a
         // moment to the service that just made it.
         let new = now_ms() - job.generation < ms(self.timing.settle);
@@ -450,10 +456,6 @@ impl Torrents {
 
     /// The service has the torrent. Finds out its files and has them fetched.
     pub(super) async fn resolve(&self, job: &mut TorrentJob, given: Option<&Manifest>) -> Step {
-        if job.remote_id.is_none() {
-            // Its item was lost, and somebody tries again.
-            return self.acquire(job, given).await;
-        }
         let account = self.account(job)?;
         let remote = self.look(job, &account).await?;
         self.resolve_as(job, &account, &remote, given).await
@@ -499,11 +501,9 @@ impl Torrents {
             self.choose_there(job, account, remote, &layout, &choice)
                 .await?;
         } else if service == Service::RealDebrid && !covered(remote, &layout, &choice) {
-            return Err(Stop::End(
-                "This torrent has other files selected in the Real-Debrid account. Remove it \
-                 there, then try again."
-                    .to_owned(),
-            ));
+            return Err(Stop::End(format!(
+                "This torrent has other files selected in the Real-Debrid account. {OTHER_FILES}"
+            )));
         }
         let encoded = layout.encode();
         let encoded = encoded.map_err(|e| Stop::End(sentence(&e.to_string())))?;
@@ -592,6 +592,7 @@ impl Torrents {
                     self.db
                         .note_torrent_progress(&stamp, done, total, now_ms())
                         .await?;
+                    (job.last_error, job.attempts) = (None, 0);
                 }
                 return Err(if grew {
                     Stop::Rest
@@ -608,26 +609,23 @@ impl Torrents {
         self.advance(job, &step, None).await
     }
 
-    /// Looks after many downloads of one account with a listing instead of a request each.
-    /// What the listing does not settle is due by itself after this.
-    pub(super) async fn ask_together(&self, jobs: Vec<TorrentJob>) {
-        let Some(account) = jobs.first().and_then(|job| self.account(job).ok()) else {
-            return self.all_rest(&jobs, self.timing.held);
+    /// Looks after the downloads of one account with a listing instead of a request each. It
+    /// is read until it told about every job of `due`, and the others profit from what was
+    /// read. What it does not settle is looked up by itself.
+    pub(super) async fn ask_together(&self, due: Vec<TorrentJob>, others: Vec<TorrentJob>) {
+        let Some(account) = due.first().and_then(|job| self.account(job).ok()) else {
+            return self.all_rest(&due, self.timing.held);
         };
         let mut seen: HashMap<String, Remote> = HashMap::new();
         let mut cursor = None;
-        // New items come first, so the jobs' own are usually on the first page. More pages
-        // than this would cost more than asking about each.
-        for _ in 0..jobs.len().div_ceil(super::LISTING_FROM) {
+        // New items come first, and new jobs are due most often, so the first page is usually
+        // enough. More pages than this would cost more than asking about each.
+        for _ in 0..due.len().div_ceil(super::LISTING_FROM) {
             let page = match account.page(cursor).await {
                 Ok(page) => page,
                 Err(error) => {
-                    // Asking about each would meet the same trouble, many times.
-                    let after = match error {
-                        Error::Throttled { after } => after,
-                        _ => self.timing.backoff,
-                    };
-                    return self.all_rest(&jobs, after);
+                    let after = self.listing_failed(&account, &due[0], &error).await;
+                    return self.all_rest(&due, after);
                 }
             };
             let items = page.items.into_iter();
@@ -638,24 +636,65 @@ impl Torrents {
                     .as_ref()
                     .is_some_and(|id| seen.contains_key(id))
             };
-            if cursor.is_none() || jobs.iter().all(listed) {
+            if cursor.is_none() || due.iter().all(listed) {
                 break;
             }
         }
-        for mut job in jobs {
-            let listed = job.remote_id.as_ref().and_then(|id| seen.get(id));
-            match listed.filter(|r| matches!(r.state, RemoteState::Downloading { .. })) {
-                Some(remote) => {
-                    if let Err(stop) = self.note(&mut job, remote).await {
-                        self.stopped(&job, stop, None).await;
+        self.listings().remove(&account.id());
+        let due = due.into_iter().map(|job| (job, true));
+        for (mut job, is_due) in due.chain(others.into_iter().map(|job| (job, false))) {
+            let remote = job.remote_id.as_ref().and_then(|id| seen.get(id));
+            match remote.map(|r| (r, &r.state)) {
+                Some((remote, RemoteState::Downloading { .. } | RemoteState::Resolving)) => {
+                    match self.note(&mut job, remote).await {
+                        Ok(()) => self.watched().entry(job.id).or_default().next = 0,
+                        Err(stop) => self.stopped(&job, stop, None).await,
                     }
                 }
-                None => self.watched().entry(job.id).or_default().direct = 0,
+                None if !is_due => {}
+                _ => {
+                    let alone = super::Watched {
+                        alone: true,
+                        live: self.live(job.id),
+                        next: 0,
+                    };
+                    self.watched().insert(job.id, alone);
+                }
             }
         }
     }
 
-    fn all_rest(&self, jobs: &[TorrentJob], after: Duration) {
+    /// How long the downloads of an account wait after a listing failed: longer each time.
+    /// After some failures in a row `job` is looked up by itself. When that works, only the
+    /// list is broken, and for a while each download is looked up so. What is finished must
+    /// not hide behind it.
+    async fn listing_failed(&self, account: &Account, job: &TorrentJob, error: &Error) -> Duration {
+        match error {
+            Error::Throttled { after } => return *after,
+            Error::Suspended(_) | Error::Unauthorized | Error::Plan(_) => return self.timing.held,
+            _ => {}
+        }
+        let known = self.listings().get(&account.id()).copied();
+        let mut listing = known.unwrap_or_default();
+        listing.failures = listing.failures.saturating_add(1);
+        let failures = listing.failures;
+        if failures == 1 {
+            tracing::warn!(reason = %error, "could not list the downloads of a debrid account; trying again later");
+        }
+        let most = self.timing.backoff_most;
+        if failures >= super::LISTING_TRIES
+            && let Some(id) = job.remote_id.clone()
+            && account.remote(&id.into()).await.is_ok()
+        {
+            listing.next = now_ms().saturating_add(ms(most));
+            self.listings().insert(account.id(), listing);
+            return Duration::ZERO;
+        }
+        self.listings().insert(account.id(), listing);
+        doubled(self.timing.backoff, failures - 1, most)
+    }
+
+    pub(super) fn all_rest(&self, jobs: &[TorrentJob], after: Duration) {
         let next = now_ms().saturating_add(ms(after));
         let mut watched = self.watched();
         for job in jobs {
@@ -670,12 +709,15 @@ impl Torrents {
             return true;
         };
         let over = now_ms() - sent >= ms(self.timing.search);
+        // A question that gets no answer settles nothing, however late it is.
         let (known, made) = match self.accounts.get(job.account) {
             // A strict add leaves nothing running.
             _ if intent == TorrentIntent::Add && !job.downloads => (true, None),
             None => (over, None),
             Some(account) if intent == TorrentIntent::Add => {
-                let found = account.find(job.info_hash).await.unwrap_or_default();
+                let Ok(found) = account.find(job.info_hash).await else {
+                    return false;
+                };
                 let mut new = found
                     .iter()
                     .map(|r| r.id.as_str())
@@ -691,7 +733,7 @@ impl Torrents {
                     Some(id) => account.remote(&id).await.is_ok(),
                     None => true,
                 };
-                (over || answered, None)
+                (answered, None)
             }
         };
         if !known {
@@ -741,16 +783,33 @@ fn listed(job: &TorrentJob, service: Service, remote: &Remote) -> Step<Manifest>
 }
 
 /// Why a job without permission to download ends when the service does not have the torrent.
-fn not_ready(service: Service, source: &Source) -> String {
+fn not_ready(job: &TorrentJob, service: Service, source: &Source) -> String {
     let missing = match service {
         Service::TorBox => "TorBox does not have this torrent ready",
         Service::RealDebrid => "This torrent is not finished in the Real-Debrid account",
     };
-    if source.magnet().lost_trackers {
-        return format!(
-            "{missing}, and it cannot be downloaded: its trackers are private addresses, which \
-             are never passed on."
-        );
+    let why = if source.magnet().lost_trackers {
+        "it cannot be downloaded: none of its trackers is a plain public announce address, so \
+         they are not passed on"
+    } else if job.client.is_none() {
+        "downloads are not allowed for this torrent"
+    } else {
+        "this download client may not start downloads"
+    };
+    format!("{missing}, and {why}.")
+}
+
+/// The turn of one job to add at Real-Debrid. When it ends, `next` says when the account
+/// takes the next add: at once, unless something was sent.
+struct Turn<'a> {
+    turns: &'a Mutex<HashMap<Uuid, i64>>,
+    account: Uuid,
+    next: i64,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.insert(self.account, self.next);
     }
-    format!("{missing}, and this download client may not start downloads.")
 }

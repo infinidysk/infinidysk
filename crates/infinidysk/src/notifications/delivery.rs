@@ -154,7 +154,7 @@ impl Hosted {
             _ => (format!("{name} and {} more files", files - 1), "them"),
         };
         if needed {
-            format!("{what}: {service} no longer has {them}.")
+            format!("{what}: {service} no longer serves {them}.")
         } else {
             format!("{what}: {service} has {them} again.")
         }

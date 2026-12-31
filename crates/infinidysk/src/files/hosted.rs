@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::{FileEntry, FileSource};
 use crate::admin::{Admin, Fail};
 use crate::config::DebridService;
+use crate::debrid::HostedFileState;
 use crate::debrid::api::DebridState;
 
 /// The debrid side of a torrent file. `GET /api/v1/debrid/accounts` says more about its
@@ -25,6 +26,8 @@ pub struct HostedFile {
     /// The file plays only while this is `ready`. A spent allowance is `ready` here,
     /// because files still play then.
     account_state: DebridState,
+    /// How the file is doing, as `GET /api/v1/files/{id}/hosted` explains it.
+    state: HostedFileState,
     /// The torrent job that published it.
     job: Uuid,
 }
@@ -62,6 +65,10 @@ pub(super) async fn annotate(admin: &Admin, entries: &mut [FileEntry]) -> Result
             .item_id
             .and_then(|id| files.get(&id))
             .and_then(|file| {
+                let runtime = admin.debrid.accounts().get(file.account);
+                let account_state = runtime.map_or(DebridState::Removed, |account| {
+                    account.suspension().map_or(DebridState::Ready, state)
+                });
                 Some(HostedFile {
                     account: file.account,
                     account_name: accounts
@@ -69,13 +76,12 @@ pub(super) async fn annotate(admin: &Admin, entries: &mut [FileEntry]) -> Result
                         .find(|a| a.id == file.account)
                         .map(|a| a.name.clone()),
                     service: *services.get(&file.account)?,
-                    account_state: admin
-                        .debrid
-                        .accounts()
-                        .get(file.account)
-                        .map_or(DebridState::Removed, |account| {
-                            account.suspension().map_or(DebridState::Ready, state)
-                        }),
+                    account_state,
+                    state: if matches!(account_state, DebridState::Ready) {
+                        file.state().into()
+                    } else {
+                        HostedFileState::AccountDown
+                    },
                     job: file.job.0,
                 })
             });

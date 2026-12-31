@@ -296,6 +296,105 @@ impl Db {
         Ok(inserted > 0)
     }
 
+    /// Records that library file `file_id` of Arr `instance` at `path` is `item`, as its link
+    /// leads there, whatever was recorded before. Another owner that had the id stays without
+    /// one. `false`, changing nothing, while a conversion waits to restore one of them.
+    pub async fn link_owner(
+        &self,
+        instance: Uuid,
+        item: ItemId,
+        file_id: i64,
+        path: &str,
+        job: Option<JobId>,
+    ) -> Result<bool, Error> {
+        const HOLDERS: &str =
+            "SELECT item_id FROM arr_owners WHERE instance_id = $1 AND file_id = $2";
+        const PENDING: &str = "SELECT 1 FROM arr_owners WHERE instance_id = $1 AND remap_pending \
+             AND (file_id = $2 OR item_id = $3 OR path = $4) LIMIT 1";
+        const CLEAR: &str = "UPDATE arr_owners SET file_id = NULL \
+             WHERE instance_id = $1 AND file_id = $2 AND item_id <> $3";
+        const LINK: &str = "INSERT INTO arr_owners (instance_id, item_id, file_id, path, job_id) \
+             VALUES ($1, $3, $2, $4, $5) ON CONFLICT (instance_id, item_id) DO UPDATE \
+             SET file_id = excluded.file_id, path = excluded.path, \
+             job_id = COALESCE(excluded.job_id, arr_owners.job_id)";
+        Ok(on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let holders: Vec<Uuid> = sqlx::query_scalar(HOLDERS)
+                .bind(instance)
+                .bind(file_id)
+                .fetch_all(&mut *tx)
+                .await?;
+            let mut items: std::collections::BTreeSet<Uuid> = holders.into_iter().collect();
+            items.insert(item.0);
+            lock_owned!(self, tx, &items);
+            let pending: Option<i32> = sqlx::query_scalar(PENDING)
+                .bind(instance)
+                .bind(file_id)
+                .bind(item.0)
+                .bind(path)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if pending.is_some() {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            sqlx::query(CLEAR)
+                .bind(instance)
+                .bind(file_id)
+                .bind(item.0)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(LINK)
+                .bind(instance)
+                .bind(file_id)
+                .bind(item.0)
+                .bind(path)
+                .bind(job.map(|j| j.0))
+                .execute(&mut *tx)
+                .await?;
+            follow_owner!(tx, item.0);
+            tx.commit().await?;
+            true
+        }))
+    }
+
+    /// Forgets what Arr instances that are none of `known` still own of the torrent files
+    /// Arr `instance` owns: nothing else would ever end that, and the cleanup of such a file
+    /// waits for every owner. Returns how many it forgot.
+    pub async fn forget_gone_owners(
+        &self,
+        instance: Uuid,
+        known: &std::collections::HashSet<Uuid>,
+    ) -> Result<usize, Error> {
+        const OTHERS: &str = "SELECT o.item_id, o.instance_id FROM arr_owners o \
+             JOIN torrent_files f ON f.item_id = o.item_id \
+             JOIN arr_owners m ON m.item_id = o.item_id AND m.instance_id = $1 \
+             WHERE o.instance_id <> $1 ORDER BY o.item_id";
+        const FORGET: &str = "DELETE FROM arr_owners WHERE item_id = $1 AND instance_id = $2 \
+             AND EXISTS (SELECT 1 FROM arr_owners m WHERE m.item_id = $1 AND m.instance_id = $3)";
+        let mut gone: Vec<(Uuid, Uuid)> =
+            on!(self, pool => sqlx::query_as(OTHERS).bind(instance).fetch_all(pool).await?);
+        gone.retain(|(_, other)| !known.contains(other));
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let items: std::collections::BTreeSet<Uuid> = gone.iter().map(|(item, _)| *item).collect();
+            lock_owned!(self, tx, &items);
+            for (item, other) in &gone {
+                sqlx::query(FORGET)
+                    .bind(item)
+                    .bind(other)
+                    .bind(instance)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+        });
+        Ok(gone.len())
+    }
+
     /// Record a library pointer and retire only the previous claim at that path.
     /// A webhook must name the job stamped on the target's download folder.
     /// A repeated delivery without a file id keeps the id learned from inventory.
@@ -539,6 +638,54 @@ impl Db {
             .collect())
     }
 
+    /// The files of Arr `instance` that `which` names, with the download each came from.
+    pub async fn owners_named(
+        &self,
+        instance: Uuid,
+        which: &OwnedFile,
+    ) -> Result<Vec<(ArrOwner, Option<JobId>)>, Error> {
+        macro_rules! named {
+            ($filter:literal) => {
+                concat!(
+                    "SELECT item_id, file_id, path, remap_pending, job_id FROM arr_owners \
+                     WHERE instance_id = $1 AND ",
+                    $filter
+                )
+            };
+        }
+        type Row = (Uuid, Option<i64>, String, bool, Option<Uuid>);
+        let rows: Vec<Row> = on!(self, pool => match which {
+            OwnedFile::File { id, path } => {
+                sqlx::query_as(named!("(file_id = $2 OR (file_id IS NULL AND path = $3))"))
+                    .bind(instance)
+                    .bind(*id)
+                    .bind(path.as_str())
+            }
+            OwnedFile::Path(path) => sqlx::query_as(named!("path = $2"))
+                .bind(instance)
+                .bind(path.as_str()),
+            OwnedFile::Under(folder) => {
+                sqlx::query_as(named!("substr(path, 1, length($2)) = $2"))
+                    .bind(instance)
+                    .bind(under(folder))
+            }
+        }
+        .fetch_all(pool)
+        .await?);
+        Ok(rows
+            .into_iter()
+            .map(|(item, file_id, path, remap_pending, job)| {
+                let owner = ArrOwner {
+                    item: ItemId(item),
+                    file_id,
+                    path,
+                    remap_pending,
+                };
+                (owner, job.map(JobId))
+            })
+            .collect())
+    }
+
     /// Forgets exactly `owner` of Arr `instance`, unless it changed or awaits a rescan.
     /// Returns its item when no Arr owns it anymore.
     pub async fn forget_owner(
@@ -713,10 +860,16 @@ impl Db {
         Ok(())
     }
 
-    /// The oldest stored delivery as `(id, instance, body)`.
-    pub async fn next_arr_event(&self) -> Result<Option<(Uuid, Uuid, Vec<u8>)>, Error> {
-        let sql = "SELECT id, instance_id, body FROM arr_events ORDER BY id LIMIT 1";
-        Ok(on!(self, pool => sqlx::query_as(sql).fetch_optional(pool).await?))
+    /// The Arr instances with stored deliveries.
+    pub async fn arr_event_instances(&self) -> Result<Vec<Uuid>, Error> {
+        let sql = "SELECT DISTINCT instance_id FROM arr_events";
+        Ok(on!(self, pool => sqlx::query_scalar(sql).fetch_all(pool).await?))
+    }
+
+    /// The oldest stored delivery of Arr `instance` as `(id, body)`.
+    pub async fn next_arr_event(&self, instance: Uuid) -> Result<Option<(Uuid, Vec<u8>)>, Error> {
+        let sql = "SELECT id, body FROM arr_events WHERE instance_id = $1 ORDER BY id LIMIT 1";
+        Ok(on!(self, pool => sqlx::query_as(sql).bind(instance).fetch_optional(pool).await?))
     }
 
     pub async fn drop_arr_event(&self, id: Uuid) -> Result<(), Error> {

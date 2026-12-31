@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use common::{ACCOUNT, Library, MB, config};
 use infinidysk_core::{ItemId, ItemKind};
-use infinidysk_db::torrents::{FaultKind, Presence, TorrentFile};
+use infinidysk_db::torrents::{
+    AccessCheck, CheckResult, FaultKind, HOSTED_MISS_GAP_MS, HOSTED_RETRY_MS, Presence, TorrentFile,
+};
 use infinidysk_db::{Item, now_ms};
 use infinidysk_debrid::{Error as Debrid, ReadLimits, Suspension};
 use infinidysk_testkit::debrid::{ApiFault, Call, HostFault, Options, Pack, Speed, Target, When};
@@ -269,6 +271,44 @@ async fn record(library: &Library, id: ItemId) -> TorrentFile {
     library.db.torrent_file(id).await.unwrap().unwrap()
 }
 
+/// An old link can outlive its file, so playing one that counts as lost proves nothing. It is
+/// a reason to ask, once in a while.
+#[tokio::test]
+async fn a_lost_file_that_plays_again_asks_for_a_lookup() {
+    let library = Library::torbox(&[2 * MB]).await;
+    let vfs = library.vfs("/mnt");
+    let id = library.files[0].id;
+    let absent = async |at| {
+        let check = AccessCheck {
+            generation: record(&library, id).await.generation,
+            started_at: at,
+            ended_at: at,
+            result: CheckResult::Absent,
+        };
+        library.db.record_torrent_check(id, &check).await.unwrap();
+    };
+    let first = record(&library, id).await.access.presence_at.unwrap() + 1;
+    let second = first + HOSTED_MISS_GAP_MS;
+    absent(first).await;
+    absent(second).await;
+    let lost = record(&library, id).await.access;
+    assert_eq!(
+        (lost.presence, lost.next_check_at),
+        (Presence::Missing, None)
+    );
+
+    let mut file = open(&library, &vfs, 0).await.unwrap();
+    read(&mut file, &library, 0, 0..MB).await.unwrap();
+    let asked = saved(&library, &vfs, 0).await.access;
+    assert_eq!(
+        asked.presence,
+        Presence::Missing,
+        "the read alone ends nothing"
+    );
+    // The last answer is news for a while, however long it plays.
+    assert_eq!(asked.next_check_at, Some(second + HOSTED_RETRY_MS));
+}
+
 #[tokio::test]
 async fn reads_are_written_in_batches_and_not_one_by_one() {
     let library = Library::torbox(&[30 * MB]).await;
@@ -481,21 +521,32 @@ async fn trouble_with_the_account_is_not_a_fault_of_the_file() {
 
 #[tokio::test]
 async fn a_file_that_the_service_dropped_is_looked_up_soon() {
-    let library = Library::torbox(&[12 * MB]).await;
-    let vfs = library.vfs("/mnt");
-    let mut file = open(&library, &vfs, 0).await.unwrap();
-    let id = record(&library, library.files[0].id).await.remote_id;
-    library.fake.remove_item(&id);
-    let error = read(&mut file, &library, 0, 0..MB).await.unwrap_err();
-    assert_eq!(*hosted(&error), Debrid::Gone);
-    let after = saved(&library, &vfs, 0).await;
-    assert_eq!(
-        after.access.presence,
-        Presence::Present,
-        "a read proves no loss"
-    );
-    assert!(after.access.next_check_at.unwrap() <= now_ms());
-    assert_eq!(after.fault.unwrap().kind, FaultKind::Unavailable);
+    // One service no longer has the item, the other one not this file of it.
+    let [item_gone, file_gone] = Library::both(&[12 * MB]).await;
+    let id = record(&item_gone, item_gone.files[0].id).await.remote_id;
+    item_gone.fake.remove_item(&id);
+    let unavailable_file = ApiFault::error("24");
+    file_gone
+        .fake
+        .fault(Call::Link, When::Always, unavailable_file);
+    for library in [item_gone, file_gone] {
+        let vfs = library.vfs("/mnt");
+        let mut file = open(&library, &vfs, 0).await.unwrap();
+        let error = read(&mut file, &library, 0, 0..MB).await.unwrap_err();
+        let error = hosted(&error);
+        assert!(
+            matches!(error, Debrid::Gone | Debrid::Refused(_)),
+            "{error:?}"
+        );
+        let after = saved(&library, &vfs, 0).await;
+        assert_eq!(
+            after.access.presence,
+            Presence::Present,
+            "a read proves no loss"
+        );
+        assert!(after.access.next_check_at.unwrap() <= now_ms());
+        assert_eq!(after.fault.unwrap().kind, FaultKind::Unavailable);
+    }
 }
 
 #[tokio::test]

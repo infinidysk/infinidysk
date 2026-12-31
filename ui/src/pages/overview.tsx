@@ -6,8 +6,8 @@ import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
-import { serviceNames } from "../debrid";
-import { useDebridAccounts, useDebridOnly } from "../debrid-accounts";
+import { serviceNames, troubledFiles } from "../debrid";
+import { useDebridAccounts, useDebridOnly, useTorrentsPaused } from "../debrid-accounts";
 import { ago, bucketTime, bytes, clock, duration, fixed, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
 import type { MessageKey } from "../i18n";
 import { parseImportReport } from "../import-report";
@@ -36,6 +36,14 @@ const historyIntro = {
   "7d": "overview.history.description.week",
   "30d": "overview.history.description.month",
   all: "overview.history.description.all",
+} as const satisfies Record<Window, MessageKey>;
+/** Without Usenet, Stats has no providers, workloads or rescues to send anyone to. */
+const historyIntroReads = {
+  "1h": "overview.history.description_reads.hour",
+  "24h": "overview.history.description_reads.day",
+  "7d": "overview.history.description_reads.week",
+  "30d": "overview.history.description_reads.month",
+  all: "overview.history.description_reads.all",
 } as const satisfies Record<Window, MessageKey>;
 /** Speed per bucket of a measured length ("15 min", "2 h"). */
 const perUnit: Record<Window, MessageKey> = {
@@ -160,6 +168,8 @@ export function Overview() {
     staleTime: Infinity,
   });
   const history = useHistory(span);
+  const debridOnly = useDebridOnly();
+  const statsLink = <Link to="/stats" className="text-foreground relative underline underline-offset-2 after:absolute after:-inset-y-1 after:inset-x-0" />;
 
   return (
     <>
@@ -210,14 +220,11 @@ export function Overview() {
             <div>
               <h2 className="font-medium">{t("overview.history.title")}</h2>
               <p className="text-muted-foreground text-xs">
-                <Trans
-                  i18nKey={historyIntro[span]}
-                  components={{
-                    stats: (
-                      <Link to="/stats" className="text-foreground relative underline underline-offset-2 after:absolute after:-inset-y-1 after:inset-x-0" />
-                    ),
-                  }}
-                />
+                {debridOnly ? (
+                  <Trans i18nKey={historyIntroReads[span]} components={{ stats: statsLink }} />
+                ) : (
+                  <Trans i18nKey={historyIntro[span]} components={{ stats: statsLink }} />
+                )}
               </p>
             </div>
             <WindowPicker value={span} onChange={setSpan} />
@@ -254,8 +261,10 @@ function Attention({ live }: { live?: Live }) {
   const status = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }).data;
   const arr = useQuery({ queryKey: ["arr-status"], queryFn: () => body(api.GET("/api/v1/arr/status")), refetchInterval: 30_000 }).data;
   const settings = useSettings().data?.settings;
-  // An install without accounts asks nothing, unless files of a removed one are still here.
   const accounts = useDebridAccounts();
+  const torrentsPaused = useTorrentsPaused();
+  // The notices about the Arrs are on both tabs. Without Usenet, the first one has nothing else to show.
+  const queuePage = useDebridOnly() ? "/queue/torrents" : "/queue";
   const actionNeeded = summary?.find((s) => s.state === "action_needed")?.files ?? 0;
   const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.filter((issue) => issue.kind === "download").length, 0) ?? 0;
   const partialQueues =
@@ -263,27 +272,35 @@ function Attention({ live }: { live?: Live }) {
   const down = live?.providers.filter((p) => p.open_for_ms != null) ?? [];
   const items: { id: string; to: string; tone: Tone; text: ReactNode }[] = [];
   // One row for an account, however many files it holds.
+  const troubled = troubledFiles(accounts.data);
   for (const a of accounts.data ?? []) {
     const { name, files: count } = a;
     const text =
       a.state === "removed"
         ? t("overview.attention.debrid_removed", { service: serviceNames[a.service], count })
         : a.state === "unauthorized"
-          ? t("overview.attention.debrid_unauthorized", { name, count })
+          ? count > 0
+            ? t("overview.attention.debrid_token_files", { name, count })
+            : t("overview.attention.debrid_token", { name })
           : a.state === "plan"
-            ? t("overview.attention.debrid_plan", { name, count })
+            ? count > 0
+              ? t("overview.attention.debrid_plan", { name, count })
+              : t("overview.attention.debrid_no_access", { name })
             : // The first look after a start takes a moment. Only one without an answer is a problem.
               a.state === "checking" && a.unanswered
-              ? t("overview.attention.debrid_checking", { name, count })
+              ? count > 0
+                ? t("overview.attention.debrid_checking", { name, count })
+                : t("overview.attention.debrid_no_answer", { name })
               : null;
     if (text) items.push({ id: `debrid-${a.id}`, to: "/settings/debrid", tone: "destructive", text });
   }
   if (actionNeeded > 0) items.push({ id: "action-needed", to: "/health", tone: "warning", text: t("overview.attention.action_needed", { count: actionNeeded }) });
-  if (arrIssues > 0) items.push({ id: "arr-issues", to: "/queue#arr-issues", tone: "warning", text: t("overview.attention.arr_issues", { count: arrIssues }) });
+  if (troubled > 0) items.push({ id: "torrent-files", to: "/health", tone: "warning", text: t("overview.attention.torrent_files", { count: troubled }) });
+  if (arrIssues > 0) items.push({ id: "arr-issues", to: `${queuePage}#arr-issues`, tone: "warning", text: t("overview.attention.arr_issues", { count: arrIssues }) });
   for (const q of partialQueues) {
     items.push({
       id: `partial-${q.name}`,
-      to: "/queue",
+      to: queuePage,
       tone: "warning",
       text: q.total != null ? t("overview.attention.queue_too_long", { name: q.name }) : t("overview.attention.queue_maybe_too_long", { name: q.name }),
     });
@@ -297,6 +314,7 @@ function Attention({ live }: { live?: Live }) {
     });
   }
   if (paused) items.push({ id: "queue-paused", to: "/queue", tone: "warning", text: t("overview.attention.queue_paused") });
+  if (torrentsPaused) items.push({ id: "torrents-paused", to: "/queue/torrents", tone: "warning", text: t("overview.attention.torrents_paused") });
   if (status?.mount.enabled && !status.mount.mounted) {
     const reason = status.mount.reason;
     items.push({
@@ -607,6 +625,7 @@ export function Card({ title, description, action, children, sub }: { title: Rea
 // The 5-tile grid stretches its last tile so no row ends in an empty cell.
 const grids: Record<number, string> = {
   2: "grid-cols-2",
+  3: "grid-cols-2 sm:grid-cols-3 [&>:last-child]:col-span-2 sm:[&>:last-child]:col-span-1",
   4: "grid-cols-2 sm:grid-cols-4",
   5: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 [&>:last-child]:col-span-2 lg:[&>:last-child]:col-span-1",
   6: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-6",

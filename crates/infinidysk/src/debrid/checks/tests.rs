@@ -14,7 +14,7 @@ use infinidysk_db::torrents::{
     TorrentStep, TorrentSubmission, TorrentWork,
 };
 use infinidysk_db::{Item, now_ms};
-use infinidysk_debrid::match_files;
+use infinidysk_debrid::{Lookup, match_files};
 use infinidysk_testkit::debrid::{
     ApiFault, Call, FakeDebrid, HostFault, ListChange, Options, Pack, Service as Fake, Stage,
     Supply, Target, When,
@@ -279,7 +279,6 @@ impl Rig {
             selection: None,
             total_bytes: pack.size(),
             source: b"",
-            change: None,
         };
         let TorrentSubmission::Created(job) = self.db.submit_torrent(&new).await.unwrap() else {
             panic!("not created")
@@ -449,11 +448,11 @@ async fn an_item_that_vanishes_is_missing_after_two_answers_and_told_once() {
                 1,
                 "one answer covers the whole item"
             );
-            assert_eq!(rig.log.count("no longer has files"), 0);
-            rig.advance(14 * MINUTE);
+            assert_eq!(rig.log.count("no longer serves files"), 0);
+            rig.advance(10 * MINUTE);
             rig.settle().await;
             assert_eq!(rig.states(&ids).await, [S::Suspected; 3], "too soon");
-            rig.advance(2 * MINUTE);
+            rig.advance(6 * MINUTE);
             rig.settle().await;
             assert_eq!(rig.states(&ids).await, [S::Missing; 3]);
             let health = rig.checks.hosted_file(ids[0]).await.unwrap();
@@ -465,7 +464,7 @@ async fn an_item_that_vanishes_is_missing_after_two_answers_and_told_once() {
             rig.pass(3 * DAY, 6 * HOUR).await;
             assert_eq!(rig.states(&ids).await, [S::Missing; 3]);
             assert_eq!(rig.fake.calls(Call::Item), calls);
-            assert_eq!(rig.log.count("no longer has files"), 1);
+            assert_eq!(rig.log.count("no longer serves files"), 1);
             let told = told(&hook, 1).await;
             assert_eq!(told.len(), 1, "{told:?}");
             assert_eq!(told[0].0, "health.action_needed");
@@ -485,7 +484,7 @@ async fn a_missing_file_that_comes_back_needs_a_read() {
         // Two answers said that it is gone.
         for _ in 0..2 {
             let file = rig.file(ids[0]).await;
-            let settled = rig.checks.settle(&[file], &Found::Absent, rig.now()).await;
+            let settled = rig.checks.settle(&[(file, Found::Absent)], rig.now()).await;
             settled.unwrap();
             rig.advance(16 * MINUTE);
         }
@@ -679,7 +678,47 @@ async fn a_dead_link_shows_behind_an_item_that_says_downloaded() {
         assert_eq!(rig.states(&ids).await, [S::Missing; 2]);
         let health = rig.checks.hosted_file(ids[0]).await.unwrap();
         assert!(health.summary.contains("for a day"), "{}", health.summary);
-        assert_eq!(rig.log.count("no longer has files"), 2, "found on two days");
+        assert_eq!(rig.log.count("no longer serves files"), 1);
+        rig.assert_harmless();
+        rig.close().await;
+    }
+}
+
+/// The links of one torrent die together. One scan of them answers for all of its files, and
+/// one message tells of them.
+#[tokio::test]
+async fn a_dead_pack_costs_one_scan_for_each_try() {
+    for rig in Rig::all(Fake::RealDebrid).await {
+        let hook = rig.webhook().await;
+        let ids = rig.publish(&season(24)).await;
+        rig.settle().await;
+        rig.fake.expire_item(&rig.remote(ids[0]).await);
+        rig.advance(LINK_EVERY);
+        let from = rig.fake.log().len();
+        rig.settle().await;
+        assert_eq!(rig.states(&ids).await, [S::Unavailable; 24]);
+        assert_eq!(rig.fake.calls(Call::Check), 24, "one for each link");
+        // The next try is due within the day. This one comes after it.
+        rig.advance(25 * HOUR);
+        rig.settle().await;
+        assert_eq!(rig.states(&ids).await, [S::Missing; 24]);
+        assert_eq!(rig.fake.calls(Call::Check), 48);
+        let all = rig.fake.log().len() - from;
+        assert!(all <= 2 * 25 + 4, "{all} requests for two tries");
+        let told = told(&hook, 1).await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].1.contains("and 23 more files"), "{told:?}");
+
+        // All that the account has is lost, and still somebody asks when one plays again.
+        rig.advance(HOUR);
+        let looked = rig.fake.calls(Call::Item);
+        rig.fake.remove_item(&rig.remote(ids[0]).await);
+        rig.db
+            .request_torrent_check(ids[3], rig.now())
+            .await
+            .unwrap();
+        rig.settle().await;
+        assert_eq!(rig.fake.calls(Call::Item), looked + 1);
         rig.assert_harmless();
         rig.close().await;
     }
@@ -703,7 +742,99 @@ async fn a_link_that_recovers_within_a_day_was_never_lost() {
         rig.fake.clear_faults();
         rig.pass(7 * HOUR, HOUR).await;
         assert_eq!(rig.states(&ids).await, [S::Available]);
-        assert_eq!(rig.log.count("no longer has files"), 0);
+        assert_eq!(rig.log.count("no longer serves files"), 0);
+        rig.close().await;
+    }
+}
+
+/// The pace fits every file into a week, and stays far below what the services allow.
+#[test]
+fn a_cycle_fits_into_its_week_at_any_size() {
+    let pace = |files| Pace {
+        files,
+        ..Pace::default()
+    };
+    for (files, gap, busy) in [
+        (1, 10_000, MINUTE),
+        (5_000, 10_000, MINUTE),
+        (20_000, 10_000, 24_192),
+        (50_000, 4_032, 9_676),
+        (100_000, 2_016, 4_838),
+        (1_000_000, 2_000, 4_000),
+    ] {
+        let pace = pace(files);
+        assert_eq!(
+            (pace.request_gap(), pace.busy_gap()),
+            (gap, busy),
+            "{files}"
+        );
+        if files <= 100_000 {
+            assert!(pace.link_gap() * files < LINK_EVERY, "{files}");
+            assert!(2 * pace.request_gap() <= pace.link_gap(), "{files}");
+            // Also while something plays all week.
+            let busy = pace.busy_gap().max(2 * pace.request_gap());
+            assert!(files > 5_000 || busy * files < LINK_EVERY, "{files}");
+            assert!(
+                files <= 5_000 || busy * files <= LINK_EVERY / 10 * 8,
+                "{files}"
+            );
+        }
+    }
+}
+
+/// A service that drops one torrent after the other is one message, then one an hour.
+#[tokio::test]
+async fn losses_are_told_together_for_an_hour() {
+    for rig in Rig::all(Fake::TorBox).await {
+        let hook = rig.webhook().await;
+        let mut ids = Vec::new();
+        for n in 0..4 {
+            let pack = Pack::single(&format!("placeholder-{n}.mkv"), 1000);
+            ids.extend(rig.publish(&pack).await);
+        }
+        rig.settle().await;
+        for id in &ids {
+            rig.fake.remove_item(&rig.remote(*id).await);
+        }
+        rig.advance(LIST_EVERY);
+        rig.settle().await;
+        rig.advance(16 * MINUTE);
+        rig.settle().await;
+        assert_eq!(rig.states(&ids).await, [S::Missing; 4]);
+        assert_eq!(told(&hook, 1).await.len(), 1);
+        rig.pass(3 * HOUR, 30 * MINUTE).await;
+        let told = told(&hook, 2).await;
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[1].1.contains("and 2 more files"), "{told:?}");
+        assert_eq!(rig.log.count("no longer serves files"), 2);
+        rig.close().await;
+    }
+}
+
+/// What a person finds is told as well, also when nothing looks by itself.
+#[tokio::test]
+async fn losses_a_person_finds_are_told_without_routine_checks() {
+    for rig in Rig::all(Fake::TorBox).await {
+        rig.routine.send_modify(|s| s.enabled = false);
+        let mut ids = Vec::new();
+        for n in 0..2 {
+            let pack = Pack::single(&format!("placeholder-{n}.mkv"), 1000);
+            ids.extend(rig.publish(&pack).await);
+        }
+        for id in &ids {
+            rig.fake.remove_item(&rig.remote(*id).await);
+        }
+        for _ in 0..2 {
+            for id in &ids {
+                rig.checks.check_access(*id).await.unwrap();
+            }
+            rig.advance(16 * MINUTE);
+        }
+        assert_eq!(rig.states(&ids).await, [S::Missing; 2]);
+        assert_eq!(rig.log.count("no longer serves files"), 1);
+        rig.advance(TELL_EVERY);
+        rig.checks.step().await;
+        assert_eq!(rig.log.count("no longer serves files"), 2);
         rig.close().await;
     }
 }
@@ -890,7 +1021,7 @@ async fn a_file_nobody_can_ask_about_is_read_all_the_same() {
         // Not one that may be lost: an old link can outlive the file.
         let file = rig.file(ids[0]).await;
         rig.advance(SECOND);
-        let settled = rig.checks.settle(&[file], &Found::Absent, rig.now()).await;
+        let settled = rig.checks.settle(&[(file, Found::Absent)], rig.now()).await;
         settled.unwrap();
         rig.advance(SECOND);
         let reads = rig.fake.host().requests().len();
@@ -1003,6 +1134,10 @@ async fn check_access_tells_a_bad_file_from_an_absent_one_and_from_an_outage() {
         let requests = rig.fake.host().requests().len();
         let report = rig.checks.check_access(id).await.unwrap();
         assert_eq!(report.result, AccessResult::Unknown);
+        assert_eq!(
+            report.message,
+            "The service did not answer. Nothing new is known about this file. Try again later."
+        );
         assert_eq!(
             report.health.state,
             S::ReadFailed,

@@ -114,6 +114,17 @@ impl Owner {
         self.current.is_some()
     }
 
+    /// The library file the Arr holds for the media, by id and path, or the path it imported
+    /// it as when it holds none.
+    #[must_use]
+    pub fn file(&self) -> (Option<i64>, &str) {
+        self.current
+            .as_ref()
+            .map_or((self.recorded_file, self.imported_path.as_str()), |file| {
+                (Some(file.id), file.path.as_str())
+            })
+    }
+
     /// The media kind and ids a replacement search covers, for the shared search limit.
     #[must_use]
     pub fn searches(&self) -> (&'static str, &[i64]) {
@@ -210,12 +221,14 @@ struct Data {
 }
 
 impl Record {
+    /// The library file the import made, where the record names it.
+    fn file_id(&self) -> Option<i64> {
+        let id = self.data.file_id.as_ref()?;
+        id.as_i64().or_else(|| id.as_str()?.trim().parse().ok())
+    }
+
     fn into_import(self) -> Option<Import> {
-        let file_id = self
-            .data
-            .file_id
-            .as_ref()
-            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()));
+        let file_id = self.file_id();
         Some(Import {
             download_id: self.download_id?.trim().to_owned(),
             dropped: self.data.dropped_path?,
@@ -524,6 +537,71 @@ pub async fn imports(
         .into_iter()
         .filter_map(|r| Some((r.data.dropped_path?, r.data.imported_path?)))
         .collect())
+}
+
+/// The media of `kind` (`episode`, `movie`) that the instance imported from download
+/// `download` as library file `file`, by its history. The history keeps the path of the
+/// import, so a file renamed since is known by its id, and one that got a new id by `path`.
+pub async fn media_of(
+    http: &reqwest::Client,
+    arr: &Arr,
+    kind: &str,
+    download: &str,
+    file: Option<i64>,
+    path: &str,
+) -> Result<Vec<i64>, Error> {
+    let s = Session::open(http, arr).await?;
+    let page: Page = fetch(s.call(Method::GET, "history").query(&[
+        ("downloadId", download),
+        ("eventType", IMPORTED),
+        ("pageSize", "1000"),
+    ]))
+    .await?;
+    let mut media: Vec<i64> = page
+        .records
+        .into_iter()
+        .filter(|r| {
+            r.data.imported_path.as_deref() == Some(path) || file.is_some() && r.file_id() == file
+        })
+        .filter_map(|r| match kind {
+            "episode" => r.episode_id,
+            "movie" => r.movie_id,
+            _ => None,
+        })
+        .collect();
+    media.sort_unstable();
+    media.dedup();
+    Ok(media)
+}
+
+/// The import that made library file `file`, now at `path`, for media `id` of `kind`
+/// (`episode`, `movie`): the newest whose history record names it. `None` when the recent
+/// history does not tell, as for a file somebody added by hand.
+pub async fn import_of(
+    http: &reqwest::Client,
+    arr: &Arr,
+    kind: &str,
+    id: i64,
+    file: i64,
+    path: &str,
+) -> Result<Option<Import>, Error> {
+    let filter = if kind == "movie" {
+        "movieIds"
+    } else {
+        "episodeId"
+    };
+    let s = Session::open(http, arr).await?;
+    let page: Page = fetch(
+        s.call(Method::GET, "history")
+            .query(&[("eventType", IMPORTED), ("pageSize", RECENT_IMPORTS)])
+            .query(&[(filter, id)]),
+    )
+    .await?;
+    let mut imports = page.records.into_iter().filter_map(Record::into_import);
+    Ok(imports.find(|import| match import.file_id {
+        Some(id) => id == file,
+        None => import.imported == path,
+    }))
 }
 
 /// Every import in this instance's history, newest first. Every page must load for the

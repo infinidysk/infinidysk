@@ -327,7 +327,7 @@ pub(super) async fn replacement_links(db: &Db) {
     let compact_attempt = allowed(begin(compact, &[64], 7_000).await.expect("begin"));
     db.await_download(
         compact_attempt,
-        Some(&job.simple().to_string().to_ascii_uppercase()),
+        Some(job.simple().to_string().to_ascii_uppercase().as_str()),
     )
     .await
     .expect("await");

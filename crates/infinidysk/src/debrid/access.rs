@@ -11,14 +11,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use infinidysk_core::{ByteRange, ItemId, format_decimal_bytes};
-use infinidysk_db::torrents::{FailedRead, FaultKind, Presence, TorrentFile, VerifiedRead};
+use infinidysk_db::torrents::{FailedRead, Presence, TorrentFile, VerifiedRead};
 use infinidysk_debrid::{Account, Error, Proof, RangeReader, ReadEvent, ReadMode};
+use infinidysk_vfs::{fault_kind, file_ref};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio::time::{Instant, timeout_at};
 use utoipa::ToSchema;
 
-use super::checks::{Checks, Found, ask, file_ref};
+use super::checks::{Checks, Found, ask};
 use super::sentence;
 use super::verdict::{Context, HostedFileHealth, bytes};
 
@@ -109,6 +110,8 @@ enum Failure {
     Elsewhere(Error),
     /// The time was up.
     Time,
+    /// Nothing was read, because asking about the file told nothing new, for this reason.
+    Unanswered(String),
 }
 
 /// The pieces to read, and whether they are all there is to read.
@@ -148,28 +151,6 @@ fn places(size: u64) -> Vec<ByteRange> {
             end: start + PIECE,
         })
         .to_vec()
-}
-
-/// How a failed read counts against the file; `None` when it says nothing about it.
-/// `served`: the account delivered something else meanwhile. When it did not, a silent host
-/// can be the service's trouble as well as the file's.
-const fn fault_kind(error: &Error, served: bool) -> Option<FaultKind> {
-    match error {
-        Error::Changed => Some(FaultKind::Changed),
-        Error::Malformed(_) => Some(FaultKind::Invalid),
-        Error::Unavailable(_) | Error::Timeout if !served => None,
-        Error::NotCached
-        | Error::Refused(_)
-        | Error::Gone
-        | Error::Unavailable(_)
-        | Error::Timeout => Some(FaultKind::Unavailable),
-        Error::Unauthorized
-        | Error::Plan(_)
-        | Error::Quota { .. }
-        | Error::Throttled { .. }
-        | Error::Busy
-        | Error::Suspended(_) => None,
-    }
 }
 
 impl Checks {
@@ -228,8 +209,15 @@ impl Checks {
             }
             Err(error) => (Found::Unclear(sentence(&error.to_string())), false),
         };
-        self.settle(std::slice::from_ref(&file), &found, started)
-            .await?;
+        let unanswered = match &found {
+            // Which failure it was matters less than that there is no answer.
+            Found::Unclear(_) if !answered => Some("The service did not answer".to_owned()),
+            Found::Unclear(why) => Some(why.clone()),
+            _ => None,
+        };
+        let found = [(file, found)];
+        self.settle(&found, started).await?;
+        let [(file, found)] = found;
         // Bound anew or deleted in the meantime: what was found is about another file.
         let now = self
             .db
@@ -247,7 +235,11 @@ impl Checks {
             Found::Present | Found::Unclear(_) => Some(AccessResult::Unknown),
         };
         if let Some(result) = result {
-            return self.report(now, result, None).await;
+            let reads = unanswered.map(|why| Reads {
+                failure: Some(Failure::Unanswered(why)),
+                ..Reads::default()
+            });
+            return self.report(now, result, reads).await;
         }
         let reads = self.read(&account, &now, until).await?;
         let file = self
@@ -260,7 +252,7 @@ impl Checks {
             Some(Failure::Elsewhere(
                 Error::Suspended(_) | Error::Unauthorized | Error::Plan(_),
             )) => AccessResult::AccountDown,
-            Some(Failure::Elsewhere(_)) => AccessResult::Unknown,
+            Some(Failure::Elsewhere(_) | Failure::Unanswered(_)) => AccessResult::Unknown,
             Some(Failure::Time) if reads.done == 0 => AccessResult::Unknown,
             Some(Failure::Time) => AccessResult::Partial,
             None if !reads.whole => AccessResult::Partial,
@@ -332,7 +324,7 @@ impl Checks {
             let error = Error::of(&error)
                 .cloned()
                 .unwrap_or(Error::Malformed("a file that ends too early"));
-            let served = reads.done > 0 || told.lock().unwrap_or_else(PoisonError::into_inner).1;
+            let served = told.lock().unwrap_or_else(PoisonError::into_inner).1;
             reads.failure = Some(if let Some(kind) = fault_kind(&error, served) {
                 let failed = FailedRead {
                     generation: file.generation,
@@ -395,16 +387,22 @@ impl Checks {
                 format_decimal_bytes(left),
             ),
             (AccessResult::Unknown, Some(Failure::Elsewhere(error))) => {
+                let why = error.to_string();
                 format!(
-                    "The service has this file, but it could not be read now: {error}. Nothing shows \
-                 that this is about the file. Try again later."
+                    "This file could not be read now: {}. Nothing shows that this is about the \
+                     file. Try again later.",
+                    why.trim_end_matches('.')
                 )
             }
             (AccessResult::Unknown, Some(Failure::Time)) => {
-                "The service has this file, but no byte came in time. Nothing shows that this \
-                 is about the file. Try again later."
+                "The service sent no data in time. Nothing shows that this file is broken. Try \
+                 again later."
                     .to_owned()
             }
+            (AccessResult::Unknown, Some(Failure::Unanswered(why))) => format!(
+                "{}. Nothing new is known about this file. Try again later.",
+                why.trim_end_matches('.')
+            ),
             _ => health.summary.clone(),
         };
         Ok(AccessReport {

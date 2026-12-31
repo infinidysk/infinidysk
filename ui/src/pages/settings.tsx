@@ -86,6 +86,7 @@ import {
   useDiscardGuard,
 } from "../ui";
 import { ArrInstances } from "./arr";
+import { useDebridOnly } from "../debrid-accounts";
 import { DebridAccounts } from "./debrid";
 import { bucketGate, bucketVisibility } from "../par2-bucket";
 import { BucketSettings, bucketOffMessage, tested, useBucketCheck, useBucketEstimate } from "./par2-bucket";
@@ -171,6 +172,23 @@ function Section({ category, children }: { category: Category; children: ReactNo
     <SettingsSection title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])}>
       {children}
     </SettingsSection>
+  );
+}
+
+/** The SABnzbd part of the Download client page: the page itself, or a part `below` the torrent logins without Usenet. */
+function SabSection({ category, below, children }: { category: Category; below: boolean; children: ReactNode }) {
+  const { t } = useTranslation();
+  if (!below) return <Section category={category}>{children}</Section>;
+  return (
+    <section aria-labelledby="sab-below" className="max-w-3xl space-y-6">
+      <header className="border-t pt-6">
+        <h2 id="sab-below" className="font-medium">
+          {t("settings.sab.below_title")}
+        </h2>
+        <p className="text-muted-foreground mt-0.5 text-xs text-pretty">{t("settings.sab.below_description")}</p>
+      </header>
+      {children}
+    </section>
   );
 }
 
@@ -809,6 +827,7 @@ export function Settings() {
   const category = categories.find((c) => c.slug === slug);
   useSettingLink(category?.slug);
   const settings = useSettings();
+  const debridOnly = useDebridOnly();
   const save = usePatchSettings();
   const auth = useAuth();
   const status = useQuery({
@@ -1036,6 +1055,60 @@ export function Settings() {
     else setPreview(req);
   };
 
+  // Used for torrents too, so without Usenet it stands below their logins and not among the SABnzbd fields.
+  const categoriesPanel = category.slug === "download-client" && (
+    <SettingsPanel title={t("settings.sab.categories_scope")}>
+      <Field
+        id="categories"
+        label={label(t("settings.sab.categories"), "sab.categories")}
+        hint={t("settings.sab.categories_hint")}
+      >
+        <TagInput
+          key={discards}
+          id="categories"
+          disabled={locked("sab.categories")}
+          remove={(name) => t("settings.sab.categories_remove", { name })}
+          invalid={t("settings.sab.categories_invalid")}
+          onUnfinished={setUnfinished}
+          value={draft.sab.categories}
+          onChange={(categories) => patch("sab", { categories })}
+        />
+      </Field>
+      <Field
+        id="manual-category"
+        layout="row"
+        label={label(t("settings.sab.default_category"), "sab.manual_category")}
+        hint={t("settings.sab.default_category_about")}
+        error={fieldError("sab.manual_category")}
+      >
+        <Select
+          disabled={locked("sab.manual_category")}
+          value={draft.sab.manual_category}
+          onValueChange={(manual_category) => patch("sab", { manual_category })}
+        >
+          <SelectTrigger id="manual-category" className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {/* The choice in use stays listed after its category is removed, and clients are still offered it. */}
+            {[...new Set([DEFAULT_CATEGORY, saved.sab.manual_category, draft.sab.manual_category, ...draft.sab.categories])].map((c) => (
+              <SelectItem key={c} value={c}>
+                {c}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </Field>
+    </SettingsPanel>
+  );
+  const torrentClients = (
+    <TorrentClients
+      first={debridOnly}
+      address={address}
+      connection={(urlBase) => <ConnectionFields id="qbit" address={address} urlBase={urlBase} hint={addressHint} />}
+    />
+  );
+
   return (
     <>
       <PageHeader title={t("settings.title")} description={t("settings.description")} tab={[t(categoryTitles[category.slug]), t("settings.title")]} />
@@ -1055,9 +1128,16 @@ export function Settings() {
             />
           )}
           {category.slug === "database" && <DatabasePanel title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
+          {/* The part this install uses comes first. Torrent logins save on their own, so they are not in the form. */}
+          {category.slug === "download-client" && debridOnly && (
+            <div className="mb-6">
+              <Section category={category}>{torrentClients}</Section>
+            </div>
+          )}
           <form id="settings" onSubmit={submit}>
+            {debridOnly && categoriesPanel && <div className="mb-8 max-w-3xl">{categoriesPanel}</div>}
             {category.slug === "download-client" && (
-              <Section category={category}>
+              <SabSection category={category} below={debridOnly}>
                 <SettingsPanel title={t("settings.sab.connection")}>
                   <ConnectionFields id="sab" address={address} urlBase={urlBase} hint={addressHint} />
                 </SettingsPanel>
@@ -1098,50 +1178,8 @@ export function Settings() {
                     onChange={(unread_api_key) => patch("sab", { unread_api_key })}
                   />
                 </SettingsPanel>
-                <SettingsPanel title={t("settings.sab.categories_scope")}>
-                  <Field
-                    id="categories"
-                    label={label(t("settings.sab.categories"), "sab.categories")}
-                    hint={t("settings.sab.categories_hint")}
-                  >
-                    <TagInput
-                      key={discards}
-                      id="categories"
-                      disabled={locked("sab.categories")}
-                      remove={(name) => t("settings.sab.categories_remove", { name })}
-                      invalid={t("settings.sab.categories_invalid")}
-                      onUnfinished={setUnfinished}
-                      value={draft.sab.categories}
-                      onChange={(categories) => patch("sab", { categories })}
-                    />
-                  </Field>
-                  <Field
-                    id="manual-category"
-                    layout="row"
-                    label={label(t("settings.sab.default_category"), "sab.manual_category")}
-                    hint={t("settings.sab.default_category_hint")}
-                    error={fieldError("sab.manual_category")}
-                  >
-                    <Select
-                      disabled={locked("sab.manual_category")}
-                      value={draft.sab.manual_category}
-                      onValueChange={(manual_category) => patch("sab", { manual_category })}
-                    >
-                      <SelectTrigger id="manual-category" className="w-full">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {/* The choice in use stays listed after its category is removed, and clients are still offered it. */}
-                        {[...new Set([DEFAULT_CATEGORY, saved.sab.manual_category, draft.sab.manual_category, ...draft.sab.categories])].map((c) => (
-                          <SelectItem key={c} value={c}>
-                            {c}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </Field>
-                </SettingsPanel>
-              </Section>
+                {!debridOnly && categoriesPanel}
+              </SabSection>
             )}
 
             {category.slug === "library" && (
@@ -2145,15 +2183,7 @@ export function Settings() {
               </Section>
             )}
           </form>
-          {/* Saves on its own, so it is not in the form. */}
-          {category.slug === "download-client" && (
-            <div className="mt-8">
-              <TorrentClients
-                address={address}
-                connection={(urlBase) => <ConnectionFields id="qbit" address={address} urlBase={urlBase} hint={addressHint} />}
-              />
-            </div>
-          )}
+          {category.slug === "download-client" && !debridOnly && <div className="mt-8">{torrentClients}</div>}
         </div>
       </div>
       <PreviewDialog request={preview} onClose={() => setPreview(null)} />

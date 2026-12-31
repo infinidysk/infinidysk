@@ -45,8 +45,8 @@ impl ReadBack {
         let nowhere = || ReadBackError::Path(format!("{} is not listed", file.path));
         let node = if !file.offered {
             self.vfs.lookup(file.path).await
-        } else if let Some(strm) = file.handoff {
-            let played = self.handoff.plays(strm, file.item).await;
+        } else if let Some(strm) = file.strm {
+            let played = self.handoff.plays(strm.root, strm.path, file.item).await;
             played.map_err(ReadBackError::Path)?;
             self.vfs.lookup(&file.item.ids_path()).await
         } else {
@@ -203,10 +203,15 @@ mod tests {
                     .await;
                 let item = item.unwrap().unwrap().id;
                 let path = strm.to_str().unwrap();
-                assert_eq!(handoff.plays(path, item).await, Ok(()));
+                let root = settings.imports.strm_dir.as_str();
+                // Where new ones go changes nothing about this one.
+                let mut moved = settings.clone();
+                moved.imports.strm_dir = dir.path().join("other").display().to_string();
+                handoff.configure(&moved);
+                assert_eq!(handoff.plays(root, path, item).await, Ok(()));
                 let text = fs::read_to_string(&strm).unwrap();
                 fs::write(&strm, text.replace("downloadKey=", "downloadKey=0")).unwrap();
-                assert!(handoff.plays(path, item).await.is_err());
+                assert!(handoff.plays(root, path, item).await.is_err());
             } else {
                 assert_eq!(
                     job.storage.as_deref(),

@@ -1,12 +1,11 @@
 //! What the checks of hosted files and their cleanup find.
 
-use super::{completed, fixtures, torrent};
+use super::{completed, fixtures, held, torrent};
 use infinidysk_core::{ByteRange, ItemId};
-use infinidysk_db::Db;
 use infinidysk_db::torrents::{
     AccessCheck, Attention, CheckResult, FailedRead, FaultKind, HOSTED_MISS_GAP_MS, HostedState,
-    VerifiedRead,
 };
+use infinidysk_db::{Db, HoldEnd};
 use uuid::Uuid;
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
@@ -134,6 +133,12 @@ async fn every_state_is_counted_and_listed_as_its_record_says() {
             S::Unknown,
         ];
         assert_eq!(list(None, None).await, worst);
+        // The count beside an account is the length of its list.
+        let files = db.debrid_account_files().await.expect("count");
+        assert_eq!(
+            (files[0].files, files[0].troubled),
+            (9, i64::try_from(worst.len()).expect("few"))
+        );
         assert_eq!(list(Some(account), None).await, worst);
         assert_eq!(list(Some(Uuid::now_v7()), None).await, []);
         assert_eq!(list(None, Some(S::Suspected)).await, [S::Suspected; 2]);
@@ -179,7 +184,8 @@ async fn lookups_go_to_what_is_due_and_then_to_what_waited_longest() {
         }
         assert_eq!(stalest(1000).await, None);
         assert_eq!(stalest(4000).await, Some(first));
-        assert_eq!(db.watched_torrent_files(mine).await.expect("count"), 3);
+        let watched = async || db.watched_torrent_files(mine).await.expect("count");
+        assert_eq!(watched().await, 3);
 
         // A listing is a look only where it proves something.
         let overdue = async |before, listing| {
@@ -216,6 +222,50 @@ async fn lookups_go_to_what_is_due_and_then_to_what_waited_longest() {
             .await
             .expect("query");
         assert_eq!(found.len(), 3);
+
+        // A confirmed loss waits for a person: it is neither due nor late.
+        for at in [6000, 6000 + HOSTED_MISS_GAP_MS] {
+            check(db, first, at, CheckResult::Absent).await;
+        }
+        assert_eq!(watched().await, 2);
+        assert_ne!(stalest(i64::MAX).await, Some(first));
+        assert_eq!(overdue(i64::MAX, false).await, 2);
+        assert!(db.has_files_at(mine).await.expect("query"));
+        assert!(!db.has_files_at(Uuid::now_v7()).await.expect("query"));
+        f.close().await;
+    }
+}
+
+/// Thousands of routine lookups a day say what was known before. Only news wakes the pages.
+#[tokio::test]
+async fn a_lookup_is_announced_only_when_it_says_something_new() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let new = torrent(Some(Uuid::now_v7()), Uuid::now_v7(), 1, 100);
+        let (_, out) = completed(db, &new, "Pack", &["a"]).await;
+        let id = out.hosted()[0];
+        let mut changes = db.subscribe();
+        let mut told = || {
+            let told = changes.try_recv().is_ok();
+            while changes.try_recv().is_ok() {}
+            told
+        };
+        let other = CheckResult::Unclear {
+            reason: "another reason",
+            retry_at: None,
+        };
+        for (at, result, news) in [
+            (1000, CheckResult::Present, false),
+            (2000, UNCLEAR, true),
+            (3000, UNCLEAR, false),
+            (4000, other, true),
+            (5000, CheckResult::Present, true),
+            (6000, CheckResult::Present, false),
+            (7000, CheckResult::Absent, true),
+        ] {
+            check(db, id, at, result).await;
+            assert_eq!(told(), news, "{result:?} at {at}");
+        }
         f.close().await;
     }
 }
@@ -291,36 +341,17 @@ async fn cleanup_sees_open_imports_of_detached_jobs_and_files_nothing_needs() {
             settled().await,
             [(a, Some((9000, 9000))), (b, Some((9000, 9000)))]
         );
-        // What an Arr has again is not among them, and starts over after it.
+        // What an Arr had since, or somebody holds, starts over, also without a run between.
         db.record_owner(arr, a, Some(2), "/tv/a", None)
             .await
             .expect("owner");
-        note(&[b], 9500, 8000).await;
         let owner = &db.owners(arr).await.expect("query")[0];
         db.forget_owner(arr, owner).await.expect("forget");
-        assert_eq!(settled().await[0], (a, None));
-        f.close().await;
-    }
-}
-
-/// A verified read ends the state it was in, and nothing else.
-#[tokio::test]
-async fn a_read_takes_a_failed_file_off_the_list() {
-    for f in fixtures().await {
-        let db = &f.db;
-        let new = torrent(Some(Uuid::now_v7()), Uuid::now_v7(), 1, 100);
-        let (job, out) = completed(db, &new, "Pack", &["a"]).await;
-        let id = out.hosted()[0];
-        fail(db, id, 1000).await;
-        let read = VerifiedRead {
-            generation: job.generation,
-            range: ByteRange { start: 0, end: 4 },
-            proof: "etag",
-            started_at: 1001,
-            at: 1002,
-        };
-        assert!(db.record_torrent_read(id, &read).await.expect("read"));
-        assert_eq!(file(db, id).await.state(), HostedState::Available);
+        let hold = held(db, arr, b, "/tv/b").await.expect("held");
+        assert_eq!(settled().await, [(a, None)]);
+        let ended = db.end_hold(hold.id, false).await;
+        assert_eq!(ended.expect("end"), HoldEnd::Ended);
+        assert_eq!(settled().await, [(a, None), (b, None)]);
         f.close().await;
     }
 }

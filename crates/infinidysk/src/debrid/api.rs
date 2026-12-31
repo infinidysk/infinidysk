@@ -109,7 +109,7 @@ pub struct DebridAccountView {
     /// Files this account serves. All of them are unavailable unless it is `ready` or
     /// `quota`.
     files: i64,
-    /// Files with an open fault, or that the service may no longer hold.
+    /// Files that `GET /api/v1/health/hosted/files` lists.
     troubled_files: i64,
     /// When the last complete listing of the account's content ended.
     pub(super) listed_at: Option<i64>,
@@ -308,6 +308,17 @@ pub async fn post_debrid_test(
     config::check_token(&mut token).map_err(|problem| Fail::Bad(problem.to_owned()))?;
     let service: infinidysk_debrid::Service = request.service.into();
     let debrid = &admin.debrid;
+    let failed = |why: String| DebridTest {
+        error: Some(why),
+        plan: None,
+        known: false,
+        files: 0,
+    };
+    let rows = debrid.db.debrid_accounts().await?;
+    let row = rows.iter().find(|row| Some(row.id) == request.id);
+    if let Some(why) = row.and_then(|row| super::other_service(row, service)) {
+        return Ok(Json(failed(why)));
+    }
     let profile = match ask(&debrid.accounts.unsaved(service, token.0)).await {
         Ok(profile) => profile,
         Err(error) => {
@@ -317,15 +328,9 @@ pub async fn post_debrid_test(
                 reason = %error,
                 "debrid account test failed",
             );
-            return Ok(Json(DebridTest {
-                error: Some(unusable(service, &error)),
-                plan: None,
-                known: false,
-                files: 0,
-            }));
+            return Ok(Json(failed(unusable(service, &error))));
         }
     };
-    let rows = debrid.db.debrid_accounts().await?;
     let user = identity(service, &profile.user_id);
     let earlier = rows.iter().find(|r| r.identity == user).map(|r| r.id);
     let has_user = |id: Uuid| rows.iter().any(|r| r.id == id);

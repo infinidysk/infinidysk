@@ -30,9 +30,13 @@ const PIECE: u64 = 64 * 1024;
 /// The most that the copies of one job take in memory together. Handoffs of a pack with more
 /// go without the rest.
 const MAX_COPIED: u64 = 128_000_000;
+/// The most files a handoff copies for one job. Each costs a link, and in the long run
+/// `TorBox` gives one every five seconds.
+const MAX_COPIES: usize = 100;
 /// How often one read waits for the service's own limits before the job does.
 const PAUSES: u32 = 5;
-const MAX_PAUSE: Duration = Duration::from_mins(1);
+/// The longest pause a service was seen to ask for is 61 seconds.
+const MAX_PAUSE: Duration = Duration::from_secs(65);
 
 /// The bytes of the files a handoff copies, by their place in [`Reservation::files`].
 pub(super) type Copies = Vec<Option<Vec<u8>>>;
@@ -84,8 +88,9 @@ impl Torrents {
             let found = remote.files.iter().find(|f| f.id == *id && f.selected);
             let Some(file) = found else {
                 return Err(Stop::End(format!(
-                    "A wanted file is not selected in the {} account. Remove the torrent \
-                     there, then try again.",
+                    "A wanted file is not selected in the {} account. If no file in your library \
+                     plays from the torrent, remove it there and try again. Otherwise take another \
+                     release.",
                     service.title()
                 )));
             };
@@ -175,14 +180,8 @@ impl Torrents {
     pub(super) fn copied(&self, job: &TorrentJob, draft: &Reservation) -> Vec<bool> {
         let kinds = self.kinds(&job.category);
         let writer = self.queue.handoff();
-        let mut left = MAX_COPIED;
-        let copied = draft.files.iter().map(|file| {
-            let fits = file.size <= left.min(MAX_SUBTITLE_BYTES);
-            let copied = fits && writer.is_some_and(|w| w.copies(&kinds, name(file)));
-            left -= if copied { file.size } else { 0 };
-            copied
-        });
-        copied.collect()
+        let copies = |name: &str| writer.is_some_and(|w| w.copies(&kinds, name));
+        within_limits(draft.files.iter().map(|f| (copies(name(f)), f.size)))
     }
 
     /// Says once for a publication which files its handoff goes without.
@@ -198,7 +197,7 @@ impl Torrents {
             tracing::warn!(
                 job = %job.id,
                 files,
-                reason = "larger than 10 MB, or more than 128 MB together",
+                reason = "larger than 10 MB, or more than 100 files or 128 MB together",
                 "subtitles left out of the handoff"
             );
         }
@@ -251,6 +250,20 @@ fn below_top(path: &[String]) -> &[String] {
     path.get(1..)
         .filter(|below| !below.is_empty())
         .unwrap_or(path)
+}
+
+/// Which of the files a handoff wants to copy it can, given whether it wants each and its
+/// size.
+fn within_limits(files: impl Iterator<Item = (bool, u64)>) -> Vec<bool> {
+    let (mut bytes, mut count) = (MAX_COPIED, MAX_COPIES);
+    let fits = files.map(|(wanted, size)| {
+        let fits = wanted && count > 0 && size <= bytes.min(MAX_SUBTITLE_BYTES);
+        if fits {
+            (bytes, count) = (bytes - size, count - 1);
+        }
+        fits
+    });
+    fits.collect()
 }
 
 fn name(file: &ReservedFile) -> &str {
@@ -331,6 +344,29 @@ mod tests {
                 size / 2 - PIECE / 2..size / 2 + PIECE / 2,
                 size - PIECE..size
             ]
+        );
+    }
+
+    #[test]
+    fn copied_subtitles_stay_within_limits() {
+        let left_out = |files: &[(bool, u64)]| -> Vec<usize> {
+            let fits = within_limits(files.iter().copied());
+            let wanted = files
+                .iter()
+                .zip(fits)
+                .map(|((wanted, _), fits)| *wanted && !fits);
+            wanted
+                .enumerate()
+                .filter_map(|(at, out)| out.then_some(at))
+                .collect()
+        };
+        // One is too large by itself, and one no longer fits. A small one after it does.
+        let mut files = vec![(true, 9_500_000); 14];
+        files.extend([(true, 10_000_001), (false, 900_000_000), (true, 1_000)]);
+        assert_eq!(left_out(&files), [13, 14]);
+        assert_eq!(
+            left_out(&[(true, 10); MAX_COPIES + 2]),
+            [MAX_COPIES, MAX_COPIES + 1]
         );
     }
 }

@@ -372,7 +372,6 @@ async fn waiting_job(db: &Db) -> JobId {
         selection: None,
         total_bytes: 0,
         source: b"placeholder",
-        change: None,
     };
     let TorrentSubmission::Created(job) = db.submit_torrent(&new).await.unwrap() else {
         panic!("the job is new");
@@ -841,6 +840,14 @@ async fn a_start_trusts_only_the_token_that_was_confirmed() {
                 .is_some_and(|r| r.starts_with("This id belongs to a TorBox account."))
         })
         .await;
+    drop(running);
+    let empty = Settings::default();
+    let running = rig.start(&empty, false).await;
+    let saved = running.debrid.confirm(&empty, &mut moved).await;
+    let Err(Refusal::Token(0, why)) = saved else {
+        panic!("a save took it")
+    };
+    assert!(why.starts_with("This id belongs to a TorBox account."));
     assert_eq!(rig.real_debrid.calls(Call::User), 0);
     drop(running);
 

@@ -92,6 +92,18 @@ async fn the_policy_refuses_before_anything_is_sent() {
             let reason = refused(&rig, torrents.submit(new).await).await;
             assert!(reason.contains(why), "{reason}");
         }
+        // Only a torrent file tells which files these are.
+        let (link, new) = (pack.magnet(), grab(&pack));
+        let chosen = NewTorrent {
+            input: Input::Magnet(&link),
+            selection: Some(&[0]),
+            ..new
+        };
+        let reason = refused(&rig, torrents.submit(chosen).await).await;
+        assert!(
+            reason.contains("Add it instead of a magnet link"),
+            "{reason}"
+        );
         let archives = Pack::builder("Archives")
             .file("a.rar", 9)
             .file("a.r00", 9)
@@ -198,6 +210,10 @@ async fn a_selected_item_of_the_user_is_used_when_it_fits() {
             rig.hold(&pack, FAST);
             rig.fake.users_item_with(&pack, Stage::Ready, selected);
             let torrents = rig.boot();
+            if !fits {
+                let reason = refused(&rig, torrents.submit(strict(&pack)).await).await;
+                assert!(reason.contains("other files selected"), "{reason}");
+            }
             let result = torrents.submit(grab(&pack)).await;
             if fits {
                 let job = torrents.finish_job(result.unwrap().job.id).await;
@@ -342,6 +358,7 @@ async fn a_full_account_holds_new_downloads_for_a_while() {
             rig.hold(&pack, FAST);
             rig.fake
                 .fault(Call::Add, When::Once, ApiFault::error(error));
+            torrents.running_for_long();
             let id = torrents.store(grab(&pack)).await.id;
             torrents.drive(rig.job(id).await, None, None).await;
             let job = rig.job(id).await;
@@ -409,7 +426,7 @@ async fn a_torrent_that_lost_its_trackers_is_taken_only_when_it_is_ready() {
                 assert_eq!(job.state, TorrentState::Completed);
             } else {
                 let reason = refused(&rig, result).await;
-                assert!(reason.contains("trackers"), "{reason}");
+                assert!(reason.contains("none of its trackers"), "{reason}");
             }
         }
         assert_eq!(rig.fake.downloads_started(), [] as [&str; 0]);
@@ -417,33 +434,156 @@ async fn a_torrent_that_lost_its_trackers_is_taken_only_when_it_is_ready() {
     }
 }
 
-/// Many downloads of one account cost a listing now and then, not a request each.
+/// `count` downloads of one account that run for a while.
+async fn downloads(rig: &Rig, torrents: &Arc<Torrents>, count: usize) -> Vec<TorrentJob> {
+    let mut jobs = Vec::new();
+    for n in 0..count {
+        let pack = season(&format!("Pack Number {n}"));
+        rig.hold(&pack, Supply::Download { rate: 100_000 });
+        let id = torrents.submit(grab(&pack)).await.unwrap().job.id;
+        jobs.push(torrents.bring_to(id, TorrentState::Downloading).await);
+    }
+    jobs
+}
+
+/// Starts what is due and waits until it is done.
+async fn round(torrents: &Arc<Torrents>) {
+    let mut running = JoinSet::new();
+    torrents.start_due(&mut running).await;
+    while let Some(ended) = running.join_next().await {
+        ended.unwrap();
+    }
+}
+
+/// Many downloads of one account cost a listing now and then, not a request each. Each keeps
+/// its own pace.
 #[tokio::test(flavor = "multi_thread")]
 async fn many_downloads_are_looked_after_together() {
     for rig in Rig::each(Options::torbox).await {
         let torrents = rig.boot();
-        let mut ids = Vec::new();
-        for n in 0..6 {
-            let pack = season(&format!("Pack Number {n}"));
-            rig.hold(&pack, Supply::Download { rate: 100_000 });
-            ids.push(torrents.submit(grab(&pack)).await.unwrap().job.id);
-        }
-        let mut jobs = Vec::new();
-        for id in &ids {
-            jobs.push(torrents.bring_to(*id, TorrentState::Downloading).await);
-        }
+        let jobs = downloads(&rig, &torrents, 5).await;
+        let next = |job: &TorrentJob| torrents.watched().get(&job.id).unwrap().next;
+        let due = |jobs: &[TorrentJob]| torrents.all_rest(jobs, Duration::ZERO);
+        torrents.all_rest(&jobs, Duration::from_mins(5));
+        // The first one is old, so it is asked about less often.
+        let old = format!(
+            "UPDATE torrent_jobs SET generation = 1 WHERE name = '{}'",
+            jobs[0].name
+        );
+        rig.database.exec(&old).await;
+        let stamp = rig.job(jobs[1].id).await.stamp();
+        let delayed = rig.db().delay_torrent(&stamp, 0, "an outage", now_ms());
+        assert!(delayed.await.unwrap());
+        due(&jobs[4..]);
         let (items, lists) = (rig.fake.calls(Call::Item), rig.fake.calls(Call::List));
-        let asked_at = now_ms();
-        torrents.ask_together(jobs).await;
-        // The list can be older than the last add. Only that job is looked up by itself.
-        let asked = rig.fake.calls(Call::Item) - items;
-        assert!(asked <= 1, "no request for each: {asked}");
+        round(&torrents).await;
+        assert_eq!(rig.fake.calls(Call::Item), items, "no request for each");
         assert_eq!(rig.fake.calls(Call::List), lists + 1);
-        for id in &ids {
-            let live = torrents.live(*id);
-            assert_eq!(live.speed, 100_000, "{live:?}");
-            assert!(torrents.watched().get(id).unwrap().next > asked_at);
+        for job in &jobs {
+            assert_eq!(torrents.live(job.id).speed, 100_000);
+            let stored = rig.job(job.id).await;
+            assert_eq!((stored.last_error, stored.attempts), (None, 0));
         }
+        assert!(
+            next(&jobs[0]) > next(&jobs[1]) + 60_000,
+            "each at its own pace"
+        );
+
+        // One that was not on the pages is left alone until it is due. Then it is looked up by
+        // itself, and only that one.
+        rig.fake
+            .hide_from_list(jobs[0].remote_id.as_deref().unwrap(), true);
+        torrents.all_rest(&jobs, Duration::from_mins(5));
+        due(&jobs[4..]);
+        round(&torrents).await;
+        round(&torrents).await;
+        assert_eq!(rig.fake.calls(Call::Item), items);
+        due(&jobs);
+        round(&torrents).await;
+        assert_eq!(rig.fake.calls(Call::Item), items);
+        round(&torrents).await;
+        assert_eq!(rig.fake.calls(Call::Item), items + 1);
+        rig.database.close().await;
+    }
+}
+
+/// No list has a torrent that waits in `TorBox`'s own queue.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_torrent_keeps_out_of_the_listing() {
+    let mut options = Options::torbox();
+    options.active_limit = 4;
+    for database in databases().await {
+        let rig = Rig::new(database, options.clone()).await;
+        let torrents = rig.boot();
+        let jobs = downloads(&rig, &torrents, 5).await;
+        assert!(jobs[4].remote_id.as_deref().unwrap().starts_with(QUEUED));
+        torrents.all_rest(&jobs[..4], Duration::ZERO);
+        torrents.all_rest(&jobs[4..], Duration::from_mins(5));
+        let (items, queue) = (rig.fake.calls(Call::Item), rig.fake.calls(Call::Queued));
+        let lists = rig.fake.calls(Call::List);
+        round(&torrents).await;
+        assert_eq!(rig.fake.calls(Call::List), lists + 1);
+        assert_eq!(rig.fake.calls(Call::Item), items);
+        round(&torrents).await;
+        assert_eq!(
+            rig.fake.calls(Call::Queued),
+            queue,
+            "its own time has not come"
+        );
+        torrents.all_rest(&jobs[..4], Duration::from_mins(5));
+        torrents.all_rest(&jobs[4..], Duration::ZERO);
+        round(&torrents).await;
+        assert!(
+            rig.fake.calls(Call::Queued) > queue,
+            "it is asked about directly"
+        );
+        rig.database.close().await;
+    }
+}
+
+/// While the list is broken all downloads wait, longer each time. Then one of them tells
+/// whether only the list is broken: if so, each is looked up by itself for a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_list_does_not_hide_finished_downloads() {
+    for rig in Rig::each(Options::torbox).await {
+        let mut torrents = rig.boot();
+        let timing = &mut Arc::get_mut(&mut torrents).unwrap().timing;
+        (timing.backoff, timing.backoff_most) = (Duration::from_mins(1), Duration::from_mins(30));
+        let jobs = downloads(&rig, &torrents, 4).await;
+        rig.fake
+            .fault(Call::List, When::Always, ApiFault::Status(502));
+        rig.fake
+            .fault(Call::Item, When::Always, ApiFault::Status(502));
+        let items = rig.fake.calls(Call::Item);
+        let asked = || rig.fake.calls(Call::Item) - items;
+        for (round_no, minutes, looks) in [(1, 1, 0), (2, 2, 0), (3, 4, 1), (4, 8, 2)] {
+            torrents.all_rest(&jobs, Duration::ZERO);
+            let asked_at = now_ms();
+            round(&torrents).await;
+            assert_eq!(asked(), looks, "round {round_no}");
+            for job in &jobs {
+                let wait = torrents.watched().get(&job.id).unwrap().next - asked_at;
+                assert!(wait >= minutes * 60_000, "round {round_no}: {wait}");
+                assert_eq!(rig.job(job.id).await.attempts, 0);
+            }
+        }
+        // The service is back, but its list is not.
+        rig.fake.clear_faults();
+        rig.fake
+            .fault(Call::List, When::Always, ApiFault::Status(502));
+        torrents.all_rest(&jobs, Duration::ZERO);
+        round(&torrents).await;
+        let lists = rig.fake.calls(Call::List);
+        round(&torrents).await;
+        assert_eq!((asked(), rig.fake.calls(Call::List)), (3 + 4, lists));
+
+        // The next try of the list ends the trouble.
+        rig.fake.clear_faults();
+        torrents.listings().get_mut(&ACCOUNT).unwrap().next = 0;
+        torrents.all_rest(&jobs, Duration::ZERO);
+        round(&torrents).await;
+        assert_eq!(rig.fake.calls(Call::List), lists + 1);
+        assert!(torrents.listings().is_empty());
         rig.database.close().await;
     }
 }
@@ -650,6 +790,61 @@ async fn a_job_that_waits_for_a_service_holds_up_no_writes() {
     }
 }
 
+/// Everything is paused while a submission waits. It is accepted at once, and rests.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_ends_the_wait_of_a_submission() {
+    for rig in Rig::each(Options::real_debrid).await {
+        let torrents = rig.boot();
+        let pack = season("Pack");
+        rig.hold(&pack, FAST);
+        torrents.crash.arm(Point::AddAnswered);
+        let submission = tokio::spawn({
+            let (torrents, pack) = (Arc::clone(&torrents), pack.clone());
+            async move { torrents.submit(grab(&pack)).await }
+        });
+        torrents.crash.reached().await;
+        torrents.set_paused(true).await.unwrap();
+        torrents.crash.go_on.notify_one();
+        let answered = tokio::time::timeout(Duration::from_secs(2), submission);
+        let job = answered
+            .await
+            .expect("it does not wait on")
+            .unwrap()
+            .unwrap()
+            .job;
+        assert!(job.state.is_active(), "{job:?}");
+        rig.database.close().await;
+    }
+}
+
+/// After an outage it is not known what an add did. Only an answer of the service ends that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_search_forgets_nothing() {
+    for rig in Rig::each(Options::real_debrid).await {
+        let torrents = rig.boot();
+        let pack = season("Pack");
+        rig.hold(&pack, FAST);
+        let id = torrents.store(grab(&pack)).await.id;
+        Arc::clone(&torrents).crash_at(id, Point::AddAnswered).await;
+        torrents.detach(SONARR, &[id]).await.unwrap();
+        rig.fake
+            .fault(Call::List, When::Always, ApiFault::Status(502));
+        tokio::time::sleep(QUICK.search).await;
+        assert!(!torrents.settle(&rig.job(id).await).await);
+        assert!(
+            rig.job(id).await.intent.is_some(),
+            "the search is late, not over"
+        );
+        rig.fake.clear_faults();
+        torrents.settle_all().await;
+        assert_eq!(
+            rig.job(id).await.remote_id,
+            rig.fake.created().first().cloned()
+        );
+        rig.database.close().await;
+    }
+}
+
 /// The client removes a job whose add is not on its way yet.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removed_job_adds_nothing_any_more() {
@@ -680,8 +875,8 @@ async fn a_removed_job_adds_nothing_any_more() {
     }
 }
 
-/// Real-Debrid takes an add every 20 seconds. The next job waits without asking anything,
-/// and `TorBox` needs no look before a first add.
+/// Real-Debrid takes an add every 20 seconds, also right after a restart. The next job waits
+/// without asking anything, and `TorBox` needs no look before a first add.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_waits_for_its_turn_without_asking() {
     for rig in Rig::all().await {
@@ -691,6 +886,14 @@ async fn a_job_waits_for_its_turn_without_asking() {
         let (first, second) = (season("Pack"), season("Next Pack"));
         rig.hold(&first, FAST);
         rig.hold(&second, FAST);
+        if !rig.is_torbox() {
+            let (id, now) = (torrents.store(grab(&first)).await.id, now_ms());
+            torrents.drive(rig.job(id).await, None, None).await;
+            assert!(rig.job(id).await.retry_at.unwrap() > now + 50_000);
+            assert!(rig.fake.log().is_empty(), "nothing was asked");
+            torrents.detach(SONARR, &[id]).await.unwrap();
+        }
+        torrents.running_for_long();
         torrents.submit(grab(&first)).await.unwrap();
         torrents.at_rest().await;
         let looks = usize::from(!rig.is_torbox());
@@ -711,52 +914,70 @@ async fn a_job_waits_for_its_turn_without_asking() {
     }
 }
 
-/// A listing that fails ends the round. Asking about each job would meet the same trouble.
+/// What a magnet link holds is known only once the service lists it. The submission waits for
+/// that, so nobody is told yes too early.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_listing_asks_about_no_job() {
-    for rig in Rig::each(Options::torbox).await {
+async fn a_magnet_link_is_refused_for_its_files_at_once() {
+    for rig in Rig::all().await {
         let torrents = rig.boot();
-        let mut jobs = Vec::new();
-        for n in 0..4 {
-            let pack = season(&format!("Pack Number {n}"));
-            rig.hold(&pack, Supply::Download { rate: 100_000 });
-            let id = torrents.submit(grab(&pack)).await.unwrap().job.id;
-            jobs.push(torrents.bring_to(id, TorrentState::Downloading).await);
-        }
-        let items = rig.fake.calls(Call::Item);
-        rig.fake
-            .fault(Call::List, When::Always, ApiFault::Status(502));
-        let now = now_ms();
-        torrents.ask_together(jobs.clone()).await;
-        assert_eq!(rig.fake.calls(Call::Item), items);
-        for job in &jobs {
-            assert!(torrents.watched().get(&job.id).unwrap().next > now);
-            assert_eq!(rig.job(job.id).await.attempts, 0);
-        }
-        // One that is no longer listed as running is looked up by itself after this.
-        rig.fake.clear_faults();
-        rig.fake.remove_item(jobs[0].remote_id.as_deref().unwrap());
-        torrents.ask_together(jobs.clone()).await;
-        let direct = |job: &TorrentJob| torrents.watched().get(&job.id).unwrap().direct;
-        assert_eq!(direct(&jobs[0]), 0);
-        assert!(direct(&jobs[1]) > 0);
+        let pack = Pack::builder("Pack")
+            .file("a.rar", 9)
+            .file("a.r00", 9)
+            .build();
+        rig.hold(&pack, FAST);
+        let link = pack.magnet();
+        let new = NewTorrent {
+            input: Input::Magnet(&link),
+            ..grab(&pack)
+        };
+        let reason = refused(&rig, torrents.submit(new).await).await;
+        assert!(reason.contains("in archives"), "{reason}");
         rig.database.close().await;
     }
 }
 
-/// Paused or not, a client hears at once that nobody could use the files.
+/// An account can hold a torrent twice, after a crash or when two apps grabbed it in the same
+/// moment. One of the items serves the job.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pause_does_not_accept_useless_files() {
-    for rig in Rig::each(Options::torbox).await {
+async fn one_of_two_items_is_enough() {
+    for rig in Rig::each(Options::real_debrid).await {
         let torrents = rig.boot();
-        torrents.set_paused(true).await.unwrap();
-        let pack = Pack::builder("Pack")
-            .file("a.rar", 9)
-            .file("b.txt", 9)
-            .build();
-        let reason = refused(&rig, torrents.submit(grab(&pack)).await).await;
-        assert!(reason.contains("in archives"), "{reason}");
-        assert_eq!(rig.fake.log(), []);
+        let pack = season("Pack");
+        rig.hold(&pack, FAST);
+        let items = [(); 2].map(|()| rig.fake.users_item(&pack, Stage::Downloading));
+        let id = torrents.submit(grab(&pack)).await.unwrap().job.id;
+        let job = rig.job(id).await;
+        assert_eq!(job.state, TorrentState::Downloading, "{job:?}");
+        assert!(items.contains(job.remote_id.as_ref().unwrap()));
+        assert_eq!(rig.fake.calls(Call::Add), 0);
+        assert_eq!(rig.fake.touched(), []);
         rig.database.close().await;
     }
+}
+
+/// A job that ends before it adds anything leaves the turn to the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unused_turn_goes_to_the_next_job() {
+    for rig in Rig::each(Options::real_debrid).await {
+        let mut torrents = rig.boot();
+        let timing = &mut Arc::get_mut(&mut torrents).unwrap().timing;
+        timing.between_adds = Duration::from_mins(1);
+        let (first, second) = (season("Pack"), season("Next Pack"));
+        rig.hold(&first, FAST);
+        rig.hold(&second, FAST);
+        rig.fake.users_item_with(&first, Stage::Ready, &[0]);
+        torrents.running_for_long();
+        refused(&rig, torrents.submit(grab(&first)).await).await;
+        torrents.submit(grab(&second)).await.unwrap();
+        assert_eq!(rig.fake.calls(Call::Add), 1);
+        rig.database.close().await;
+    }
+}
+
+#[tokio::test]
+async fn ended_work_does_not_take_another_step() {
+    let (end, sent) = (CancellationToken::new(), AtomicBool::new(false));
+    end.cancel();
+    until(&end, async { sent.store(true, Ordering::Relaxed) }).await;
+    assert!(!sent.load(Ordering::Relaxed));
 }

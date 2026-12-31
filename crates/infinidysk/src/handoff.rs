@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use infinidysk_core::{BlobId, FileMeta, ItemId, media};
+use infinidysk_core::{BlobId, FileMeta, ItemId, media, name::fold};
 use infinidysk_db::{Db, Handoff};
 use infinidysk_queue::handoff::{Answer, Placed, fingerprint};
 pub use infinidysk_queue::handoff::{MAX_SUBTITLE_BYTES, is_subtitle};
@@ -23,7 +23,7 @@ use infinidysk_vfs::Vfs;
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;
 use tokio::io::AsyncReadExt as _;
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedMutexGuard, oneshot};
 use tracing::{info, warn};
 
 use crate::config::{ImportStrategy, Settings};
@@ -78,6 +78,8 @@ pub struct Writer {
     busy: Arc<tokio::sync::Mutex<()>>,
     /// `busy` for a folder settings would switch to, so a hung one leaves handoffs alone.
     probing: Arc<tokio::sync::Mutex<()>>,
+    /// `busy` for looks at written files, which must not get in the way of a handoff.
+    reading: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Writer {
@@ -88,6 +90,7 @@ impl Writer {
             config: RwLock::new(Config::new(settings)),
             busy: Arc::default(),
             probing: Arc::default(),
+            reading: Arc::default(),
         }
     }
 
@@ -267,12 +270,16 @@ impl Writer {
         placed.map_err(HandoffError::Failed)?
     }
 
-    /// Whether the STRM at `path` still plays `item`, with a key this server accepts.
-    pub async fn plays(&self, path: &str, item: ItemId) -> Result<(), String> {
+    /// Whether the STRM at `path`, written below `root`, still plays `item`, with a key this
+    /// server accepts.
+    pub async fn plays(&self, root: &str, path: &str, item: ItemId) -> Result<(), String> {
         let c = self.config();
-        let (root, path) = (strm_root(&c), PathBuf::from(path));
-        bounded(
-            &self.busy,
+        let (root, path) = (PathBuf::from(root), PathBuf::from(path));
+        // Another look ends soon, unless the file system hangs.
+        let gate = Arc::clone(&self.reading).lock_owned();
+        let held = tokio::time::timeout(FS_TIMEOUT, gate).await;
+        bounded_while(
+            held.map_err(|_| BUSY.to_owned())?,
             FS_TIMEOUT,
             move |_| {
                 let text = Root::open(&root)
@@ -484,7 +491,7 @@ fn strm_names(paths: &[&[String]]) -> Vec<Option<String>> {
     let key = |path: &[String]| {
         let (name, dirs) = path.split_last()?;
         let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
-        media::is_video(name).then(|| (dirs.join("/").to_lowercase(), stem.to_lowercase()))
+        media::is_video(name).then(|| (fold(&dirs.join("/")), fold(stem)))
     };
     let mut stems: HashMap<(String, String), usize> = HashMap::new();
     for path in paths {
@@ -592,11 +599,19 @@ async fn bounded<T: Send + 'static>(
     work: impl FnOnce(&AtomicUsize) -> Result<T, String> + Send + 'static,
     undo: impl FnOnce(T) + Send + 'static,
 ) -> Result<T, String> {
-    let Ok(held) = Arc::clone(busy).try_lock_owned() else {
-        return Err(
-            "the completed STRM directory has not answered an earlier request yet".to_owned(),
-        );
-    };
+    let held = Arc::clone(busy).try_lock_owned();
+    bounded_while(held.map_err(|_| BUSY.to_owned())?, timeout, work, undo).await
+}
+
+const BUSY: &str = "the completed STRM directory has not answered an earlier request yet";
+
+/// [`bounded`] for a caller that holds the gate already.
+async fn bounded_while<T: Send + 'static>(
+    held: OwnedMutexGuard<()>,
+    timeout: Duration,
+    work: impl FnOnce(&AtomicUsize) -> Result<T, String> + Send + 'static,
+    undo: impl FnOnce(T) + Send + 'static,
+) -> Result<T, String> {
     let progress = Arc::new(AtomicUsize::new(0));
     let (tx, mut rx) = oneshot::channel();
     tokio::task::spawn_blocking({
@@ -977,6 +992,18 @@ mod tests {
         writer.withdraw(root, outputs).await.unwrap();
         assert!(!strm_dir.join("tv/job").exists(), "no empty folder stays");
 
+        // Looks at written files wait for each other, and not for a handoff.
+        let plan = writer.plan(request()).await.unwrap();
+        writer.write(plan, Existing::Keep).await.unwrap();
+        let handing_off = writer.busy.try_lock().unwrap();
+        let (root, path) = (strm_dir.to_str().unwrap(), strm.to_str().unwrap());
+        let looks = [(); 8].map(|()| writer.plays(root, path, ids[0]));
+        assert_eq!(
+            futures_util::future::join_all(looks).await,
+            [const { Ok(()) }; 8]
+        );
+        drop(handing_off);
+
         // The whole completed STRM directory is gone: nothing is left to take back.
         let plan = writer.plan(request()).await.unwrap();
         let outputs = plan.files.iter().map(PlannedFile::placed).collect();
@@ -1226,6 +1253,8 @@ mod tests {
             path("b.mkv"),
             path("B.mp4"),
             path("s1/a.mkv"),
+            path("s1/\u{3c3}.mkv"),
+            path("s1/\u{3c2}.mp4"),
         ];
         let paths: Vec<&[String]> = paths.iter().map(Vec::as_slice).collect();
         assert_eq!(
@@ -1236,6 +1265,8 @@ mod tests {
                 Some("b.mkv.strm".to_owned()),
                 Some("B.mp4.strm".to_owned()),
                 Some("a.strm".to_owned()),
+                Some("\u{3c3}.mkv.strm".to_owned()),
+                Some("\u{3c2}.mp4.strm".to_owned()),
             ]
         );
     }

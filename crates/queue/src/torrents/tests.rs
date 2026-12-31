@@ -279,6 +279,7 @@ impl HandoffWriter for Files {
 /// paths. Refuses what a consumer could not reach.
 struct Reads {
     db: Db,
+    files: Arc<Files>,
     accounts: Arc<Accounts>,
     packs: Arc<Mutex<Vec<Pack>>>,
     /// The path and whether it was offered, of every file read.
@@ -292,8 +293,15 @@ impl CommittedReader for Reads {
             let item = self.db.item_by_path(file.path).await.unwrap();
             let item = item.ok_or_else(|| lost("no such path"))?;
             assert_eq!((item.id, item.size), (file.item, Some(file.size)));
-            if let Some(path) = file.handoff {
-                assert!(Path::new(path).exists(), "{path}");
+            let strms = self.files.root().is_some();
+            assert_eq!(
+                file.strm.is_some(),
+                strms,
+                "it shows nothing about the rest"
+            );
+            if let Some(strm) = file.strm {
+                assert!(Path::new(strm.path).starts_with(strm.root), "{strm:?}");
+                assert!(Path::new(strm.path).exists(), "{strm:?}");
             }
             let hosted = self.db.torrent_file(file.item).await.unwrap().unwrap();
             // One service lists the top folder and the other does not.
@@ -437,6 +445,7 @@ impl Rig {
         queue.set_handoff(Arc::clone(&self.files) as _);
         let reader = Arc::new(Reads {
             db: self.db().clone(),
+            files: Arc::clone(&self.files),
             accounts: Arc::clone(&accounts),
             packs: Arc::clone(&self.packs),
             seen: Mutex::default(),
@@ -524,6 +533,11 @@ impl Torrents {
         let submitted = self.submit(new).await.unwrap();
         self.paused.store(false, Ordering::Relaxed);
         submitted.job
+    }
+
+    /// As if the process started long ago: no earlier one can have used the turn.
+    fn running_for_long(&self) {
+        self.turns.lock().unwrap().insert(ACCOUNT, 0);
     }
 
     /// Works on a job until it ended, without waiting for the times it is due.

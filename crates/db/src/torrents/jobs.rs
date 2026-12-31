@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use infinidysk_core::{InfoHash, ItemId, JobId, name::fold};
 use uuid::Uuid;
 
+use super::clients::FORGET_REFUSED;
 use super::{
     JobRow, TorrentIntent, TorrentJob, TorrentOrigin, TorrentStamp, TorrentState, account_held,
     account_out_of_quota, info_hash, job_columns, select_jobs, stamped, stored_selection,
@@ -34,11 +35,6 @@ pub struct NewTorrentJob<'a> {
     pub total_bytes: u64,
     /// The submitted magnet and sanitized torrent, as the caller's versioned blob.
     pub source: &'a [u8],
-    /// The remote change to make right after. The job starts with it recorded and holds
-    /// the claim on its torrent, unless another job holds that: then it starts as
-    /// [`TorrentState::Submitted`] and the worker takes the claim later. As after
-    /// [`Db::begin_torrent_change`], it is not due for [`TORRENT_LEASE_MS`].
-    pub change: Option<TorrentChange<'a>>,
 }
 
 /// A change to the account that is about to be sent.
@@ -149,8 +145,11 @@ impl TorrentStep<'_> {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TorrentList {
-    /// Jobs a worker still has something to do for, oldest first.
+    /// Jobs a worker still has something to do for, oldest first, also those that were taken
+    /// off every list while they were published.
     #[default]
+    Unfinished,
+    /// The unfinished jobs people are shown, oldest first.
     Active,
     /// Ended jobs in history, newest first.
     Finished,
@@ -260,6 +259,12 @@ fn claim_taken(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(e) if e.constraint() == Some("torrent_jobs_claim"))
 }
 
+/// The folder of `job` as its client names it, without a slash at the end.
+fn folder_of(job: &TorrentJob) -> Option<&str> {
+    let folder = job.storage.as_deref()?.trim_end_matches('/');
+    (!folder.is_empty()).then_some(folder)
+}
+
 fn jobs(rows: Vec<JobRow>) -> Result<Vec<TorrentJob>, Error> {
     rows.into_iter().map(TorrentJob::try_from).collect()
 }
@@ -274,10 +279,10 @@ impl Db {
         const INSERT: &str = concat!(
             "INSERT INTO torrent_jobs (id, created_at, updated_at, origin, client_id, \
              arr_instance, info_hash, generation, account_id, downloads, category, \
-             submitted_category, name, name_folded, selection, state, intent, intent_at, \
-             intent_known, retry_at, total_bytes, client_visible, history_visible) \
-             VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, $14, $15, \
-             $16, $17, $18, $19, TRUE, TRUE) ON CONFLICT DO NOTHING RETURNING ",
+             submitted_category, name, name_folded, selection, state, total_bytes, \
+             client_visible, history_visible) \
+             VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, 0, $14, \
+             TRUE, TRUE) ON CONFLICT DO NOTHING RETURNING ",
             job_columns!()
         );
         /// Each round but the last lost to a submission that committed meanwhile.
@@ -286,7 +291,6 @@ impl Db {
              WHERE info_hash = $1 AND client_id IS NOT DISTINCT FROM $2";
         let hash = new.info_hash.to_string();
         let selection = new.selection.map(stored_selection);
-        let known = new.change.map_or(Ok(None), TorrentChange::known)?;
         let postgres = self.is_postgres();
         let submission = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
@@ -325,14 +329,6 @@ impl Db {
                         TorrentSubmission::Conflict(job)
                     });
                 }
-                let holder: Option<Uuid> = sqlx::query_scalar(CLAIMED_BY)
-                    .bind(new.account)
-                    .bind(&hash)
-                    .bind(new.id.0)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                let change = new.change.filter(|_| holder.is_none());
-                let state = change.map_or(TorrentState::Submitted, TorrentChange::state);
                 let last: Option<i64> = sqlx::query_scalar(LAST_GENERATION)
                     .bind(&hash)
                     .bind(new.client)
@@ -352,16 +348,11 @@ impl Db {
                     .bind(new.name)
                     .bind(fold(new.name))
                     .bind(&selection)
-                    .bind(state as i16)
-                    .bind(change.map(|c| c.intent() as i16))
-                    .bind(change.map(|_| new.created_at))
-                    .bind(change.and(known.as_deref()))
-                    .bind(change.map(|_| new.created_at.saturating_add(TORRENT_LEASE_MS)))
                     .bind(new.total_bytes.cast_signed())
                     .fetch_optional(&mut *tx)
                     .await?;
-                // Nothing stored: a submission that committed meanwhile holds the torrent
-                // or the claim, and the next round reads it.
+                // Nothing stored: a submission that committed meanwhile holds the torrent, and
+                // the next round reads it.
                 let Some(row) = stored else { continue };
                 sqlx::query("INSERT INTO torrent_sources (job_id, data) VALUES ($1, $2)")
                     .bind(new.id.0)
@@ -520,8 +511,9 @@ impl Db {
         Ok(Some(TorrentStamp { state, ..*stamp }))
     }
 
-    /// Stores how far a remote download got. `false`, changing nothing, when the job moved
-    /// on. Sends no change notice: a download reports every few seconds.
+    /// Stores how far a remote download got. The service answered, so earlier failures no
+    /// longer count and their reason goes. `false`, changing nothing, when the job moved on.
+    /// Sends no change notice: a download reports every few seconds.
     pub async fn note_torrent_progress(
         &self,
         stamp: &TorrentStamp,
@@ -531,9 +523,10 @@ impl Db {
     ) -> Result<bool, Error> {
         const PROGRESS: &str = concat!(
             "UPDATE torrent_jobs SET done_bytes = $4, total_bytes = $5, updated_at = $6, \
+             retry_at = NULL, attempts = 0, last_error = NULL, \
              progress_at = CASE WHEN $4 > done_bytes THEN $6 ELSE progress_at END WHERE ",
             stamped!(),
-            " AND state = 3"
+            " AND state IN (2, 3)"
         );
         let changed = on!(self, pool => sqlx::query(PROGRESS)
             .bind(stamp.id.0)
@@ -607,9 +600,9 @@ impl Db {
     }
 
     /// Ends a job as failed. With `refused`, its client no longer sees it: only the call that
-    /// submitted it may ask for that, as it answers with the refusal. A reservation and an
-    /// unanswered change stay for whoever settles them. `false`, changing nothing, when the
-    /// job moved on.
+    /// submitted it may ask for that, as it answers with the refusal, which then takes the
+    /// place of earlier ones, see [`FORGET_REFUSED`]. A reservation and an unanswered change
+    /// stay for whoever settles them. `false`, changing nothing, when the job moved on.
     pub async fn fail_torrent(
         &self,
         stamp: &TorrentStamp,
@@ -623,15 +616,23 @@ impl Db {
             stamped!(),
             " AND state < 6 RETURNING download_dir IS NOT NULL"
         );
-        let published: Option<bool> = on!(self, pool => sqlx::query_scalar(FAIL)
-            .bind(stamp.id.0)
-            .bind(stamp.state as i16)
-            .bind(stamp.generation)
-            .bind(now)
-            .bind(reason)
-            .bind(refused)
-            .fetch_optional(pool)
-            .await?);
+        let published: Option<bool> = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let published = sqlx::query_scalar(FAIL)
+                .bind(stamp.id.0)
+                .bind(stamp.state as i16)
+                .bind(stamp.generation)
+                .bind(now)
+                .bind(reason)
+                .bind(refused)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if refused && published.is_some() {
+                sqlx::query(FORGET_REFUSED).bind(stamp.id.0).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+            published
+        });
         if published == Some(true) {
             // Its folder is listed only while it publishes or once it completed.
             self.listing_changed(|| ListingChange::Completed);
@@ -755,7 +756,9 @@ impl Db {
     /// Starts a failed job again from the furthest point it can resume at: its committed
     /// folder, its reservation or its remote item. Keeps the account, selection and
     /// permission, and starts a new generation unless its folder is committed: its files
-    /// carry the old one. `None` when it did not fail.
+    /// carry the old one. One that was added by hand and refused is offered again, or it could
+    /// be added a second time. `None` when it did not fail or was removed,
+    /// [`Error::TorrentListed`] when the same torrent was added again since.
     pub async fn retry_torrent(&self, id: JobId, now: i64) -> Result<Option<TorrentJob>, Error> {
         const RETRY: &str = concat!(
             "UPDATE torrent_jobs SET state = CASE \
@@ -765,15 +768,21 @@ impl Db {
             next_generation!("$2"),
             " END, finished_at = NULL, updated_at = $2, retry_at = NULL, attempts = 0, \
              last_error = NULL, paused = FALSE, \
+             client_visible = client_visible OR client_id IS NULL, \
              progress_at = CASE WHEN progress_at IS NULL THEN NULL ELSE $2 END \
-             WHERE id = $1 AND state = 7 RETURNING ",
+             WHERE id = $1 AND state = 7 AND history_visible RETURNING ",
             job_columns!()
         );
         let row: Option<JobRow> = on!(self, pool => sqlx::query_as(RETRY)
             .bind(id.0)
             .bind(now)
             .fetch_optional(pool)
-            .await?);
+            .await
+            // The offer is the only unique thing it changes.
+            .map_err(|error| match error {
+                sqlx::Error::Database(e) if e.is_unique_violation() => Error::TorrentListed,
+                error => error.into(),
+            })?);
         if let Some(row) = &row {
             if row.download_dir.is_some() {
                 self.listing_changed(|| ListingChange::Completed);
@@ -783,7 +792,8 @@ impl Db {
         row.map(TorrentJob::try_from).transpose()
     }
 
-    /// Holds or releases local work on unfinished jobs; returns how many it found.
+    /// Holds or releases local work on unfinished jobs; returns how many it found. One that
+    /// was removed while it is published finishes without a list to resume it from.
     pub async fn pause_torrents(
         &self,
         ids: &[JobId],
@@ -794,7 +804,7 @@ impl Db {
         const PAUSE: &str = "UPDATE torrent_jobs SET updated_at = $3, \
              progress_at = CASE WHEN paused AND NOT $2 AND state IN (2, 3) THEN $3 \
                  ELSE progress_at END, \
-             paused = $2 WHERE id = $1 AND state < 6";
+             paused = $2 WHERE id = $1 AND state < 6 AND history_visible";
         let mut changed = 0;
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
@@ -1073,7 +1083,8 @@ impl Db {
     /// The job an event of Arr `instance` about torrent `hash` means. The Arr names no
     /// generation, so `path`, where it took the file from, decides between them: the job that
     /// handed that path off, then the one whose folder holds it, then the only one with a
-    /// folder. `None` when that leaves no single job; never act on a guess.
+    /// folder. An Arr that sees our files somewhere else names the same category and folder
+    /// below another root. `None` when that leaves no single job; never act on a guess.
     pub async fn torrent_for_arr(
         &self,
         instance: Uuid,
@@ -1097,16 +1108,22 @@ impl Db {
             if let Some(job) = handed.flatten() {
                 return Ok(found.into_iter().find(|j| j.id.0 == job));
             }
-            let holds = |j: &TorrentJob| {
-                j.storage
-                    .as_deref()
-                    .map(|storage| storage.trim_end_matches('/'))
-                    .filter(|storage| !storage.is_empty())
-                    .and_then(|storage| path.strip_prefix(storage))
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            let path = format!("{}/", path.replace('\\', "/").trim_end_matches('/'));
+            let exact = |j: &TorrentJob| {
+                folder_of(j).is_some_and(|folder| path.starts_with(&format!("{folder}/")))
             };
-            if found.iter().any(holds) {
-                found.retain(holds);
+            let mapped = |j: &TorrentJob| {
+                folder_of(j)
+                    .and_then(|folder| {
+                        let (at, _) = folder.rmatch_indices('/').nth(1)?;
+                        Some(format!("{}/", &folder[at..]))
+                    })
+                    .is_some_and(|end| path.contains(&end))
+            };
+            if found.iter().any(exact) {
+                found.retain(exact);
+            } else if found.iter().any(mapped) {
+                found.retain(mapped);
             }
         }
         if found.len() > 1 {
@@ -1162,7 +1179,7 @@ impl Db {
                      AND ($3 IS NULL OR account_id = $3) AND ($4 IS NULL OR category = $4) \
                      AND ($5 IS NULL OR name_folded LIKE $5 ESCAPE '\\') \
                      AND ($6 IS NULL OR (state = 7 AND NOT client_visible \
-                         AND finished_at = updated_at) = $6)"
+                         AND download_dir IS NULL AND finished_at = updated_at) = $6)"
                 )
             };
         }
@@ -1175,7 +1192,10 @@ impl Db {
             };
         }
         let (page, count) = match q.list {
-            TorrentList::Active => page!("state < 6", " ORDER BY created_at, id"),
+            TorrentList::Unfinished => page!("state < 6", " ORDER BY created_at, id"),
+            TorrentList::Active => {
+                page!("history_visible AND state < 6", " ORDER BY created_at, id")
+            }
             TorrentList::Finished => page!(
                 "history_visible AND state >= 6",
                 " ORDER BY finished_at DESC, id"

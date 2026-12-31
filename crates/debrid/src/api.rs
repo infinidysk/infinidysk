@@ -25,8 +25,6 @@ const CALL: Duration = Duration::from_secs(30);
 const MAX_ANSWER: usize = 64_000_000;
 /// Pause after a "too many requests" that does not say how long.
 const PAUSE: Duration = Duration::from_mins(1);
-/// Calls to one path. Above 100 a minute `TorBox` answers with 429. This starts at most 88.
-const PATH: Limits = Limits::rate(Duration::from_secs(1), 28);
 /// How long a new item can be unknown to the service that just made it.
 const NEW_ITEM: Duration = Duration::from_secs(30);
 /// Real-Debrid refuses every add for minutes when they come faster than this.
@@ -38,6 +36,8 @@ const DOUBT: Duration = Duration::from_mins(10);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rates {
     pub(crate) total: Limits,
+    /// Calls to any one path.
+    pub(crate) path: Limits,
     /// The path that makes delivery links, and its own limits.
     pub(crate) links: (&'static str, Limits),
 }
@@ -137,7 +137,11 @@ impl Line {
 
     fn gate(&self, path: &'static str) -> Arc<Gate> {
         let (links, limits) = self.rates.links;
-        let limits = if path == links { limits } else { PATH };
+        let limits = if path == links {
+            limits
+        } else {
+            self.rates.path
+        };
         let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(paths.entry(path).or_insert_with(|| Gate::new(limits)))
     }
@@ -305,8 +309,9 @@ mod tests {
     fn line() -> Line {
         let base = "http://127.0.0.1:1/".parse().unwrap();
         let rates = Rates {
-            total: PATH,
-            links: ("links", PATH),
+            total: Limits::rate(Duration::ZERO, 1),
+            path: Limits::rate(Duration::ZERO, 1),
+            links: ("links", Limits::rate(Duration::ZERO, 1)),
         };
         let http = crate::net::api_client().unwrap();
         Line::new(

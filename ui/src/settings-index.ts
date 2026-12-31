@@ -69,7 +69,7 @@ export const categoryDescriptions: Record<Slug, MessageKey> = {
   webdav: "settings.category.webdav.overview",
   mount: "settings.category.mount.description",
   performance: "settings.category.performance.description",
-  arr: "settings.category.arr.description",
+  arr: "settings.category.arr.purpose",
   library: "settings.category.library.description",
   imports: "settings.category.imports.description",
   health: "settings.category.health.description",
@@ -154,7 +154,7 @@ const sheetMatches: Partial<Record<Slug, Holds>> = {
   },
   arr: {
     names: ["arr.sheet.type", "arr.sheet.name", "arr.sheet.url", "arr.sheet.api_key", "arr.sheet.discovered"],
-    hints: ["arr.sheet.description"],
+    hints: ["arr.sheet.purpose"],
   },
   notifications: {
     names: [
@@ -679,7 +679,7 @@ export const rows: Record<RowKey, Row | Slug | RowKey | null> = {
     id: "manual-category",
     label: "settings.sab.default_category",
     panel: "settings.sab.categories_scope",
-    match: ["settings.sab.default_category_hint"],
+    match: ["settings.sab.default_category_about"],
   },
   "torrents.clients": {
     category: "download-client",

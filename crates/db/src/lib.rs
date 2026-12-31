@@ -58,7 +58,9 @@ pub use health::{
     RejectedRelease, Rejection, Repair, StepWrite, Structural, UserAction, UserRequest,
 };
 pub use history::{HistoryEntry, HistoryQuery, JobStatus};
-pub use holds::ReplacementHold;
+pub use holds::{
+    HELD_AS_MISSING, HELD_BY_REPAIR, HELD_FOR_UPGRADE, HoldEnd, ReplacementHold, Superseded,
+};
 pub use library::{Conversion, ConversionOwner};
 pub use maintenance::{UnlinkedRecord, UnreadMember, UnreadRoot};
 pub use media_probe::{Defect, MediaProbe, ProbeAttempt, ProbeOutcome};
@@ -192,6 +194,9 @@ pub enum Error {
     /// Nothing was deleted: a torrent job is writing the folder or reading it back.
     #[error("a torrent is being published here; try again when it is done")]
     Publishing,
+    /// Nothing changed: the client, or the person who adds by hand, has this torrent already.
+    #[error("This torrent is in the list already.")]
+    TorrentListed,
 }
 
 impl From<sqlx::Error> for Error {
