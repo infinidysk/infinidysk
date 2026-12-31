@@ -459,7 +459,7 @@ test("the check of a torrent counts its files, and nothing moves once a read fai
   await expect(item.getByText(/B\/s/)).toHaveCount(0);
 
   // The amount is not known, so the bar moves, but only while the reads work.
-  const moving = bar.locator('[data-slot="progress-fill"] > div');
+  const moving = bar.locator('[data-slot="progress-segment"]');
   state = { state: "publishing" };
   await page.reload();
   await expect(bar).not.toHaveAttribute("aria-valuenow");
