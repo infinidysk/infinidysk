@@ -5,13 +5,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use infinidysk_db::Db;
-use infinidysk_import::{Progress, decypharr::Install};
+use infinidysk_import::{DebridService, Progress, decypharr::Install};
 use infinidysk_nntp::{Bandwidth, Client, catalog};
+use uuid::Uuid;
 
 use super::{
     AltmountPaths, DECYPHARR_PATHS_KEY, DECYPHARR_SOURCE_KEY, DECYPHARR_STATE_KEY, REPORT_KEY,
 };
-use crate::config::{self, ConfigStore, Settings, UnownedAction};
+use crate::config::{self, ConfigStore, Secret, Settings, UnownedAction};
 use crate::quota::Quotas;
 
 fn settings(install: &Install, notes: &mut Vec<String>) -> Settings {
@@ -61,16 +62,53 @@ fn settings(install: &Install, notes: &mut Vec<String>) -> Settings {
 /// The debrid accounts, under the ids that imported files name, and a login for each Arr
 /// that used the old qBittorrent interface. No login may download before someone decides
 /// it, so moving starts nothing at a service.
-fn debrid_settings(install: &Install, _settings: &mut Settings, notes: &mut Vec<String>) {
+fn debrid_settings(install: &Install, settings: &mut Settings, notes: &mut Vec<String>) {
+    settings.debrid.accounts = install
+        .debrid_accounts()
+        .iter()
+        .map(|account| config::DebridAccount {
+            id: account.id,
+            name: label(&account.name),
+            service: match account.service {
+                DebridService::TorBox => config::DebridService::TorBox,
+                DebridService::RealDebrid => config::DebridService::RealDebrid,
+            },
+            token: Secret(account.token.clone()),
+            enabled: true,
+        })
+        .collect();
+    for client in install.torrent_clients() {
+        let name = label(&client.name);
+        let clients = &mut settings.torrents.clients;
+        if clients
+            .iter()
+            .any(|c| c.username.to_lowercase() == name.to_lowercase())
+        {
+            continue;
+        }
+        clients.push(config::TorrentClient {
+            id: Uuid::now_v7(),
+            username: name.clone(),
+            name,
+            password: Secret(Uuid::new_v4().simple().to_string()),
+            account: client.account,
+            downloads: None,
+        });
+    }
+    if !settings.torrents.clients.is_empty() {
+        let names = settings.torrents.clients.iter().map(|c| c.name.as_str());
+        notes.push(format!(
+            "New torrent client logins: {}. Enter each in its Arr as a qBittorrent client. A login refuses every torrent until you choose its account and whether it may download",
+            names.collect::<Vec<_>>().join(", ")
+        ));
+    }
+
     let debrid = &install.survey.debrid;
-    let left = install
-        .config()
-        .debrids
-        .len()
-        .saturating_sub(install.debrid_accounts().len());
+    let known = install.debrid_accounts().len();
+    let left = install.config().debrids.len().saturating_sub(known);
     if left > 0 {
         notes.push(format!(
-            "{left} debrid accounts were not carried over: their service is not supported, they have no token in config.json, or they repeat another account"
+            "{left} debrid accounts were not carried over: their service is not supported, they have no usable token in config.json, or they repeat another account"
         ));
     }
     let proxied = |d: &infinidysk_import::decypharr::Debrid| !d.proxy.trim().is_empty();
@@ -83,6 +121,13 @@ fn debrid_settings(install: &Install, _settings: &mut Settings, notes: &mut Vec<
             debrid.importable().files
         ));
     }
+}
+
+/// `text` as the settings take a name: one line of at most 100 characters.
+fn label(text: &str) -> String {
+    let line: String = text.chars().filter(|c| !c.is_control()).take(100).collect();
+    let line = line.trim();
+    if line.is_empty() { "imported" } else { line }.to_owned()
 }
 
 // Pick a mount that remains safe when the runtime override is removed. The last
@@ -174,6 +219,16 @@ pub(super) async fn import(
     anyhow::ensure!(
         survey.needs_probe == 0 || effective.providers.iter().any(|p| p.enabled),
         "configure an enabled provider for Decypharr article probes and retry"
+    );
+    // Files name the imported accounts, and other ids would leave them without one.
+    let accounts = &effective.debrid.accounts;
+    anyhow::ensure!(
+        saved
+            .debrid
+            .accounts
+            .iter()
+            .all(|a| accounts.iter().any(|e| e.id == a.id)),
+        "INFINIDYSK__DEBRID__ACCOUNTS replaces the imported debrid accounts. Remove it and retry"
     );
     if !resume {
         db.write_config(
@@ -276,7 +331,6 @@ mod tests {
     use infinidysk_db::HealthState;
     use infinidysk_testkit::{LoopbackServer, post};
     use std::collections::HashMap;
-    use uuid::Uuid;
 
     #[tokio::test]
     async fn decypharr_mount_over_the_new_config_falls_back_with_a_note() {
@@ -428,6 +482,21 @@ mod tests {
             std::fs::create_dir_all(&config).unwrap();
             let source = fixtures.join(version).display().to_string();
             let vars = [(IMPORT_FROM_VAR.to_owned(), format!("decypharr:{source}"))];
+            let accounts = r#"[{"name": "a", "service": "torbox", "token": "placeholder"}]"#;
+            let hidden = [
+                vars[0].clone(),
+                (
+                    "INFINIDYSK__DEBRID__ACCOUNTS".to_owned(),
+                    accounts.to_owned(),
+                ),
+            ];
+            let error = import_with_progress(&db, &config, &hidden, "/config/cache", |_| {}).await;
+            let error = error.unwrap_err().to_string();
+            assert!(
+                error.contains("replaces the imported debrid accounts"),
+                "{error}"
+            );
+            assert!(db.is_fresh().await.unwrap());
             // The only Usenet file needs no provider, so the import is all offline.
             let import = import_with_progress(&db, &config, &vars, "/config/cache", |_| {}).await;
             // Decypharr had no file ids before 2.6, so nothing is signed there.
@@ -448,7 +517,20 @@ mod tests {
                 ConfigStore::load_in(db.clone(), std::iter::empty(), "/config/cache".into())
                     .await
                     .unwrap();
-            assert_ne!(store.settings().mount.dir, "/mnt/decypharr");
+            let settings = store.settings();
+            assert_ne!(settings.mount.dir, "/mnt/decypharr");
+            let names = settings.debrid.accounts.iter().map(|a| a.name.as_str());
+            assert_eq!(names.collect::<Vec<_>>(), ["realdebrid", "tb-main"]);
+            assert_eq!(
+                settings.debrid.accounts[1].token.0,
+                "placeholder-torbox-key"
+            );
+            let clients = &settings.torrents.clients;
+            let names = clients.iter().map(|c| c.username.as_str());
+            assert_eq!(names.collect::<Vec<_>>(), ["tv-1", "movies-1"]);
+            // The old settings allowed downloads for the second one.
+            assert!(clients.iter().all(|c| c.downloads.is_none()));
+            assert_eq!(clients[1].account, Some(settings.debrid.accounts[0].id));
 
             let report: String = serde_json::from_str(&cfg[REPORT_KEY]).unwrap();
             assert!(
