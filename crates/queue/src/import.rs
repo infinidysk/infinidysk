@@ -40,7 +40,7 @@ use archive::{expand, rar_set, sevenzip_set};
 use articles::join_all;
 use check::{check_articles, media_outputs, ready, verify};
 use layout::layout;
-use outputs::{filter, name, require};
+pub(crate) use outputs::{Candidate, filter, name, require};
 use par2::{proof, read_par2};
 
 pub use inspect::{
@@ -1428,7 +1428,7 @@ async fn attempt(
     if let Some(inner) = inner_nzb(job, &outputs).await? {
         return Ok(Imported::Nzb(inner));
     }
-    let outputs = filter(outputs, job);
+    let outputs = filter(outputs, &job.blocklist);
     let required = rules.owners.get(&category.to_lowercase());
     require(
         &outputs,

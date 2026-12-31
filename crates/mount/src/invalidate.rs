@@ -6,7 +6,9 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
+use futures_util::StreamExt as _;
+use futures_util::future::{BoxFuture, join_all};
+use futures_util::stream::FuturesUnordered;
 use infinidysk_core::ItemId;
 use infinidysk_vfs::{ArmedWrites, Publication, Revocations, Revoked, WriteLease};
 use tokio_util::sync::CancellationToken;
@@ -303,12 +305,21 @@ impl Mounted {
     ///
     /// The readers have ended before a revocation arrives, so a read that is in progress
     /// fails, and none can bring new pages. The kernel answers a notification only after it
-    /// waited for those reads and dropped every page, also mapped ones.
+    /// waited for those reads and dropped every page, also mapped ones. No file waits for
+    /// another one, and no revocation for the one before.
     pub(super) async fn follow(self: Arc<Self>, mut revocations: Revocations) {
         let follow = async {
-            while let Some(revoked) = revocations.next().await {
-                self.drop_hosted_pages(revoked).await;
+            let mut drops = FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    revoked = revocations.next() => match revoked {
+                        Some(revoked) => drops.push(self.drop_hosted_pages(revoked)),
+                        None => break,
+                    },
+                    Some(()) = drops.next() => {}
+                }
             }
+            while drops.next().await.is_some() {}
         };
         tokio::select! {
             () = self.stopping.cancelled() => {}
@@ -319,34 +330,19 @@ impl Mounted {
     async fn drop_hosted_pages(&self, revoked: Revoked) {
         // Only an open file can still be read: opening one anew is refused, and would drop
         // the pages of the one before.
-        let mut inodes = self.hosted_inodes(revoked);
-        let mut delay = Duration::from_millis(250);
-        while !inodes.is_empty() {
-            let mut failed = None;
-            let mut left = BTreeSet::new();
-            for inode in inodes {
-                // An evicted inode has no kernel pages left to invalidate.
-                if let Err(error) = (self.send)(inode).await
-                    && error.raw_os_error() != Some(nix::libc::ENOENT)
-                {
-                    left.insert(inode);
-                    failed = Some(error);
-                }
-            }
-            let Some(error) = failed else {
-                return;
-            };
-            if delay == Duration::from_millis(250) {
-                tracing::warn!(
-                    reason = %error,
-                    files = left.len(),
-                    "could not drop cached bytes of torrent files whose account stopped \
-                     serving; trying again"
-                );
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(5));
-            inodes = left;
+        let inodes = self.hosted_inodes(revoked);
+        let sent = join_all(inodes.into_iter().map(|inode| (self.send)(inode))).await;
+        // An evicted inode has no pages left. Anything else means that the session is dead,
+        // and its pages go with it.
+        let failed = sent
+            .into_iter()
+            .filter_map(Result::err)
+            .find(|error| error.raw_os_error() != Some(nix::libc::ENOENT));
+        if let Some(error) = failed {
+            tracing::warn!(
+                reason = %error,
+                "could not drop cached bytes of torrent files whose account stopped serving"
+            );
         }
     }
 
@@ -354,7 +350,7 @@ impl Mounted {
     fn hosted_inodes(&self, revoked: Revoked) -> BTreeSet<Inode> {
         let handles = lock(&self.handles);
         let hosted = handles.values().filter_map(|handle| match handle {
-            Handle::File(file, attr) => Some((file.account()?, attr.ino)),
+            Handle::File(file, attr) => Some((file.account?, attr.ino)),
             Handle::Dir(_) => None,
         });
         hosted
@@ -436,6 +432,86 @@ mod tests {
             "/mnt",
         )
         .with_repair_publisher()
+    }
+
+    #[tokio::test]
+    async fn a_file_the_kernel_is_slow_with_holds_no_other_revocation_back() {
+        use crate::OpenFile;
+        use crate::tests::test_fs;
+        use infinidysk_debrid::{
+            AccountConfig, Accounts, Endpoints, ReadLimits, Service, Suspension,
+        };
+        use infinidysk_vfs::Node;
+        use uuid::Uuid;
+
+        let ids = [Uuid::from_u128(1), Uuid::from_u128(2)];
+        let accounts = Accounts::new(ReadLimits::BALANCED, Endpoints::default()).unwrap();
+        accounts.apply(
+            ids.map(|id| AccountConfig {
+                id,
+                service: Service::TorBox,
+                token: "placeholder-token".to_owned(),
+                enabled: true,
+            })
+            .into(),
+        );
+        let accounts = Arc::new(accounts);
+        let vfs = vfs().await.with_accounts(Arc::clone(&accounts));
+        let fs = test_fs().await;
+        let open = |inode: Inode, account| {
+            let file = OpenFile {
+                path: "f".into(),
+                fence: None,
+                reader: tokio::sync::Mutex::new(None),
+                pos: 0.into(),
+                waiting: Mutex::default(),
+                order_span: 0,
+                account,
+                overlapped: false.into(),
+                moved: Notify::new(),
+                session: None,
+                read_failures: 0.into(),
+            };
+            (
+                inode,
+                Handle::File(Arc::new(file), fs.attr(inode, &Node::Readme)),
+            )
+        };
+        // The kernel never answers for inode 1.
+        let (sent, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let send: Invalidate = Box::new(move |inode| {
+            let sent = sent.clone();
+            Box::pin(async move {
+                sent.send(inode).unwrap();
+                if inode == 1 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            })
+        });
+        let mounted = mounted(send, ItemId::new(), &vfs);
+        lock(&mounted.handles).extend([
+            open(1, Some(ids[0])),
+            open(2, Some(ids[0])),
+            open(3, Some(ids[1])),
+            open(4, None),
+        ]);
+        let follow = tokio::spawn(Arc::clone(&mounted).follow(vfs.revocations().unwrap()));
+        let mut dropped = async |n: usize| {
+            let mut inodes = Vec::new();
+            for _ in 0..n {
+                let limit = Duration::from_secs(5);
+                let inode = tokio::time::timeout(limit, answers.recv()).await;
+                inodes.push(inode.expect("held back").unwrap());
+            }
+            inodes
+        };
+        accounts.get(ids[0]).unwrap().suspend(Suspension::Disabled);
+        assert_eq!(dropped(2).await, [1, 2]);
+        accounts.get(ids[1]).unwrap().suspend(Suspension::Disabled);
+        assert_eq!(dropped(1).await, [3]);
+        mounted.stopping.cancel();
+        follow.await.unwrap();
     }
 
     #[tokio::test]
@@ -803,6 +879,8 @@ mod tests {
             pos: super::super::AtomicU64::new(0),
             waiting: Mutex::default(),
             order_span: 0,
+            account: None,
+            overlapped: false.into(),
             moved: Notify::new(),
             read_failures: super::super::AtomicU64::new(0),
         });

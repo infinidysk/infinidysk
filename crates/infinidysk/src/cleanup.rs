@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use infinidysk_arr::Arr;
 use infinidysk_db::{Db, now_ms};
+use infinidysk_queue::Queue;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -28,6 +29,7 @@ pub async fn run(
     discovery: Arc<Discovery>,
     arrs: watch::Receiver<Vec<Arr>>,
     handoff: Arc<Writer>,
+    queue: Arc<Queue>,
 ) {
     let mut last = match db.config().await {
         Ok(config) => config
@@ -60,7 +62,13 @@ pub async fn run(
             retry_at.restart();
             drop(writing);
             let writing = db.write_permit().await;
+            // No import may write or take over a path between the look and the removal.
+            let publishing = queue.hold_publishing().await;
             handoff.sweep(&db).await;
+            if let Err(error) = queue.sweep_torrent_handoffs(&publishing).await {
+                warn!(reason = %error, "could not sweep the handed-off files of torrents");
+            }
+            drop(publishing);
             drop(writing);
             last = now_ms();
             continue;

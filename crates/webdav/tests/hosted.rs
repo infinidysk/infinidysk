@@ -185,7 +185,7 @@ impl Write for Lines {
 }
 
 #[tokio::test]
-async fn a_known_failure_logs_one_readable_warning() {
+async fn a_failed_read_logs_one_readable_warning_and_a_suspended_account_none() {
     let library = Library::torbox(&[MB]).await;
     let app = app(&library);
     let lines = Lines::default();
@@ -204,13 +204,7 @@ async fn a_known_failure_logs_one_readable_warning() {
     send(&app, "GET", FILE, "").await;
     let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 2, "{text}");
-    assert!(
-        lines[0].contains("the debrid account is disabled"),
-        "{text}"
-    );
-    assert!(
-        lines[1].contains("the debrid service sent an unexpected answer"),
-        "{text}"
-    );
+    assert_eq!(lines.len(), 1, "{text}");
+    let reason = "the debrid service sent an unexpected answer";
+    assert!(lines[0].contains(reason), "{text}");
 }
