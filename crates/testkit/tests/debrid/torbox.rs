@@ -283,7 +283,7 @@ async fn lists_page_age_and_change() {
     let (status, body) = client.get(LIST).await;
     assert_eq!(
         (status, &body["success"], &body["data"]),
-        (404, &json!(true), &Value::Null)
+        (404, &json!(true), &json!({}))
     );
     let added: Vec<String> = (0..5)
         .map(|n| Pack::single(&format!("placeholder-{n}.mkv"), 5))

@@ -64,6 +64,8 @@ const DISABLED: &str = "The account is disabled. Enable it in the settings.";
 const REMOVED: &str = "The account is no longer in the settings. Add the same account again to \
                        restore its files.";
 const UNCONFIRMED: &str = "Waiting for the service to confirm this account.";
+const USED_UP: &str = "The account has used up its allowance at the service. Files that did not \
+                       play lately have to wait.";
 const UNPAID: &str = "The account has no plan that allows access. Renew the plan at the service, \
                       then reconnect.";
 

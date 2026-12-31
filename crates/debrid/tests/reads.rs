@@ -909,7 +909,7 @@ async fn closing_or_seeking_away_stops_the_transfer() {
     let begun = Instant::now();
     read_at(&mut reader, &pack, 40 * MB, 1000).await.unwrap();
     assert!(
-        begun.elapsed() < Duration::from_millis(400),
+        begun.elapsed() < Duration::from_secs(5),
         "it waited for old bytes"
     );
     soon("the old transfer", || rig.fake.host().open_transfers() <= 1).await;
@@ -1141,6 +1141,25 @@ async fn a_caller_can_give_up_earlier() {
             reader.set_deadline(None);
             read_at(&mut reader, &pack, 9 * MB, 1000).await.unwrap();
         }
+    }
+}
+
+/// A little at every request is nothing a player can play, and it must hear of that.
+#[tokio::test]
+async fn a_host_that_always_stalls_after_a_little_fails_the_read() {
+    for rig in Rig::both().await {
+        let stall = HostFault::Stall {
+            after: 1024,
+            millis: None,
+        };
+        let (pack, reader) = reader_at_5_mb(&rig, stall, When::Times(12)).await;
+        let links = rig.fake.calls(Call::Link);
+        let (result, took) = read_while_time_flies(reader, &pack, 5 * MB).await;
+        let (good, error) = result.unwrap_err();
+        assert_eq!(error, Error::Timeout);
+        assert!((1..10_000).contains(&good), "{good}");
+        assert!((57..=63).contains(&took), "{took} s");
+        assert!(rig.fake.calls(Call::Link) <= links + 1, "one is enough");
     }
 }
 

@@ -346,7 +346,7 @@ async fn an_import_a_release_and_a_late_import_move_the_handoff_with_the_owner()
                 .handoff
         };
         let stale = async || {
-            let mut stale = db.stale_torrent_handoffs().await.expect("query");
+            let mut stale = db.stale_torrent_handoffs(None).await.expect("query");
             stale.sort_by(|x, y| x.path.cmp(&y.path));
             stale
         };
@@ -408,6 +408,10 @@ async fn an_import_a_release_and_a_late_import_move_the_handoff_with_the_owner()
         // Every member settled: exactly its files are due.
         let due = stale().await;
         assert_eq!(due, out.handoffs);
+        for (job, handoffs) in [(done.id, 3), (JobId::new(), 0)] {
+            let of_job = db.stale_torrent_handoffs(Some(job)).await;
+            assert_eq!(of_job.expect("query").len(), handoffs);
+        }
         let mut moved = due.clone();
         moved[0].item = b;
         assert_eq!(

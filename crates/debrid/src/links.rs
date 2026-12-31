@@ -218,6 +218,12 @@ impl Links {
         *self.lock() = State::default();
     }
 
+    /// Until when no new links are made, if the allowance is used up.
+    pub(crate) fn used_up_until(&self) -> Option<Instant> {
+        let until = self.lock().quota.as_ref().map(|(until, _)| *until);
+        until.filter(|until| *until > Instant::now())
+    }
+
     /// Makes no new links for now, after a file host said that the allowance is used up.
     pub(crate) fn used_up(&self, until: Option<i64>) {
         self.lock().used_up(until);
@@ -256,7 +262,15 @@ async fn request(
     urgency: Urgency,
 ) -> Issued {
     let issued = async {
-        let url = account.new_link(&urgency, &file).await?;
+        let url = match account.new_link(&urgency, &file).await {
+            // A broken answer of the service says nothing about the file.
+            Err(Fault::Other(Error::Malformed(_))) => {
+                return Err(
+                    Error::unavailable("the debrid service sent an unexpected answer").into(),
+                );
+            }
+            url => url?,
+        };
         account.hosts.check(&url)?;
         Ok(url)
     }
