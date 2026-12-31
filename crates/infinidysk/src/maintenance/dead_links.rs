@@ -122,6 +122,19 @@ impl Maintenance {
             return Err(Stop::Cancelled);
         }
         let items: HashSet<ItemId> = self.parts.db.item_ids().await?.into_iter().collect();
+        // A link to a torrent file that is gone is not a dead Usenet link: its media can
+        // still come back the way it came. It is only named, before anything is chosen.
+        let retired: HashSet<ItemId> = self
+            .parts
+            .db
+            .retired_hosted_items()
+            .await?
+            .into_iter()
+            .collect();
+        let (hosted, links): (Vec<library::Found>, Vec<library::Found>) = links
+            .into_iter()
+            .partition(|l| !items.contains(&l.item) && retired.contains(&l.item));
+        report.warnings.extend(retired_links(&hosted));
         let (dead, unseen): (Vec<library::Found>, Vec<library::Found>) = links
             .into_iter()
             .filter(|l| !items.contains(&l.item))
@@ -282,6 +295,31 @@ impl Maintenance {
         }
         Ok(())
     }
+}
+
+/// What to tell about library links to torrent files that are gone, if there are any.
+fn retired_links(links: &[library::Found]) -> Option<String> {
+    const NAMED: usize = 10;
+    if links.is_empty() {
+        return None;
+    }
+    let named: Vec<String> = links
+        .iter()
+        .take(NAMED)
+        .map(|l| l.path.display().to_string())
+        .collect();
+    let more = links.len().saturating_sub(NAMED);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{} library link(s) lead to torrent files that were removed. They stay until you review \
+         them: {}{more}",
+        links.len(),
+        named.join(", ")
+    ))
 }
 
 /// The first library folder that reads as empty, as configured. One that cannot be read

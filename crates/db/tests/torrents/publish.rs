@@ -1,0 +1,408 @@
+//! Reserving a folder, committing it and completing the job, with what each step shows.
+
+use super::{
+    Publication, category, completed, created, exists, fixtures, job, published, reserved, torrent,
+};
+use infinidysk_core::{ItemId, ItemKind, JobId};
+use infinidysk_db::torrents::{HandoffState, Presence, Reserved, TorrentState};
+use infinidysk_db::{Error, Item, ListingChange};
+use uuid::Uuid;
+
+#[tokio::test]
+async fn a_publication_shows_its_folder_before_it_completes_and_refreshes_the_arr_after() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let client = Uuid::now_v7();
+        let tv = category(db, "tv").await;
+        let mut listings = db.subscribe_listings();
+        let (stamp, out) = published(
+            db,
+            &torrent(Some(client), Uuid::now_v7(), 1, 100),
+            "Pack",
+            &["a.mkv", "sub/b.mkv"],
+        )
+        .await;
+        let at_commit = job(db, stamp.id).await;
+        assert_eq!(at_commit.state, TorrentState::Publishing);
+        assert_eq!(at_commit.download_dir, Some(out.dir().id));
+        assert_eq!(at_commit.storage.as_deref(), Some("/mnt/tv/Pack"));
+        assert!(!at_commit.reserved);
+        assert_eq!(
+            db.torrent_reservation(stamp.id)
+                .await
+                .expect("query")
+                .as_deref(),
+            Some(&b"plan"[..]),
+            "the record of the outputs stays"
+        );
+        assert!(matches!(listings.try_recv(), Ok(ListingChange::Items(items)) if items.len() == 4));
+
+        // The consumer's path works now; no Arr is told yet.
+        assert!(db.is_completed_dir(out.dir().id).await.expect("query"));
+        let listed = db.completed_dirs(tv.id).await.expect("query");
+        assert_eq!(
+            listed.iter().map(|i| i.id).collect::<Vec<_>>(),
+            [out.dir().id]
+        );
+        assert_eq!(db.pending_refreshes().await.expect("query"), []);
+        assert_eq!(
+            db.job_at(&out.dir().path).await.expect("query"),
+            Some((stamp.id, "Pack".to_owned()))
+        );
+
+        let files = db.torrent_job_files(stamp.id).await.expect("query");
+        assert_eq!(
+            files.iter().map(|f| f.item).collect::<Vec<_>>(),
+            out.hosted()
+        );
+        let file = &files[1];
+        assert_eq!(
+            (file.path.as_str(), file.size, file.index),
+            ("Pack/sub/b.mkv", 10, Some(1))
+        );
+        assert_eq!(file.generation, stamp.generation);
+        assert_eq!(file.handoff, HandoffState::Pending);
+        assert_eq!(file.access.presence, Presence::Present);
+        assert_eq!(file.access.proof.as_deref(), Some("etag"));
+        assert_eq!(db.torrent_file(out.dir().id).await.expect("query"), None);
+        let mut both = db.torrent_files_of(&out.hosted()).await.expect("query");
+        both.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(both, files);
+        let (hash, layout) = db
+            .torrent_manifest(file.manifest)
+            .await
+            .expect("query")
+            .expect("stored");
+        assert_eq!((hash, layout.as_slice()), (file.info_hash, &b"layout"[..]));
+
+        // Committing the same stamp again writes nothing.
+        assert!(
+            !db.publish_torrent(&stamp, &out.output(), 200)
+                .await
+                .expect("publish")
+        );
+        assert!(db.finish_torrent(&stamp, 300).await.expect("finish"));
+        assert!(!db.finish_torrent(&stamp, 301).await.expect("finish"));
+        assert_eq!(
+            db.pending_refreshes().await.expect("query"),
+            [("tv".to_owned(), 1)]
+        );
+        assert_eq!(job(db, stamp.id).await.finished_at, Some(300));
+        assert!(db.is_completed_dir(out.dir().id).await.expect("query"));
+
+        // Its client removes it: the folder leaves the list, files and history stay.
+        db.detach_torrents(client, &[stamp.id], 400)
+            .await
+            .expect("detach");
+        assert!(!db.is_completed_dir(out.dir().id).await.expect("query"));
+        assert_eq!(db.completed_dirs(tv.id).await.expect("query"), []);
+        assert!(!db.torrent_offered(stamp.id).await.expect("query"));
+        let after = job(db, stamp.id).await;
+        assert_eq!(after.state, TorrentState::Completed);
+        assert!(after.history_visible && exists(db, out.hosted()[0]).await);
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_job_removed_after_its_commit_completes_quietly() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let client = Uuid::now_v7();
+        let (stamp, out) = published(
+            db,
+            &torrent(Some(client), Uuid::now_v7(), 1, 100),
+            "Pack",
+            &["a.mkv"],
+        )
+        .await;
+        let detached = db
+            .detach_torrents(client, &[stamp.id], 200)
+            .await
+            .expect("detach");
+        assert_eq!(
+            detached[0].stamp(),
+            stamp,
+            "not cancelled: its files are committed"
+        );
+        assert!(db.finish_torrent(&stamp, 300).await.expect("finish"));
+        assert_eq!(
+            db.pending_refreshes().await.expect("query"),
+            [],
+            "nobody waits for it"
+        );
+        assert!(exists(db, out.hosted()[0]).await);
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_reserved_folder_is_taken_for_both_publishers() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let account = Uuid::now_v7();
+        let tv = category(db, "tv").await;
+        let first = created(db, &torrent(Some(Uuid::now_v7()), account, 1, 100)).await;
+        let folder = Item::child(&tv, "Straße Pack", ItemKind::Directory).expect("valid");
+        let stamp = reserved(db, &first, &folder, 110).await;
+        assert!(job(db, first.id).await.reserved);
+        // Compared as the tree compares names, whatever the case.
+        assert!(
+            db.folder_reserved(tv.id, "STRASSE PACK")
+                .await
+                .expect("query")
+                || db
+                    .folder_reserved(tv.id, "STRAßE PACK")
+                    .await
+                    .expect("query")
+        );
+        assert!(!db.folder_reserved(tv.id, "Pack").await.expect("query"));
+        assert!(
+            !db.folder_reserved(ItemId::CONTENT, "Straße Pack")
+                .await
+                .expect("query")
+        );
+
+        let second = created(db, &torrent(Some(Uuid::now_v7()), account, 2, 100)).await;
+        let own = Item::child(&tv, "Own", ItemKind::Directory).expect("valid");
+        let other = reserved(db, &second, &own, 120).await;
+        let taken = Item::child(&tv, "straße pack", ItemKind::Directory).expect("valid");
+        assert_eq!(
+            db.reserve_torrent_folder(&other, &taken, b"plan", 130)
+                .await
+                .expect("reserve"),
+            Reserved::Taken
+        );
+        // The same job may plan its own folder again, and give it up.
+        assert_eq!(
+            db.reserve_torrent_folder(&stamp, &folder, b"new plan", 130)
+                .await
+                .expect("reserve"),
+            Reserved::Done(stamp)
+        );
+        let back = db
+            .clear_torrent_reservation(&stamp, 140)
+            .await
+            .expect("clear")
+            .expect("reserved");
+        assert_eq!(back.state, TorrentState::Verifying);
+        assert!(
+            !db.folder_reserved(tv.id, "Straße Pack")
+                .await
+                .expect("query")
+        );
+        assert!(matches!(
+            db.reserve_torrent_folder(&other, &taken, b"plan", 150)
+                .await
+                .expect("reserve"),
+            Reserved::Done(_)
+        ));
+        // A folder that exists is taken as well.
+        db.insert(std::slice::from_ref(&own), &[])
+            .await
+            .expect("insert");
+        assert_eq!(
+            db.reserve_torrent_folder(&back, &own, b"plan", 160)
+                .await
+                .expect("reserve"),
+            Reserved::Taken
+        );
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_publication_keeps_its_reservation_until_it_is_cleaned() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let client = Uuid::now_v7();
+        let tv = category(db, "tv").await;
+        let new = created(db, &torrent(Some(client), Uuid::now_v7(), 1, 100)).await;
+        let out = Publication::new(&tv, "Pack", new.id, &["a.mkv"]);
+        let stamp = reserved(db, &new, out.dir(), 110).await;
+        let cancelled = db
+            .detach_torrents(client, &[new.id], 120)
+            .await
+            .expect("detach");
+        assert_eq!(cancelled[0].state, TorrentState::Cancelled);
+        assert!(
+            !db.publish_torrent(&stamp, &out.output(), 130)
+                .await
+                .expect("publish")
+        );
+        assert!(!exists(db, out.dir().id).await, "nothing was written");
+        assert_eq!(
+            db.handoff_item(&out.handoffs[0].path).await.expect("query"),
+            None
+        );
+        assert!(db.folder_reserved(tv.id, "Pack").await.expect("query"));
+        db.remove_torrents(&[new.id], 140).await.expect("remove");
+        db.prune_torrents(Some(i64::MAX), i64::MAX)
+            .await
+            .expect("prune");
+        let unsettled = db.unsettled_torrents().await.expect("query");
+        assert_eq!(unsettled.len(), 1);
+        db.clear_torrent_reservation(&unsettled[0].stamp(), 150)
+            .await
+            .expect("clear")
+            .expect("reserved");
+        assert!(db.unsettled_torrents().await.expect("query").is_empty());
+        db.prune_torrents(Some(i64::MAX), i64::MAX)
+            .await
+            .expect("prune");
+        assert_eq!(db.torrent_job(new.id).await.expect("query"), None);
+        assert_eq!(f.count("SELECT COUNT(*) FROM torrent_manifests").await, 0);
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn an_inconsistent_publication_is_refused_before_it_writes() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let tv = category(db, "tv").await;
+        let new = created(db, &torrent(Some(Uuid::now_v7()), Uuid::now_v7(), 1, 100)).await;
+        let good = || Publication::new(&tv, "Pack", new.id, &["a.mkv", "b.mkv"]);
+        let stamp = reserved(db, &new, good().dir(), 110).await;
+        let mut cases = Vec::new();
+        let mut bad = good();
+        bad.files.pop();
+        cases.push(("a hosted item without its record", bad));
+        let mut bad = good();
+        bad.files[1] = bad.files[0].clone();
+        cases.push(("one record twice", bad));
+        let mut bad = good();
+        bad.items[1].kind = ItemKind::NzbFile;
+        cases.push(("a Usenet item", bad));
+        let mut bad = good();
+        bad.items[1].size = None;
+        cases.push(("no size", bad));
+        let mut bad = good();
+        bad.items[1].nzb_blob = Some(infinidysk_core::BlobId::new());
+        cases.push(("an NZB", bad));
+        let mut bad = good();
+        bad.handoffs[0].job = Some(JobId::new());
+        cases.push(("another job's handoff", bad));
+        for (case, bad) in &cases {
+            assert!(
+                matches!(
+                    db.publish_torrent(&stamp, &bad.output(), 120).await,
+                    Err(Error::TorrentOutput(_))
+                ),
+                "{case}"
+            );
+        }
+        // Not the folder it reserved.
+        let mut other = good();
+        other.items[0].name = "Other".to_owned();
+        assert!(
+            !db.publish_torrent(&stamp, &other.output(), 120)
+                .await
+                .expect("publish")
+        );
+        assert_eq!(db.children(tv.id).await.expect("query"), []);
+        assert!(
+            db.publish_torrent(&stamp, &good().output(), 130)
+                .await
+                .expect("publish")
+        );
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn an_import_a_release_and_a_late_import_move_the_handoff_with_the_owner() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let (client, arr, other) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let (done, out) = completed(
+            db,
+            &torrent(Some(client), Uuid::now_v7(), 1, 100),
+            "Pack",
+            &["a.mkv", "b.mkv", "c.mkv"],
+        )
+        .await;
+        let [a, b, c] = out.hosted()[..] else {
+            panic!("three files")
+        };
+        let state = async |id| {
+            db.torrent_file(id)
+                .await
+                .expect("query")
+                .expect("stored")
+                .handoff
+        };
+        let stale = async || {
+            let mut stale = db.stale_torrent_handoffs().await.expect("query");
+            stale.sort_by(|x, y| x.path.cmp(&y.path));
+            stale
+        };
+        db.record_owner(arr, a, Some(1), "/tv/a.mkv", Some(done.id))
+            .await
+            .expect("owner");
+        assert!(
+            db.adopt_owner(arr, b, 2, "/tv/b.mkv", Some(done.id))
+                .await
+                .expect("adopt")
+        );
+        assert_eq!(
+            (state(a).await, state(b).await),
+            (HandoffState::Imported, HandoffState::Imported)
+        );
+
+        // Detached, one member still pending: a late event can name any of its paths.
+        db.detach_torrents(client, &[done.id], 200)
+            .await
+            .expect("detach");
+        assert_eq!(stale().await, []);
+        assert_eq!(
+            db.stale_handoffs().await.expect("query"),
+            [],
+            "never by the NZB rule"
+        );
+
+        // A second owner keeps the first file imported; the last one leaving releases it.
+        db.record_owner(other, a, Some(9), "/uhd/a.mkv", None)
+            .await
+            .expect("owner");
+        let owners = db.owners(arr).await.expect("query");
+        let of = |id| owners.iter().find(|o| o.item == id).expect("owned");
+        assert_eq!(db.forget_owner(arr, of(a)).await.expect("forget"), None);
+        assert_eq!(state(a).await, HandoffState::Imported);
+        assert_eq!(db.forget_owner(arr, of(b)).await.expect("forget"), Some(b));
+        assert_eq!(state(b).await, HandoffState::Released);
+        db.record_owner(arr, b, Some(3), "/tv/b.mkv", Some(done.id))
+            .await
+            .expect("owner");
+        assert_eq!(
+            state(b).await,
+            HandoffState::Imported,
+            "a late import counts again"
+        );
+
+        // A pointer at the same path that now leads elsewhere releases the old file.
+        let item = db.item(c).await.expect("query").expect("stored");
+        assert!(
+            db.record_link_owner(arr, &item, Some(3), "/tv/b.mkv", Some(done.id))
+                .await
+                .expect("link")
+        );
+        assert_eq!(
+            (state(b).await, state(c).await),
+            (HandoffState::Released, HandoffState::Imported)
+        );
+
+        // Every member settled: exactly its files are due.
+        let due = stale().await;
+        assert_eq!(due, out.handoffs);
+        let mut moved = due.clone();
+        moved[0].item = b;
+        assert_eq!(
+            db.forget_exact_handoffs(&moved[..1]).await.expect("forget"),
+            0
+        );
+        assert_eq!(db.forget_exact_handoffs(&due).await.expect("forget"), 3);
+        assert_eq!(stale().await, []);
+        f.close().await;
+    }
+}

@@ -28,6 +28,7 @@ mod fold;
 mod handoffs;
 mod health;
 mod history;
+mod holds;
 mod import;
 pub use import::LegacyPathItem;
 mod items;
@@ -43,6 +44,7 @@ pub mod repair;
 pub mod repair_bucket;
 pub mod repair_jobs;
 pub mod replacements;
+pub mod torrents;
 pub mod transfer;
 
 pub use arr::{ArrOwner, OwnedFile, UnownedDelete};
@@ -56,6 +58,7 @@ pub use health::{
     RejectedRelease, Rejection, Repair, StepWrite, Structural, UserAction, UserRequest,
 };
 pub use history::{HistoryEntry, HistoryQuery, JobStatus};
+pub use holds::ReplacementHold;
 pub use library::{Conversion, ConversionOwner};
 pub use maintenance::{UnlinkedRecord, UnreadMember, UnreadRoot};
 pub use media_probe::{Defect, MediaProbe, ProbeAttempt, ProbeOutcome};
@@ -183,6 +186,12 @@ pub enum Error {
     RepairConflict,
     #[error("repair bucket reference has an invalid {0}")]
     BucketReference(&'static str),
+    /// What a torrent job wants to publish is inconsistent; nothing was written.
+    #[error("the torrent cannot be published: {0}")]
+    TorrentOutput(&'static str),
+    /// Nothing was deleted: a torrent job is writing the folder or reading it back.
+    #[error("a torrent is being published here; try again when it is done")]
+    Publishing,
 }
 
 impl From<sqlx::Error> for Error {
@@ -323,6 +332,8 @@ pub enum Change {
     Queue,
     History,
     Health,
+    /// Torrent jobs, their files or their accounts. A download's progress is not announced.
+    Torrents,
 }
 
 /// A committed write that changed what a directory listing shows.
@@ -547,9 +558,63 @@ const LOCK_SUBTREE: &str = "WITH RECURSIVE sub (id) AS ( \
         UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
     SELECT id FROM items WHERE id IN (SELECT id FROM sub) ORDER BY id FOR UPDATE";
 
-/// `(parent, nzb)` of folder `$1` when nothing but `$2` is left in it.
-const EMPTY_DIR: &str = "SELECT parent_id, nzb_blob FROM items d WHERE id = $1 AND kind = 1 \
+/// `(parent, nzb, whether a torrent job published it)` of folder `$1` when nothing but `$2`
+/// is left in it.
+const EMPTY_DIR: &str = "SELECT parent_id, nzb_blob, \
+        EXISTS (SELECT 1 FROM torrent_jobs t WHERE t.download_dir = d.id) \
+    FROM items d WHERE id = $1 AND kind = 1 \
     AND NOT EXISTS (SELECT 1 FROM items c WHERE c.parent_id = d.id AND c.id <> $2)";
+
+/// Whether `$1` or anything below it is kept from every automatic delete: a hosted file, a
+/// folder a torrent job published or is writing to, or an item held for a replacement.
+/// Needs the recursive `sub (id)` of the tree at `$1`.
+macro_rules! kept_from_cleanup {
+    () => {
+        "(EXISTS (SELECT 1 FROM items i JOIN sub ON i.id = sub.id WHERE i.kind = 4) \
+         OR EXISTS (SELECT 1 FROM torrent_jobs t JOIN sub ON t.download_dir = sub.id) \
+         OR EXISTS (SELECT 1 FROM torrent_jobs t JOIN sub ON t.reserved_parent = sub.id) \
+         OR EXISTS (SELECT 1 FROM replacement_holds h JOIN sub ON h.item_id = sub.id))"
+    };
+}
+pub(crate) use kept_from_cleanup;
+
+/// [`kept_from_cleanup`] as a query.
+const KEPT_FROM_CLEANUP: &str = concat!(
+    "WITH RECURSIVE sub (id) AS ( \
+        SELECT id FROM items WHERE id = $1 \
+        UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) SELECT ",
+    kept_from_cleanup!()
+);
+
+/// How long health leaves a file alone that it would delete but may not.
+const KEPT_RETRY_MS: i64 = 60 * 60 * 1000;
+
+/// Whether deleting `$1` would take a folder away that a torrent job is writing or reading
+/// back: a published folder at, above or below it, or the category of a reserved one.
+const PUBLISHING: &str = "SELECT EXISTS (SELECT 1 FROM torrent_jobs t \
+        JOIN items f ON f.id = t.download_dir JOIN items d ON d.id = $1 \
+        WHERE t.state < 6 AND t.state = 5 AND (f.id = d.id \
+            OR substr(f.path, 1, length(d.path) + 1) = d.path || '/' \
+            OR substr(d.path, 1, length(f.path) + 1) = f.path || '/')) \
+    OR EXISTS (SELECT 1 FROM torrent_jobs t \
+        JOIN items f ON f.id = t.reserved_parent JOIN items d ON d.id = $1 \
+        WHERE t.reserved_parent IS NOT NULL AND (f.id = d.id \
+            OR substr(f.path, 1, length(d.path) + 1) = d.path || '/'))";
+
+/// Ends transaction `$tx` with [`Error::Publishing`] when a torrent job needs `$id`.
+macro_rules! refuse_publishing {
+    ($tx:ident, $id:expr) => {
+        let publishing: bool = sqlx::query_scalar(PUBLISHING)
+            .bind($id)
+            .fetch_one(&mut *$tx)
+            .await?;
+        if publishing {
+            $tx.rollback().await?;
+            return Err(Error::Publishing);
+        }
+    };
+}
+pub(crate) use refuse_publishing;
 
 /// Nothing references the blob `$id`.
 macro_rules! unreferenced {
@@ -649,24 +714,27 @@ macro_rules! delete_subtree {
             meta.extend(m);
             nzbs.extend(n);
         }
-        // Climb empty folders to the job folder (the one carrying the NZB) and delete it
-        // with them; an empty chain that ends anywhere else (a category) stays.
+        // Climb empty folders to the job folder (the one carrying the NZB, or published by a
+        // torrent job) and delete it with them; an empty chain that ends anywhere else (a
+        // category) stays.
         let mut below = id;
         let mut climbed = 0;
         while let Some(dir) = parent {
-            let empty: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(EMPTY_DIR)
+            let empty: Option<(Option<Uuid>, Option<Uuid>, bool)> = sqlx::query_as(EMPTY_DIR)
                 .bind(dir)
                 .bind(below)
                 .fetch_optional(&mut *$tx)
                 .await?;
-            let Some((up, nzb)) = empty else { break };
+            let Some((up, nzb, hosted)) = empty else {
+                break;
+            };
             climbed += 1;
-            if let Some(nzb) = nzb {
+            if nzb.is_some() || hosted {
                 sqlx::query("DELETE FROM items WHERE id = $1")
                     .bind(dir)
                     .execute(&mut *$tx)
                     .await?;
-                nzbs.push(nzb);
+                nzbs.extend(nzb);
                 removed += climbed;
                 break;
             }
@@ -979,7 +1047,8 @@ impl Db {
         let used: Option<i32> = on!(self, pool => sqlx::query_scalar(
             "SELECT 1 WHERE EXISTS (SELECT 1 FROM items WHERE id NOT IN ($1, $2)) \
              OR EXISTS (SELECT 1 FROM queue) OR EXISTS (SELECT 1 FROM history) \
-             OR EXISTS (SELECT 1 FROM config) OR EXISTS (SELECT 1 FROM accounts)",
+             OR EXISTS (SELECT 1 FROM config) OR EXISTS (SELECT 1 FROM accounts) \
+             OR EXISTS (SELECT 1 FROM torrent_jobs) OR EXISTS (SELECT 1 FROM debrid_accounts)",
         )
         .bind(ItemId::ROOT.0)
         .bind(ItemId::CONTENT.0)

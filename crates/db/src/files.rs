@@ -23,7 +23,8 @@ pub(crate) use latest_check;
 /// `FROM … WHERE …` of [`Db::files`]; `bind_file_filter!` binds `$1`-`$13`.
 // `kind = 1` is `ItemKind::Directory`. The latest check is only looked up when `$11` or
 // `$12` filters on it, and then from the matching checks: most files are healthy, so the
-// filter is usually far more selective than the rest.
+// filter is usually far more selective than the rest. A filter on health leaves hosted files
+// (kind 4) out: no article check describes them.
 macro_rules! file_filter {
     () => {
         concat!(
@@ -36,6 +37,7 @@ macro_rules! file_filter {
              AND ($6 IS NULL OR i.size >= $6) AND ($7 IS NULL OR i.size <= $7) \
              AND ($8 IS NULL OR i.created_at >= $8) AND ($9 IS NULL OR i.created_at < $9) \
              AND (($10 IS NULL AND i.health_state <> 5) OR i.health_state = $10) \
+             AND (i.kind <> 4 OR ($10 IS NULL AND $11 IS NULL AND $12 IS NULL)) \
              AND ($13 IS NULL OR i.encrypted = $13) \
              AND (($11 IS NULL AND $12 IS NULL) OR i.id IN (SELECT h.item_id \
              FROM health_checks h WHERE ($11 IS NULL OR h.result = $11) \
@@ -182,7 +184,8 @@ pub struct FileQuery<'a> {
     pub added_after: Option<i64>,
     /// Unix milliseconds, exclusive.
     pub added_before: Option<i64>,
-    /// Hidden items only match when asked for by state.
+    /// Hidden items only match when asked for by state. Like the two below, a filter on
+    /// article health: hosted files match none.
     pub state: Option<HealthState>,
     /// Matches the latest check.
     pub result: Option<HealthResult>,

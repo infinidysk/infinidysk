@@ -554,7 +554,8 @@ impl Db {
                    suspect_since = CASE WHEN $3 AND health_state <> 6 AND \
                        (health_state <> 3 OR EXISTS (SELECT 1 FROM media_probes \
                        WHERE item_id = $1 AND structural_hold <> 0)) THEN $2 ELSE suspect_since END \
-                   WHERE id = $1 AND health_state IN (0, 1, 2, 3, 6) RETURNING health_state";
+                   WHERE id = $1 AND kind <> 4 AND health_state IN (0, 1, 2, 3, 6) \
+                   RETURNING health_state";
         let updated = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             if matches!(self.pool, Pool::Postgres(_)) {
@@ -935,10 +936,11 @@ impl Db {
         Ok(true)
     }
 
-    /// Asks for a check of `id` ahead of its schedule; a more urgent pending reason wins.
+    /// Asks for a check of `id` ahead of its schedule; a more urgent pending reason wins. A
+    /// hosted file has no articles to check and is left alone.
     pub async fn request_recheck(&self, id: ItemId, reason: Recheck) -> Result<(), Error> {
         let sql = "UPDATE items SET recheck_requested = $2 \
-                   WHERE id = $1 AND recheck_requested < $2";
+                   WHERE id = $1 AND kind <> 4 AND recheck_requested < $2";
         on!(self, pool => sqlx::query(sql)
             .bind(id.0)
             .bind(reason as i16)

@@ -1626,8 +1626,8 @@ impl Queue {
         Ok(item)
     }
 
-    /// A not yet existing job directory: `name`, then `name (2)` … `name (99)`, compared
-    /// case-insensitively as Windows clients do.
+    /// A not yet existing job directory that no torrent job reserved: `name`, then
+    /// `name (2)` … `name (99)`, compared case-insensitively as Windows clients do.
     // A WARN span so slow-query warnings name the caller even when logs are filtered to warnings.
     #[tracing::instrument(level = "warn", skip_all)]
     async fn free_dir(&self, parent: &Item, name: &str) -> Result<Option<Item>, Error> {
@@ -1638,7 +1638,9 @@ impl Queue {
             } else {
                 format!("{name} ({n})")
             };
-            if self.db.has_child_named(parent.id, &name).await? {
+            if self.db.has_child_named(parent.id, &name).await?
+                || self.db.folder_reserved(parent.id, &name).await?
+            {
                 continue;
             }
             if let Some(handoff) = handoff
