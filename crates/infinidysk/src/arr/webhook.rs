@@ -679,6 +679,10 @@ impl Discovery {
             return Ok(());
         };
         let by_id = db.owners_named(arr.id, &which(Some(id), previous)).await?;
+        // It was applied before the app stopped, so what is at `previous` is another file.
+        if by_id.iter().any(|(owner, _)| owner.path == file.path) {
+            return Ok(());
+        }
         records.extend(
             by_id
                 .into_iter()
