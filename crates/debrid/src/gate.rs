@@ -214,6 +214,11 @@ impl Permit {
         }
     }
 
+    /// Whether it tests a closed gate and has no result yet.
+    pub(crate) const fn is_test(&self) -> bool {
+        self.test
+    }
+
     /// The service answered this request, whatever it said. Only a test opens the gate: an
     /// older request says nothing about a service that closed since.
     pub(crate) fn answered(&mut self) {
@@ -237,7 +242,7 @@ impl Permit {
         if first || self.test {
             let step = CLOSED.len().min(state.refused as usize + 1) - 1;
             state.refused += 1;
-            state.paused = Some(now + CLOSED[step]);
+            state.pause(now + CLOSED[step]);
         }
         if std::mem::take(&mut self.test) {
             state.testing = false;
@@ -306,6 +311,13 @@ enum Try {
     Late(Duration),
 }
 
+impl State {
+    /// Keeps everyone back until `until`, or longer if that was so before.
+    fn pause(&mut self, until: Instant) {
+        self.paused = Some(self.paused.map_or(until, |at| at.max(until)));
+    }
+}
+
 impl Gate {
     pub(crate) fn new(limits: Limits) -> Arc<Self> {
         Arc::new(Self {
@@ -345,7 +357,7 @@ impl Gate {
         let paused = {
             let mut state = self.lock();
             let before = state.paused.filter(|at| *at > now);
-            state.paused = Some(before.map_or(until, |at| at.max(until)));
+            state.pause(until);
             before
         };
         self.changed.notify_waiters();
@@ -615,6 +627,10 @@ mod tests {
             // One good answer and it starts over.
             test.answered();
         }
+        // A longer pause that the service asked for stays.
+        let mut late = gate.enter(&player(60)).await.unwrap();
+        gate.pause(Duration::from_mins(9));
+        assert_eq!(late.turned_away(), (Duration::from_mins(9), true));
     }
 
     #[tokio::test(start_paused = true)]

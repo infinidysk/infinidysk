@@ -7,19 +7,23 @@
 mod common;
 
 use std::io::SeekFrom;
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::Rig;
 use infinidysk_debrid::{RangeReader, ReadLimits, ReadMode};
 use infinidysk_testkit::debrid::{Options, Pack, Speed};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio::time::{Instant, sleep_until};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep, sleep_until};
 
 const MB: u64 = 1_000_000;
 const PLAY: Duration = Duration::from_secs(36);
 /// What a player spends on filling its own buffer.
 const START: Duration = Duration::from_secs(3);
 const READ: u32 = 100_000;
+/// Time for the others to fill their windows.
+const AHEAD_OF_FIFTH: Duration = Duration::from_secs(10);
 
 const NONE: ReadLimits = ReadLimits::NO_READ_AHEAD;
 /// Megabytes per second, and the limits.
@@ -86,6 +90,51 @@ async fn play(options: Options, player: (u64, &str, ReadLimits)) -> String {
     )
 }
 
+/// Plays another file of the account after `wait`, and returns how long its reads took in
+/// the first seconds and after them.
+async fn play_along(rig: Arc<Rig>, index: u64, rate: u64, wait: Duration) -> [u128; 2] {
+    let pack = Pack::single("placeholder-file.mkv", 9_000 * MB + index);
+    let file = rig.file(&pack, 0).await;
+    let mut reader = rig.account.open(file, ReadMode::Playback, None).unwrap();
+    let mut buf = vec![0; READ as usize];
+    let step = Duration::from_secs(1) * READ / u32::try_from(rate * MB).unwrap();
+    let (mut n, mut waited) = (0, [Duration::ZERO; 2]);
+    sleep(wait).await;
+    first_byte(&mut reader, 0).await;
+    let playing = Instant::now();
+    while playing.elapsed() + wait < PLAY {
+        sleep_until(playing + step * n).await;
+        let asked = Instant::now();
+        reader.read_exact(&mut buf).await.unwrap();
+        // Bytes that are there take no time worth counting.
+        if asked.elapsed() > Duration::from_millis(1) {
+            waited[usize::from(playing.elapsed() > START)] += asked.elapsed();
+        }
+        n += 1;
+    }
+    waited.map(|waited| waited.as_millis())
+}
+
+/// Four players fill the shared memory, and a faster one comes later.
+async fn five_players() -> String {
+    let rig = Rig::new(Options::real_debrid(), ReadLimits::LOW_RESOURCES).await;
+    let speed = Speed::measured(rig.fake.service());
+    rig.fake.host().set_speed(speed);
+    let rig = Arc::new(rig);
+    let mut four = JoinSet::new();
+    for index in 1..5 {
+        four.spawn(play_along(Arc::clone(&rig), index, 2, Duration::ZERO));
+    }
+    let [first, later] = play_along(rig, 5, 10, AHEAD_OF_FIFTH).await;
+    let four = four.join_all().await;
+    let worst = |part: usize| four.iter().map(|waited| waited[part]).max().unwrap();
+    format!(
+        "| fifth, 10 MB/s | {first} ms | {later} ms |\n| worst of four, 2 MB/s | {} ms | {} ms |",
+        worst(0),
+        worst(1)
+    )
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "measures, and takes 45 seconds"]
 async fn players_on_hosts_like_the_real_ones() {
@@ -95,6 +144,7 @@ async fn players_on_hosts_like_the_real_ones() {
             runs.push(tokio::spawn(play(options.clone(), player)));
         }
     }
+    let five = tokio::spawn(five_players());
     println!(
         "| Host | Player | Limits | Waited in the first 3 s | Waits later | Waited later | Requests per GB | First byte | After a seek |"
     );
@@ -102,4 +152,6 @@ async fn players_on_hosts_like_the_real_ones() {
     for run in runs {
         println!("{}", run.await.unwrap());
     }
+    println!("| Five players | Waited in the first 3 s | Waited later |\n|---|---|---|");
+    println!("{}", five.await.unwrap());
 }

@@ -92,8 +92,8 @@ struct Entry {
     held: bool,
     /// The stored state is about this token, see [`Self::stored`].
     confirmed: bool,
-    /// The service the stored id belongs to, when a variable names another one. The token is
-    /// not sent anywhere then.
+    /// Why it cannot be an account of its service: a variable gives it the id of an account at
+    /// the other one. Its token is not sent anywhere then.
     other_service: Option<String>,
     /// It serves, but the database did not take that, so its jobs still wait.
     unstored: bool,
@@ -219,6 +219,20 @@ fn hex_digest(text: &str) -> String {
         })
 }
 
+/// Why the account of `row` cannot be one of `service`. Its token belongs to the service it
+/// was confirmed at, so nothing is asked anywhere else.
+fn other_service(row: &DebridAccount, service: Service) -> Option<String> {
+    let known = row.service.parse::<Service>().ok();
+    let other = known.map_or(row.service.as_str(), |s| s.title());
+    (row.service != service.as_str()).then(|| {
+        format!(
+            "This id belongs to a {other} account. Give the {} account an id of its own, or \
+             another name if its entry has no id.",
+            service.title()
+        )
+    })
+}
+
 /// Asks who the account's token belongs to.
 async fn ask(account: &Account) -> Result<Profile, Error> {
     timeout(ANSWER, account.profile())
@@ -269,11 +283,7 @@ impl Debrid {
                 // The stored state is about the token that was confirmed last, at the service
                 // of the row. A variable, or a database from elsewhere, can bring others.
                 let service = entry.config.service;
-                if row.service != service.as_str() {
-                    let other = row.service.parse::<Service>();
-                    entry.other_service =
-                        Some(other.map_or_else(|_| row.service.clone(), |s| s.title().to_owned()));
-                }
+                entry.other_service = other_service(row, service);
                 let digest = hex_digest(&entry.config.token);
                 entry.confirmed =
                     entry.other_service.is_none() && row.token_digest.as_deref() == Some(&digest);
@@ -370,6 +380,13 @@ impl Debrid {
         if new.is_empty() {
             return Ok(Vec::new());
         }
+        let rows = self.db.debrid_accounts().await?;
+        for (i, account) in &new {
+            let row = rows.iter().find(|row| row.id == account.id);
+            if let Some(why) = row.and_then(|row| other_service(row, account.service)) {
+                return Err(Refusal::Token(*i, why));
+            }
+        }
         let answers = futures_util::future::join_all(new.into_iter().map(|(i, account)| {
             let unsaved = self
                 .accounts
@@ -377,7 +394,6 @@ impl Debrid {
             async move { (i, ask(&unsaved).await, account) }
         }))
         .await;
-        let rows = self.db.debrid_accounts().await?;
         let mut confirmed: Vec<Confirmed> = Vec::new();
         for (i, answer, mut account) in answers {
             let refuse = |why: String| Refusal::Token(i, why);
@@ -431,7 +447,8 @@ impl Debrid {
             let config = account_config(account);
             let id = config.id;
             let mut entry = match old.remove(&id) {
-                Some(entry) if entry.config == config => {
+                // Unless the service just named its user: that ends what suspended it.
+                Some(entry) if entry.config == config && !confirmed.contains_key(&id) => {
                     entries.push(Entry {
                         name: account.name.clone(),
                         ..entry
@@ -555,9 +572,7 @@ impl Debrid {
                 .await
                 .inspect_err(not_stored)
                 .is_err();
-        if entry.unstored {
-            entry.next_look = Instant::now() + HELD;
-        }
+        entry.next_look = Instant::now() + if entry.unstored { HELD } else { LOOK };
     }
 
     /// Follows suspensions and looks after the accounts until it is dropped. Without
@@ -638,12 +653,7 @@ impl Debrid {
         let (Some(entry), Some(account)) = (found, self.accounts.get(id)) else {
             return Look::Outdated;
         };
-        if let Some(other) = &entry.other_service {
-            let why = format!(
-                "This id belongs to a {other} account. Give the {} account an id of its own, or \
-                 another name if its entry has no id.",
-                entry.config.service.title()
-            );
+        if let Some(why) = entry.other_service.clone() {
             account.suspend(Suspension::Unauthorized);
             self.suspend(entry, AccountState::Unauthorized, why.clone())
                 .await;
@@ -787,7 +797,6 @@ impl Debrid {
             entry.next_look = Instant::now() + LOOK;
             return Look::Serves;
         }
-        entry.next_look = Instant::now() + LOOK;
         entry.held = false;
         self.resumed(entry).await;
         if entry.outage.take().is_some() {

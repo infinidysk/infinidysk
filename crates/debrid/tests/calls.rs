@@ -145,6 +145,8 @@ async fn a_call_that_waits_does_not_go_out_after_a_suspension() {
     for call in running {
         call.abort();
     }
+    rig.account.suspend(Suspension::Plan);
+    assert!(!rig.account.resume(), "the user's own switch stays");
     let disabled = Error::Suspended(Suspension::Disabled);
     assert_eq!(add.await.unwrap(), Err(disabled));
     assert_eq!(rig.fake.calls(Call::Add), 0);

@@ -186,7 +186,7 @@ impl Write for Lines {
 
 #[tokio::test]
 async fn a_failed_read_logs_one_readable_warning_and_a_suspended_account_none() {
-    let library = Library::torbox(&[MB]).await;
+    let library = Library::torbox(&[20 * MB]).await;
     let app = app(&library);
     let lines = Lines::default();
     let log = lines.clone();
@@ -195,12 +195,20 @@ async fn a_failed_read_logs_one_readable_warning_and_a_suspended_account_none() 
         .with_ansi(false)
         .with_writer(move || log.clone())
         .finish();
+    // With only one subscriber, a log line that another test reaches first on its own thread
+    // would stay off for everyone.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let _logging = tracing::subscriber::set_default(subscriber);
+    let playing = send(&app, "GET", FILE, "").await;
     library.account().suspend(Suspension::Plan);
+    assert!(playing.into_body().collect().await.is_err());
     send(&app, "GET", FILE, "").await;
     assert!(library.account().resume());
     let host = library.fake.host();
-    host.fault(Target::default(), When::Always, HostFault::Page);
+    // An address that the client refuses before it connects. A refused link would make it
+    // wait half a minute for a better one.
+    let elsewhere = HostFault::Redirect("https://169.254.1.1/a".into());
+    host.fault(Target::default(), When::Always, elsewhere);
     send(&app, "GET", FILE, "").await;
     let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
     let lines: Vec<&str> = text.lines().collect();

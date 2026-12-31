@@ -46,7 +46,7 @@ use infinidysk_vfs::{
 use nix::libc;
 use nix::mount::MsFlags;
 use nix::unistd::SysconfVar;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
@@ -97,6 +97,9 @@ const ORDER_WAIT: Duration = Duration::from_millis(20);
 /// The longest a read of a hosted file takes from its arrival. Reads of one handle queue
 /// behind each other, and each would else start its own wait with the debrid service.
 const HOSTED_READ: Duration = Duration::from_mins(1);
+/// With less time than this left, a read does not send the reader elsewhere. The new request
+/// would be cancelled before it brings much, and its failure would count against the file.
+const WORTH_A_SEEK: Duration = Duration::from_secs(5);
 /// How long an interrupt waits for its request to show up, and the pace at which the
 /// kernel resends one we cannot act on yet.
 const INTERRUPT_RECHECK: Duration = Duration::from_millis(20);
@@ -801,12 +804,12 @@ enum Handle {
     Dir(Arc<[Node]>),
 }
 
-struct OpenFile<R = File> {
+struct OpenFile {
     path: Arc<str>,
     fence: Option<ReadFence>,
     /// `None` once a read was cut short mid-way (interrupt or panic): the reader's state is
     /// unknown, so later reads fail rather than return wrong bytes.
-    reader: tokio::sync::Mutex<Option<R>>,
+    reader: tokio::sync::Mutex<Option<File>>,
     /// Where the reader stands or the read holding it will end, or [`UNKNOWN`].
     pos: AtomicU64,
     /// Offsets of reads not yet holding the reader.
@@ -870,35 +873,7 @@ impl Drop for Turn<'_> {
     }
 }
 
-impl<R> OpenFile<R> {
-    /// Whether a read that just arrived can have overtaken another one. Direct reads of a
-    /// hosted file come one at a time, until something reads it with `sendfile`, a memory
-    /// map or several threads.
-    fn may_overtake(&self) -> bool {
-        if self.account.is_none() || self.overlapped.load(Ordering::Relaxed) {
-            return true;
-        }
-        let overlaps = !lock(&self.waiting).is_empty() || self.reader.try_lock().is_err();
-        if overlaps {
-            self.overlapped.store(true, Ordering::Relaxed);
-        }
-        overlaps
-    }
-}
-
-/// What an [`OpenFile`] reads.
-trait Source: AsyncRead + AsyncSeek + Unpin {
-    /// A read that waits fails at `until`. Only a hosted file is read with a limit.
-    fn set_deadline(&mut self, _until: tokio::time::Instant) {}
-}
-
-impl Source for File {
-    fn set_deadline(&mut self, until: tokio::time::Instant) {
-        Self::set_deadline(self, until);
-    }
-}
-
-/// The failure of a read that had no time left before the reader was free.
+/// The failure of a read that had too little time left once the reader was free.
 fn too_late() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::TimedOut,
@@ -906,7 +881,29 @@ fn too_late() -> std::io::Error {
     )
 }
 
-impl<R: Source> OpenFile<R> {
+impl OpenFile {
+    /// Lines a read up at `offset`, and says whether it can have overtaken another one.
+    /// Direct reads of a hosted file come one at a time, until something reads it with
+    /// `sendfile`, a memory map or several threads. Of two reads that arrive together, the
+    /// second one sees the first, as looking and lining up is one step.
+    fn line_up(&self, offset: u64) -> (Turn<'_>, bool) {
+        let mut waiting = lock(&self.waiting);
+        let may_overtake = self.account.is_none()
+            || self.overlapped.load(Ordering::Relaxed)
+            || !waiting.is_empty()
+            || self.reader.try_lock().is_err();
+        waiting.push(offset);
+        drop(waiting);
+        if may_overtake && self.account.is_some() {
+            self.overlapped.store(true, Ordering::Relaxed);
+        }
+        let turn = Turn {
+            waiting: &self.waiting,
+            offset,
+        };
+        (turn, may_overtake)
+    }
+
     /// Reads `size` bytes at `offset` for FUSE request `id`, which reached the daemon at
     /// `arrived`; a traced session records each stage and the reply.
     async fn read(
@@ -948,12 +945,7 @@ impl<R: Source> OpenFile<R> {
                 listed.stage(stage);
             }
         };
-        let may_overtake = self.may_overtake();
-        lock(&self.waiting).push(offset);
-        let turn = Turn {
-            waiting: &self.waiting,
-            offset,
-        };
+        let (turn, may_overtake) = self.line_up(offset);
         let its_turn = async {
             if may_overtake {
                 self.wait_for_order(offset, &turn).await;
@@ -962,12 +954,17 @@ impl<R: Source> OpenFile<R> {
             self.reader.lock().await
         };
         let mut slot = match limit {
-            Some(limit) => tokio::time::timeout_at(limit, its_turn)
-                .await
-                .ok()
-                // A read without time left would only fail, and count against the file.
-                .filter(|_| tokio::time::Instant::now() < limit)
-                .ok_or_else(too_late)?,
+            Some(limit) => {
+                let slot = tokio::time::timeout_at(limit, its_turn)
+                    .await
+                    .map_err(|_| too_late())?;
+                let left = limit.saturating_duration_since(tokio::time::Instant::now());
+                let goes_on = self.pos.load(Ordering::Acquire) == offset;
+                if left.is_zero() || (left < WORTH_A_SEEK && !goes_on) {
+                    return Err(too_late());
+                }
+                slot
+            }
             None => its_turn.await,
         };
         stage(ReadStage::Read);
@@ -1850,6 +1847,11 @@ impl Filesystem for Fs {
             file.read(req.unique, offset, size, started)
                 .await
                 .map_err(|error| {
+                    if infinidysk_vfs::Error::is_suspended_read(&error) {
+                        // The account's status says so once, for all of its files.
+                        debug!(path = &*file.path, offset, reason = %error, "FUSE read refused");
+                        return Errno::from(libc::EIO);
+                    }
                     let earlier = file.read_failures.fetch_add(1, Ordering::Relaxed);
                     if earlier == 0 {
                         warn!(path = &*file.path, offset, reason = %error, "FUSE read failed; repeats on this open file log at debug");
@@ -1999,6 +2001,10 @@ fn modified(node: &Node, epoch: bool) -> i64 {
 }
 
 #[cfg(test)]
+#[path = "../../vfs/tests/common/hosted.rs"]
+mod library;
+
+#[cfg(test)]
 mod tests {
     #[tokio::test]
     async fn a_cloned_read_reply_keeps_publication_waiting_until_its_bytes_are_released() {
@@ -2016,10 +2022,10 @@ mod tests {
         );
         let item = ItemId::new();
         let fence = vfs.read_fence(item);
-        let open = |fence| OpenFile {
+        let open = async |fence| OpenFile {
             path: "source.bin".into(),
             fence: Some(fence),
-            reader: tokio::sync::Mutex::new(Some(std::io::Cursor::new(b"read bytes".to_vec()))),
+            reader: tokio::sync::Mutex::new(Some(in_memory("read bytes".to_owned()).await)),
             pos: AtomicU64::new(0),
             waiting: Mutex::new(Vec::new()),
             order_span: 1 << 20,
@@ -2029,7 +2035,7 @@ mod tests {
             session: None,
             read_failures: AtomicU64::new(0),
         };
-        let file = open(fence.clone());
+        let file = open(fence.clone()).await;
         let writing = fence.write().await;
         let mut waiting = Box::pin(file.read(1, 0, 10, Instant::now()));
         assert!(
@@ -2059,7 +2065,7 @@ mod tests {
             .await
             .unwrap();
         drop(write);
-        let file = open(publisher.clone());
+        let file = open(publisher.clone()).await;
         *file.reader.lock().await = None;
         assert!(file.read(3, 0, 10, Instant::now()).await.is_err());
         let write = tokio::time::timeout(Duration::from_secs(1), publisher.write())
@@ -2069,8 +2075,6 @@ mod tests {
         db.close().await;
     }
     use super::*;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
 
     pub(crate) async fn test_fs() -> Fs {
         Fs::new(
@@ -2743,7 +2747,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_waiting_its_turn_goes_once_the_reader_frees_without_a_read_ending() {
-        let file = open_file(std::io::Cursor::new(vec![7_u8; 8192]), false);
+        let file = open_file(in_memory("a".repeat(8192)).await, false);
         // Another waiter's busy probe, which no `moved` notify follows.
         let probe = file.reader.lock().await;
         let read = tokio::spawn({
@@ -2760,8 +2764,27 @@ mod tests {
         assert_eq!(bytes.data.len(), 4096);
     }
 
+    /// A reader over `text` in memory.
+    async fn in_memory(text: String) -> File {
+        let vfs = Arc::clone(&test_fs().await.vfs);
+        let item = vfs.db().item(infinidysk_core::ItemId::CONTENT).await;
+        let node = Node::Link {
+            item: item.unwrap().unwrap(),
+            target: text,
+        };
+        vfs.open(&node, origin()).await.unwrap().unwrap()
+    }
+
+    fn origin() -> Origin {
+        Origin {
+            delivery: Delivery::Fuse,
+            client: "test".into(),
+            player: None,
+        }
+    }
+
     /// An open file over `reader`, hosted or not.
-    fn open_file<R>(reader: R, hosted: bool) -> Arc<OpenFile<R>> {
+    fn open_file(reader: File, hosted: bool) -> Arc<OpenFile> {
         Arc::new(OpenFile {
             path: "f".into(),
             fence: None,
@@ -2777,126 +2800,114 @@ mod tests {
         })
     }
 
-    impl Source for std::io::Cursor<Vec<u8>> {}
-
-    /// Delivers nothing while it is stuck. A read then fails at its deadline.
-    struct Sticky {
-        stuck: bool,
-        deadline: Option<Pin<Box<tokio::time::Sleep>>>,
-        failed: usize,
+    /// The time on the clock that tests move, as a request arrives with it.
+    fn now() -> Instant {
+        tokio::time::Instant::now().into_std()
     }
 
-    impl Source for Sticky {
-        fn set_deadline(&mut self, until: tokio::time::Instant) {
-            self.deadline = Some(Box::pin(tokio::time::sleep_until(until)));
-        }
-    }
-
-    impl AsyncRead for Sticky {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            if self.stuck {
-                let Some(deadline) = &mut self.deadline else {
-                    return Poll::Pending;
-                };
-                std::task::ready!(deadline.as_mut().poll(cx));
-                self.failed += 1;
-                return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
-            }
-            buf.put_slice(&vec![7; buf.remaining()]);
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    impl AsyncSeek for Sticky {
-        fn start_seek(self: Pin<&mut Self>, _: SeekFrom) -> std::io::Result<()> {
-            Ok(())
-        }
-
-        fn poll_complete(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<u64>> {
-            Poll::Ready(Ok(0))
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_hosted_read_ends_a_minute_after_it_arrived_also_in_a_queue() {
-        // Reads that arrive at these seconds for these offsets, and how long each took.
-        let ended = async |file: &Arc<OpenFile<Sticky>>, arrivals: &[(u64, u64)]| {
-            let reads = arrivals.iter().map(|&(at, offset)| {
-                let file = Arc::clone(file);
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(at)).await;
-                    let arrived = tokio::time::Instant::now();
-                    let read = file.read(at, offset, 4096, arrived.into_std()).await;
-                    assert!(read.is_err());
-                    arrived.elapsed()
-                })
-            });
-            let reads: Vec<_> = reads.collect();
-            let mut took = Vec::new();
-            for read in reads {
-                took.push(read.await.unwrap());
-            }
-            took
-        };
-        let sticky = |stuck| Sticky {
-            stuck,
-            deadline: None,
-            failed: 0,
-        };
-        let file = open_file(sticky(true), true);
-        // The second one waits for the reads before it, so the reader goes to the last one.
-        let arrivals = [(0, 0), (1, 8192), (2, 0), (2, 0), (30, 0)];
-        for took in ended(&file, &arrivals).await {
-            let limit = HOSTED_READ..HOSTED_READ + Duration::from_millis(5);
-            assert!(limit.contains(&took), "{took:?}");
-        }
-        // The reader is free, but this one has no time left.
-        let past = tokio::time::Instant::now() - HOSTED_READ;
-        assert!(file.read(5, 0, 4096, past.into_std()).await.is_err());
-        let mut slot = file.reader.lock().await;
-        let failed = slot.as_ref().unwrap().failed;
-        assert_eq!(failed, 3, "a read without time left does not start");
-        *slot = Some(sticky(false));
-        drop(slot);
-        let now = tokio::time::Instant::now().into_std();
-        let read = file.read(1, 4096, 10, now).await.unwrap();
-        assert_eq!(read.data.as_ref(), [7; 10]);
+        use crate::library::{Library, MB, pack};
+        use infinidysk_debrid::ReadLimits;
+        use infinidysk_testkit::debrid::{HostFault, Options, Target, When};
 
-        // A Usenet read has no such limit here.
-        let usenet = open_file(sticky(true), false);
-        let read = usenet.read(1, 0, 10, now);
-        let hour = tokio::time::timeout(Duration::from_hours(1), read).await;
-        assert!(hour.is_err());
+        /// Lets `seconds` pass at once, after what was started before got going. The sockets
+        /// work in real time.
+        async fn pass(seconds: u64) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            tokio::time::resume();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // The client waits for a silent host of this service. One of `TorBox` it leaves alone
+        // for a while, and says so early.
+        let (options, limits) = (Options::real_debrid(), ReadLimits::BALANCED);
+        let library = Library::new(options, limits, pack(&[12 * MB])).await;
+        let host = library.fake.host();
+        host.fault(Target::default(), When::Always, HostFault::Hang);
+        let vfs = library.vfs("/mnt");
+        let node = Node::IdFile(library.files[0].clone());
+        let file = open_file(vfs.open(&node, origin()).await.unwrap().unwrap(), true);
+        let read = |offset| {
+            let file = Arc::clone(&file);
+            tokio::spawn(async move { file.read(1, offset, 4096, now()).await.map(drop) })
+        };
+        let first = read(0);
+        pass(1).await;
+        let waits_for_order = read(8192);
+        pass(1).await;
+        let too_late = [read(0), read(0)];
+        pass(28).await;
+        let last = read(0);
+        pass(27).await;
+        assert!(!first.is_finished(), "after 57 seconds");
+        pass(3).await;
+        assert!(first.await.unwrap().is_err());
+        // They got the reader with 2 seconds left.
+        for read in too_late {
+            assert!(read.is_finished());
+            assert!(read.await.unwrap().is_err());
+        }
+        pass(1).await;
+        // It waits for the last one, which has the reader for another 29 seconds.
+        assert!(waits_for_order.is_finished() && !last.is_finished());
+        pass(29).await;
+        assert!(last.is_finished());
+        assert!(waits_for_order.await.unwrap().is_err() && last.await.unwrap().is_err());
+        assert_eq!(
+            library.account().usage().waits,
+            2,
+            "only two asked for bytes"
+        );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
+    async fn a_hosted_read_with_little_time_left_only_goes_on_in_place() {
+        let file = open_file(in_memory("a".repeat(1000)).await, true);
+        let usenet = open_file(in_memory("a".repeat(1000)).await, false);
+        // A machine that just started has no time this far back.
+        let opened = now();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(600)).await;
+        let arrived = |ago: u64| opened + Duration::from_secs(600 - ago);
+        file.read(1, 0, 10, arrived(0)).await.unwrap();
+        file.read(2, 10, 10, arrived(58)).await.unwrap();
+        let elsewhere = file.read(3, 100, 10, arrived(58)).await;
+        assert_eq!(
+            elsewhere.err().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(file.read(4, 20, 10, arrived(60)).await.is_err());
+        file.read(5, 100, 10, arrived(50)).await.unwrap();
+        usenet.read(1, 100, 10, arrived(600)).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_hosted_handle_waits_for_order_only_once_its_reads_overlap() {
-        let skip = async |file: &OpenFile<std::io::Cursor<Vec<u8>>>, to: u64| {
+        let bytes = || in_memory("a".repeat(1 << 20));
+        let file = open_file(bytes().await, true);
+        let usenet = open_file(bytes().await, false);
+        // Time passes only while everything waits.
+        tokio::time::pause();
+        let skip = async |file: &OpenFile, to: u64| {
             let begun = tokio::time::Instant::now();
-            file.read(to, to, 10, Instant::now()).await.unwrap();
+            file.read(to, to, 10, now()).await.unwrap();
             begun.elapsed()
         };
-        let bytes = || std::io::Cursor::new(vec![7_u8; 1 << 20]);
-        let file = open_file(bytes(), true);
         assert_eq!(skip(&file, 5000).await, Duration::ZERO);
         assert_eq!(skip(&file, 10_000).await, Duration::ZERO);
 
-        // Another read holds the reader when this one arrives.
-        let other = file.reader.lock().await;
-        let read = tokio::spawn({
-            let file = Arc::clone(&file);
-            async move { file.read(1, 10_010, 10, Instant::now()).await.map(drop) }
-        });
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        drop(other);
-        read.await.unwrap().unwrap();
-        assert!(skip(&file, 20_000).await >= ORDER_WAIT);
+        // Two reads arrive before either of them has the reader.
+        let (first, overtook) = file.line_up(20_000);
+        assert!(!overtook);
+        let (second, overtook) = file.line_up(10_010);
+        assert!(overtook);
+        drop((first, second));
+        assert!(skip(&file, 30_000).await >= ORDER_WAIT);
 
-        assert!(skip(&open_file(bytes(), false), 5000).await >= ORDER_WAIT);
+        assert!(skip(&usenet, 5000).await >= ORDER_WAIT);
     }
 
     #[test]

@@ -147,10 +147,10 @@ pub(super) const ACCOUNT_FILES: &str = "WITH troubled AS MATERIALIZED \
      FROM (SELECT account_id, COUNT(*) AS files FROM torrent_files GROUP BY account_id) f \
      ORDER BY f.account_id";
 
-/// Starts the progress clocks of the downloading jobs of account `$1` again at `$2`. With
+/// Starts the clocks of the resolving and downloading jobs of account `$1` again at `$2`. With
 /// `account_id = $1`, SQLite would read every job the account ever had, not the active ones.
 pub(super) const RESUME: &str = "UPDATE torrent_jobs SET progress_at = $2 \
-     WHERE state < 6 AND state = 3 AND NOT account_id <> $1";
+     WHERE state < 6 AND state IN (2, 3) AND NOT account_id <> $1";
 
 /// Files of account `$1` that need a lookup after its complete listing begun at `$2`: it did
 /// not name them, or their last lookup left a doubt and none is set, as after an import of a
@@ -247,7 +247,7 @@ impl Db {
         retry_at: Option<i64>,
         now: i64,
     ) -> Result<bool, Error> {
-        // The time an account was held does not count as a download that stands still.
+        // The time an account was held does not count as a torrent that stands still.
         let changed = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             let changed = sqlx::query(
