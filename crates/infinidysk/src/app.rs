@@ -633,7 +633,7 @@ pub async fn serve_with_primary(
     });
     client.set_check_streaming({
         let sessions = Arc::clone(vfs.sessions());
-        move || sessions.has_open()
+        move || sessions.has_open_usenet()
     });
     let analyzes = crate::probe::available(&boot.ffprobe).await;
     let worker = start_worker(&queue, health_rx.clone(), analyzes);
@@ -809,6 +809,7 @@ pub async fn serve_with_primary(
             Arc::clone(&discovery),
             arr_tx.subscribe(),
             Arc::clone(&handoff),
+            Arc::clone(&queue),
         ),
     );
     let library = Arc::new(
@@ -1056,7 +1057,6 @@ pub async fn serve_with_primary(
     {
         warn!("saving what reads of torrent files showed did not finish in time");
     }
-    drop(vfs);
     client.close(DRAIN).await;
     db.close().await;
     info!("stopped");
@@ -1413,17 +1413,19 @@ fn gate_health(
         let queue = Arc::clone(queue);
         move || !queue.active().is_empty()
     };
+    // Health work, media analysis included, gives way for provider connections, which a
+    // hosted file does not use. The library gives way for the sake of this host.
     let streaming = {
         let vfs = Arc::clone(vfs);
-        move || vfs.sessions().has_open()
+        move || vfs.sessions().has_open_usenet()
     };
     let playback = Arc::clone(vfs.sessions());
     let mut health = health
         .with_gates(importing.clone(), streaming.clone())
         .with_repair_delay(move |id, manual| playback.repair_delay(id, manual));
     let busy = {
-        let (importing, streaming) = (importing.clone(), streaming.clone());
-        move || importing() || streaming()
+        let (importing, vfs) = (importing.clone(), Arc::clone(vfs));
+        move || importing() || vfs.sessions().has_open()
     };
     if analyzes {
         health = health.with_analyzer(crate::probe::analyzer(

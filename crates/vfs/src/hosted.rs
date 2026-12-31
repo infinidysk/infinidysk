@@ -67,6 +67,13 @@ impl Revocations {
 }
 
 impl Error {
+    /// Whether the account of a hosted file serves nothing for now. Its own status says so
+    /// once, for all of its files.
+    #[must_use]
+    pub const fn is_account_suspended(&self) -> bool {
+        matches!(self, Self::Hosted(debrid::Error::Suspended(_)))
+    }
+
     /// The error of a read, with the hosted failure it may carry.
     #[must_use]
     pub fn of_read(error: io::Error) -> Self {
@@ -86,7 +93,10 @@ impl Error {
         match error {
             debrid::Error::Throttled { after } => Some(*after),
             debrid::Error::Quota { until } => {
-                let left = until.as_ref()?.saturating_mul(1000) - now_ms();
+                let left = until
+                    .as_ref()?
+                    .saturating_mul(1000)
+                    .saturating_sub(now_ms());
                 u64::try_from(left).ok().map(Duration::from_millis)
             }
             other => other.is_transient().then_some(SOON),
@@ -96,6 +106,9 @@ impl Error {
 
 impl Vfs {
     /// Serves hosted files through `accounts`. Without them such a file cannot be opened.
+    ///
+    /// The application always passes its one [`Accounts`], also while it is empty: a mount
+    /// subscribes to it once, when it starts.
     #[must_use]
     pub fn with_accounts(mut self, accounts: Arc<Accounts>) -> Self {
         self.hosted = Some(Source {

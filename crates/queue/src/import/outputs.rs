@@ -5,23 +5,46 @@ use std::collections::{HashMap, HashSet};
 
 use infinidysk_core::{media, name::fold};
 
-use super::{Error, Job, Output, SAMPLE_FRACTION};
+use super::{Error, Output, SAMPLE_FRACTION};
 use crate::names::{self};
 
-/// Drops blocked files and video samples.
-pub(super) fn filter(outputs: Vec<Output>, job: &Job) -> Vec<Output> {
-    let video_size = |o: &Output| {
-        o.path
+/// A file the rules decide about: one an NZB holds, or one of a torrent. The same rules for
+/// both make a category publish the same files whichever it is.
+pub(crate) trait Candidate {
+    /// Sanitized path components below the job directory, never none.
+    fn path(&self) -> &[String];
+    fn path_mut(&mut self) -> &mut [String];
+    fn size(&self) -> u64;
+}
+
+impl Candidate for Output {
+    fn path(&self) -> &[String] {
+        &self.path
+    }
+
+    fn path_mut(&mut self) -> &mut [String] {
+        &mut self.path
+    }
+
+    fn size(&self) -> u64 {
+        self.meta.size()
+    }
+}
+
+/// Drops files the built-in rules or a `blocklist` glob name, and video samples.
+pub(crate) fn filter<T: Candidate>(outputs: Vec<T>, blocklist: &[String]) -> Vec<T> {
+    let video_size = |o: &T| {
+        o.path()
             .last()
             .filter(|n| names::is_video(n))
-            .map(|_| o.meta.size())
+            .map(|_| o.size())
     };
     let largest = outputs.iter().filter_map(video_size).max().unwrap_or(0);
     outputs
         .into_iter()
         .filter(|output| {
-            let (file, dirs) = output.path.split_last().expect("paths are never empty");
-            if job.blocks(file) {
+            let (file, dirs) = output.path().split_last().expect("paths are never empty");
+            if names::is_blocked(file, blocklist) {
                 return false;
             }
             let Some(size) = video_size(output) else {
@@ -41,13 +64,13 @@ pub(super) fn filter(outputs: Vec<Output>, job: &Job) -> Vec<Output> {
 /// Video Arrs cannot import full Blu-ray or DVD discs: they pick a stream, often an extra.
 /// Otherwise a `dropped` missing file stands in for the failure: it may have been the
 /// wanted media under an obfuscated name.
-pub(super) fn require(
-    outputs: &[Output],
+pub(crate) fn require<T: Candidate>(
+    outputs: &[T],
     kinds: &[media::Kind],
     dropped: Option<Error>,
 ) -> Result<(), Error> {
-    let disc = |o: &Output| {
-        o.path.split_last().is_some_and(|(_, dirs)| {
+    let disc = |o: &T| {
+        o.path().split_last().is_some_and(|(_, dirs)| {
             dirs.iter()
                 .any(|d| d.eq_ignore_ascii_case("BDMV") || d.eq_ignore_ascii_case("VIDEO_TS"))
         })
@@ -65,7 +88,7 @@ pub(super) fn require(
     if kinds.is_empty()
         || outputs
             .iter()
-            .filter_map(|o| o.path.last())
+            .filter_map(|o| o.path().last())
             .any(|n| kinds.iter().any(|&k| media::fits(n, k)))
     {
         return Ok(());
@@ -87,7 +110,7 @@ pub(super) fn require(
     // naming it stays eligible for repair.
     let unresolved = outputs
         .iter()
-        .filter_map(|o| o.path.last())
+        .filter_map(|o| o.path().last())
         .any(|n| names::is_obfuscated(n.rsplit_once('.').map_or(n.as_str(), |(stem, _)| stem)));
     Err(if unresolved {
         Error::Failed(message)
@@ -98,24 +121,24 @@ pub(super) fn require(
 
 /// Renames obfuscated videos and gives duplicate paths a ` (n)` suffix. Deobfuscates the
 /// whole list before limiting the output, yielding so inspections can time out.
-pub(super) async fn name(outputs: Vec<Output>, release: &str, limit: usize) -> Vec<Output> {
+pub(crate) async fn name<T: Candidate>(outputs: Vec<T>, release: &str, limit: usize) -> Vec<T> {
     let mut kept = outputs;
     deobfuscate(&mut kept, release).await;
     let mut taken = HashSet::new();
     let mut out = Vec::new();
     for mut output in kept.into_iter().take(limit) {
         tokio::task::consume_budget().await;
-        let base = output.path.last().cloned().unwrap_or_default();
+        let base = output.path().last().cloned().unwrap_or_default();
         let mut n = 1;
         // Case-insensitive, as Windows clients see the tree.
-        while !taken.insert(fold(&output.path.join("/"))) {
+        while !taken.insert(fold(&output.path().join("/"))) {
             tokio::task::consume_budget().await;
             n += 1;
             let renamed = match base.rsplit_once('.') {
                 Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
                 _ => format!("{base} ({n})"),
             };
-            if let Some(file) = output.path.last_mut() {
+            if let Some(file) = output.path_mut().last_mut() {
                 *file = renamed;
             }
         }
@@ -128,13 +151,13 @@ pub(super) async fn name(outputs: Vec<Output>, release: &str, limit: usize) -> V
 /// nearest folder with a readable name, or the release. Videos with an episode tag, and
 /// their sidecars, keep their names when their folder has videos of different episodes:
 /// one shared name would lose which is which.
-async fn deobfuscate(outputs: &mut [Output], release: &str) {
+async fn deobfuscate<T: Candidate>(outputs: &mut [T], release: &str) {
     // Folders that differ only in case are published as one.
     let folder = |dirs: &[String]| fold(&dirs.join("/"));
     let mut episodes: HashMap<String, HashSet<Vec<u16>>> = HashMap::new();
     for output in outputs.iter() {
         tokio::task::consume_budget().await;
-        let (file, dirs) = output.path.split_last().expect("paths are never empty");
+        let (file, dirs) = output.path().split_last().expect("paths are never empty");
         if names::is_video(file)
             && let Some(episode) = names::episode(file)
         {
@@ -147,7 +170,7 @@ async fn deobfuscate(outputs: &mut [Output], release: &str) {
     let mut renames: Vec<(Vec<String>, String, String)> = Vec::new();
     for output in outputs.iter() {
         tokio::task::consume_budget().await;
-        let (file, dirs) = output.path.split_last().expect("paths are never empty");
+        let (file, dirs) = output.path().split_last().expect("paths are never empty");
         let Some((stem, _)) = file.rsplit_once('.') else {
             continue;
         };
@@ -170,7 +193,10 @@ async fn deobfuscate(outputs: &mut [Output], release: &str) {
     }
     for output in outputs {
         tokio::task::consume_budget().await;
-        let (file, dirs) = output.path.split_last_mut().expect("paths are never empty");
+        let (file, dirs) = output
+            .path_mut()
+            .split_last_mut()
+            .expect("paths are never empty");
         let parent = folder(dirs);
         // Another video's shorter stem, such as `S01`, must not claim the files of `S01.E01`.
         if file

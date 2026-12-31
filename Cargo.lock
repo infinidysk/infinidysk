@@ -1958,6 +1958,7 @@ dependencies = [
  "infinidysk-archive",
  "infinidysk-core",
  "infinidysk-db",
+ "infinidysk-debrid",
  "infinidysk-nntp",
  "infinidysk-par2",
  "infinidysk-stream",
