@@ -716,3 +716,118 @@ async fn a_hosted_file_plays_only_while_its_account_serves() {
     server.stop().await;
     let _ = std::fs::remove_dir_all(home);
 }
+
+#[tokio::test]
+async fn a_file_says_which_account_serves_it_until_it_is_removed() {
+    let library = hosted::Library::torbox(&[hosted::MB]).await;
+    let (torbox, id) = (&library.fake, hosted::ACCOUNT);
+    library.db.close().await;
+    let home = home();
+    let server = Server::start_on(
+        &home,
+        library.url.clone(),
+        &torbox.url(),
+        // Nothing listens on the discard port.
+        "http://127.0.0.1:9",
+    )
+    .await;
+    let accounts = |enabled: Option<bool>| {
+        let account = enabled.map(|enabled| {
+            json!({
+                "id": id, "name": "main", "service": "torbox", "token": torbox.token(),
+                "enabled": enabled,
+            })
+        });
+        json!({"debrid": {"accounts": Vec::from_iter(account)}})
+    };
+    let first = async || server.get("files?path=/content/tv/pack").await["entries"][1].clone();
+
+    // Nobody knows the account yet.
+    let entry = first().await;
+    assert_eq!(entry["name"], "0.mkv", "{entry}");
+    assert_eq!(
+        (&entry["source"], &entry["hosted"]),
+        (&json!("torrent"), &Value::Null)
+    );
+    // The states of Usenet health say nothing about it.
+    assert_eq!(entry["state"], Value::Null);
+
+    let (status, saved) = server.patch(accounts(Some(true))).await;
+    assert_eq!(status, 200, "{saved}");
+    let entry = first().await;
+    let hosted = &entry["hosted"];
+    assert_eq!(
+        (
+            &hosted["account"],
+            &hosted["account_name"],
+            &hosted["service"],
+            &hosted["account_state"]
+        ),
+        (
+            &json!(id),
+            &json!("main"),
+            &json!("torbox"),
+            &json!("ready")
+        )
+    );
+    let page = server.get("files?kind=torrent_file").await;
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["entries"][0]["hosted"]["account"], json!(id));
+    let folder = server.get("files?path=/content/tv").await["entries"][0].clone();
+    assert_eq!(
+        (&folder["source"], &folder["hosted"]),
+        (&Value::Null, &Value::Null)
+    );
+    let link = server
+        .get("files?path=/completed-symlinks/tv/pack&search=0.mkv")
+        .await;
+    assert_eq!(link["entries"][0]["kind"], "symlink", "{link}");
+    assert_eq!(link["entries"][0]["hosted"]["account_name"], "main");
+
+    let file = format!("files/{}", entry["item_id"].as_str().unwrap());
+    let details = server.get(&file).await;
+    assert_eq!(details["entry"]["hosted"], *hosted);
+    assert_eq!(
+        (&details["job"]["id"], &details["job"]["name"]),
+        (&hosted["job"], &json!("pack"))
+    );
+    assert_eq!(details["job"]["status"], "completed");
+    assert_eq!(
+        (&details["has_nzb"], &details["segments"], &details["media"]),
+        (&json!(false), &Value::Null, &Value::Null)
+    );
+    let offered = |details: &Value| {
+        let links = details["links"].as_array().unwrap().clone();
+        links
+            .iter()
+            .any(|l| l.as_str().unwrap().contains("/completed-symlinks/tv/pack/"))
+    };
+    assert!(offered(&details), "{details}");
+
+    for (settings, state, name) in [
+        (accounts(Some(false)), "disabled", json!("main")),
+        (accounts(None), "removed", Value::Null),
+    ] {
+        let (status, saved) = server.patch(settings).await;
+        assert_eq!(status, 200, "{saved}");
+        let hosted = first().await["hosted"].clone();
+        assert_eq!(
+            (&hosted["account_state"], &hosted["account_name"]),
+            (&json!(state), &name)
+        );
+        assert_eq!(hosted["service"], "torbox");
+    }
+
+    // Removing it with its history also ends what the client was offered.
+    let gone = format!("{file}?forget_history=true&files=1");
+    let status = server.send("DELETE", &gone, Value::Null).await.status();
+    assert_eq!(status, 204);
+    let page = server.get("files?kind=torrent_file").await;
+    assert_eq!(page["total"], 1);
+    let other = page["entries"][0]["item_id"].as_str().unwrap().to_owned();
+    let details = server.get(&format!("files/{other}")).await;
+    assert_eq!(details["job"], Value::Null);
+    assert!(!offered(&details), "{details}");
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(home);
+}

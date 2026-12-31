@@ -3302,6 +3302,7 @@ export interface components {
             /** @description An encrypted archive member, decrypted on read. */
             encrypted: boolean;
             health?: components["schemas"]["HealthCheckView"] | null;
+            hosted?: components["schemas"]["HostedFile"] | null;
             /**
              * Format: uuid
              * @description The `/content` item behind this entry.
@@ -3323,6 +3324,7 @@ export interface components {
              * @description Files only.
              */
             size?: number | null;
+            source?: components["schemas"]["FileSource"] | null;
             state?: components["schemas"]["ItemHealth"] | null;
             storage?: components["schemas"]["Storage"] | null;
             /** @description Link target. */
@@ -3336,6 +3338,11 @@ export interface components {
              */
             total: number;
         };
+        /**
+         * @description Where the bytes of a file come from.
+         * @enum {string}
+         */
+        FileSource: "usenet" | "torrent";
         FolderCheck: {
             arr_path: string;
             /** @description Arr root folders inside it, as `<Arr>: <root>`. */
@@ -3458,6 +3465,30 @@ export interface components {
         };
         /** @enum {string} */
         HistoryStatus: "completed" | "failed";
+        /**
+         * @description The debrid side of a torrent file. `GET /api/v1/debrid/accounts` says more about its
+         *     account.
+         */
+        HostedFile: {
+            /**
+             * Format: uuid
+             * @description The account that serves it.
+             */
+            account: string;
+            /** @description The account's name in the settings; absent once it left them. */
+            account_name?: string | null;
+            /**
+             * @description The file plays only while this is `ready`. A spent allowance is `ready` here,
+             *     because files still play then.
+             */
+            account_state: components["schemas"]["DebridState"];
+            /**
+             * Format: uuid
+             * @description The torrent job that published it.
+             */
+            job: string;
+            service: components["schemas"]["DebridService"];
+        };
         ImportReport: {
             /** @description What the import carried over and left behind. */
             report?: string | null;
@@ -3636,6 +3667,7 @@ export interface components {
              * @description Unix milliseconds.
              */
             created_at: number;
+            /** @description The NZB's file name; the name again for a torrent. */
             file_name: string;
             /** Format: uuid */
             id: string;
@@ -5170,7 +5202,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2caaa-10fc-71a4-91fe-8f9dc26245f0
+             * @default 01a2cac4-dc51-74de-881e-be07531cbfe3
              */
             id: string;
             /**

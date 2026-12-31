@@ -2947,6 +2947,11 @@ async fn a_file_without_its_nzb_still_plays_and_offers_no_export() {
             assert_eq!(view["entry"]["size"], data.len(), "{body}");
             assert!(view["segments"]["segments"].as_u64() > Some(0), "{body}");
             assert_eq!(view["has_nzb"], kept, "{body}");
+            assert_eq!(
+                (&view["entry"]["source"], &view["entry"]["hosted"]),
+                (&serde_json::json!("usenet"), &Value::Null)
+            );
+            assert_eq!(view["entry"]["state"], "unchecked", "{body}");
 
             let export = admin_request("GET", &format!("{details}/nzb"), "");
             let (code, body) = send(addr, &export).await;
