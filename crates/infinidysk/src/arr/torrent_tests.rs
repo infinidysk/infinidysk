@@ -172,6 +172,26 @@ async fn somebody_elses_client_is_never_tested() {
     assert_eq!(logins(&rig, &sonarr), [Some(ONE)]);
 }
 
+/// Sportarr and `HolyArrs` never show which login they use, so the app behind one can be them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_of_an_arr_that_cannot_be_matched_looks_fine() {
+    let rig = Rig::new().await;
+    rig.session(1).await;
+    let warnings = async || {
+        let view = serde_json::to_value(rig.qbit.view().await.unwrap()).unwrap();
+        view[0]["warnings"].to_string()
+    };
+    rig.discovery.discover(&[]).await;
+    let lost = warnings().await;
+    assert!(lost.contains("no connected Arr matched it"), "{lost}");
+    for profile in [Profile::Sportarr, Profile::HolyArrs] {
+        let arr = FakeArr::start("links", profile).await;
+        let arrs = std::slice::from_ref(&arr.arr);
+        rig.discovery.discover(arrs).await;
+        assert_eq!(warnings().await, "[]", "{profile:?}");
+    }
+}
+
 /// Two Arrs behind one login would take each other's downloads.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_login_that_two_arrs_share_takes_no_torrents() {

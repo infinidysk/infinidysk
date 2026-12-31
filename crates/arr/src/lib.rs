@@ -479,8 +479,9 @@ fn routes<'a>(
     (categories, uncategorized)
 }
 
-/// Reads one qBittorrent client. Sportarr's are left out: it cannot be asked to test one, so
-/// nothing would prove which login it uses.
+/// Reads one qBittorrent client. Those of link-only profiles are left out, here and in
+/// [`download_clients`]: they cannot be asked to test one, so nothing would prove which login
+/// it uses.
 pub fn qbit_client(client: &Value, profile: Profile) -> Option<QbitClient> {
     /// `initialState` of a client that adds torrents stopped.
     const STOPPED: i64 = 2;

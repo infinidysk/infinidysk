@@ -636,6 +636,12 @@ impl Discovery {
         users.first().copied().filter(|_| users.len() == 1)
     }
 
+    /// Whether an enabled Arr never shows which torrent client it signs in as, see
+    /// [`arr::qbit_client`]. Its imports are found by their library links instead.
+    pub(crate) fn has_unmatched(&self) -> bool {
+        self.lock().values().any(|k| k.arr.profile.link_only())
+    }
+
     /// Whether every enabled Arr was looked at since this app started.
     pub(crate) fn has_looked(&self) -> bool {
         *self.discovered.borrow()
