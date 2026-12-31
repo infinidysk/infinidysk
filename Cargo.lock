@@ -1974,12 +1974,24 @@ dependencies = [
 name = "infinidysk-testkit"
 version = "0.0.0"
 dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "httpdate",
+ "jiff 1.1.1",
  "rcgen",
+ "reqwest",
  "rustls",
+ "serde",
+ "serde_json",
+ "sha1",
  "simd-yenc",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "turmoil",
+ "url",
 ]
 
 [[package]]
