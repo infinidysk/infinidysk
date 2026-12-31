@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 mod arr;
 mod auth;
+mod debrid;
 mod experiments;
 mod health;
 mod imports;
@@ -36,6 +37,7 @@ mod webdav;
 
 pub use self::arr::{ArrInstance, ArrOptions, ArrProfile};
 pub use self::auth::{Auth, AuthMode, Oidc};
+pub use self::debrid::{Debrid, DebridAccount, DebridService, TorrentClient, Torrents};
 pub(crate) use self::experiments::promoted_experiment;
 pub use self::experiments::{EXPERIMENTS, Experiment};
 use self::experiments::{known_experiments, move_opt_ins};
@@ -234,6 +236,8 @@ pub struct Settings {
     pub update: UpdateSettings,
     /// S3-compatible storage for PAR2 repairs and recovery data.
     pub par2_bucket: Par2Bucket,
+    pub debrid: Debrid,
+    pub torrents: Torrents,
     /// Experiments switched on, by name; they apply after a restart.
     #[serde(deserialize_with = "known_experiments")]
     pub experiments: Vec<String>,
@@ -255,6 +259,8 @@ impl Settings {
         out.network.provider_proxy.password = out.network.provider_proxy.password.masked();
         out.imports.strm_key = out.imports.strm_key.masked();
         out.par2_bucket.mask();
+        out.debrid.mask();
+        out.torrents.mask();
         for p in &mut out.providers {
             p.password = p.password.masked();
         }
@@ -301,6 +307,9 @@ impl Settings {
                 a.api_key.restore(&c.api_key);
             }
         }
+        self.debrid.restore(&current.debrid)?;
+        self.torrents
+            .follow(&current.torrents, &self.debrid.accounts);
         Ok(())
     }
 
@@ -488,6 +497,7 @@ impl Settings {
                 ));
             }
         }
+        self.torrents.validate(&self.debrid.accounts)?;
         self.auth.oidc.check_required()?;
         if self.imports.strategy == ImportStrategy::Strm && self.network.public_url.is_empty() {
             return Err(invalid(
@@ -727,7 +737,8 @@ impl Settings {
             }
             a.validate(&ArrInstance::label(i))?;
         }
-        Ok(())
+        self.debrid.check_values()?;
+        self.torrents.check_values()
     }
 }
 
@@ -874,14 +885,19 @@ pub(crate) fn parse_overrides(
         };
         let default = lookup(&defaults, &path).unwrap_or(&Value::Null);
         let mut value = decode_text(&name, &path, default, raw)?;
-        if let [list] = &path[..]
-            && matches!(
-                list.as_str(),
-                "providers" | "arr_instances" | "notification_destinations"
-            )
-            && let Some(entries) = value.as_array_mut()
-        {
-            resolve_env_ids(list, entries)?;
+        for list in ENV_LISTS {
+            let Some(below) = list.strip_prefix(path.join(".").as_str()) else {
+                continue;
+            };
+            // The variable can hold the list itself or the object around it.
+            let entries = if below.is_empty() {
+                Some(&mut value)
+            } else {
+                below.strip_prefix('.').and_then(|key| value.get_mut(key))
+            };
+            if let Some(entries) = entries.and_then(Value::as_array_mut) {
+                resolve_env_ids(list, entries)?;
+            }
         }
         set(&mut tree, &path, value.clone());
         env.push(Override { path, value });
@@ -968,6 +984,16 @@ fn decode_text(name: &str, path: &[String], default: &Value, raw: String) -> Res
     }
 }
 
+/// Lists whose entries have an id. An entry of a variable that leaves it out gets one
+/// from its name, the same at every start.
+const ENV_LISTS: [&str; 5] = [
+    "providers",
+    "arr_instances",
+    "notification_destinations",
+    "debrid.accounts",
+    "torrents.clients",
+];
+
 /// The namespace and key format are persistent: quotas and Arr webhooks use these IDs.
 fn resolve_env_ids(list: &str, entries: &mut [Value]) -> Result<(), Error> {
     const NAMESPACE: Uuid = uuid::uuid!("13428296-ca9c-44e3-8440-2056062debab");
@@ -981,10 +1007,11 @@ fn resolve_env_ids(list: &str, entries: &mut [Value]) -> Result<(), Error> {
             }
             continue;
         }
-        let fields: &[&str] = if list == "providers" {
-            &["name", "profile", "hostname"]
-        } else {
-            &["name"]
+        let fields: &[&str] = match list {
+            "providers" => &["name", "profile", "hostname"],
+            // The username is what an app keeps when its name here changes.
+            "torrents.clients" => &["username"],
+            _ => &["name"],
         };
         let Some((field, key)) = fields.iter().find_map(|&field| {
             let key = entry.get(field)?.as_str()?;
@@ -1243,6 +1270,12 @@ impl ConfigStore {
     /// Dotted paths fixed by environment variables.
     pub fn locked(&self) -> impl Iterator<Item = String> + '_ {
         self.env.iter().map(|o| o.path.join("."))
+    }
+
+    /// Whether variables define the debrid accounts, so that a token can change without a
+    /// save that asks whose it is.
+    pub(crate) fn owns_debrid_accounts(&self) -> bool {
+        self.env_owns(["debrid", "accounts"])
     }
 
     fn env_sets<const N: usize>(&self, path: [&str; N]) -> bool {
@@ -1670,6 +1703,11 @@ fn effective(
         set(&mut tree, &o.path, o.value.clone());
     }
     let mut settings: Settings = serde_json::from_value(tree)?;
+    if !overrides_path(env, &["torrents", "clients"]) {
+        settings
+            .torrents
+            .drop_missing_accounts(&settings.debrid.accounts);
+    }
     settings.validate_in(default_cache_dir)?;
     check_rc_url_override(stored, env, &settings.rclone_rc)?;
     check_proxy_override(stored, env, &settings.network.provider_proxy)?;
