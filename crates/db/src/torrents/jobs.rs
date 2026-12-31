@@ -34,11 +34,6 @@ pub struct NewTorrentJob<'a> {
     pub total_bytes: u64,
     /// The submitted magnet and sanitized torrent, as the caller's versioned blob.
     pub source: &'a [u8],
-    /// The remote change to make right after. The job starts with it recorded and holds
-    /// the claim on its torrent, unless another job holds that: then it starts as
-    /// [`TorrentState::Submitted`] and the worker takes the claim later. As after
-    /// [`Db::begin_torrent_change`], it is not due for [`TORRENT_LEASE_MS`].
-    pub change: Option<TorrentChange<'a>>,
 }
 
 /// A change to the account that is about to be sent.
@@ -277,10 +272,10 @@ impl Db {
         const INSERT: &str = concat!(
             "INSERT INTO torrent_jobs (id, created_at, updated_at, origin, client_id, \
              arr_instance, info_hash, generation, account_id, downloads, category, \
-             submitted_category, name, name_folded, selection, state, intent, intent_at, \
-             intent_known, retry_at, total_bytes, client_visible, history_visible) \
-             VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, $14, $15, \
-             $16, $17, $18, $19, TRUE, TRUE) ON CONFLICT DO NOTHING RETURNING ",
+             submitted_category, name, name_folded, selection, state, total_bytes, \
+             client_visible, history_visible) \
+             VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13, 0, $14, \
+             TRUE, TRUE) ON CONFLICT DO NOTHING RETURNING ",
             job_columns!()
         );
         /// Each round but the last lost to a submission that committed meanwhile.
@@ -289,7 +284,6 @@ impl Db {
              WHERE info_hash = $1 AND client_id IS NOT DISTINCT FROM $2";
         let hash = new.info_hash.to_string();
         let selection = new.selection.map(stored_selection);
-        let known = new.change.map_or(Ok(None), TorrentChange::known)?;
         let postgres = self.is_postgres();
         let submission = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
@@ -328,14 +322,6 @@ impl Db {
                         TorrentSubmission::Conflict(job)
                     });
                 }
-                let holder: Option<Uuid> = sqlx::query_scalar(CLAIMED_BY)
-                    .bind(new.account)
-                    .bind(&hash)
-                    .bind(new.id.0)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                let change = new.change.filter(|_| holder.is_none());
-                let state = change.map_or(TorrentState::Submitted, TorrentChange::state);
                 let last: Option<i64> = sqlx::query_scalar(LAST_GENERATION)
                     .bind(&hash)
                     .bind(new.client)
@@ -355,16 +341,11 @@ impl Db {
                     .bind(new.name)
                     .bind(fold(new.name))
                     .bind(&selection)
-                    .bind(state as i16)
-                    .bind(change.map(|c| c.intent() as i16))
-                    .bind(change.map(|_| new.created_at))
-                    .bind(change.and(known.as_deref()))
-                    .bind(change.map(|_| new.created_at.saturating_add(TORRENT_LEASE_MS)))
                     .bind(new.total_bytes.cast_signed())
                     .fetch_optional(&mut *tx)
                     .await?;
-                // Nothing stored: a submission that committed meanwhile holds the torrent
-                // or the claim, and the next round reads it.
+                // Nothing stored: a submission that committed meanwhile holds the torrent, and
+                // the next round reads it.
                 let Some(row) = stored else { continue };
                 sqlx::query("INSERT INTO torrent_sources (job_id, data) VALUES ($1, $2)")
                     .bind(new.id.0)
@@ -523,8 +504,9 @@ impl Db {
         Ok(Some(TorrentStamp { state, ..*stamp }))
     }
 
-    /// Stores how far a remote download got. `false`, changing nothing, when the job moved
-    /// on. Sends no change notice: a download reports every few seconds.
+    /// Stores how far a remote download got. The service answered, so earlier failures no
+    /// longer count and their reason goes. `false`, changing nothing, when the job moved on.
+    /// Sends no change notice: a download reports every few seconds.
     pub async fn note_torrent_progress(
         &self,
         stamp: &TorrentStamp,
@@ -534,9 +516,10 @@ impl Db {
     ) -> Result<bool, Error> {
         const PROGRESS: &str = concat!(
             "UPDATE torrent_jobs SET done_bytes = $4, total_bytes = $5, updated_at = $6, \
+             retry_at = NULL, attempts = 0, last_error = NULL, \
              progress_at = CASE WHEN $4 > done_bytes THEN $6 ELSE progress_at END WHERE ",
             stamped!(),
-            " AND state = 3"
+            " AND state IN (2, 3)"
         );
         let changed = on!(self, pool => sqlx::query(PROGRESS)
             .bind(stamp.id.0)

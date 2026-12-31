@@ -138,7 +138,6 @@ fn torrent(client: Option<Uuid>, account: Uuid, n: u8, at: i64) -> NewTorrentJob
         selection: None,
         total_bytes: 0,
         source: b"source",
-        change: None,
     }
 }
 

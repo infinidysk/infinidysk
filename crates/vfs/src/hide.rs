@@ -465,7 +465,6 @@ mod tests {
                 selection: None,
                 total_bytes: 0,
                 source: b"",
-                change: None,
             })
             .await
             .unwrap();

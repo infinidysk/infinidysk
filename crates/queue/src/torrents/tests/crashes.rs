@@ -116,6 +116,8 @@ async fn stop_and_go_on(rig: Rig, point: Point, strm: bool, downloads: bool) {
             "{case}: {reason}"
         );
         assert!(rig.fake.items().is_empty() && job.client_visible, "{case}");
+        // The worker looks once more right after the failure. Then a retry may add again.
+        second.settle_all().await;
         second.retry(id).await.unwrap().unwrap();
         job = second.finish_job(id).await;
     }

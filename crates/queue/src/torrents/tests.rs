@@ -292,8 +292,9 @@ impl CommittedReader for Reads {
             let item = self.db.item_by_path(file.path).await.unwrap();
             let item = item.ok_or_else(|| lost("no such path"))?;
             assert_eq!((item.id, item.size), (file.item, Some(file.size)));
-            if let Some(path) = file.handoff {
-                assert!(Path::new(path).exists(), "{path}");
+            if let Some(strm) = file.strm {
+                assert!(Path::new(strm.path).starts_with(strm.root), "{strm:?}");
+                assert!(Path::new(strm.path).exists(), "{strm:?}");
             }
             let hosted = self.db.torrent_file(file.item).await.unwrap().unwrap();
             // One service lists the top folder and the other does not.

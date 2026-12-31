@@ -95,17 +95,23 @@ async fn two_workers_send_one_add() {
                 .count();
             assert_eq!(taken, 1, "{a:?} {b:?}");
 
-            // Two clients with the same torrent, in one go with their submission.
+            // The jobs of two clients with the same torrent.
             let account = Uuid::now_v7();
-            let mut left = torrent(Some(Uuid::now_v7()), account, n, 100);
-            let mut right = torrent(Some(Uuid::now_v7()), account, n, 100);
-            (left.change, right.change) = (Some(add), Some(add));
+            let left = torrent(Some(Uuid::now_v7()), account, n, 100);
+            let right = torrent(Some(Uuid::now_v7()), account, n, 100);
             let (left, right) = tokio::join!(created(db, &left), created(db, &right));
-            let claims = [&left, &right]
-                .iter()
-                .filter(|j| j.intent.is_some())
-                .count();
-            assert_eq!(claims, 1);
+            let (left, right) = (left.stamp(), right.stamp());
+            let (a, b) = tokio::join!(
+                db.begin_torrent_change(&left, add, 200),
+                db.begin_torrent_change(&right, add, 200),
+            );
+            let (a, b) = (a.expect("begin"), b.expect("begin"));
+            let one = matches!(
+                (a, b),
+                (TorrentClaim::Taken(_), TorrentClaim::Held(_))
+                    | (TorrentClaim::Held(_), TorrentClaim::Taken(_))
+            );
+            assert!(one, "{a:?} {b:?}");
 
             // One client twice: one job.
             let client = Uuid::now_v7();

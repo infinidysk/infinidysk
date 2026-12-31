@@ -243,23 +243,19 @@ async fn one_job_at_a_time_changes_a_torrent_on_an_account() {
     for f in fixtures().await {
         let db = &f.db;
         let (a, b, account) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-        let mut new = torrent(Some(a), account, 1, 100);
-        new.change = Some(TorrentChange::Add {
+        let first = created(db, &torrent(Some(a), account, 1, 100)).await;
+        let known = TorrentChange::Add {
             known: &["user's own", "older"],
-        });
-        let first = created(db, &new).await;
+        };
+        let begun = db.begin_torrent_change(&first.stamp(), known, 105).await;
+        assert!(matches!(begun, Ok(TorrentClaim::Taken(_))));
+        let first = job(db, first.id).await;
         assert_eq!(first.state, TorrentState::Adding);
-        assert_eq!(first.intent, Some((TorrentIntent::Add, 100)));
+        assert_eq!(first.intent, Some((TorrentIntent::Add, 105)));
         assert_eq!(first.known_remotes, ["user's own", "older"]);
 
         // The second client's job is stored, but its add has to wait.
-        let mut new = torrent(Some(b), account, 1, 110);
-        new.change = Some(TorrentChange::Add { known: &[] });
-        let second = created(db, &new).await;
-        assert_eq!(
-            (second.state, second.intent),
-            (TorrentState::Submitted, None)
-        );
+        let second = created(db, &torrent(Some(b), account, 1, 110)).await;
         let begin_second = async || {
             db.begin_torrent_change(&second.stamp(), TorrentChange::Add { known: &[] }, 120)
                 .await
@@ -715,13 +711,11 @@ async fn a_change_that_was_just_sent_is_not_sent_again() {
             let jobs = db.unsettled_torrents(now).await.expect("query");
             jobs.into_iter().map(|j| j.id).collect::<Vec<_>>()
         };
-        let mut new = torrent(Some(client), account, 1, 1000);
-        new.change = Some(TorrentChange::Add { known: &[] });
-        let sent = created(db, &new).await;
-        assert_eq!(due(60_999).await, []);
-        assert_eq!(due(61_000).await, [sent.id], "its caller is gone");
+        let sent = created(db, &torrent(Some(client), account, 1, 1000)).await;
+        assert_eq!(due(1000).await, [sent.id]);
         let stamp = begin(db, &sent.stamp(), 2000).await;
         assert_eq!(due(61_999).await, []);
+        assert_eq!(due(62_000).await, [sent.id], "its caller is gone");
         let step = TorrentStep::to(TorrentWork::Resolving);
         let stamp = db
             .advance_torrent(&stamp, &step, 2100)
@@ -1018,6 +1012,34 @@ async fn a_clock_starts_with_each_state_and_after_each_hold() {
                 .expect("query");
         }
         assert_eq!(clock().await, Some(1100));
+        f.close().await;
+    }
+}
+
+/// The first good answer ends what earlier failures left behind.
+#[tokio::test]
+async fn an_answer_clears_what_failed_before() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let job = created(db, &torrent(None, Uuid::now_v7(), 1, 100)).await;
+        let mut stamp = begin(db, &job.stamp(), 200).await;
+        for to in [TorrentWork::Resolving, TorrentWork::Downloading] {
+            let moved = db.advance_torrent(&stamp, &TorrentStep::to(to), 300).await;
+            stamp = moved.expect("query").expect("current");
+            assert!(
+                db.delay_torrent(&stamp, 900, "down", 400)
+                    .await
+                    .expect("query")
+            );
+            let noted = db.note_torrent_progress(&stamp, 0, 10, 500).await;
+            assert!(noted.expect("query"));
+            let now = super::job(db, job.id).await;
+            assert_eq!(
+                (now.retry_at, now.attempts, now.last_error),
+                (None, 0, None)
+            );
+            assert_eq!(now.progress_at, Some(300), "nothing new arrived");
+        }
         f.close().await;
     }
 }

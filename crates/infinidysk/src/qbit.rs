@@ -742,7 +742,6 @@ impl Qbit {
                     source: &source
                         .encode()
                         .map_err(|error: blob::Error| Refusal::Asked(error.to_string()))?,
-                    change: None,
                 },
                 &reason,
             )

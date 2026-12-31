@@ -2,7 +2,6 @@
 
 use std::fmt::Write as _;
 
-use infinidysk_core::torrent::{Reservation, ReservedFile};
 use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_testkit::debrid::{HostFault, Shape, Stage, Target, When};
 use infinidysk_testkit::{LoopbackServer, post};
@@ -44,7 +43,10 @@ async fn files_are_written_with_the_bytes_of_the_torrent() {
             assert!(notes.is_empty(), "{notes:?}");
         } else {
             assert!(!subtitle.exists());
-            assert!(notes[0].contains("without 1 subtitle file of"), "{notes:?}");
+            assert!(
+                notes[0].starts_with("Without 1 subtitle file of"),
+                "{notes:?}"
+            );
             assert_eq!(job.last_error, None, "it is no failure");
         }
         // Each pointer names the item that serves its file.
@@ -308,44 +310,6 @@ async fn missing_links_are_waited_for() {
     }
 }
 
-/// The copies of one job are held in memory together.
-#[tokio::test(flavor = "multi_thread")]
-async fn copied_subtitles_stay_within_a_limit() {
-    let database = databases().await.swap_remove(0);
-    let rig = Rig::new(database, Options::torbox()).await;
-    rig.hand_off_to(Some("strm"));
-    let torrents = rig.boot();
-    let job = torrents.store(strict(&season("Pack"))).await;
-    let file = |n: u64, size| ReservedFile {
-        item: ItemId::new(),
-        path: vec![format!("{n}.srt")],
-        size,
-        index: None,
-        remote_file_id: n.to_string(),
-        source: vec![format!("{n}.srt")],
-        proof: String::new(),
-    };
-    let mut files: Vec<ReservedFile> = (0..14).map(|n| file(n, 9_500_000)).collect();
-    files.insert(1, file(20, 10_000_001));
-    files.push(file(21, 1_000));
-    let draft = Reservation {
-        category: String::new(),
-        folder: String::new(),
-        folder_id: ItemId::new(),
-        storage: String::new(),
-        root: String::new(),
-        remote_id: String::new(),
-        hash: job.info_hash,
-        files,
-        outputs: Vec::new(),
-    };
-    let copied = torrents.copied(&job, &draft);
-    let left_out: Vec<usize> = (0..copied.len()).filter(|&at| !copied[at]).collect();
-    // Too large by itself, and the first one that no longer fits. A small one still does.
-    assert_eq!(left_out, [1, 14]);
-    rig.database.close().await;
-}
-
 /// A large pack must not use up what the file host and its links allow a player.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_pack_is_verified_with_few_requests() {
@@ -464,10 +428,7 @@ async fn a_sweep_removes_only_what_nobody_can_import_any_more() {
         let torrents = rig.boot();
         let id = torrents.submit(strict(&pack)).await.unwrap().job.id;
         torrents.finish_job(id).await;
-        let sweep = || async {
-            let hold = torrents.queue.hold_publishing().await;
-            torrents.queue.sweep_torrent_handoffs(&hold).await.unwrap();
-        };
+        let sweep = || async { torrents.queue.sweep_torrent_handoffs().await.unwrap() };
         sweep().await;
         torrents.detach(SONARR, &[id]).await.unwrap();
         sweep().await;

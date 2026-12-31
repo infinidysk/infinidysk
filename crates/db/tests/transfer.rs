@@ -182,7 +182,20 @@ fn torrent(id: JobId, client: uuid::Uuid, account: uuid::Uuid, at: i64) -> NewTo
         selection: Some(&[0, 1]),
         total_bytes: 20,
         source: b"source",
-        change: Some(TorrentChange::Add { known: &["other"] }),
+    }
+}
+
+/// Submits [`torrent`] with an add that has no answer yet, so it holds the claim.
+async fn claim_torrent(db: &Db, new: &NewTorrentJob<'_>) -> TorrentStamp {
+    let TorrentSubmission::Created(job) = db.submit_torrent(new).await.expect("submit") else {
+        panic!("not created")
+    };
+    let add = TorrentChange::Add { known: &["other"] };
+    let stamp = job.stamp();
+    let begun = db.begin_torrent_change(&stamp, add, new.created_at);
+    match begun.await.expect("begin") {
+        TorrentClaim::Taken(stamp) => stamp,
+        other => panic!("not claimed: {other:?}"),
     }
 }
 
@@ -193,17 +206,14 @@ async fn reserve_torrent(
     parent: &Item,
     name: &str,
 ) -> (TorrentStamp, Item) {
-    let TorrentSubmission::Created(job) = db.submit_torrent(new).await.expect("submit") else {
-        panic!("not created")
-    };
-    assert!(job.intent.is_some(), "it holds the claim");
+    let stamp = claim_torrent(db, new).await;
     let step = TorrentStep {
         remote_id: Some("remote"),
         manifest: Some(b"layout"),
         ..TorrentStep::to(TorrentWork::Verifying)
     };
     let stamp = db
-        .advance_torrent(&job.stamp(), &step, new.created_at + 1)
+        .advance_torrent(&stamp, &step, new.created_at + 1)
         .await
         .expect("advance")
         .expect("current");

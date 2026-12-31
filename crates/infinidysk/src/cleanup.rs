@@ -63,13 +63,10 @@ pub async fn run(
             drop(writing);
             let writing = db.write_permit().await;
             handoff.sweep(&db).await;
-            // No torrent may take over a path between the look and the removal.
-            let publishing = queue.hold_publishing().await;
-            if let Err(error) = queue.sweep_torrent_handoffs(&publishing).await {
+            drop(writing);
+            if let Err(error) = queue.sweep_torrent_handoffs().await {
                 warn!(reason = %error, "could not sweep the handed-off files of torrents");
             }
-            drop(publishing);
-            drop(writing);
             last = now_ms();
             continue;
         }
