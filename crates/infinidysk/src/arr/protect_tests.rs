@@ -1614,6 +1614,32 @@ async fn a_stuck_torrent_is_reported_and_never_touched() {
         .await;
         assert_eq!(stuck(&entries).await, 1);
         assert_eq!(stuck(&[entry(hash(1), "another")]).await, 0);
+        // The Arr keeps one that failed as a warning without a message, and never lets go of it.
+        let broken = infinidysk_arr::queue::Entry {
+            status: "warning".into(),
+            state: "downloading".into(),
+            messages: Vec::new(),
+            ..entry(hash(3), "torrents")
+        };
+        let failed = rig.torrent(Some(arr), "lost pack", 3).await;
+        assert_eq!(
+            stuck(std::slice::from_ref(&broken)).await,
+            0,
+            "it may resume"
+        );
+        let stamp = rig.db.torrent_job(failed).await.unwrap().unwrap().stamp();
+        let reason = "The service lost it.";
+        let ended = rig.db.fail_torrent(&stamp, reason, false, now_ms()).await;
+        assert!(ended.unwrap());
+        let shown = rig
+            .discovery
+            .stuck_torrents(&rig.db, &arr.arr, &names, &[broken])
+            .await;
+        let issue = ArrQueueIssue::Download {
+            title: "pack".into(),
+            messages: vec![reason.into()],
+        };
+        assert_eq!(shown, [issue]);
         let acted = rig
             .discovery
             .settle(&rig.db, &arr.arr, &names, entries.to_vec(), None)
