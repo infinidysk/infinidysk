@@ -10,29 +10,31 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Number, Value};
 
-use crate::api::{Answer, Api, count, unix};
+use crate::api::{Answer, Api, Rates, count, unix};
 use crate::error::{Error, explanation};
-use crate::gate::{Limits, Urgency};
+use crate::gate::Limits;
 use crate::listing::{Entries, Listed, whole};
-use crate::net::retry_after;
+use crate::net::Fault;
 use crate::remote::{
     FileRef, FileState, Lookup, Profile, Remote, RemoteFile, RemoteId, RemoteState, split_path,
 };
 
 pub(crate) const ORIGIN: &str = "https://api.torbox.app/";
-/// The documented limit is 300 calls a minute. This starts at most 280.
-pub(crate) const LIMITS: Limits = Limits {
-    concurrent: 4,
-    every: Duration::from_millis(250),
-    burst: 40,
+/// The documented limit is 300 calls a minute. This starts at most 280. New links ran into
+/// a tighter limit once: about 100 in 5 minutes, then 5 minutes of nothing.
+pub(crate) const RATES: Rates = Rates {
+    total: Limits {
+        concurrent: 4,
+        every: Duration::from_millis(250),
+        burst: 40,
+    },
+    links: ("requestdl", Limits::rate(Duration::from_secs(5), 40)),
 };
 /// The most items a list returns by default.
 const LIST: u64 = 1000;
 /// Prefix of our id for a torrent that waits in the service's own queue. It has no item
 /// yet, so the id carries the info hash that will find it.
 const QUEUED: &str = "queued:";
-/// Pause after a "too many requests" that does not say how long.
-const PAUSE: Duration = Duration::from_mins(1);
 
 /// The shape of every answer.
 #[derive(Deserialize)]
@@ -44,18 +46,20 @@ struct Envelope {
     data: Value,
 }
 
-/// Sends `request`. `None` is the documented answer for "worked, but there is nothing".
+/// Sends `request`, which counts for `path`. `None` is the documented answer for "worked,
+/// but there is nothing".
 async fn call<T: DeserializeOwned>(
-    api: &Api,
-    urgency: &Urgency,
+    api: Api<'_>,
+    path: &'static str,
     request: RequestBuilder,
 ) -> Result<Option<T>, Error> {
-    let answer = api.send(urgency, request).await?;
-    let error = match answer.json::<Envelope>() {
+    let answer = api.send(path, request).await?;
+    match answer.json::<Envelope>() {
         Some(e) if e.success && answer.status.is_success() && e.error.is_none() => {
-            return serde_json::from_value(e.data)
+            api.line.verified();
+            serde_json::from_value(e.data)
                 .map(Some)
-                .map_err(|_| Error::Malformed("data that does not match its documentation"));
+                .map_err(|_| Error::Malformed("data that does not match its documentation"))
         }
         Some(e)
             if e.success
@@ -63,28 +67,25 @@ async fn call<T: DeserializeOwned>(
                 && e.error.as_deref() == Some("ITEM_NOT_FOUND")
                 && e.data.is_null() =>
         {
-            return Ok(None);
+            api.line.verified();
+            Ok(None)
         }
-        Some(e) => refusal(api, &answer, &e),
-        None if answer.status == StatusCode::TOO_MANY_REQUESTS => throttled(&answer),
-        None => answer.unexplained(),
-    };
-    Err(error)
-}
-
-fn throttled(answer: &Answer) -> Error {
-    Error::Throttled {
-        after: retry_after(&answer.headers).unwrap_or(PAUSE),
+        Some(e) => Err(refusal(api, &answer, &e)),
+        None if answer.status == StatusCode::TOO_MANY_REQUESTS => Err(api.throttled(&answer)),
+        None => Err(answer.unexplained()),
     }
 }
 
-/// The error behind a documented error name.
-fn refusal(api: &Api, answer: &Answer, envelope: &Envelope) -> Error {
+/// The error behind a documented error name. The status says less: errors of the user can
+/// come with 500.
+fn refusal(api: Api<'_>, answer: &Answer, envelope: &Envelope) -> Error {
     let detail = envelope.detail.as_deref().unwrap_or_default();
-    let say =
-        |otherwise: &str| explanation(detail, api.token()).unwrap_or_else(|| otherwise.to_owned());
+    let say = |otherwise: &str| {
+        explanation(detail, api.line.token()).unwrap_or_else(|| otherwise.to_owned())
+    };
     match envelope.error.as_deref().unwrap_or_default() {
-        "NO_AUTH" | "BAD_TOKEN" | "AUTH_ERROR" => Error::Unauthorized,
+        "NO_AUTH" | "BAD_TOKEN" => Error::Unauthorized,
+        "AUTH_ERROR" => api.line.unverified(),
         "PLAN_RESTRICTED_FEATURE" | "UPGRADE_REQUIRED" | "VENDOR_DISABLED" => {
             Error::Plan(say("The TorBox plan does not allow this."))
         }
@@ -110,7 +111,7 @@ fn refusal(api: &Api, answer: &Answer, envelope: &Envelope) -> Error {
         "COOLDOWN_LIMIT" => Error::Quota {
             until: unix(envelope.data["cooldown_until"].as_str()),
         },
-        "RATE_LIMIT_EXCEEDED" => throttled(answer),
+        "RATE_LIMIT_EXCEEDED" => api.throttled(answer),
         // A miss for a strict add. Its callers turn it into something else elsewhere.
         "DOWNLOAD_NOT_CACHED" => Error::NotCached,
         // Never proof of absence here: only an item lookup can prove that.
@@ -128,24 +129,19 @@ fn refusal(api: &Api, answer: &Answer, envelope: &Envelope) -> Error {
         | "DOWNLOAD_SERVER_OFFLINE"
         | "LINK_OFFLINE"
         | "TEMPORARILY_DISABLED" => Error::Unavailable(say("TorBox is failing.")),
-        _ if answer.status == StatusCode::TOO_MANY_REQUESTS => throttled(answer),
+        _ if answer.status == StatusCode::TOO_MANY_REQUESTS => api.throttled(answer),
         _ => answer.unexplained(),
     }
 }
 
-/// [`call`] for everything but adds, whose own hourly limit must not hold back a player.
+/// A GET with the token in its header. The last part of `path` names what it counts for.
 async fn ask<T: DeserializeOwned>(
-    api: &Api,
-    urgency: &Urgency,
-    path: &str,
+    api: Api<'_>,
+    path: &'static str,
     query: &[(&str, &str)],
 ) -> Result<Option<T>, Error> {
     let request = api.request(Method::GET, path)?.query(query);
-    let result = call(api, urgency, request).await;
-    if let Err(Error::Throttled { after }) = result {
-        api.pause(after);
-    }
-    result
+    call(api, path, request).await
 }
 
 #[derive(Deserialize)]
@@ -156,8 +152,8 @@ struct User {
     cooldown_until: Option<String>,
 }
 
-pub(crate) async fn profile(api: &Api, urgency: &Urgency) -> Result<Profile, Error> {
-    let user: User = ask(api, urgency, "v1/api/user/me", &[])
+pub(crate) async fn profile(api: Api<'_>) -> Result<Profile, Error> {
+    let user: User = ask(api, "v1/api/user/me", &[])
         .await?
         .ok_or(Error::Malformed("no user for the token"))?;
     // Names and size limits from the API's introduction.
@@ -184,12 +180,12 @@ pub(crate) async fn profile(api: &Api, urgency: &Urgency) -> Result<Profile, Err
 struct Item {
     id: u64,
     hash: Option<String>,
+    alternative_hashes: Option<Vec<String>>,
     name: Option<String>,
     size: Option<Number>,
     progress: Option<Number>,
     download_speed: Option<Number>,
     seeds: Option<Number>,
-    active: Option<bool>,
     download_state: Option<String>,
     download_present: Option<bool>,
     download_finished: Option<bool>,
@@ -207,16 +203,24 @@ struct ItemFile {
 }
 
 /// `item`, or `None` when it names no v1 torrent and so cannot be one of ours.
-fn remote(item: Item) -> Option<Remote> {
+fn remote(api: Api<'_>, item: Item) -> Option<Remote> {
     let hash = item.hash.as_deref()?.parse().ok()?;
-    let state = state(&item);
-    let files = item.files.unwrap_or_default().into_iter();
+    let mut state = state(&item, api.line.token());
+    let files = item.files.unwrap_or_default();
+    if state == RemoteState::Complete && !files.is_empty() && files.iter().all(|f| f.zipped) {
+        state = RemoteState::Failed(
+            "TorBox packed this torrent into an archive, which cannot be played.".to_owned(),
+        );
+    }
+    let others = item.alternative_hashes.unwrap_or_default();
     Some(Remote {
         id: item.id.to_string().into(),
         hash,
+        other_hashes: others.iter().filter_map(|h| h.parse().ok()).collect(),
         name: item.name.unwrap_or_default(),
         state,
         files: files
+            .into_iter()
             // A zipped file is another file than the one in the torrent.
             .filter(|f| !f.zipped)
             .map(|f| RemoteFile {
@@ -230,34 +234,33 @@ fn remote(item: Item) -> Option<Remote> {
     })
 }
 
-fn state(item: &Item) -> RemoteState {
-    const FAILED: &str = "TorBox could not fetch the torrent.";
+/// The two flags decide whether an item is ready. Its word is no help there: finished items
+/// are called "stalled" too. An item can be finished for a while before its files are
+/// present, and its progress can go back in that time.
+fn state(item: &Item, token: &str) -> RemoteState {
     let finished = item.download_finished == Some(true);
     let text = item.download_state.as_deref().unwrap_or_default();
-    let lower = text.to_ascii_lowercase();
-    if finished && item.download_present == Some(true) {
-        RemoteState::Complete
-    } else if lower.starts_with("failed") || matches!(lower.as_str(), "error" | "missingfiles") {
-        // The state is one of a few documented words, but only the service knows which.
-        RemoteState::Failed(explanation(text, "").map_or_else(
-            || FAILED.to_owned(),
-            |state| format!("TorBox reports \"{state}\"."),
-        ))
-    } else if finished && item.active != Some(true) {
-        RemoteState::Failed("TorBox no longer holds the finished files.".to_owned())
-    } else if matches!(lower.as_str(), "metadl" | "checkingresumedata") {
-        RemoteState::Resolving
-    } else {
-        let total = count(item.size.as_ref());
-        // From 0 to 1.
-        let progress = item.progress.as_ref().and_then(Number::as_f64);
-        let permille = Number::from_f64(progress.unwrap_or(0.0).clamp(0.0, 1.0) * 1000.0);
-        RemoteState::Downloading {
-            done: total / 1000 * count(permille.as_ref()),
-            total,
-            speed: count(item.download_speed.as_ref()),
-            seeds: u32::try_from(count(item.seeds.as_ref())).unwrap_or(u32::MAX),
+    match (text.to_ascii_lowercase().as_str(), finished) {
+        (_, true) if item.download_present == Some(true) => return RemoteState::Complete,
+        ("expired" | "reported missing", true) => return RemoteState::Expired,
+        ("metadl" | "checking" | "checkingresumedata", false) => return RemoteState::Resolving,
+        (word, false) if word.starts_with("failed") || matches!(word, "error" | "missingfiles") => {
+            return RemoteState::Failed(explanation(text, token).map_or_else(
+                || "TorBox could not fetch the torrent.".to_owned(),
+                |state| format!("TorBox reports \"{state}\"."),
+            ));
         }
+        _ => {}
+    }
+    let total = count(item.size.as_ref());
+    // From 0 to 1.
+    let progress = item.progress.as_ref().and_then(Number::as_f64);
+    let permille = Number::from_f64(progress.unwrap_or(0.0).clamp(0.0, 1.0) * 1000.0);
+    RemoteState::Downloading {
+        done: total / 1000 * count(permille.as_ref()),
+        total,
+        speed: count(item.download_speed.as_ref()),
+        seeds: u32::try_from(count(item.seeds.as_ref())).unwrap_or(u32::MAX),
     }
 }
 
@@ -267,30 +270,31 @@ fn number(id: &str) -> Result<u64, Error> {
         .map_err(|_| Error::Malformed("an id that is no TorBox id"))
 }
 
-pub(crate) async fn lookup(api: &Api, urgency: &Urgency, id: &RemoteId) -> Result<Lookup, Error> {
+pub(crate) async fn lookup(api: Api<'_>, id: &RemoteId) -> Result<Lookup, Error> {
     if let Some(hash) = id.as_str().strip_prefix(QUEUED) {
         let hash = hash
             .parse()
             .map_err(|_| Error::Malformed("an id that is no TorBox id"))?;
-        return started(api, urgency, hash).await;
+        return started(api, hash).await;
     }
-    let id = number(id.as_str())?.to_string();
-    let query = [("id", id.as_str()), ("bypass_cache", "true")];
-    let Some(item) = ask::<Item>(api, urgency, "v1/api/torrents/myitem", &query).await? else {
-        return Ok(Lookup::Gone);
+    let number = number(id.as_str())?.to_string();
+    let query = [("id", number.as_str()), ("bypass_cache", "true")];
+    let Some(item) = ask::<Item>(api, "v1/api/torrents/myitem", &query).await? else {
+        return api.line.unknown(id);
     };
-    if item.id.to_string() != id {
+    if item.id.to_string() != number {
         return Err(Error::Malformed("another item than the requested one"));
     }
-    remote(item)
+    remote(api, item)
+        .ok_or(Error::Malformed("an item without an info hash"))?
+        .with_distinct_files()
         .map(Lookup::Found)
-        .ok_or(Error::Malformed("an item without an info hash"))
 }
 
 /// What became of a torrent that waited in the service's queue. Leaving the queue without
 /// an item proves nothing, so this is never [`Lookup::Gone`].
-async fn started(api: &Api, urgency: &Urgency, hash: InfoHash) -> Result<Lookup, Error> {
-    let mut found = Box::pin(find(api, urgency, hash)).await?;
+async fn started(api: Api<'_>, hash: InfoHash) -> Result<Lookup, Error> {
+    let mut found = Box::pin(find(api, hash)).await?;
     // An item goes before a queue entry of the same torrent.
     found.sort_by_key(|r| r.id.as_str().starts_with(QUEUED));
     found.into_iter().next().map(Lookup::Found).ok_or_else(|| {
@@ -300,8 +304,7 @@ async fn started(api: &Api, urgency: &Urgency, hash: InfoHash) -> Result<Lookup,
 
 /// Items `offset..` of the list, at most `limit`.
 pub(crate) async fn list(
-    api: &Api,
-    urgency: &Urgency,
+    api: Api<'_>,
     offset: u64,
     limit: u64,
     files: bool,
@@ -314,11 +317,11 @@ pub(crate) async fn list(
         // A routine page may come from the service's cache, as the documentation asks.
         ("bypass_cache", if files { "false" } else { "true" }),
     ];
-    let items: Option<Vec<Item>> = ask(api, urgency, "v1/api/torrents/mylist", &query).await?;
+    let items: Option<Vec<Item>> = ask(api, "v1/api/torrents/mylist", &query).await?;
     let items = items.unwrap_or_default().into_iter();
     let listed = items.map(|item| Listed {
         id: item.id.to_string(),
-        remote: remote(item),
+        remote: remote(api, item),
     });
     Ok((listed.collect(), None))
 }
@@ -332,7 +335,7 @@ struct Waiting {
 }
 
 /// Entries `offset..` of the service's own queue.
-async fn queue(api: &Api, urgency: &Urgency, offset: u64) -> Result<Entries, Error> {
+async fn queue(api: Api<'_>, offset: u64) -> Result<Entries, Error> {
     let (offset, limit) = (offset.to_string(), LIST.to_string());
     let query = [
         ("type", "torrent"),
@@ -340,14 +343,14 @@ async fn queue(api: &Api, urgency: &Urgency, offset: u64) -> Result<Entries, Err
         ("limit", &limit),
         ("bypass_cache", "true"),
     ];
-    let waiting: Option<Vec<Waiting>> =
-        ask(api, urgency, "v1/api/queued/getqueued", &query).await?;
+    let waiting: Option<Vec<Waiting>> = ask(api, "v1/api/queued/getqueued", &query).await?;
     let entries = waiting.unwrap_or_default().into_iter();
     let listed = entries.map(|entry| Listed {
         id: entry.id.to_string(),
         remote: entry.hash.and_then(|h| h.parse().ok()).map(|hash| Remote {
             id: queued(hash),
             hash,
+            other_hashes: Vec::new(),
             name: entry.name.unwrap_or_default(),
             state: RemoteState::Resolving,
             files: Vec::new(),
@@ -362,18 +365,15 @@ fn queued(hash: InfoHash) -> RemoteId {
 }
 
 /// Everything the account holds of `hash`, with details.
-pub(crate) async fn find(
-    api: &Api,
-    urgency: &Urgency,
-    hash: InfoHash,
-) -> Result<Vec<Remote>, Error> {
+pub(crate) async fn find(api: Api<'_>, hash: InfoHash) -> Result<Vec<Remote>, Error> {
     // The queue goes first: a torrent that starts in between is then in the list.
-    let waiting = whole(LIST, |at| Box::pin(queue(api, urgency, at))).await?;
-    let listed = whole(LIST, |at| Box::pin(list(api, urgency, at, LIST, false))).await?;
+    let waiting = whole(LIST, |at| Box::pin(queue(api, at))).await?;
+    let listed = whole(LIST, |at| Box::pin(list(api, at, LIST, false))).await?;
     let mut found = Vec::new();
     for entry in listed.into_iter().filter_map(|l| l.remote) {
-        if entry.hash == hash
-            && let Lookup::Found(remote) = Box::pin(lookup(api, urgency, &entry.id)).await?
+        if entry.is(hash)
+            && let Lookup::Found(remote) = Box::pin(lookup(api, &entry.id)).await?
+            && remote.is(hash)
         {
             found.push(remote);
         }
@@ -383,19 +383,41 @@ pub(crate) async fn find(
     Ok(found)
 }
 
+/// Whether the service holds `hash` ready. A miss here saves a strict add, which would
+/// spend one of the 60 uncached adds an hour. The answer can name another hash than ours.
+async fn is_cached(api: Api<'_>, hash: InfoHash) -> Result<bool, Error> {
+    let hash = hash.to_string();
+    let query = [("hash", hash.as_str()), ("format", "list")];
+    let held: Option<Value> = ask(api, "v1/api/torrents/checkcached", &query).await?;
+    match held.unwrap_or_default() {
+        Value::Null => Ok(false),
+        Value::Array(held) => Ok(!held.is_empty()),
+        Value::Object(held) => Ok(!held.is_empty()),
+        _ => Err(Error::Malformed("a cache answer that is no list")),
+    }
+}
+
 #[derive(Deserialize)]
 struct Created {
     hash: Option<String>,
+    #[serde(alias = "id")]
     torrent_id: Option<u64>,
     queued_id: Option<u64>,
 }
 
-pub(crate) async fn add(
-    api: &Api,
-    urgency: &Urgency,
-    source: &Source,
-    downloads: bool,
-) -> Result<RemoteId, Error> {
+/// The data of an add: one result, or a list with one.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Outcome {
+    One(Created),
+    List([Created; 1]),
+}
+
+pub(crate) async fn add(api: Api<'_>, source: &Source, downloads: bool) -> Result<RemoteId, Error> {
+    let hash = source.magnet().hash;
+    if !downloads && !is_cached(api, hash).await? {
+        return Err(Error::NotCached);
+    }
     // 3 asks for no seeding. `as_queued` is never sent: it would skip the cache condition.
     let mut form = Form::new().text("seed", "3").text("allow_zip", "false");
     if !downloads {
@@ -408,16 +430,15 @@ pub(crate) async fn add(
         ),
         None => form.text("magnet", source.magnet().to_uri()),
     };
-    let request = api
-        .request(Method::POST, "v1/api/torrents/createtorrent")?
-        .multipart(form);
-    let hash = source.magnet().hash;
-    let created: Created = match call(api, urgency, request).await {
-        Ok(created) => created.ok_or(Error::Malformed("an add without a result"))?,
+    let path = "v1/api/torrents/createtorrent";
+    let request = api.request(Method::POST, path)?.multipart(form);
+    let created = match call(api, path, request).await {
+        Ok(Some(Outcome::One(created) | Outcome::List([created]))) => created,
+        Ok(None) => return Err(Error::Malformed("an add without a result")),
         Err(Error::Plan(why)) => {
             // The same name covers one torrent and the whole account. A listing tells which:
             // it fails with the same error when the plan has no API access.
-            list(api, urgency, 0, 1, false).await?;
+            list(api, 0, 1, false).await?;
             return Err(Error::Refused(why));
         }
         Err(Error::NotCached) if downloads => {
@@ -425,6 +446,7 @@ pub(crate) async fn add(
         }
         Err(error) => return Err(error),
     };
+    // The answer names the torrent we sent, even where the item then shows another hash.
     if created.hash.and_then(|h| h.parse().ok()) != Some(hash) {
         return Err(Error::Malformed("an add of another torrent"));
     }
@@ -437,46 +459,136 @@ pub(crate) async fn add(
 }
 
 /// Whether the item still has `file`. The item detail is all that `TorBox` offers for it.
-pub(crate) async fn check(
-    api: &Api,
-    urgency: &Urgency,
-    file: &FileRef,
-) -> Result<FileState, Error> {
-    match lookup(api, urgency, &file.remote).await? {
+pub(crate) async fn check(api: Api<'_>, file: &FileRef) -> Result<FileState, Error> {
+    match lookup(api, &file.remote).await? {
         Lookup::Gone => Ok(FileState::Missing),
         Lookup::Found(remote) => file.listed(&remote),
     }
 }
 
-/// A new delivery link for `file`, which `binding` proves to be the bound one.
-pub(crate) async fn link(api: &Api, urgency: &Urgency, file: &FileRef) -> Result<Url, Error> {
+/// A new delivery link for `file`, once a lookup proves it to be the bound one.
+pub(crate) async fn link(api: Api<'_>, file: &FileRef) -> Result<Url, Fault> {
     let (item, id) = (number(file.remote.as_str())?, number(file.file.as_str())?);
     // Only this endpoint takes the token in the query. The client follows no redirect and
     // no error repeats a URL, so it stays between us and the service.
     let request = api.plain(Method::GET, "v1/api/torrents/requestdl").query(&[
-        ("token", api.token()),
+        ("token", api.line.token()),
         ("torrent_id", &item.to_string()),
         ("file_id", &id.to_string()),
         ("redirect", "false"),
     ]);
-    let link = async {
-        let link: Result<Option<String>, _> = call(api, urgency, request).await;
-        if let Err(Error::Throttled { after }) = link {
-            api.pause(after);
-        }
-        link
-    };
     // Together, as a player may wait. The lookup decides first: it alone knows the item.
-    let (binding, link) = tokio::join!(lookup(api, urgency, &file.remote), link);
+    let (binding, link) = tokio::join!(
+        lookup(api, &file.remote),
+        call::<String>(api, RATES.links.0, request)
+    );
     match binding? {
-        Lookup::Found(remote) => file.confirm(&remote)?,
-        Lookup::Gone => return Err(Error::Gone),
+        Lookup::Found(remote) => file.confirm_for_link(&remote)?,
+        Lookup::Gone => return Err(Error::Gone.into()),
     }
     let link = match link {
         // The lookup just saw the finished files, so this is not about the torrent.
-        Err(Error::NotCached) => return Err(Error::unavailable("TorBox has no link for the file")),
+        Err(Error::NotCached) => {
+            return Err(Error::unavailable("TorBox has no link for the file").into());
+        }
         link => link?,
     };
     link.and_then(|link| link.parse().ok())
-        .ok_or(Error::Malformed("no file link"))
+        .ok_or(Fault::Other(Error::Malformed("no file link")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// An item as the service sends it, with some fields changed.
+    fn item(changes: &Value) -> Item {
+        let mut item = json!({
+            "id": 7,
+            "hash": "0123456789abcdef0123456789abcdef01234567",
+            "name": "pack",
+            "size": 1000,
+            "progress": 1,
+            "download_state": "cached",
+            "download_present": true,
+            "download_finished": true,
+            "files": [{ "id": 1, "name": "pack/a.mkv", "size": 1000 }],
+        });
+        for (key, value) in changes.as_object().unwrap() {
+            item[key] = value.clone();
+        }
+        serde_json::from_value(item).unwrap()
+    }
+
+    #[test]
+    fn two_flags_decide_what_an_item_is_and_not_its_word() {
+        let state = |changes: Value| state(&item(&changes), "placeholder-token");
+        let unfinished = |word: &str| {
+            state(json!({
+                "download_state": word, "download_present": false, "download_finished": false,
+                "progress": 0.5, "size": -1,
+            }))
+        };
+        let absent = |word: &str| {
+            state(json!({
+                "download_state": word, "download_present": false, "active": false,
+            }))
+        };
+        for word in ["cached", "completed", "stalled (no seeds)", "expired"] {
+            assert_eq!(
+                state(json!({ "download_state": word })),
+                RemoteState::Complete
+            );
+        }
+        for word in ["expired", "reported missing", "Expired"] {
+            assert_eq!(absent(word), RemoteState::Expired, "{word}");
+        }
+        // For some seconds a good download is finished and not there.
+        for word in ["completed", "uploading", "cached", "error"] {
+            assert!(
+                matches!(absent(word), RemoteState::Downloading { .. }),
+                "{word}"
+            );
+        }
+        for word in ["metaDL", "checking", "checkingResumeData"] {
+            assert_eq!(unfinished(word), RemoteState::Resolving, "{word}");
+        }
+        for word in ["stalledDL", "processing", "a new word"] {
+            let state = unfinished(word);
+            assert!(
+                matches!(state, RemoteState::Downloading { total: 0, .. }),
+                "{word}"
+            );
+        }
+        let RemoteState::Failed(why) = unfinished("failed (placeholder-token)") else {
+            panic!("not failed");
+        };
+        assert!(!why.contains("placeholder"), "{why}");
+    }
+
+    #[test]
+    fn adds_answer_in_several_shapes() {
+        let read = |data: Value| {
+            serde_json::from_value(data).map(|outcome| match outcome {
+                Outcome::One(created) | Outcome::List([created]) => {
+                    (created.torrent_id, created.queued_id)
+                }
+            })
+        };
+        for (data, ids) in [
+            (
+                json!({ "torrent_id": 1, "hash": "a", "details": null }),
+                (Some(1), None),
+            ),
+            (json!([{ "id": 2, "hash": "a" }]), (Some(2), None)),
+            (
+                json!({ "queued_id": 3, "hash": "a", "name": "b" }),
+                (None, Some(3)),
+            ),
+        ] {
+            assert_eq!(read(data).unwrap(), ids);
+        }
+        assert!(read(json!([])).is_err());
+    }
 }

@@ -1,6 +1,6 @@
 //! What an account holds, in terms both services share.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -10,6 +10,7 @@ use infinidysk_core::{InfoHash, name};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::Error;
+use crate::net::Fault;
 
 macro_rules! text_id {
     ($(#[$doc:meta])* $name:ident) => {
@@ -54,7 +55,10 @@ pub struct Remote {
     /// The current id. It can differ from the id asked for: a torrent that waited in the
     /// service's own queue gets a new one when it starts.
     pub id: RemoteId,
+    /// The hash the account shows. `TorBox` can show another one than the one added.
     pub hash: InfoHash,
+    /// Other hashes of the same torrent, as `TorBox` lists them.
+    pub other_hashes: Vec<InfoHash>,
     pub name: String,
     pub state: RemoteState,
     /// Every file of the torrent, or nothing while the service does not tell. Real-Debrid
@@ -70,6 +74,7 @@ impl fmt::Debug for Remote {
         f.debug_struct("Remote")
             .field("id", &self.id)
             .field("hash", &self.hash)
+            .field("other_hashes", &self.other_hashes)
             .field("state", &self.state)
             .field("files", &self.files)
             .field("added_at", &self.added_at)
@@ -91,9 +96,12 @@ pub enum RemoteState {
         speed: u64,
         seeds: u32,
     },
-    /// Every selected file can be read.
+    /// Every selected file can be read, as far as the service says. Real-Debrid says it for
+    /// files it has lost too, so [`Account::check`](crate::Account::check) a file.
     Complete,
-    /// The service gave up, in its own words.
+    /// Listed, but the service dropped the files.
+    Expired,
+    /// The item will never have usable files, and why.
     Failed(String),
 }
 
@@ -115,6 +123,24 @@ impl fmt::Debug for RemoteFile {
             .field("size", &self.size)
             .field("selected", &self.selected)
             .finish_non_exhaustive()
+    }
+}
+
+impl Remote {
+    /// Whether this is the torrent `hash`, under any of its hashes.
+    #[must_use]
+    pub fn is(&self, hash: InfoHash) -> bool {
+        self.hash == hash || self.other_hashes.contains(&hash)
+    }
+
+    /// Refuses an item in which one id names two files.
+    pub(crate) fn with_distinct_files(self) -> Result<Self, Error> {
+        let mut ids = HashSet::new();
+        if self.files.iter().all(|file| ids.insert(&file.id)) {
+            Ok(self)
+        } else {
+            Err(Error::Malformed("one id for two files"))
+        }
     }
 }
 
@@ -141,7 +167,10 @@ pub enum FileState {
     /// The service itself said that the item or the file does not exist. Ask again later
     /// before believing it.
     Missing,
-    /// The answer proves neither.
+    /// The service said that it cannot serve the file now. It says so of files that aged
+    /// out, and also during an outage.
+    Unavailable,
+    /// The answer proves nothing.
     Unknown,
 }
 
@@ -217,13 +246,26 @@ impl FromStr for Cursor {
     }
 }
 
+/// Names the remote item and file that bytes came from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Proof(String);
+
+impl Proof {
+    /// The form to store, and to compare with a stored one.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// The one remote file that a hosted file reads.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct FileRef {
     pub hash: InfoHash,
     pub remote: RemoteId,
     pub file: RemoteFileId,
-    /// The path of [`RemoteFile::path`], not the one in the torrent.
+    /// The path of [`RemoteFile::path`], not the one in the torrent. It can also be only the
+    /// end of it, such as the file name alone.
     pub path: Vec<String>,
     pub size: u64,
 }
@@ -254,28 +296,48 @@ impl FileRef {
 
     /// What the detail of its item says about this file, short of its bytes.
     pub(crate) fn listed(&self, remote: &Remote) -> Result<FileState, Error> {
+        if !self.is_in(remote) {
+            return Err(Error::Changed);
+        }
         let listed = remote.files.iter().any(|f| f.id == self.file);
-        if remote.state == RemoteState::Complete && !remote.files.is_empty() && !listed {
-            return Ok(FileState::Missing);
+        match remote.state {
+            RemoteState::Expired => Ok(FileState::Missing),
+            RemoteState::Complete if remote.files.is_empty() => Ok(FileState::Unknown),
+            RemoteState::Complete if !listed => Ok(FileState::Missing),
+            RemoteState::Complete => self.confirm(remote).map(|()| FileState::Present),
+            _ => Ok(FileState::Unknown),
         }
-        match self.confirm(remote) {
-            Ok(()) => Ok(FileState::Present),
-            // Listed, but without its files for now, or for good. Nobody says which.
-            Err(Error::Unavailable(_)) => Ok(FileState::Unknown),
-            Err(error) => Err(error),
-        }
+    }
+
+    fn is_in(&self, remote: &Remote) -> bool {
+        remote.id == self.remote && remote.hash == self.hash
+    }
+
+    /// Names the remote file, to tell later whether two reads were of the same one.
+    pub(crate) fn proof(&self) -> Proof {
+        Proof(format!("{}/{}", self.remote, self.file))
+    }
+
+    /// [`Self::confirm`] for a new link. Without finished files another link is no use, and
+    /// neither is waiting for them within one read.
+    pub(crate) fn confirm_for_link(&self, remote: &Remote) -> Result<(), Fault> {
+        self.confirm(remote).map_err(|error| match error {
+            Error::Unavailable(_) => Fault::Link(error),
+            error => Fault::Other(error),
+        })
     }
 
     /// Checks that `remote` still holds this exact file, ready to read.
     pub(crate) fn confirm(&self, remote: &Remote) -> Result<(), Error> {
-        let same = remote.id == self.remote && remote.hash == self.hash;
-        if same && remote.state != RemoteState::Complete {
+        let same = self.is_in(remote);
+        if same && (remote.state != RemoteState::Complete || remote.files.is_empty()) {
             return Err(Error::unavailable(
                 "the debrid service does not have the finished file right now",
             ));
         }
         let file = remote.files.iter().find(|f| f.id == self.file);
-        match file.filter(|f| same && f.path == self.path && f.size == self.size) {
+        let path = |f: &RemoteFile| !self.path.is_empty() && f.path.ends_with(&self.path);
+        match file.filter(|f| same && path(f) && f.size == self.size) {
             Some(file) if file.selected => Ok(()),
             _ => Err(Error::Changed),
         }
@@ -378,6 +440,7 @@ mod tests {
         Remote {
             id: "1".to_owned().into(),
             hash: InfoHash([7; 20]),
+            other_hashes: vec![InfoHash([9; 20])],
             name: "pack".into(),
             state: RemoteState::Complete,
             files: files
@@ -468,6 +531,16 @@ mod tests {
         let mut moved = good.clone();
         moved.files.swap(0, 1);
         assert_eq!(file.confirm(&moved), Ok(()), "the order says nothing");
+        for (path, kept) in [
+            ("a", true),
+            ("two/a", true),
+            ("one/two/a", false),
+            ("", false),
+        ] {
+            let mut short = file.clone();
+            short.path = split_path(path);
+            assert_eq!(short.confirm(&good).is_ok(), kept, "{path}");
+        }
         for change in [
             (|r| r.hash = InfoHash([8; 20])) as fn(&mut Remote),
             |r| r.id = "2".to_owned().into(),
@@ -483,6 +556,42 @@ mod tests {
         let mut busy = good;
         busy.state = RemoteState::Resolving;
         assert!(matches!(file.confirm(&busy), Err(Error::Unavailable(_))));
+    }
+
+    #[test]
+    fn an_item_says_what_became_of_a_file() {
+        let good = remote(&[("one/a", 1), ("two/a", 1)]);
+        let file = FileRef::new(&good, &good.files[1]);
+        assert_eq!(file.proof().as_str(), "1/1");
+        let check = |change: fn(&mut Remote)| {
+            let mut remote = good.clone();
+            change(&mut remote);
+            file.listed(&remote)
+        };
+        assert_eq!(check(|_| {}), Ok(FileState::Present));
+        assert_eq!(check(|r| r.files.truncate(1)), Ok(FileState::Missing));
+        assert_eq!(
+            check(|r| r.state = RemoteState::Expired),
+            Ok(FileState::Missing)
+        );
+        assert_eq!(
+            check(|r| r.state = RemoteState::Resolving),
+            Ok(FileState::Unknown)
+        );
+        assert_eq!(check(|r| r.files.clear()), Ok(FileState::Unknown));
+        // Another item or torrent proves nothing about this file.
+        for other in [(|r| r.id = "2".to_owned().into()) as fn(&mut Remote), |r| {
+            r.hash = InfoHash([9; 20]);
+        }] {
+            let mut remote = good.clone();
+            other(&mut remote);
+            remote.state = RemoteState::Expired;
+            assert_eq!(file.listed(&remote), Err(Error::Changed));
+        }
+        assert!(good.is(InfoHash([9; 20])) && !good.is(InfoHash([8; 20])));
+        let mut twice = good.clone();
+        twice.files[0].id = twice.files[1].id.clone();
+        assert!(good.with_distinct_files().is_ok() && twice.with_distinct_files().is_err());
     }
 
     #[test]

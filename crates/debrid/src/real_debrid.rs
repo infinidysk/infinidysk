@@ -1,5 +1,7 @@
-//! Real-Debrid, from <https://api.real-debrid.com/>.
+//! Real-Debrid, from <https://api.real-debrid.com/> and from what public clients found out
+//! about it.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use infinidysk_core::InfoHash;
@@ -10,11 +12,11 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Number;
 
-use crate::api::{Answer, Api, count, unix};
-use crate::error::{Error, explanation};
-use crate::gate::{Limits, Urgency};
+use crate::api::{Answer, Api, Rates, count, unix};
+use crate::error::Error;
+use crate::gate::Limits;
 use crate::listing::{Entries, Listed, whole};
-use crate::net::{header, retry_after};
+use crate::net::{Fault, header};
 use crate::remote::{
     FileRef, FileState, Lookup, Profile, Remote, RemoteFile, RemoteFileId, RemoteId, RemoteState,
     compatible, split_path,
@@ -22,69 +24,79 @@ use crate::remote::{
 
 pub(crate) const ORIGIN: &str = "https://api.real-debrid.com/rest/1.0/";
 /// The documented limit is 250 calls a minute, and refused calls count too. This starts at
-/// most 220.
-pub(crate) const LIMITS: Limits = Limits {
-    concurrent: 4,
-    every: Duration::from_millis(333),
-    burst: 40,
+/// most 220, and at most 75 for new links, which have a tighter limit of their own.
+pub(crate) const RATES: Rates = Rates {
+    total: Limits {
+        concurrent: 4,
+        every: Duration::from_millis(333),
+        burst: 40,
+    },
+    links: (
+        "unrestrict/link",
+        Limits::rate(Duration::from_millis(1200), 25),
+    ),
 };
 /// Items per page when the whole list is read.
 const LIST: u64 = 1000;
 const TOTAL: HeaderName = HeaderName::from_static("x-total-count");
-const PAUSE: Duration = Duration::from_mins(1);
-/// Most links opened to find a file whose link is not where the documentation suggests.
+/// Most links opened to find a file whose link is not in its place.
 // ponytail: the place is not remembered, so each new link to such a file searches again.
 const MAX_SEARCH: usize = 64;
+/// The files that get a link of their own. One other selected file, such as a subtitle,
+/// and the service packs the whole selection into one archive.
+const STREAMS: [&str; 15] = [
+    "avi", "flv", "m2ts", "m4v", "mkv", "mov", "mp4", "mpg", "mpeg", "ts", "webm", "wmv", "mp3",
+    "flac", "m4a",
+];
+
+pub(crate) fn streams(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ending)| STREAMS.iter().any(|s| s.eq_ignore_ascii_case(ending)))
+}
 
 const DENIED: &str =
     "Real-Debrid denies this account access. It may be locked or without a premium plan.";
+const BLOCKED: &str = "Real-Debrid refused this torrent. It blocks some torrents for good, and it \
+                       pauses an account for some minutes after many adds.";
 
+/// An error answer. `error` is a slug for programs, so it is never shown to anyone.
 #[derive(Deserialize)]
 struct Problem {
-    error: String,
+    #[serde(rename = "error")]
+    _slug: String,
     error_code: Option<i64>,
 }
 
-/// Sends `request`. Every documented error becomes one of ours.
-async fn call(api: &Api, urgency: &Urgency, request: RequestBuilder) -> Result<Answer, Error> {
-    settled(api, api.send(urgency, request).await?)
+/// Sends `request`, which counts for `path`. Every documented error becomes one of ours.
+async fn call(api: Api<'_>, path: &'static str, request: RequestBuilder) -> Result<Answer, Error> {
+    settled(api, api.send(path, request).await?)
 }
 
-fn settled(api: &Api, answer: Answer) -> Result<Answer, Error> {
+fn settled(api: Api<'_>, answer: Answer) -> Result<Answer, Error> {
     if answer.status.is_success() {
+        api.line.verified();
         return Ok(answer);
     }
-    let error = match answer.json::<Problem>() {
+    Err(match answer.json::<Problem>() {
         Some(problem) => refusal(api, &answer, &problem),
-        None => by_status(&answer),
-    };
-    if let Error::Throttled { after } = error {
-        api.pause(after);
-    }
-    Err(error)
+        None => by_status(api, &answer),
+    })
 }
 
-fn throttled(answer: &Answer) -> Error {
-    Error::Throttled {
-        after: retry_after(&answer.headers).unwrap_or(PAUSE),
-    }
-}
-
-/// The error behind a status that means the same with or without an explanation. The last
-/// two are not in the documentation, but public clients rely on them: too many active
-/// downloads, and a torrent that may not be added.
-fn by_status(answer: &Answer) -> Error {
+/// The error behind a status that means the same with or without an explanation.
+fn by_status(api: Api<'_>, answer: &Answer) -> Error {
     match answer.status.as_u16() {
-        429 => throttled(answer),
+        429 => api.throttled(answer),
+        451 => Error::Refused(BLOCKED.to_owned()),
         509 => Error::Busy,
-        451 => Error::Refused("Real-Debrid does not allow this torrent.".to_owned()),
         _ => answer.unexplained(),
     }
 }
 
-/// The error behind a documented error code, or behind the status without one.
-fn refusal(api: &Api, answer: &Answer, problem: &Problem) -> Error {
+/// The error behind an error code, or behind the status without one.
+fn refusal(api: Api<'_>, answer: &Answer, problem: &Problem) -> Error {
     let plan = |why: &str| Error::Plan(why.to_owned());
+    let refused = |why: &str| Error::Refused(why.to_owned());
     let failing = |why: &str| Error::unavailable(why);
     match problem.error_code {
         Some(8 | 10..=13) => Error::Unauthorized,
@@ -93,26 +105,26 @@ fn refusal(api: &Api, answer: &Answer, problem: &Problem) -> Error {
         Some(14) => plan("Real-Debrid has locked this account."),
         Some(15) => plan("This Real-Debrid account is not activated."),
         Some(22) => plan("Real-Debrid does not allow this account from this IP address."),
-        Some(5 | 34) => throttled(answer),
+        Some(5 | 34) => api.throttled(answer),
         Some(21) => Error::Busy,
         Some(18 | 23 | 36) => Error::Quota { until: None },
-        Some(1 | 2 | 16 | 26 | 28 | 29 | 30 | 35) => {
-            Error::Refused(explanation(&problem.error, api.token()).map_or_else(
-                || "Real-Debrid refused the request.".to_owned(),
-                |why| format!("Real-Debrid refused the request: {why}"),
-            ))
-        }
+        Some(2 | 16) => refused("Real-Debrid did not understand the request."),
+        Some(26 | 29) => refused("This torrent is too large for Real-Debrid."),
+        Some(28) => refused("Real-Debrid does not allow this file."),
+        Some(30) => refused("Real-Debrid could not read this torrent."),
+        Some(35) => refused(BLOCKED),
+        // The item can still say "downloaded" when its file is gone.
+        Some(24) => refused("Real-Debrid no longer has this file."),
         // The torrent runs already, so look before anything else.
         Some(33) => failing("Real-Debrid already has this torrent active"),
         Some(3 | 4 | 37) => failing("Real-Debrid no longer offers this function"),
-        // The item can still say "downloaded" when its file is gone. No use to try again.
-        Some(24) => Error::Refused("Real-Debrid no longer has this file.".to_owned()),
         Some(17 | 19 | 25) => failing("Real-Debrid cannot serve this file right now"),
-        Some(-1 | 6 | 7 | 27 | 31 | 32) => failing("Real-Debrid could not handle the request"),
+        // Also its answer to a selection before it knows the files.
+        Some(-1 | 1 | 6 | 7 | 27 | 31 | 32) => failing("Real-Debrid could not handle the request"),
         _ => match answer.status {
             StatusCode::UNAUTHORIZED => Error::Unauthorized,
             StatusCode::FORBIDDEN => plan(DENIED),
-            _ => by_status(answer),
+            _ => by_status(api, answer),
         },
     }
 }
@@ -130,8 +142,8 @@ struct User {
     expiration: Option<String>,
 }
 
-pub(crate) async fn profile(api: &Api, urgency: &Urgency) -> Result<Profile, Error> {
-    let answer = call(api, urgency, api.request(Method::GET, "user")?).await?;
+pub(crate) async fn profile(api: Api<'_>) -> Result<Profile, Error> {
+    let answer = call(api, "user", api.request(Method::GET, "user")?).await?;
     let user: User = read(&answer)?;
     Ok(Profile {
         user_id: user.id.to_string(),
@@ -184,7 +196,8 @@ fn remote(item: Item) -> Option<Remote> {
         "virus" => failed("found a virus in the torrent"),
         "dead" => failed("found no one who shares the torrent"),
         "error" => failed("failed to fetch the torrent"),
-        // Queued, downloading, compressing and uploading, and any later addition.
+        // Queued, downloading, compressing and uploading, and any later addition. In
+        // "uploading" the progress starts again at 0.
         _ => {
             let total = count(item.bytes.as_ref());
             RemoteState::Downloading {
@@ -199,6 +212,7 @@ fn remote(item: Item) -> Option<Remote> {
     Some(Remote {
         id: item.id.into(),
         hash: item.hash.parse().ok()?,
+        other_hashes: Vec::new(),
         name: name.or(item.filename).unwrap_or_default(),
         state,
         files: item
@@ -226,21 +240,18 @@ fn item_path(prefix: &str, id: &RemoteId) -> Result<String, Error> {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(Error::Malformed("an id that is no Real-Debrid id"));
     }
-    Ok(format!("torrents/{prefix}/{id}"))
+    Ok(format!("{prefix}/{id}"))
 }
 
 /// The item with its host links, or `None` when the service says that it does not exist.
-async fn info(
-    api: &Api,
-    urgency: &Urgency,
-    id: &RemoteId,
-) -> Result<Option<(Remote, Vec<String>)>, Error> {
-    let request = api.request(Method::GET, &item_path("info", id)?)?;
-    let answer = api.send(urgency, request).await?;
+async fn info(api: Api<'_>, id: &RemoteId) -> Result<Option<(Remote, Vec<String>)>, Error> {
+    let path = "torrents/info";
+    let request = api.request(Method::GET, &item_path(path, id)?)?;
+    let answer = api.send(path, request).await?;
     if answer.status == StatusCode::NOT_FOUND
         && answer.json::<Problem>().and_then(|p| p.error_code) == Some(7)
     {
-        return Ok(None);
+        return api.line.unknown(id).map(|_| None);
     }
     let answer = settled(api, answer)?;
     let mut item: Item = read(&answer)?;
@@ -249,30 +260,26 @@ async fn info(
     }
     let links = std::mem::take(&mut item.links);
     remote(item)
+        .ok_or(Error::Malformed("an item without an info hash"))?
+        .with_distinct_files()
         .map(|remote| Some((remote, links)))
-        .ok_or(Error::Malformed("an item without an info hash"))
 }
 
-pub(crate) async fn lookup(api: &Api, urgency: &Urgency, id: &RemoteId) -> Result<Lookup, Error> {
-    let item = info(api, urgency, id).await?;
+pub(crate) async fn lookup(api: Api<'_>, id: &RemoteId) -> Result<Lookup, Error> {
+    let item = info(api, id).await?;
     Ok(item.map_or(Lookup::Gone, |(remote, _)| Lookup::Found(remote)))
 }
 
 /// Items `offset..` of the list, at most `limit`, and the length of the whole list. The
 /// list never names files.
-pub(crate) async fn list(
-    api: &Api,
-    urgency: &Urgency,
-    offset: u64,
-    limit: u64,
-) -> Result<Entries, Error> {
+pub(crate) async fn list(api: Api<'_>, offset: u64, limit: u64) -> Result<Entries, Error> {
     let request = api
         .request(Method::GET, "torrents")?
         .query(&[("offset", offset), ("limit", limit)]);
-    let answer = call(api, urgency, request).await?;
+    let answer = call(api, "torrents", request).await?;
     let total = header(&answer.headers, &TOTAL).and_then(|t| t.parse().ok());
-    // An empty list has no content to send.
-    let items: Vec<Item> = if answer.status == StatusCode::NO_CONTENT && total.unwrap_or(0) == 0 {
+    // An empty page has no content, whatever the total says.
+    let items: Vec<Item> = if answer.status == StatusCode::NO_CONTENT {
         Vec::new()
     } else {
         read(&answer)?
@@ -285,16 +292,13 @@ pub(crate) async fn list(
 }
 
 /// Everything the account holds of `hash`, with details.
-pub(crate) async fn find(
-    api: &Api,
-    urgency: &Urgency,
-    hash: InfoHash,
-) -> Result<Vec<Remote>, Error> {
-    let listed = whole(LIST, |at| Box::pin(list(api, urgency, at, LIST))).await?;
+pub(crate) async fn find(api: Api<'_>, hash: InfoHash) -> Result<Vec<Remote>, Error> {
+    let listed = whole(LIST, |at| Box::pin(list(api, at, LIST))).await?;
     let mut found = Vec::new();
     for entry in listed.into_iter().filter_map(|l| l.remote) {
-        if entry.hash == hash
-            && let Lookup::Found(remote) = lookup(api, urgency, &entry.id).await?
+        if entry.is(hash)
+            && let Lookup::Found(remote) = lookup(api, &entry.id).await?
+            && remote.is(hash)
         {
             found.push(remote);
         }
@@ -309,73 +313,74 @@ struct Created {
 
 /// Adds a torrent that the service may then download. There is no strict form of this, so
 /// a caller without that permission must not get here.
-pub(crate) async fn add(api: &Api, urgency: &Urgency, source: &Source) -> Result<RemoteId, Error> {
-    let request = match source.torrent() {
-        Some(torrent) => api
-            .request(Method::PUT, "torrents/addTorrent")?
-            .body(torrent.to_vec()),
-        None => api
-            .request(Method::POST, "torrents/addMagnet")?
-            .form(&[("magnet", source.magnet().to_uri())]),
+pub(crate) async fn add(api: Api<'_>, source: &Source) -> Result<RemoteId, Error> {
+    let _turn = api.line.add_turn()?;
+    let answer = if let Some(torrent) = source.torrent() {
+        let path = "torrents/addTorrent";
+        let request = api.request(Method::PUT, path)?.body(torrent.to_vec());
+        call(api, path, request).await?
+    } else {
+        let path = "torrents/addMagnet";
+        let form = [("magnet", source.magnet().to_uri())];
+        call(api, path, api.request(Method::POST, path)?.form(&form)).await?
     };
-    let created: Created = read(&call(api, urgency, request).await?)?;
+    let created: Created = read(&answer)?;
     Ok(created.id.into())
 }
 
 /// Tells the service which files to fetch, which starts the download.
 pub(crate) async fn select(
-    api: &Api,
-    urgency: &Urgency,
+    api: Api<'_>,
     id: &RemoteId,
     files: &[RemoteFileId],
 ) -> Result<(), Error> {
-    let (remote, _) = info(api, urgency, id).await?.ok_or(Error::Gone)?;
+    let refused = |why: &str| Err(Error::Refused(why.to_owned()));
+    let (remote, _) = info(api, id).await?.ok_or(Error::Gone)?;
     if remote.state == RemoteState::Resolving {
         return Err(Error::unavailable(
             "Real-Debrid does not know the files yet",
         ));
     }
-    let mut chosen: Vec<&RemoteFile> = Vec::new();
-    for file in &remote.files {
-        if files.contains(&file.id) {
-            chosen.push(file);
-        }
-    }
+    let wanted: HashSet<&RemoteFileId> = files.iter().collect();
+    let chosen = remote.files.iter().filter(|f| wanted.contains(&f.id));
+    let chosen: Vec<&RemoteFile> = chosen.collect();
     if files.is_empty() || chosen.len() != files.len() {
-        return Err(Error::Refused(
-            "The selected files are not the files of this torrent.".to_owned(),
-        ));
+        return refused("The selected files are not the files of this torrent.");
+    }
+    if chosen.iter().any(|file| !streams(base(file))) {
+        return refused(
+            "Real-Debrid packs a selection into one archive when a file in it is not video or \
+             audio. Select only video and audio files.",
+        );
     }
     if chosen
         .iter()
         .any(|file| has_twin(file, chosen.iter().copied()))
     {
-        return Err(Error::Refused(
+        return refused(
             "Two selected files have the same name and size, and Real-Debrid gives no way to \
-             tell them apart."
-                .to_owned(),
-        ));
+             tell them apart.",
+        );
     }
     if remote.state != RemoteState::NeedsSelection {
-        // Selected before, perhaps by a call whose answer got lost.
-        let same = remote
+        // Selected before, perhaps by a call whose answer got lost. The service would say
+        // yes to another selection and change nothing.
+        return if remote
             .files
             .iter()
-            .all(|f| f.selected == files.contains(&f.id));
-        return if same {
+            .all(|f| f.selected == wanted.contains(&f.id))
+        {
             Ok(())
         } else {
-            Err(Error::Refused(
-                "This torrent is already in the account with other files selected.".to_owned(),
-            ))
+            refused("This torrent is already in the account with other files selected.")
         };
     }
     let ids: Vec<&str> = files.iter().map(RemoteFileId::as_str).collect();
+    let path = "torrents/selectFiles";
     let request = api
-        .request(Method::POST, &item_path("selectFiles", id)?)?
+        .request(Method::POST, &item_path(path, id)?)?
         .form(&[("files", ids.join(","))]);
-    // 204, or 202 when it was done before.
-    call(api, urgency, request).await.map(drop)
+    call(api, path, request).await.map(drop)
 }
 
 /// Whether another of `files` could have the same link name and size as `file`.
@@ -389,8 +394,7 @@ fn base(file: &RemoteFile) -> &str {
     file.path.last().map_or("", String::as_str)
 }
 
-/// The selected files of `remote` and the place of `file` among them. Fails unless the item
-/// has one link for each, as an archive in their place is another file.
+/// The selected files of an item and the place of `file` among them, if each has a link.
 fn linked<'a>(
     remote: &'a Remote,
     links: &[String],
@@ -401,13 +405,19 @@ fn linked<'a>(
         .iter()
         .position(|f| f.id == file.file)
         .ok_or(Error::Changed)?;
-    if links.len() < selected.len() {
+    if links.len() == 1 && selected.len() > 1 {
         return Err(Error::Refused(
             "Real-Debrid packed several files of this torrent into one archive.".to_owned(),
         ));
     }
-    let repeated = (1..links.len()).any(|i| links[..i].contains(&links[i]));
-    if links.len() > selected.len() || repeated {
+    if links.len() != selected.len() {
+        // The list fills up while the service finishes the torrent.
+        return Err(Error::unavailable(
+            "Real-Debrid does not have a link for each file of this torrent yet",
+        ));
+    }
+    let mut seen = HashSet::new();
+    if !links.iter().all(|link| seen.insert(link)) {
         return Err(Error::Refused(
             "Real-Debrid does not give each file of this torrent its own link.".to_owned(),
         ));
@@ -430,58 +440,61 @@ struct Checked {
 /// Whether the file behind a link of `file`'s item is still there. Makes no delivery link
 /// and uses no traffic.
 ///
-/// The order of the links is only a hint. So a dead link proves that this very file is
-/// missing only once every other link is known to lead to another file.
-pub(crate) async fn check(
-    api: &Api,
-    urgency: &Urgency,
-    file: &FileRef,
-) -> Result<FileState, Error> {
-    let Some((remote, links)) = info(api, urgency, &file.remote).await? else {
+/// The order of the links is only a hint. So a dead link proves something about this very
+/// file only once every other link is known to lead to another file.
+pub(crate) async fn check(api: Api<'_>, file: &FileRef) -> Result<FileState, Error> {
+    let Some((remote, links)) = info(api, &file.remote).await? else {
         return Ok(FileState::Missing);
     };
     let listed = file.listed(&remote)?;
     if listed != FileState::Present {
         return Ok(listed);
     }
-    let (selected, place) = linked(&remote, &links, file)?;
+    let Ok((selected, place)) = linked(&remote, &links, file) else {
+        return Ok(FileState::Unknown);
+    };
     if has_twin(selected[place], selected.iter().copied()) || links.len() > MAX_SEARCH {
         return Ok(FileState::Unknown);
     }
-    let (mut missing, mut unknown) = (false, false);
+    // The weakest statement about a link that may be the one of this file.
+    let mut weakest = None;
+    let path = "unrestrict/check";
     for i in likely_first(place, links.len()) {
         let request = api
-            .request(Method::POST, "unrestrict/check")?
+            .request(Method::POST, path)?
             .form(&[("link", &links[i])]);
-        let answer = api.send(urgency, request).await?;
-        if answer.status.is_success() {
+        let answer = api.send(path, request).await?;
+        let state = if answer.status.is_success() {
             let found: Checked = read(&answer)?;
-            let ours =
-                found.filesize == file.size && compatible(&found.filename, base(selected[place]));
+            let name = compatible(&found.filename, base(selected[place]));
             if found.supported == 0 || found.filesize == 0 {
-                unknown = true;
-            } else if ours {
+                FileState::Unknown
+            } else if found.filesize == file.size && name {
                 return Ok(FileState::Present);
+            } else {
+                continue;
             }
-            continue;
-        }
-        let code = answer.json::<Problem>().map(|problem| problem.error_code);
-        match (answer.status, code) {
-            // The documented "File unavailable", and a resource that does not exist.
-            (_, Some(Some(7 | 24 | 35))) | (StatusCode::NOT_FOUND, Some(None)) => missing = true,
-            // The host is down for a while, or the answer explains nothing.
-            (_, Some(Some(17 | 19 | 25) | None)) => unknown = true,
-            (status, None) if !matches!(status.as_u16(), 429) => unknown = true,
-            _ => {
-                settled(api, answer)?;
+        } else {
+            match answer.json::<Problem>().and_then(|p| p.error_code) {
+                Some(24) => FileState::Missing,
+                // Links die of age with these, but an outage sounds the same.
+                Some(7 | 19 | 35) => FileState::Unavailable,
+                Some(17 | 25) => FileState::Unknown,
+                None if answer.status != StatusCode::TOO_MANY_REQUESTS => FileState::Unknown,
+                _ => {
+                    settled(api, answer)?;
+                    FileState::Unknown
+                }
             }
-        }
+        };
+        weakest = Some(match (weakest, state) {
+            (Some(FileState::Unknown), _) | (_, FileState::Unknown) => FileState::Unknown,
+            (Some(FileState::Unavailable), _) => FileState::Unavailable,
+            (_, state) => state,
+        });
     }
-    Ok(if missing && !unknown {
-        FileState::Missing
-    } else {
-        FileState::Unknown
-    })
+    // Without a dead link, every link lives and none is this file.
+    Ok(weakest.unwrap_or(FileState::Unknown))
 }
 
 #[derive(Deserialize)]
@@ -493,31 +506,69 @@ struct Unrestricted {
 
 /// A new delivery link for `file`, after checking that the account still holds it. The
 /// order of the item's links is a hint. Name and size decide.
-pub(crate) async fn link(api: &Api, urgency: &Urgency, file: &FileRef) -> Result<Url, Error> {
-    let (remote, links) = info(api, urgency, &file.remote).await?.ok_or(Error::Gone)?;
-    file.confirm(&remote)?;
-    let (selected, place) = linked(&remote, &links, file)?;
+pub(crate) async fn link(api: Api<'_>, file: &FileRef) -> Result<Url, Fault> {
+    let (remote, links) = info(api, &file.remote).await?.ok_or(Error::Gone)?;
+    file.confirm_for_link(&remote)?;
+    let (selected, place) = linked(&remote, &links, file).map_err(Fault::Link)?;
     if has_twin(selected[place], selected.iter().copied()) {
         return Err(Error::Refused(
             "Another file of this torrent has the same name and size, and Real-Debrid gives no \
              way to tell them apart."
                 .to_owned(),
-        ));
+        )
+        .into());
     }
+    // A dead link may be the one of another file, so it does not end the search.
+    let mut dead = None;
+    let path = RATES.links.0;
     for i in likely_first(place, links.len()).take(MAX_SEARCH) {
         let request = api
-            .request(Method::POST, "unrestrict/link")?
+            .request(Method::POST, path)?
             .form(&[("link", &links[i])]);
-        let link: Unrestricted = read(&call(api, urgency, request).await?)?;
+        let answer = api.send(path, request).await?;
+        let code = answer.json::<Problem>().and_then(|p| p.error_code);
+        if let (false, Some(7 | 19 | 24 | 35)) = (answer.status.is_success(), code) {
+            // Trying again within one read is no use, or a media scan hangs at every such
+            // file.
+            dead.get_or_insert_with(|| {
+                Fault::Link(match code {
+                    Some(35) => Error::Refused(
+                        "Real-Debrid does not hand out this file because of its name.".to_owned(),
+                    ),
+                    Some(24) => Error::Refused("Real-Debrid no longer has this file.".to_owned()),
+                    _ => Error::unavailable("Real-Debrid cannot serve this file right now"),
+                })
+            });
+            continue;
+        }
+        let link: Unrestricted = read(&settled(api, answer)?)?;
         if link.filesize == file.size && compatible(&link.filename, base(selected[place])) {
             return link
                 .download
                 .parse()
-                .map_err(|_| Error::Malformed("no file link"));
+                .map_err(|_| Error::Malformed("no file link").into());
         }
     }
-    Err(Error::Refused(
-        "None of Real-Debrid's links for this torrent has the name and size of this file."
-            .to_owned(),
-    ))
+    Err(dead.unwrap_or_else(|| {
+        Error::Refused(
+            "None of Real-Debrid's links for this torrent has the name and size of this file."
+                .to_owned(),
+        )
+        .into()
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_video_and_audio_get_links_of_their_own() {
+        for name in ["a.mkv", "a.b.MP4", "a.flac"] {
+            assert!(streams(name), "{name}");
+        }
+        for name in ["a.srt", "a.iso", "mkv", "a.", "a.mkv.nfo", ""] {
+            assert!(!streams(name), "{name}");
+        }
+    }
 }
