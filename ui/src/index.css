@@ -211,6 +211,11 @@ html:not(.dark) .shell {
     forced-color-adjust: none;
     background: Highlight;
   }
+  /* An unknown amount. A tint would look like an empty bar, most of all when the segment does not travel. */
+  [data-slot="progress-unknown"] {
+    forced-color-adjust: none;
+    background: repeating-linear-gradient(135deg, Highlight 0 2px, Canvas 2px 6px);
+  }
   /* The label beside it names the state. */
   [data-slot="status-dot"] {
     forced-color-adjust: none;
@@ -236,19 +241,23 @@ html:not(.dark) .shell {
     border-color: Canvas;
     text-decoration: underline;
   }
-  /* What is chosen: a segment, a page in a navigation, an option card, an item of an open list. */
+  /* What is chosen: a segment, a page in a navigation, an option card. With the focus its outline moves outside. An item
+     of an open list fills the row, so there it always stays inside. */
   :is(
     [data-slot="toggle-group-item"][data-state="on"],
     nav [aria-current="page"],
-    [role="radio"][data-state="checked"]:not([data-slot="toggle-group-item"]),
-    [data-slot="command-item"][data-selected="true"],
-    [data-slot="select-item"][data-highlighted],
-    [role="menuitem"][data-highlighted],
-    [role="menuitemradio"][data-highlighted],
-    [role="menuitemcheckbox"][data-highlighted]
-  ):not(:focus-visible) {
+    [role="radio"][data-state="checked"]:not([data-slot="toggle-group-item"])
+  ):not(:focus-visible),
+  [data-slot="command-item"][data-selected="true"],
+  [data-slot="select-item"][data-highlighted],
+  [role^="menuitem"][data-highlighted] {
     outline: 2px solid Highlight;
     outline-offset: -2px;
+  }
+  /* The other items: `outline-hidden` is a transparent outline, and that shows here. */
+  [data-slot="select-item"]:not([data-highlighted]),
+  [role^="menuitem"]:not([data-highlighted]) {
+    outline: none;
   }
   [data-slot="dialog-content"],
   [data-slot="alert-dialog-content"],

@@ -273,7 +273,7 @@ The palette is the one already implemented in the app; keep it. It comes from th
 ### Navy shell
 
 - Both shell `<header>`s carry `shell dark` in both themes, so everything on them takes the dark tokens: text, pills, dots, focus rings and native controls. Write shell markup with the normal token classes and no `dark:` variants.
-- `.shell` in `index.css` corrects three of them for the light theme's navy. `muted-foreground` is `oklch(0.76 0.02 262)`, and `primary` and `ring` are `oklch(0.7 0.15 248)`: the dark theme's own miss 4.5:1 on the active row and in the account initial. `muted` is `sidebar-accent`, so a muted fill is navy and not gray.
+- `.shell` in `index.css` corrects four of them for the light theme's navy. `muted-foreground` is `oklch(0.76 0.02 262)`, and `primary` and `ring` are `oklch(0.7 0.15 248)`: the dark theme's own miss 4.5:1 on the active row and in the account initial. `muted` is `sidebar-accent`, so a muted fill is navy and not gray.
 - What the shell opens (menus, tooltips) renders outside it and follows the page's theme.
 - Navy is for the shell only. A panel, a header or an empty state on the page never takes it.
 
@@ -1176,6 +1176,7 @@ Before shipping: every interactive element is keyboard-focusable; unavailable ac
 - The browser replaces every background and text color with the user's own and drops shadows. A state that only a fill or a shadow shows is lost, so it needs an edge too. The rules are in one block at the end of `ui/src/index.css`, by `data-slot` and ARIA state: a switch, a slider or a bar needs no class of its own.
 - What is on, chosen or focused has the system's `Highlight`: the switch, the chosen segment, the current page, the highlighted menu item, the focus outline. What is not has none.
 - Colors that identify data stay. `Swatch` and `Meter` do that, with an edge in the text color between shades. A plot drawn with backgrounds takes `forced-color-adjust-none` on its container, which must have a background of its own.
+- The bar of an unknown amount is striped, because its tint would look like an empty bar.
 - A transparent border shows. Where it only keeps the size, give it the background's color (`forced-colors:border-[Canvas]`).
 - Check with the browser's emulation, in a dark and a light contrast theme.
 
