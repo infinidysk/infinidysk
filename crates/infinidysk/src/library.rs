@@ -4287,6 +4287,12 @@ async fn kept_by_symlink_arr(
     item: ItemId,
     path: &Path,
 ) -> Result<bool, Stop> {
+    // Read holds before owners: promotion inserts the owner and deletes the hold in one
+    // transaction, so any hold promoted between reads is visible in the owner query below.
+    let holds = db
+        .item_link_holds(item)
+        .await
+        .map_err(|e| Stop::Wait(e.to_string()))?;
     let owners = db
         .item_owners(item)
         .await
@@ -4304,10 +4310,6 @@ async fn kept_by_symlink_arr(
     }) {
         return Ok(true);
     }
-    let holds = db
-        .item_link_holds(item)
-        .await
-        .map_err(|e| Stop::Wait(e.to_string()))?;
     Ok(holds.iter().any(|(instance, held_path)| {
         settings
             .arr_instances

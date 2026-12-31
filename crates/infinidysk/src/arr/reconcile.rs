@@ -571,15 +571,21 @@ impl Discovery {
                 current.insert(owner.item, owner);
             }
         }
-        let mut seen = HashSet::new();
+        // Deduplicate owned items once an owner is confirmed so repeated paths do not
+        // overwrite the recorded owner path, while allowing per-path holds when another
+        // Arr owns the item.
+        let mut owned = HashSet::new();
         let mut recorded = 0;
         for (i, id) in linked {
             let file = &files[i];
-            if !seen.insert(id)
-                || current
-                    .get(&id)
-                    .is_some_and(|o| o.file_id == file.id && o.path == file.path)
+            if owned.contains(&id) {
+                continue;
+            }
+            if current
+                .get(&id)
+                .is_some_and(|o| o.file_id == file.id && o.path == file.path)
             {
+                owned.insert(id);
                 continue;
             }
             let Some(item) = db.item(id).await.map_err(|e| e.to_string())? else {
@@ -607,6 +613,7 @@ impl Discovery {
                 .await
                 .map_err(|e| e.to_string())?
             {
+                owned.insert(id);
                 recorded += 1;
             }
         }

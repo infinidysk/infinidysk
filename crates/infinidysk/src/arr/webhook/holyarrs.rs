@@ -271,3 +271,93 @@ async fn compatibility_sides_require_permanent_links_and_keep_unlisted_items() {
         assert!(db.item(item.id).await.unwrap().is_some());
     }
 }
+
+#[tokio::test]
+async fn two_permanent_symlinks_to_one_externally_owned_item_both_record_holds() {
+    let api = Router::new().fallback(|uri: Uri| async move {
+        let (_, endpoint) = uri.path().split_once("/api/v3/").unwrap();
+        Json(match endpoint {
+            "system/status" => json!({
+                "appName": "Radarr",
+                "instanceName": "HolyArrs",
+                "packageAuthor": "HolyArrs",
+                "version": "5.0"
+            }),
+            "rootfolder" => json!([{"path": "/data", "accessible": true}]),
+            "movie" => json!([{"id": 1}, {"id": 2}]),
+            "moviefile" => json!([
+                {"id": 11, "path": "/data/copy1.mkv"},
+                {"id": 12, "path": "/data/copy2.mkv"}
+            ]),
+            _ => panic!("unexpected endpoint {endpoint}"),
+        })
+    });
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(socket, api).await.unwrap() });
+
+    let lib = Library(std::env::temp_dir().join(format!("holy-holds-{}", ItemId::new())));
+    fs::create_dir(&lib.0).unwrap();
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let category = Item::child(&content, "movies", ItemKind::Directory).unwrap();
+    db.import_items(&[(category.clone(), HealthStatus::default())], &[])
+        .await
+        .unwrap();
+    let (shared, job) = download(&db, &category, "shared").await;
+    let radarr_id = Uuid::now_v7();
+    db.record_owner(radarr_id, shared.id, Some(1), "/movies/a.mkv", Some(job))
+        .await
+        .unwrap();
+
+    for name in ["copy1.mkv", "copy2.mkv"] {
+        symlink(
+            format!("/mnt/test/{}", shared.id.ids_path()),
+            lib.0.join(name),
+        )
+        .unwrap();
+    }
+
+    let mut store = ConfigStore::load_in(db.clone(), [], lib.0.join("cache").display().to_string())
+        .await
+        .unwrap();
+    let mut settings = Settings::default();
+    settings.mount.dir = "/mnt/test".into();
+    settings.imports.library_dirs = vec![LibraryDir {
+        path: lib.0.display().to_string(),
+        arr_path: "/data".into(),
+    }];
+    let holy = ArrInstance {
+        id: Uuid::now_v7(),
+        name: "holy-movies".into(),
+        url: format!("http://{addr}/radarr"),
+        enabled: true,
+        profile: ArrProfile::HolyArrs,
+        api_key: Secret("placeholder-radarr".into()),
+    };
+    settings.arr_instances = vec![holy.clone()];
+    store.save(settings).await.unwrap();
+
+    let queue = Arc::new(Queue::new(db.clone(), Arc::new(Client::new([]))));
+    let discovery = Discovery::new(
+        Arc::new(RwLock::new(store)),
+        Arc::new(Probes::default()),
+        queue,
+    )
+    .unwrap();
+    let arr = app::to_arr(&holy);
+    assert_eq!(
+        discovery.reconcile(vec![arr.clone()]).await,
+        Vec::<Uuid>::new()
+    );
+    assert_eq!(db.owners(arr.id).await.unwrap().len(), 0);
+    let mut holds = db.item_link_holds(shared.id).await.unwrap();
+    holds.sort();
+    assert_eq!(
+        holds,
+        vec![
+            (arr.id, "/data/copy1.mkv".to_owned()),
+            (arr.id, "/data/copy2.mkv".to_owned()),
+        ]
+    );
+}
