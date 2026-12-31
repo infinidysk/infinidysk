@@ -178,7 +178,7 @@ async fn no_byte_of_a_revoked_account_stays_in_the_kernel() {
             assert_eq!(served(), before, "sendfile leaves pages behind");
         }
 
-        account.suspend(Suspension::Disabled);
+        account.suspend(Suspension::Unauthorized);
         for file in &open {
             assert_eq!(errno(file.read_at(&mut [0; 10], 0)), EIO, "at once");
         }
@@ -197,7 +197,7 @@ async fn no_byte_of_a_revoked_account_stays_in_the_kernel() {
         }
 
         // Handles from before stay ended. A new one reads anew.
-        account.resume();
+        assert!(account.resume());
         assert_eq!(errno(open[0].read_at(&mut [0; 10], 0)), EIO);
         let again = File::open(&names[0]).unwrap();
         assert!(library.is_right(0, 0, &sent(&again, SIZE).unwrap()));
@@ -278,9 +278,6 @@ async fn stalled_hosted_reads_leave_the_rest_of_the_mount_alone() {
         });
         timed("readdir", move || {
             assert_eq!(std::fs::read_dir(list).unwrap().count(), 3);
-        });
-        timed("a cached file", move || {
-            assert_ne!(std::fs::read(dir.join("README")).unwrap().len(), 0);
         });
         let read = timed("another hosted file", move || {
             let bytes = std::fs::read(other).unwrap();

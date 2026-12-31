@@ -30,7 +30,7 @@ pub(super) const MAX_READ: u64 = 1_000_000;
 /// it was published.
 const PIECE: u64 = 64 * 1024;
 /// A proxy in front of infinidysk may give up on the answer after a minute.
-const TIME: Duration = Duration::from_secs(45);
+pub(super) const TIME: Duration = Duration::from_secs(45);
 /// Checks at once. Players need the connections.
 const AT_ONCE: usize = 2;
 
@@ -151,10 +151,13 @@ fn places(size: u64) -> Vec<ByteRange> {
 }
 
 /// How a failed read counts against the file; `None` when it says nothing about it.
-const fn fault_kind(error: &Error) -> Option<FaultKind> {
+/// `served`: the account delivered something else meanwhile. When it did not, a silent host
+/// can be the service's trouble as well as the file's.
+const fn fault_kind(error: &Error, served: bool) -> Option<FaultKind> {
     match error {
         Error::Changed => Some(FaultKind::Changed),
         Error::Malformed(_) => Some(FaultKind::Invalid),
+        Error::Unavailable(_) | Error::Timeout if !served => None,
         Error::NotCached
         | Error::Refused(_)
         | Error::Gone
@@ -202,7 +205,7 @@ impl Checks {
 
     /// See the [module](self).
     pub(super) async fn check_access(&self, item: ItemId) -> Result<AccessReport, Refused> {
-        let until = Instant::now() + TIME;
+        let until = Instant::now() + self.access_time;
         let file = self
             .db
             .torrent_file(item)
@@ -258,6 +261,7 @@ impl Checks {
                 Error::Suspended(_) | Error::Unauthorized | Error::Plan(_),
             )) => AccessResult::AccountDown,
             Some(Failure::Elsewhere(_)) => AccessResult::Unknown,
+            Some(Failure::Time) if reads.done == 0 => AccessResult::Unknown,
             Some(Failure::Time) => AccessResult::Partial,
             None if !reads.whole => AccessResult::Partial,
             None => AccessResult::Works,
@@ -274,12 +278,15 @@ impl Checks {
     ) -> Result<Reads, Refused> {
         let (pieces, whole) = plan(file);
         let mut reads = Reads::default();
-        let proof: Arc<Mutex<Option<Proof>>> = Arc::default();
+        // The proof of the last bytes, and whether others got theirs while a read failed.
+        let told: Arc<Mutex<(Option<Proof>, bool)>> = Arc::default();
         let events = {
-            let seen = Arc::clone(&proof);
+            let told = Arc::clone(&told);
             Arc::new(move |event| {
-                if let ReadEvent::Verified { proof, .. } = event {
-                    *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(proof);
+                let mut told = told.lock().unwrap_or_else(PoisonError::into_inner);
+                match event {
+                    ReadEvent::Verified { proof, .. } => told.0 = Some(proof),
+                    ReadEvent::Failed { others_served, .. } => told.1 = others_served,
                 }
             })
         };
@@ -297,7 +304,11 @@ impl Checks {
             let read = timeout_at(until, read_piece(&mut reader, piece, &mut buffer)).await;
             let error = match read {
                 Ok(Ok(())) => {
-                    let proof = proof.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                    let proof = told
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                        .clone();
                     let read = VerifiedRead {
                         generation: file.generation,
                         range: piece,
@@ -321,7 +332,8 @@ impl Checks {
             let error = Error::of(&error)
                 .cloned()
                 .unwrap_or(Error::Malformed("a file that ends too early"));
-            reads.failure = Some(if let Some(kind) = fault_kind(&error) {
+            let served = reads.done > 0 || told.lock().unwrap_or_else(PoisonError::into_inner).1;
+            reads.failure = Some(if let Some(kind) = fault_kind(&error, served) {
                 let failed = FailedRead {
                     generation: file.generation,
                     range: Some(piece),
@@ -383,7 +395,15 @@ impl Checks {
                 format_decimal_bytes(left),
             ),
             (AccessResult::Unknown, Some(Failure::Elsewhere(error))) => {
-                format!("The service has this file, but it was not read: {error}. Try again later.")
+                format!(
+                    "The service has this file, but it could not be read now: {error}. Nothing shows \
+                 that this is about the file. Try again later."
+                )
+            }
+            (AccessResult::Unknown, Some(Failure::Time)) => {
+                "The service has this file, but no byte came in time. Nothing shows that this \
+                 is about the file. Try again later."
+                    .to_owned()
             }
             _ => health.summary.clone(),
         };

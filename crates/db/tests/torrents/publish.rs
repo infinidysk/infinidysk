@@ -4,8 +4,10 @@ use super::{
     Publication, category, completed, created, exists, fixtures, hash, job, published, reserved,
     torrent,
 };
-use infinidysk_core::{ItemId, ItemKind, JobId};
-use infinidysk_db::torrents::{HandoffState, Presence, Reserved, TorrentState};
+use infinidysk_core::{ByteRange, ItemId, ItemKind, JobId};
+use infinidysk_db::torrents::{
+    AccountState, HandoffState, Presence, Reserved, TorrentState, VerifiedRead,
+};
 use infinidysk_db::{Error, Item, ListingChange};
 use uuid::Uuid;
 
@@ -477,6 +479,125 @@ async fn a_failed_read_back_and_its_retry_change_what_is_listed() {
         );
         assert!(listed().await);
         assert!(matches!(listings.try_recv(), Ok(ListingChange::Completed)));
+        f.close().await;
+    }
+}
+
+/// A committed job that is taken off its lists has nobody left to resume it, so it always
+/// ends: it finishes, or fails when its account cannot be read from. Its folder can go then.
+#[tokio::test]
+async fn a_committed_job_ends_whatever_happened_before_it_was_removed() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let (client, account) = (Uuid::now_v7(), Uuid::now_v7());
+        db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
+            .await
+            .expect("account");
+        let mut paused = Vec::new();
+        for n in 1..=3 {
+            let new = torrent(Some(client), account, n, 100);
+            let (stamp, out) = published(db, &new, &format!("Pack {n}"), &["a.mkv"]).await;
+            assert_eq!(
+                db.pause_torrents(&[stamp.id], true, 200)
+                    .await
+                    .expect("pause"),
+                1
+            );
+            paused.push((stamp, out));
+        }
+        let due = async || {
+            let due = db.due_torrents(i64::MAX, 10).await.expect("due");
+            due.into_iter().map(|j| j.id).collect::<Vec<_>>()
+        };
+        assert_eq!(due().await, []);
+        let [(first, _), (second, _), (third, out)] = &paused[..] else {
+            panic!("three jobs")
+        };
+        db.detach_torrents(client, &[first.id], 300)
+            .await
+            .expect("detach");
+        let removed = db.remove_torrents(&[second.id], 300).await.expect("remove");
+        assert_eq!(
+            (removed[0].state, removed[0].paused),
+            (TorrentState::Publishing, false)
+        );
+        assert_eq!(due().await, [first.id, second.id]);
+        assert!(db.finish_torrent(first, 310).await.expect("finish"));
+        assert!(db.finish_torrent(second, 310).await.expect("finish"));
+
+        // Without its account it cannot be read back.
+        db.set_debrid_account_state(account, AccountState::Plan, None, None, 400)
+            .await
+            .expect("state");
+        let folder = out.dir().id;
+        assert!(matches!(
+            db.delete_item(folder).await,
+            Err(Error::Publishing)
+        ));
+        let removed = db.remove_torrents(&[third.id], 410).await.expect("remove");
+        assert_eq!(removed[0].state, TorrentState::Failed);
+        assert_eq!(removed[0].finished_at, Some(410));
+        assert!(!db.finish_torrent(third, 420).await.expect("finish"));
+        assert!(exists(db, out.hosted()[0]).await, "a removal takes no file");
+        db.delete_item(folder)
+            .await
+            .expect("nothing holds it anymore");
+
+        // The same for an account that is not known at all.
+        let new = torrent(None, Uuid::now_v7(), 4, 100);
+        let (stamp, _) = published(db, &new, "Pack 4", &["a.mkv"]).await;
+        let removed = db.remove_torrents(&[stamp.id], 500).await.expect("remove");
+        assert_eq!(removed[0].state, TorrentState::Failed);
+        f.close().await;
+    }
+}
+
+/// Only some files of a large pack are read before it is published. The others are listed,
+/// and nothing says that their bytes ever arrived.
+#[tokio::test]
+async fn a_file_that_was_not_read_is_published_as_such() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let tv = category(db, "tv").await;
+        let new = created(db, &torrent(None, Uuid::now_v7(), 1, 100)).await;
+        let mut out = Publication::new(&tv, "Pack", new.id, &["a.mkv", "b.mkv"]);
+        out.files[1].proof = None;
+        let stamp = reserved(db, &new, out.dir(), 110).await;
+        assert!(
+            db.publish_torrent(&stamp, &out.output(), 120)
+                .await
+                .expect("publish")
+        );
+        let files = db.torrent_job_files(new.id).await.expect("query");
+        let seen: Vec<_> = files
+            .iter()
+            .map(|f| {
+                (
+                    f.access.presence,
+                    f.access.read_ok_at,
+                    f.access.proof.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (Presence::Present, Some(120), Some("etag")),
+                (Presence::Present, None, None),
+            ]
+        );
+        // Its first read is noted, also right after the publication.
+        let read = VerifiedRead {
+            generation: stamp.generation,
+            range: ByteRange { start: 0, end: 10 },
+            proof: "etag",
+            started_at: 121,
+            at: 122,
+        };
+        let id = out.hosted()[1];
+        db.record_torrent_read(id, &read).await.expect("read");
+        let file = db.torrent_file(id).await.expect("query").expect("stored");
+        assert_eq!(file.access.read_ok_at, Some(122));
         f.close().await;
     }
 }

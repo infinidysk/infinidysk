@@ -218,7 +218,7 @@ impl Publication {
                 info_hash: hash(0xee),
                 remote_id: "remote".to_owned(),
                 remote_file_id: n.to_string(),
-                proof: "etag".to_owned(),
+                proof: Some("etag".to_owned()),
             });
             handoffs.push(Handoff {
                 path: format!("{storage}/{path}.strm"),

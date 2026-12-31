@@ -295,10 +295,14 @@ fn explain(file: &TorrentFile, state: HostedState, context: Context<'_>) -> (Str
     };
     match state {
         HostedState::Available => {
-            let text = if access.listed_at.max(access.checked_at) > access.read_ok_at {
-                format!("{service} says that it has this file.")
-            } else {
+            let asked = access.listed_at.max(access.checked_at);
+            let text = if access
+                .read_ok_at
+                .is_some_and(|read| asked.is_none_or(|at| read >= at))
+            {
                 "This file could be read.".to_owned()
+            } else {
+                format!("{service} says that it has this file.")
             };
             (text, HostedAction::None)
         }

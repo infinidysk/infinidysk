@@ -62,8 +62,11 @@ const REQUEST_GAP: i64 = 10 * 1000;
 const BUSY_GAP: i64 = MINUTE;
 /// The longest wait between looks at an account that gives no answer.
 const LONGEST_SILENCE: i64 = 6 * HOUR;
-/// The longest wait between lookups of a file that keep proving nothing.
+/// The longest wait between lookups of a file that keep proving nothing, and of one that the
+/// service cannot serve now. That one is lost after a day in which every lookup said so, and
+/// a handful of them says it as well as fifty.
 const LONGEST_DOUBT: i64 = DAY;
+const LONGEST_ABSENCE: i64 = 6 * HOUR;
 /// The longest one request and its place in the queue may take.
 const PATIENCE: Duration = Duration::from_mins(1);
 /// Between two looks for something to do.
@@ -96,6 +99,8 @@ pub struct Checks {
     returned: Mutex<Option<HashSet<ItemId>>>,
     /// Files a person has checked right now.
     pub(super) checking: Mutex<HashSet<ItemId>>,
+    /// How long one of those checks may take.
+    pub(super) access_time: Duration,
 }
 
 /// Where the looks at one account are. A restart may forget it.
@@ -180,15 +185,14 @@ fn lists(remote: &Remote, file: &TorrentFile) -> bool {
             .any(|f| f.id == wanted.file && f.size == wanted.size && f.path.ends_with(&wanted.path))
 }
 
-/// When to look again at a file whose lookups prove nothing: later each time.
-fn later(access: &Access, now: i64) -> i64 {
+/// When to look again at a file whose lookups settle nothing: later each time, up to
+/// `longest`.
+fn later(access: &Access, now: i64, longest: i64) -> i64 {
     let waited = access
         .checked_at
         .filter(|_| access.check_reason.is_some())
         .map_or(0, |at| now.saturating_sub(at));
-    now + waited
-        .saturating_mul(2)
-        .clamp(HOSTED_RETRY_MS, LONGEST_DOUBT)
+    now + waited.saturating_mul(2).clamp(HOSTED_RETRY_MS, longest)
 }
 
 /// `error` is about the account or the service as a whole, not about the file asked for.
@@ -223,12 +227,18 @@ impl Checks {
             outages: Mutex::default(),
             returned: Mutex::default(),
             checking: Mutex::default(),
+            access_time: super::access::TIME,
         }
     }
 
     #[cfg(test)]
-    pub(super) fn with_clock(mut self, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+    pub(super) fn with_clock(
+        mut self,
+        clock: impl Fn() -> i64 + Send + Sync + 'static,
+        access_time: Duration,
+    ) -> Self {
         self.clock = Box::new(clock);
+        self.access_time = access_time;
         self
     }
 
@@ -427,6 +437,10 @@ impl Checks {
     }
 
     /// Reads the next page of the account's list and notes what it names.
+    ///
+    /// Only [`Self::step`] calls this, and never for one account twice at a time. The
+    /// database relies on that: a page of an older listing that ends late could otherwise
+    /// count for a newer one.
     async fn read_page(
         &self,
         account: &Account,
@@ -554,10 +568,13 @@ impl Checks {
             let result = match found {
                 Found::Present => CheckResult::Present,
                 Found::Absent => CheckResult::Absent,
-                Found::Unavailable(reason) => CheckResult::Unavailable { reason },
+                Found::Unavailable(reason) => CheckResult::Unavailable {
+                    reason,
+                    retry_at: Some(later(&file.access, ended, LONGEST_ABSENCE)),
+                },
                 Found::Unclear(reason) => CheckResult::Unclear {
                     reason,
-                    retry_at: Some(later(&file.access, ended)),
+                    retry_at: Some(later(&file.access, ended, LONGEST_DOUBT)),
                 },
             };
             let check = AccessCheck {

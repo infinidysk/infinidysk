@@ -630,7 +630,7 @@ impl Inspector {
         release: &str,
     ) -> Result<Vec<Inspected>, Error> {
         let listing = async {
-            let outputs = filter(outputs, job);
+            let outputs = filter(outputs, &job.blocklist);
             if outputs.is_empty() && self.run.notes().unread.is_empty() {
                 return Err(failed("No importable files found."));
             }

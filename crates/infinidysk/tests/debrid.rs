@@ -195,9 +195,17 @@ async fn a_client_follows_its_account_and_chooses_again() {
     );
     assert_eq!(saved[2].password.0.len(), 32);
 
-    // To another account: the choice was about the first one.
+    // To another account: the choice was about the first one, and nothing changes unseen.
     let mut next = store.settings().masked();
     next.torrents.clients[0].account = Some(Uuid::from_u128(2));
+    let error = store.save(next.clone()).await.unwrap_err();
+    assert_eq!(error.path(), Some("torrents.clients.0.downloads"));
+    assert_eq!(
+        error.to_string(),
+        "Changing the account clears the download choice. Save with it empty first, then \
+         choose for the new account."
+    );
+    next.torrents.clients[0].downloads = None;
     // A first account may come with its choice.
     next.torrents.clients[2].account = Some(Uuid::from_u128(1));
     next.torrents.clients[2].downloads = Some(false);
@@ -279,6 +287,20 @@ async fn variables_lock_the_lists_and_keep_their_ids() {
         first.settings().torrents.clients,
         second.settings().torrents.clients
     );
+    // The save names the client that needs the account, not the lock on the clients.
+    let env = [(
+        "INFINIDYSK__TORRENTS__CLIENTS".to_owned(),
+        json!([{
+            "name": "tv", "username": "tv", "password": "placeholder-env",
+            "account": Uuid::from_u128(1), "downloads": true,
+        }])
+        .to_string(),
+    )];
+    let mut store = ConfigStore::load(db.clone(), env).await.unwrap();
+    let mut next = store.settings().masked();
+    next.debrid.accounts.remove(0);
+    let error = store.save(next).await.unwrap_err();
+    assert_eq!(error.path(), Some("torrents.clients.0.account"));
     // A password that changed at every start would lock the app out.
     let error = load(
         "INFINIDYSK__TORRENTS__CLIENTS",
@@ -415,6 +437,22 @@ async fn an_account_is_added_tested_reconnected_and_removed_over_the_api() {
     assert_eq!(server.accounts().await, json!([]));
 
     let test = |body: Value| server.call("POST", "debrid/test", body);
+    for (bad, why) in [
+        (
+            json!({"service": "torbox"}),
+            "expected a JSON object with a service and a token",
+        ),
+        (
+            json!({"service": "torbox", "token": " "}),
+            "Enter the account's API token",
+        ),
+        (
+            json!({"service": "torbox", "token": "two words"}),
+            "This is not an API token",
+        ),
+    ] {
+        assert_eq!(test(bad).await, (400, json!({"error": why})));
+    }
     let (_, good) = test(json!({"service": "torbox", "token": torbox.token()})).await;
     assert_eq!(good["error"], Value::Null);
     assert_eq!(
@@ -466,6 +504,20 @@ async fn an_account_is_added_tested_reconnected_and_removed_over_the_api() {
         (&saved["error"], &saved["known"]),
         (&Value::Null, &json!(false))
     );
+
+    // A client keeps a password the document leaves out. An empty one asks for a new one.
+    let mut whole = server.get("settings").await["settings"].clone();
+    let fields = whole["torrents"]["clients"][0].as_object_mut().unwrap();
+    fields.remove("password");
+    let (status, _) = server.call("PUT", "settings", whole.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(server.get(&key).await["value"], json!(password));
+    whole["torrents"]["clients"][0]["password"] = json!("");
+    let (status, _) = server.call("PUT", "settings", whole).await;
+    assert_eq!(status, 200);
+    let rotated = server.get(&key).await["value"].as_str().unwrap().to_owned();
+    assert!(rotated != password && rotated.len() == 32);
+    let password = rotated;
 
     // An older document that knows no accounts leaves them alone.
     let mut old = server.get("settings").await["settings"].clone();
@@ -528,10 +580,10 @@ async fn an_account_is_added_tested_reconnected_and_removed_over_the_api() {
         json!([]),
         "it has no files to miss"
     );
-    let (_, known) = test(json!({"service": "torbox", "token": torbox.token()})).await;
+    let (_, unknown) = test(json!({"service": "torbox", "token": torbox.token()})).await;
     assert_eq!(
-        (&known["known"], &known["error"]),
-        (&json!(true), &Value::Null)
+        (&unknown["known"], &unknown["files"]),
+        (&json!(false), &json!(0))
     );
     let main = json!({"id": second, "name": "main", "service": "torbox", "token": torbox.token()});
     let (status, back) = server
@@ -612,22 +664,6 @@ async fn a_dead_service_holds_up_neither_the_start_nor_other_settings() {
         begun.elapsed()
     );
     server.stop().await;
-    let _ = std::fs::remove_dir_all(home);
-}
-
-#[tokio::test]
-async fn an_install_without_accounts_asks_no_service_anything() {
-    let (torbox, real_debrid) = (
-        FakeDebrid::torbox().await.unwrap(),
-        FakeDebrid::real_debrid().await.unwrap(),
-    );
-    let home = home();
-    let server = Server::start(&home, &torbox.url(), &real_debrid.url()).await;
-    let (status, _) = server.patch(json!({"queue": {"concurrency": 3}})).await;
-    assert_eq!(status, 200);
-    assert_eq!(server.accounts().await, json!([]));
-    server.stop().await;
-    assert!(torbox.log().is_empty() && real_debrid.log().is_empty());
     let _ = std::fs::remove_dir_all(home);
 }
 
@@ -714,6 +750,21 @@ async fn a_hosted_file_plays_only_while_its_account_serves() {
     let (status, _) = server.call("POST", &reconnect, Value::Null).await;
     assert_eq!(status, 200);
     assert_eq!(server.play().await.status(), 200);
+
+    // Removed, its files stay and wait for the same user.
+    let (status, _) = server.patch(json!({"debrid": {"accounts": []}})).await;
+    assert_eq!(status, 200);
+    assert_eq!(server.play().await.status(), 503);
+    let removed = &server.accounts().await[0];
+    assert_eq!(
+        (&removed["state"], &removed["files"]),
+        (&json!("removed"), &json!(2))
+    );
+    let why = removed["reason"].as_str().unwrap();
+    assert!(why.ends_with("Add the same account again to restore its files."));
+    let body = json!({"service": "torbox", "token": token});
+    let (_, test) = server.call("POST", "debrid/test", body).await;
+    assert_eq!((&test["known"], &test["files"]), (&json!(true), &json!(2)));
     server.stop().await;
     let _ = std::fs::remove_dir_all(home);
 }

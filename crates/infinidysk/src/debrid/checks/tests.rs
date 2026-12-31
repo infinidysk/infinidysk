@@ -113,7 +113,7 @@ async fn accounts(db: &Db, settings: &Settings, fake: &FakeDebrid) -> Arc<Debrid
         SIMULATOR.to_owned(),
         format!("torbox={0},real_debrid={0}", fake.url()),
     )];
-    let debrid = Debrid::start(db.clone(), settings, false, endpoints(&vars).unwrap());
+    let debrid = Debrid::start(db.clone(), settings, None, endpoints(&vars).unwrap());
     let debrid = Arc::new(debrid.await.unwrap());
     assert_eq!(debrid.look(MAIN, true).await, Look::Serves);
     debrid
@@ -260,7 +260,7 @@ impl Rig {
                 info_hash: remote.hash,
                 remote_id: remote.id.to_string(),
                 remote_file_id: id.to_string(),
-                proof: format!("{}/{id}", remote.id),
+                proof: Some(format!("{}/{id}", remote.id)),
             });
             items.push(item);
         }
@@ -390,7 +390,10 @@ fn checks(
         move || busy.load(Ordering::Relaxed),
         Arc::clone(notifications),
     )
-    .with_clock(move || now_ms() + skew.load(Ordering::Relaxed))
+    .with_clock(
+        move || now_ms() + skew.load(Ordering::Relaxed),
+        Duration::from_secs(3),
+    )
 }
 
 /// Waits until `want` notifications came and returns their events and messages.
@@ -695,6 +698,8 @@ async fn a_link_that_recovers_within_a_day_was_never_lost() {
         assert_eq!(rig.states(&ids).await, [S::Unavailable]);
         rig.pass(23 * HOUR, HOUR).await;
         assert_eq!(rig.states(&ids).await, [S::Unavailable]);
+        let asked = rig.fake.calls(Call::Check);
+        assert!((4..=9).contains(&asked), "{asked} lookups in a day");
         rig.fake.clear_faults();
         rig.pass(7 * HOUR, HOUR).await;
         assert_eq!(rig.states(&ids).await, [S::Available]);
@@ -975,6 +980,21 @@ async fn check_access_tells_a_bad_file_from_an_absent_one_and_from_an_outage() {
         assert_eq!(report.result, AccessResult::ReadFailed, "{report:?}");
         assert_eq!(rig.states(&ids).await, [S::ReadFailed]);
         assert!(report.message.starts_with("Reading this file failed"));
+        rig.fake.host().clear_faults();
+
+        // A host that delivers to nobody says nothing about this file.
+        let before = rig.file(id).await.fault;
+        rig.fake.host().fault(
+            Target::default(),
+            When::Always,
+            HostFault::Status {
+                code: 503,
+                retry_after: None,
+            },
+        );
+        let report = rig.checks.check_access(id).await.unwrap();
+        assert_eq!(report.result, AccessResult::Unknown, "{report:?}");
+        assert_eq!(rig.file(id).await.fault, before);
         rig.fake.host().clear_faults();
 
         // No answer about the file: nothing is read and nothing changes.

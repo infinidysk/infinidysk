@@ -61,6 +61,7 @@ impl Library {
         fake.hold(&pack, Supply::Cached);
         let id = fake.users_item(&pack, Stage::Ready);
         let account = accounts.get(ACCOUNT).unwrap();
+        assert!(account.resume());
         let Lookup::Found(remote) = account.remote(&id.into()).await.unwrap() else {
             panic!("the item is gone")
         };
@@ -93,7 +94,7 @@ impl Library {
                 info_hash: remote.hash,
                 remote_id: remote.id.to_string(),
                 remote_file_id: id.to_string(),
-                proof: "verified".to_owned(),
+                proof: Some("verified".to_owned()),
             });
             hosted.push(item);
         }

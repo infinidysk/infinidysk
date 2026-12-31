@@ -66,7 +66,10 @@ async fn every_state_is_counted_and_listed_as_its_record_says() {
         let (_, out) = completed(db, &new, "Pack", &names).await;
         let ids = out.hosted();
         let later = 1000 + HOSTED_MISS_GAP_MS;
-        let unavailable = CheckResult::Unavailable { reason: "busy" };
+        let unavailable = CheckResult::Unavailable {
+            reason: "busy",
+            retry_at: None,
+        };
         for lost in [ids[1], ids[5]] {
             check(db, lost, 1000, CheckResult::Absent).await;
             check(db, lost, later, CheckResult::Absent).await;
@@ -184,7 +187,7 @@ async fn lookups_go_to_what_is_due_and_then_to_what_waited_longest() {
                 .await
                 .expect("count")
         };
-        db.verify_debrid_account(mine, "real_debrid", &"a".repeat(64), 1)
+        db.verify_debrid_account(mine, "real_debrid", &"a".repeat(64), &"b".repeat(64), 1)
             .await
             .expect("account");
         assert!(db.begin_account_listing(mine, 5000).await.expect("begin"));

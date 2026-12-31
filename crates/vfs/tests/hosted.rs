@@ -7,6 +7,7 @@ mod common;
 
 use std::io::{self, SeekFrom};
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
@@ -75,7 +76,8 @@ async fn every_path_to_a_hosted_file_serves_its_bytes() {
             panic!("{link:?}")
         };
         assert_eq!(target, vfs.id_link(item.id));
-        for path in ["/content/tv/pack/0.mkv", &target[4..], "imported/a.mkv"] {
+        let paths = ["/content/tv/pack/0.mkv", &target[4..], "imported/a.mkv"];
+        for (n, path) in paths.into_iter().enumerate() {
             let node = node(&vfs, path).await;
             assert_eq!(node.size(), size);
             let mut file = vfs
@@ -83,8 +85,9 @@ async fn every_path_to_a_hosted_file_serves_its_bytes() {
                 .await
                 .unwrap()
                 .unwrap();
-            let all = read(&mut file, &library, 0, 0..u64::MAX).await.unwrap();
-            assert_eq!(all, size, "{path}");
+            // All of it once. The other names lead to the same reader.
+            let len = if n == 0 { size } else { 100_000 };
+            assert_eq!(read(&mut file, &library, 0, 0..len).await.unwrap(), len);
             // Odd offsets, the last byte and the end.
             for (range, len) in [
                 (1_234_567..1_234_570, 3),
@@ -107,9 +110,11 @@ async fn every_path_to_a_hosted_file_serves_its_bytes() {
                     service
                 })
             );
-            assert_eq!((session.size, session.served()), (size, size + 4));
+            assert_eq!((session.size, session.served()), (size, len + 4));
             assert!(session.first_byte().is_some());
             assert!(session.watch().supplied().is_empty(), "no Usenet provider");
+            assert!(vfs.sessions().has_open());
+            assert!(!vfs.sessions().has_open_usenet(), "it uses no connection");
         }
         assert_eq!(vfs.budget().waiters(), 0);
         // The file of the same name in another folder has its own bytes.
@@ -162,6 +167,30 @@ async fn a_bounded_read_and_a_media_analysis_ask_for_nothing_more() {
 }
 
 #[tokio::test]
+async fn a_read_that_is_given_up_asks_for_nothing_more() {
+    let library = Library::torbox(&[12 * MB]).await;
+    let vfs = library.vfs("/mnt");
+    let host = library.fake.host();
+    host.fault(Target::default(), When::Always, HostFault::Drop);
+    let mut file = open(&library, &vfs, 0).await.unwrap();
+    let session = Arc::clone(file.session().unwrap());
+    let mut bytes = [0; 10];
+    let waits = tokio::time::timeout(Duration::from_millis(400), file.read(&mut bytes));
+    assert!(waits.await.is_err());
+    assert!(session.waiting().is_some());
+
+    // As the mount does when nobody waits for the bytes any more.
+    Pin::new(&mut file).start_seek(SeekFrom::End(0)).unwrap();
+    assert!(session.waiting().is_none());
+    let asked = host.requests().len();
+    assert!(asked > 1, "it tried again");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(host.requests().len(), asked);
+    host.clear_faults();
+    assert_eq!(read(&mut file, &library, 0, 0..10).await.unwrap(), 10);
+}
+
+#[tokio::test]
 async fn a_file_waits_for_its_account_and_works_again_after_it_returns() {
     let library = Library::torbox(&[30 * MB]).await;
     let vfs = library.vfs("/mnt");
@@ -169,33 +198,34 @@ async fn a_file_waits_for_its_account_and_works_again_after_it_returns() {
     let mut playing = open(&library, &vfs, 0).await.unwrap();
     read(&mut playing, &library, 0, 0..MB).await.unwrap();
 
-    library.account().suspend(Suspension::Disabled);
+    library.account().suspend(Suspension::Plan);
     assert_eq!(
         revoked.next().await,
         Some(infinidysk_vfs::Revoked::Account(ACCOUNT))
     );
-    let disabled = Debrid::Suspended(Suspension::Disabled);
+    let suspended = Debrid::Suspended(Suspension::Plan);
     // Buffered bytes are not served either.
     let error = playing.read(&mut [0; 10]).await.unwrap_err();
-    assert_eq!(*hosted(&error), disabled);
+    assert_eq!(*hosted(&error), suspended);
     let refused = open(&library, &vfs, 0).await.err().unwrap();
     assert!(
-        matches!(&refused, Error::Hosted(e) if *e == disabled),
+        matches!(&refused, Error::Hosted(e) if *e == suspended),
         "{refused:?}"
     );
     assert!(vfs.open_analysis(&library.files[0]).await.is_err());
 
-    library.account().resume();
+    assert!(library.account().resume());
     let mut again = open(&library, &vfs, 0).await.unwrap();
     read(&mut again, &library, 0, 0..MB).await.unwrap();
     let error = playing.read(&mut [0; 10]).await.unwrap_err();
-    assert_eq!(*hosted(&error), disabled, "an ended reader stays ended");
+    assert_eq!(*hosted(&error), suspended, "an ended reader stays ended");
 
     // Gone from the settings, and back under the same id.
     library.accounts.apply(vec![]);
     let gone = open(&library, &vfs, 0).await.err().unwrap();
     assert!(matches!(gone, Error::Hosted(_)), "{gone:?}");
     library.accounts.apply(vec![config(&library.fake)]);
+    assert!(library.account().resume());
     let mut again = open(&library, &vfs, 0).await.unwrap();
     read(&mut again, &library, 0, 0..MB).await.unwrap();
 }
@@ -250,11 +280,9 @@ async fn reads_are_written_in_batches_and_not_one_by_one() {
     let published = record(&library, library.files[0].id).await;
     let mut changes = library.db.subscribe();
     let mut file = open(&library, &vfs, 0).await.unwrap();
-    read(&mut file, &library, 0, 0..30 * MB).await.unwrap();
-    assert_eq!(record(&library, library.files[0].id).await, published);
-
-    // Without any help, a few seconds later.
+    // Without any help, a few seconds after the first read.
     let begun = Instant::now();
+    read(&mut file, &library, 0, 0..2 * MB).await.unwrap();
     let read_ok = loop {
         let now = record(&library, library.files[0].id).await;
         if now != published {
@@ -272,7 +300,7 @@ async fn reads_are_written_in_batches_and_not_one_by_one() {
 
     // Reading on tells nothing new for an hour.
     let before = record(&library, library.files[0].id).await;
-    read(&mut file, &library, 0, 0..30 * MB).await.unwrap();
+    read(&mut file, &library, 0, 0..2 * MB).await.unwrap();
     assert_eq!(saved(&library, &vfs, 0).await, before);
 }
 

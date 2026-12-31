@@ -333,7 +333,7 @@ impl Install {
                 info_hash: hash,
                 remote_id: n.to_string(),
                 remote_file_id: i.to_string(),
-                proof: String::new(),
+                proof: None,
             });
             items.push(item);
         }
