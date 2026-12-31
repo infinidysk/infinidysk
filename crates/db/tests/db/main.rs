@@ -830,8 +830,8 @@ async fn exercise(db: &Db) {
         .await,
         []
     );
-    // An in-place override clears the file id while keeping ownership; a rename or delete
-    // under the new id still matches by path.
+    // An in-place override clears the file id while keeping ownership; a rename under the
+    // new id still matches by path.
     db.move_owner(a, ep.id, Some(7), "/tv/S/f.mkv", "/tv/S/f.mkv", true)
         .await
         .expect("pending");
@@ -863,12 +863,11 @@ async fn exercise(db: &Db) {
         .await
         .expect("rename mismatch");
     assert_eq!(db.owners(a).await.expect("query")[0].path, "/tv/S/g.mkv");
-    assert!(db.clear_owner_file(a, 12).await.expect("clear"));
     assert_eq!(
         forget(
             a,
             OwnedFile::File {
-                id: 14,
+                id: 12,
                 path: "/tv/S/g.mkv".into()
             }
         )
@@ -1195,6 +1194,7 @@ async fn sqlite_storage_round_trips() {
     let db = Db::connect(&url).await.expect("connect");
     exercise(&db).await;
     library::shared_link(&db).await;
+    library::reused_file_ids(&db).await;
     library::conversion_rollback(&db, &url).await;
     adoption_during_cleanup_keeps_the_item(&db, &url).await;
     let names = unicode_names(&db).await;
@@ -1259,6 +1259,7 @@ async fn postgres_storage_round_trips() {
     let db = Db::connect(&url).await.expect("connect");
     exercise(&db).await;
     library::shared_link(&db).await;
+    library::reused_file_ids(&db).await;
     library::conversion_rollback(&db, &url).await;
     adoption_during_cleanup_keeps_the_item(&db, &url).await;
     let names = unicode_names(&db).await;

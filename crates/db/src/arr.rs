@@ -36,8 +36,8 @@ impl UnownedDelete {
 /// Which of an Arr instance's library files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnedFile {
-    /// Matched by file id, falling back to `path` only when the owner's file id was
-    /// cleared (such as after an in-place `manualOverride`).
+    /// Matched by file id and path together. An Arr with a new or restored database numbers
+    /// its files anew, and paths are used again, so either alone can be another file's.
     File {
         id: i64,
         path: String,
@@ -327,8 +327,7 @@ impl Db {
         which: &OwnedFile,
     ) -> Result<Vec<ItemId>, Error> {
         const BY_FILE: &str = "DELETE FROM arr_owners WHERE instance_id = $1 \
-                               AND (file_id = $2 OR (file_id IS NULL AND path = $3)) \
-                               RETURNING item_id";
+                               AND file_id = $2 AND path = $3 RETURNING item_id";
         const BY_PATH: &str = "DELETE FROM arr_owners WHERE instance_id = $1 AND path = $2 \
                                RETURNING item_id";
         const BY_UNDER: &str = "DELETE FROM arr_owners WHERE instance_id = $1 \
@@ -386,10 +385,12 @@ impl Db {
         Ok(cleared > 0)
     }
 
-    /// Moves the file of Arr `instance` from `previous` to `path`. A `file_id` matches its
-    /// owner, or else an owner at `previous` whose file id was cleared. That owner keeps no
-    /// file id: only a lookup that checks the Arr's import history may give it the new one,
-    /// since another download may have imported the file now at its path.
+    /// Moves the file of Arr `instance` from `previous` to `path`: the owner with `file_id`, or
+    /// else one at `previous` whose file id was cleared. That owner keeps no file id: only a
+    /// lookup that checks the Arr's import history may give it the new one, since another
+    /// download may have imported the file now at its path. An owner with another file name
+    /// has the id from an earlier numbering. Only its folder may differ: no event tells when a
+    /// title's folder moves.
     pub async fn rename_owner(
         &self,
         instance: Uuid,
@@ -399,14 +400,23 @@ impl Db {
     ) -> Result<(), Error> {
         // One statement, so the cleared owner moves only while no owner holds the id.
         const BY_FILE: &str = "UPDATE arr_owners SET path = $4, remap_pending = FALSE \
-                               WHERE path <> $4 AND instance_id = $1 AND (file_id = $2 OR (file_id IS NULL \
-                               AND path = $3 AND NOT EXISTS (SELECT 1 FROM arr_owners o \
+                               WHERE path <> $4 AND instance_id = $1 AND ((file_id = $2 \
+                               AND substr(path, length(path) - length($5) + 1) = $5) \
+                               OR (file_id IS NULL AND path = $3 \
+                               AND NOT EXISTS (SELECT 1 FROM arr_owners o \
                                WHERE o.instance_id = $1 AND o.file_id = $2)))";
         const BY_PATH: &str = "UPDATE arr_owners SET path = $3, remap_pending = FALSE \
                                WHERE path <> $3 AND instance_id = $1 AND path = $2";
+        // With its separator, so a longer name that ends in this one does not count.
+        let name = &previous[previous.rfind(['/', '\\']).unwrap_or(0)..];
         on!(self, pool => {
             match file_id {
-                Some(id) => sqlx::query(BY_FILE).bind(instance).bind(id).bind(previous).bind(path),
+                Some(id) => sqlx::query(BY_FILE)
+                    .bind(instance)
+                    .bind(id)
+                    .bind(previous)
+                    .bind(path)
+                    .bind(name),
                 None => sqlx::query(BY_PATH).bind(instance).bind(previous).bind(path),
             }
             .execute(pool)
