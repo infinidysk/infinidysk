@@ -167,7 +167,7 @@ Next steps in the docs:
 - Backup and restore for SQLite, [scheduled maintenance jobs](https://www.infinidysk.com/v2/operate/maintenance/) (including unread download cleanup) and Prometheus metrics
 - Read traces and support packs for playback problems
 - Updates from the System page for installs that run the release archive: a signed download, and the previous version comes back when the new one does not start
-- One-time imports from [1.x](https://www.infinidysk.com/v2/upgrade/), [altmount](https://www.infinidysk.com/v2/upgrade/altmount/) (SQLite or PostgreSQL) and [Decypharr](https://www.infinidysk.com/v2/upgrade/decypharr/) Usenet libraries (symlinks or signed STRM files)
+- One-time imports from [1.x](https://www.infinidysk.com/v2/upgrade/), [altmount](https://www.infinidysk.com/v2/upgrade/altmount/) (SQLite or PostgreSQL) and [Decypharr](https://www.infinidysk.com/v2/upgrade/decypharr/) libraries from Usenet, TorBox and Real-Debrid (symlinks and signed STRM files)
 
 **Not in 2.x yet**
 

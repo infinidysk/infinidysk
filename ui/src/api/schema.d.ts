@@ -3416,6 +3416,40 @@ export interface components {
             /** @description The token to test. The mask stands for the saved token of the account `id`. */
             token: components["schemas"]["Secret"];
         };
+        /** @description What a debrid account did in the window. */
+        DebridTraffic: {
+            /**
+             * Format: int64
+             * @description Received and thrown away unread.
+             */
+            abandoned_bytes: number;
+            /**
+             * Format: uuid
+             * @description Its id in the settings. One that left them keeps its numbers.
+             */
+            account: string;
+            /** Format: int64 */
+            api_requests: number;
+            /**
+             * Format: int64
+             * @description Received from the service's file hosts.
+             */
+            fetched_bytes: number;
+            /** Format: int64 */
+            file_requests: number;
+            /**
+             * Format: int64
+             * @description Given to players and checks.
+             */
+            served_bytes: number;
+            /** Format: int64 */
+            waited_ms: number;
+            /**
+             * Format: int64
+             * @description Reads that had to wait for bytes, and for how long in total.
+             */
+            waits: number;
+        };
         /** @description What the account did since infinidysk started or its token changed. */
         DebridUsage: {
             /**
@@ -5234,6 +5268,8 @@ export interface components {
             /** Format: int64 */
             bucket_ms: number;
             catalogue: components["schemas"]["CatalogueView"];
+            /** @description Traffic of the debrid accounts, which no other number here contains. */
+            debrid: components["schemas"]["DebridTraffic"][];
             /** @description Since the metrics store was created. */
             lifetime: components["schemas"]["Totals"];
             points: components["schemas"]["Point"][];

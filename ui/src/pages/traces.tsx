@@ -14,7 +14,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Empty, Failure, IconButton, InfoTip, Loading, PageHeader, Panel, Status } from "../ui";
 
 // The server sends these untyped (`summary`, JSON lines); they mirror `infinidysk_core::trace`.
-type Cause = "budget" | "permit" | "connection" | "pipeline" | "latency" | "transfer" | "decode" | "disk" | "shared" | "other";
+type Cause = "link" | "budget" | "permit" | "connection" | "pipeline" | "latency" | "transfer" | "decode" | "disk" | "shared" | "other";
 type Summary = {
   events: number;
   dropped: number;
@@ -22,6 +22,7 @@ type Summary = {
   stalls: number;
   stall_ns: number;
   longest_stall_ns: number;
+  /** `link` is absent when it is 0. */
   causes: Record<Cause, number>;
   served: number;
   attempts: number;
@@ -56,7 +57,7 @@ type Summary = {
   no_request_ns?: number;
   longest_no_request_ns?: number;
 };
-type Outcome = "retrieved" | "not_found" | "cancelled" | { not_retrieved: string };
+type Outcome = "retrieved" | "not_found" | "cancelled" | "parked" | { not_retrieved: string };
 type SegmentStep =
   | { step: "queued" }
   | { step: "budgeted" }
@@ -68,12 +69,23 @@ type SegmentStep =
   | { step: "reading"; provider: number }
   | { step: "receiving"; provider: number }
   | { step: "done"; provider: number; outcome: Outcome; bytes: number; decode_ns: number };
+/** What the reader of a torrent file does: one request at a time, and no segments. */
+type HostedStep =
+  | { step: "link_asked"; request: number }
+  | { step: "link_given"; request: number; renewed: boolean }
+  | { step: "link_refused"; request: number; reason: string }
+  | { step: "sent"; request: number; start: number; end: number }
+  | { step: "answered"; request: number }
+  | { step: "ended"; request: number; how: "complete" | "parked" | "cancelled" | { failed: string } }
+  | { step: "waiting"; offset: number }
+  | { step: "waited"; ns: number; failed?: string };
 type TraceEvent = { at_ns: number } & (
   | { type: "open"; size: number }
   | { type: "seek"; from: number; to: number }
   | { type: "window" | "hedge" | "hedge_won" | "served"; segment: number }
   | { type: "cached"; segment: number; tier: "memory" | "disk" | "shared" }
   | ({ type: "segment"; segment: number; hedge?: boolean } & SegmentStep)
+  | ({ type: "hosted" } & HostedStep)
   | { type: "stall"; segment: number; ns: number }
   | { type: "idle"; ns: number }
   | {
@@ -100,6 +112,7 @@ type Header = {
 
 /** In the order the chart and the legend show them. */
 const causes: { cause: Cause; color: string }[] = [
+  { cause: "link", color: "oklch(0.7 0.17 55)" },
   { cause: "budget", color: "oklch(0.62 0.17 300)" },
   { cause: "permit", color: "oklch(0.74 0.15 75)" },
   { cause: "connection", color: "oklch(0.66 0.18 40)" },
@@ -113,6 +126,7 @@ const causes: { cause: Cause; color: string }[] = [
 ];
 const color = Object.fromEntries(causes.map((c) => [c.cause, c.color])) as Record<Cause, string>;
 const causeLabels: Record<Cause, MessageKey> = {
+  link: "traces.cause.link",
   budget: "traces.cause.budget",
   permit: "traces.cause.permit",
   connection: "traces.cause.connection",
@@ -126,6 +140,7 @@ const causeLabels: Record<Cause, MessageKey> = {
 };
 /** A bar's title in the waterfall, "latency 12 ms": lowercase, so one message per cause. */
 const phaseTitles: Record<Cause, MessageKey> = {
+  link: "traces.waterfall.phase.link",
   budget: "traces.waterfall.phase.budget",
   permit: "traces.waterfall.phase.permit",
   connection: "traces.waterfall.phase.connection",
@@ -138,6 +153,7 @@ const phaseTitles: Record<Cause, MessageKey> = {
   other: "traces.waterfall.phase.other",
 };
 const causeHints: Record<Cause, MessageKey> = {
+  link: "traces.cause.link_hint",
   budget: "traces.cause.budget_hint",
   permit: "traces.cause.permit_hint",
   connection: "traces.cause.connection_hint",
@@ -296,8 +312,9 @@ export function parse(text: string): { header: Header; events: TraceEvent[] } {
   return { header: JSON.parse(first) as Header, events: rest.map((l) => JSON.parse(l) as TraceEvent) };
 }
 
-type Bar = { cause: Cause; start: number; end: number; provider?: number };
-type Attempt = { provider: number; bars: Bar[]; outcome?: Outcome };
+type Bar = { cause: Cause; start: number; end: number; provider?: number; renewed?: boolean };
+/** `asks` is what a torrent file's reader asked for: bytes, a link, or a turn at the file host that never came. */
+type Attempt = { provider: number; asks?: [number, number] | "link" | "host"; bars: Bar[]; outcome?: Outcome };
 type Row = {
   segment: number;
   first: number;
@@ -383,6 +400,47 @@ function rows(events: TraceEvent[]): Row[] {
   return [...bySegment.values()].sort((a, b) => a.first - b.first || a.segment - b.segment);
 }
 
+/** One row per request for a torrent file, like a segment: its wait for a link, then what the file host did. */
+function hostedRows(events: TraceEvent[]): Row[] {
+  const byRequest = new Map<number, Row>();
+  let row: Row | undefined;
+  // There is one phase at a time, and each step ends the one before.
+  let open: Bar | undefined;
+  for (const e of events) {
+    if (e.type !== "hosted" || e.step === "waiting") continue;
+    const at = e.at_ns;
+    if (e.step === "waited") {
+      if (!row) continue;
+      row.stalls.push({ start: at - e.ns, end: at });
+      row.first = Math.min(row.first, at - e.ns);
+      continue;
+    }
+    row = byRequest.get(e.request) ?? { segment: e.request, first: at, last: at, waits: [], attempts: [], stalls: [] };
+    byRequest.set(e.request, row);
+    row.last = at;
+    const before = open;
+    if (before) before.end = at;
+    const attempt = row.attempts.at(-1);
+    const begin = (cause: Cause): Bar => (open = { cause, start: at, end: at });
+    open = undefined;
+    if (e.step === "link_asked") row.waits.push(begin("link"));
+    else if (e.step === "link_given") {
+      if (before) before.renewed = e.renewed;
+    } else if (e.step === "link_refused") row.attempts.push({ provider: 0, asks: "link", bars: [], outcome: { not_retrieved: e.reason } });
+    // A redirect sends the same request again.
+    else if (e.step === "sent" && attempt && attempt.outcome === undefined) attempt.bars.push(begin("latency"));
+    else if (e.step === "sent") row.attempts.push({ provider: 0, asks: [e.start, e.end], bars: [begin("latency")] });
+    else if (e.step === "answered") attempt?.bars.push(begin("transfer"));
+    else {
+      const outcome = typeof e.how === "object" ? { not_retrieved: e.how.failed } : e.how === "complete" ? "retrieved" : e.how;
+      if (attempt && attempt.outcome === undefined) attempt.outcome = outcome;
+      else if (typeof outcome === "object") row.attempts.push({ provider: 0, asks: "host", bars: [], outcome });
+    }
+  }
+  if (open) open.end = events.at(-1)!.at_ns;
+  return [...byRequest.values()].sort((a, b) => a.first - b.first || a.segment - b.segment);
+}
+
 const ROWS = 500;
 
 export function TracePage() {
@@ -429,7 +487,8 @@ type Stat = { id: string; label: string; value: string; warn?: boolean; about?: 
 export function TraceBody({ header, events }: { header: Header; events: TraceEvent[] }) {
   const { t } = useTranslation();
   const { read, summary: s, providers, coverage = [] } = header;
-  const all = useMemo(() => rows(events), [events]);
+  const hosted = useMemo(() => events.some((e) => e.type === "hosted"), [events]);
+  const all = useMemo(() => (hosted ? hostedRows(events) : rows(events)), [events, hosted]);
   const [page, setPage] = useState(0);
   const shown = all.slice(page * ROWS, (page + 1) * ROWS);
   const pages = Math.ceil(all.length / ROWS);
@@ -570,7 +629,8 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
         <p className="text-warning-text mb-3 text-xs">{t("traces.dropped", { count: s.dropped })}</p>
       )}
       <dl className="bg-card mb-6 grid grid-cols-2 gap-px overflow-hidden rounded-lg border sm:grid-cols-4">
-        {stats.map(({ id, label, value, warn, about, hint }) => (
+        {/* A torrent file has no segments and drains nothing. */}
+        {stats.filter(({ id }) => !hosted || (id !== "served" && id !== "drained")).map(({ id, label, value, warn, about, hint }) => (
           <div key={id} className="bg-card p-3 outline outline-border">
             <dt className="text-muted-foreground flex items-center gap-1 text-xs">
               {label}
@@ -589,18 +649,18 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
           ))}
         </ul>
       )}
-      {s.stall_ns > 0 && <Attribution summary={s} />}
+      {s.stall_ns > 0 && <Attribution summary={s} hosted={hosted} />}
       {samples.length > 0 && <Samples samples={samples} />}
       <section>
         <div className="mb-3 flex flex-wrap items-center gap-3">
-          <h2 className="mr-auto font-medium">{t("traces.segments.title")}</h2>
-          <Legend />
+          <h2 className="mr-auto font-medium">{hosted ? t("traces.hosted.title") : t("traces.segments.title")}</h2>
+          <Legend hosted={hosted} />
         </div>
         {all.length === 0 ? (
           <Empty title={t("traces.segments.empty")}>{t("traces.segments.empty_description")}</Empty>
         ) : (
           <>
-            <Waterfall rows={shown} providers={providers} />
+            <Waterfall rows={shown} providers={providers} hosted={hosted} />
             {pages > 1 && (
               <div className="mt-4 flex items-center justify-end gap-2">
                 <span className="text-muted-foreground mr-2 tabular-nums">
@@ -623,12 +683,23 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
   );
 }
 
-function Attribution({ summary }: { summary: Summary }) {
+function Attribution({ summary, hosted }: { summary: Summary; hosted: boolean }) {
   const { t } = useTranslation();
+  const { link = 0, latency, transfer, other } = summary.causes;
   return (
     <section className="mb-6">
       <h2 className="mb-1 font-medium">{t("traces.attribution.title")}</h2>
-      <p className="text-muted-foreground mb-3 text-xs">{t("traces.attribution.description")}</p>
+      <p className="text-muted-foreground mb-3 text-xs">
+        {hosted
+          ? t("traces.hosted.split", {
+              total: nanos(summary.stall_ns),
+              link: nanos(link),
+              latency: nanos(latency),
+              transfer: nanos(transfer),
+              other: nanos(other),
+            })
+          : t("traces.attribution.description")}
+      </p>
       <div className="bg-muted flex h-3 overflow-hidden rounded-full">
         {causes.map(({ cause }) =>
           summary.causes[cause] > 0 ? (
@@ -644,7 +715,7 @@ function Attribution({ summary }: { summary: Summary }) {
         {causes
           .filter(({ cause }) => summary.causes[cause] > 0)
           .map(({ cause }) => (
-            <li key={cause} className="flex items-baseline gap-2" title={t(causeHints[cause])}>
+            <li key={cause} className="flex items-baseline gap-2" title={hosted ? undefined : t(causeHints[cause])}>
               <span className="size-2 shrink-0 rounded-full" style={{ background: color[cause] }} aria-hidden />
               <span>{t(causeLabels[cause])}</span>
               <span className="text-muted-foreground ml-auto tabular-nums">
@@ -789,12 +860,13 @@ function Samples({ samples }: { samples: Sample[] }) {
   );
 }
 
-function Legend() {
+function Legend({ hosted }: { hosted: boolean }) {
   const { t } = useTranslation();
+  const shown = (cause: Cause) => (hosted ? cause === "link" || cause === "latency" || cause === "transfer" : cause !== "link" && cause !== "other");
   return (
     <ul className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 text-xs">
       {causes
-        .filter((c) => c.cause !== "other")
+        .filter(({ cause }) => shown(cause))
         .map(({ cause }) => (
           <li key={cause} className="inline-flex items-center gap-1.5" title={t(causeHints[cause])}>
             <span className="h-2 w-3 rounded-sm" style={{ background: color[cause] }} aria-hidden />
@@ -805,10 +877,12 @@ function Legend() {
         <span className="bg-destructive/25 h-2 w-3 rounded-sm" aria-hidden />
         {t("traces.legend.stall")}
       </li>
-      <li className="inline-flex items-center gap-1.5">
-        <span className="bg-foreground h-2 w-0.5" aria-hidden />
-        {t("traces.legend.served")}
-      </li>
+      {!hosted && (
+        <li className="inline-flex items-center gap-1.5">
+          <span className="bg-foreground h-2 w-0.5" aria-hidden />
+          {t("traces.legend.served")}
+        </li>
+      )}
     </ul>
   );
 }
@@ -817,9 +891,10 @@ const outcomeLabels: Record<Exclude<Outcome, object>, MessageKey> = {
   retrieved: "traces.outcome.retrieved",
   not_found: "traces.outcome.not_found",
   cancelled: "traces.outcome.cancelled",
+  parked: "traces.outcome.parked",
 };
 
-function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
+function Waterfall({ rows, providers, hosted }: { rows: Row[]; providers: string[]; hosted: boolean }) {
   const { t } = useTranslation();
   // Rows whose timings show as text. Hover titles alone are out of reach for keyboard and touch.
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
@@ -836,7 +911,12 @@ function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
     left: `${((a - start) / span) * 100}%`,
     width: `max(1px, ${((b - a) / span) * 100}%)`,
   });
-  const name = (p: number) => providers[p] ?? t("traces.waterfall.provider", { index: p });
+  const name = ({ provider: p, asks }: Attempt) => {
+    if (asks === "link") return t("traces.cause.link");
+    if (asks === "host") return t("traces.hosted.not_sent");
+    return asks ? `${bytes(asks[0])} – ${bytes(asks[1])}` : (providers[p] ?? t("traces.waterfall.provider", { index: p }));
+  };
+  const title = (b: Bar) => t(b.renewed ? "traces.waterfall.phase.link_renewed" : phaseTitles[b.cause], { time: nanos(b.end - b.start) });
   const outcome = (o?: Outcome) =>
     o === undefined
       ? t("traces.outcome.unfinished")
@@ -847,14 +927,14 @@ function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
   const phase = (b: Bar) => (
     <span className="inline-flex items-center gap-1.5">
       <span className="h-2 w-3 shrink-0 rounded-sm" style={{ background: color[b.cause] }} aria-hidden />
-      {t(phaseTitles[b.cause], { time: nanos(b.end - b.start) })}
+      {title(b)}
     </span>
   );
 
   return (
     <Panel className="font-mono text-[11px]">
       <div className="text-muted-foreground flex border-b px-3 py-1.5">
-        <span className="w-16 shrink-0">{t("traces.waterfall.segment")}</span>
+        <span className="w-16 shrink-0">{hosted ? t("traces.hosted.column") : t("traces.waterfall.segment")}</span>
         <div className="flex flex-1 justify-between tabular-nums">
           <span>{nanos(start)}</span>
           <span>{nanos(start + span / 2)}</span>
@@ -869,7 +949,7 @@ function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
               <button
                 type="button"
                 aria-expanded={open}
-                aria-label={t("traces.waterfall.row", { segment: r.segment })}
+                aria-label={hosted ? t("traces.hosted.row", { request: r.segment }) : t("traces.waterfall.row", { segment: r.segment })}
                 onClick={() => toggle(r.segment)}
                 className="hover:bg-muted/40 focus-visible:outline-ring flex w-full items-center px-3 py-0.5 text-left focus-visible:outline-2 focus-visible:-outline-offset-2"
               >
@@ -891,7 +971,7 @@ function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
                       key={`w${i}`}
                       className="absolute top-0.5 h-1 rounded-sm"
                       style={{ ...pos(b.start, b.end), background: color[b.cause] }}
-                      title={t(phaseTitles[b.cause], { time: nanos(b.end - b.start) })}
+                      title={title(b)}
                     />
                   ))}
                   {r.attempts.map((a, j) =>
@@ -900,7 +980,7 @@ function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
                         key={`a${j}-${i}`}
                         className={cn("absolute h-1 rounded-sm", a.outcome !== undefined && a.outcome !== "retrieved" && "opacity-50")}
                         style={{ ...pos(b.start, b.end), top: `${j * 6 + 2}px`, background: color[b.cause] }}
-                        title={`${name(a.provider)} · ${t(phaseTitles[b.cause], { time: nanos(b.end - b.start) })} · ${outcome(a.outcome)}`}
+                        title={`${name(a)} · ${title(b)} · ${outcome(a.outcome)}`}
                       />
                     )),
                   )}
@@ -929,7 +1009,7 @@ function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
                   )}
                   {r.attempts.map((a, j) => (
                     <p key={j} className="flex flex-wrap gap-x-3 gap-y-0.5">
-                      <span className="text-foreground min-w-0 wrap-anywhere">{name(a.provider)}</span>
+                      <span className="text-foreground min-w-0 wrap-anywhere">{name(a)}</span>
                       {a.bars.map((b, i) => (
                         <Fragment key={i}>{phase(b)}</Fragment>
                       ))}

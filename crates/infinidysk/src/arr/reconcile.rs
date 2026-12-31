@@ -85,10 +85,10 @@ struct LinksRead {
 #[derive(Default)]
 struct View {
     linked: Linked,
-    /// The ids of the files that are not there, in a library folder.
-    absent: Vec<i64>,
-    /// The ids of the files in no library folder.
-    outside: Vec<i64>,
+    /// The files that are not there, in a library folder.
+    absent: Vec<LibraryFile>,
+    /// The files in no library folder.
+    outside: Vec<LibraryFile>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -599,7 +599,7 @@ impl Discovery {
         for (i, file) in files.iter().enumerate() {
             match library::local(dirs, &file.path) {
                 Some(local) => candidates.push((i, local)),
-                None => view.outside.push(file.id),
+                None => view.outside.push(file.clone()),
             }
         }
         if candidates.is_empty() {
@@ -608,7 +608,7 @@ impl Discovery {
         let read = self.read_links(&settings, candidates, true).await?;
         let linked = read.linked.into_iter();
         view.linked = linked.map(|(i, item)| (item, files[i].clone())).collect();
-        view.absent = read.absent.into_iter().map(|i| files[i].id).collect();
+        view.absent = read.absent.into_iter().map(|i| files[i].clone()).collect();
         Ok((read.unreadable == 0).then_some(view))
     }
 
@@ -1189,15 +1189,21 @@ async fn forget(db: &Db, arr: &Arr, gone: &[ArrOwner]) -> Result<usize, infinidy
     Ok(deleted)
 }
 
-/// Whether no record of `arr` has one of the file ids `listed`. That file can be one of ours all
-/// the same, which the Arr knows by a new id and path.
-async fn unrecorded(db: &Db, arr: &Arr, listed: &[i64]) -> Result<bool, infinidysk_db::Error> {
+/// Whether no record of `arr` has both the id and the path of one of the files `listed`. That file
+/// can be one of ours all the same, which the Arr knows by a new id and path.
+async fn unrecorded(
+    db: &Db,
+    arr: &Arr,
+    listed: &[LibraryFile],
+) -> Result<bool, infinidysk_db::Error> {
     if listed.is_empty() {
         return Ok(false);
     }
     let owners = db.owners(arr.id).await?;
-    let known: HashSet<i64> = owners.iter().filter_map(|o| o.file_id).collect();
-    Ok(listed.iter().any(|id| !known.contains(id)))
+    let known: HashSet<_> = owners.iter().map(|o| (o.file_id, &o.path)).collect();
+    Ok(listed
+        .iter()
+        .any(|f| !known.contains(&(Some(f.id), &f.path))))
 }
 
 /// Whether the library folder holding `local` lists at least one entry. Only then
@@ -1214,6 +1220,12 @@ async fn root_populated(dirs: &[crate::config::LibraryDir], local: &std::path::P
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use infinidysk_db::torrents::HandoffState;
+
+    use super::super::fake::{FakeArr, Held};
     use super::*;
 
     fn owner(n: i64) -> ArrOwner {
@@ -1248,7 +1260,7 @@ mod tests {
         std::fs::create_dir(root.join("show")).unwrap();
         assert!(root_populated(&dirs, &local).await);
         // A path outside every library folder is never taken for removed.
-        assert!(!root_populated(&dirs, std::path::Path::new("/elsewhere/a.mkv")).await);
+        assert!(!root_populated(&dirs, Path::new("/elsewhere/a.mkv")).await);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1499,9 +1511,234 @@ mod tests {
         check_imported_pointers(true).await;
     }
 
+    /// An install that a debrid library of the old app was imported into, and the Arr of that
+    /// library. The Arr has no client of ours yet, as right after the import.
+    struct Imported {
+        db: Db,
+        discovery: Discovery,
+        arr: FakeArr,
+        library: tempfile::TempDir,
+        old_mount: tempfile::TempDir,
+    }
+
+    impl Imported {
+        async fn into(db: Db) -> Self {
+            use crate::config::{ConfigStore, LibraryDir};
+            use crate::upgrade::{AltmountPaths, DECYPHARR_PATHS_KEY};
+
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../import/tests/fixtures/decypharr/debrid-v272");
+            let install = infinidysk_import::decypharr::prepare(&source, |_| {});
+            let install = install.await.unwrap();
+            let client = Arc::new(infinidysk_nntp::Client::new([]));
+            install.apply(&db, &client, |_| {}).await.unwrap();
+            let (library, old_mount) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let paths = AltmountPaths {
+                mount_dir: old_mount.path().display().to_string(),
+                groups: install.config().mount_groups(),
+                ..AltmountPaths::default()
+            };
+            let paths = serde_json::to_string(&paths).unwrap();
+            db.write_config(&[(DECYPHARR_PATHS_KEY, &paths)], &[])
+                .await
+                .unwrap();
+            let arr = FakeArr::start("Sonarr", infinidysk_arr::Profile::Sonarr).await;
+            let mut store = ConfigStore::load(db.clone(), []).await.unwrap();
+            let mut settings = store.settings().clone();
+            settings.mount.dir = NEW_MOUNT.to_owned();
+            settings.arr_instances = vec![arr.instance()];
+            settings.imports.library_dirs = vec![LibraryDir {
+                path: library.path().display().to_string(),
+                arr_path: "/tv".to_owned(),
+            }];
+            store.save(settings).await.unwrap();
+            let discovery = Discovery::new(
+                Arc::new(tokio::sync::RwLock::new(store)),
+                Arc::default(),
+                Arc::new(infinidysk_queue::Queue::new(db.clone(), client)),
+            )
+            .unwrap();
+            let clients = [("tv-1", ArrBinding::Verified)];
+            let known = crate::arr::tests::known(&arr.arr, "key", &clients);
+            discovery.lock().insert(arr.arr.id, known);
+            discovery.discovered.send_replace(true);
+            Self {
+                db,
+                discovery,
+                arr,
+                library,
+                old_mount,
+            }
+        }
+
+        /// The library file `name` leads to `target`.
+        fn link(&self, name: &str, target: &Path) {
+            std::os::unix::fs::symlink(target, self.library.path().join(name)).unwrap();
+        }
+
+        /// The file that the old mount showed at `path`.
+        async fn item(&self, path: &str) -> ItemId {
+            self.db.legacy_path(path).await.unwrap().expect(path)
+        }
+
+        async fn daily_look(&self) {
+            let failed = self.discovery.reconcile(vec![self.arr.arr.clone()]).await;
+            assert_eq!(failed, [] as [Uuid; 0]);
+        }
+    }
+
+    const NEW_MOUNT: &str = "/mnt/new";
+
+    /// Runs `check` with a new database on the test server.
+    async fn on_postgres(check: impl AsyncFnOnce(Db)) {
+        let Ok(base) = std::env::var("INFINIDYSK_TEST_POSTGRES_URL") else {
+            eprintln!("skipped: INFINIDYSK_TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let name = format!("infinidysk_test_{}", Uuid::new_v4().simple());
+        let admin = sqlx::PgPool::connect(&base).await.unwrap();
+        let run = async |sql: String| {
+            let sql = sqlx::AssertSqlSafe(sql);
+            sqlx::query(sql).execute(&admin).await.unwrap();
+        };
+        run(format!("CREATE DATABASE {name}")).await;
+        let url = crate::database::test_postgres_url(&base, &name);
+        check(Db::connect(&url).await.unwrap()).await;
+        run(format!("DROP DATABASE {name} WITH (FORCE)")).await;
+    }
+
+    #[tokio::test]
+    async fn the_daily_run_finds_the_owner_of_imported_debrid_files() {
+        check_debrid_owners(Db::connect("sqlite::memory:").await.unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn the_daily_run_finds_the_owner_of_imported_debrid_files_on_postgres() {
+        on_postgres(check_debrid_owners).await;
+    }
+
+    async fn check_debrid_owners(db: Db) {
+        let rig = Imported::into(db).await;
+        // The history knows one as a torrent of the old app, one not at all, and one as the
+        // download of a SAB client that used the same names.
+        let hash = format!("{:040X}", 2);
+        rig.arr
+            .import(&hash, "/data/links/tv-1/202/1.mkv", 91, "/tv/1.mkv", &[1]);
+        let held = Held {
+            path: "/tv/2.mkv".to_owned(),
+            media: vec![2],
+        };
+        rig.arr.lib().files.insert(92, held);
+        let sab = Uuid::now_v7().to_string();
+        rig.arr
+            .import(&sab, "/data/links/tv-1/201/201.mkv", 93, "/tv/3.mkv", &[3]);
+        rig.link("1.mkv", &rig.old_mount.path().join("__all__/202/1.mkv"));
+        rig.link("2.mkv", &rig.old_mount.path().join("torrents/202/2.mkv"));
+        // No link leads from this one to the torrent file with the names of its download.
+        std::fs::write(rig.library.path().join("3.mkv"), "x").unwrap();
+
+        for _ in 0..2 {
+            rig.daily_look().await;
+            let owners = rig.db.owners(rig.arr.arr.id).await.unwrap();
+            for (name, file) in [("1.mkv", 91), ("2.mkv", 92)] {
+                let item = rig.item(&format!("__all__/202/{name}")).await;
+                let owner = owners.iter().find(|o| o.item == item).expect(name);
+                assert_eq!(owner.file_id, Some(file), "{name}");
+                let hosted = rig.db.torrent_file(item).await.unwrap().unwrap();
+                assert_eq!(hosted.handoff, HandoffState::Imported, "{name}");
+            }
+            let item = rig.db.item_by_path("/content/tv-1/201/201.mkv").await;
+            assert_eq!(item.unwrap().unwrap().kind, ItemKind::TorrentFile);
+            assert_eq!(owners.len(), 2);
+        }
+    }
+
+    /// What our records say about an imported library before the first daily look.
+    #[derive(Clone, Copy, Debug)]
+    enum Recorded {
+        Nothing,
+        /// The owners, without the id of their library file.
+        Owners,
+        /// The same, and the Arr renamed the files since.
+        OldNames,
+    }
+
+    #[tokio::test]
+    async fn the_first_daily_look_loses_nothing_of_an_imported_library() {
+        for recorded in [Recorded::Nothing, Recorded::Owners, Recorded::OldNames] {
+            for rewritten in [false, true] {
+                let db = Db::connect("sqlite::memory:").await.unwrap();
+                check_first_look(db, recorded, rewritten).await;
+                on_postgres(|db| check_first_look(db, recorded, rewritten)).await;
+            }
+        }
+    }
+
+    /// The links lead through the old mount, which still serves its files, or are `rewritten`.
+    async fn check_first_look(db: Db, recorded: Recorded, rewritten: bool) {
+        let case = format!("{recorded:?}, rewritten: {rewritten}");
+        let rig = Imported::into(db).await;
+        let arr = rig.arr.arr.id;
+        // Two hosted files, one of Usenet, and one of a service that stays with the old app.
+        let library = [
+            ("__all__/202/1.mkv", 91),
+            ("torrents/202/2.mkv", 92),
+            ("nzbs/101/sub\\2.mkv", 93),
+            ("__all__/205/205.mkv", 94),
+        ];
+        let mut ours = Vec::new();
+        for (shown, file) in library {
+            let served = rig.old_mount.path().join(shown);
+            std::fs::create_dir_all(served.parent().unwrap()).unwrap();
+            std::fs::write(&served, "x").unwrap();
+            let (name, path) = (format!("{file}.mkv"), format!("/tv/{file}.mkv"));
+            let (hash, dropped) = (format!("{file:040X}"), format!("/data/links/tv-1/{file}/x"));
+            rig.arr.import(&hash, &dropped, file, &path, &[file]);
+            if file == 94 {
+                rig.link(&name, &served);
+                continue;
+            }
+            let below = shown.split_once('/').unwrap().1;
+            let item = rig.item(&format!("__all__/{below}")).await;
+            let new = Path::new(NEW_MOUNT).join(item.ids_path());
+            rig.link(&name, if rewritten { &new } else { &served });
+            let before = match recorded {
+                Recorded::Nothing => None,
+                Recorded::Owners => Some(path.clone()),
+                Recorded::OldNames => Some(format!("/tv/old name {file}.mkv")),
+            };
+            if let Some(before) = before {
+                let item = rig.db.item(item).await.unwrap().unwrap();
+                let owner = rig.db.record_link_owner(arr, &item, None, &before, None);
+                assert!(owner.await.unwrap(), "{case}");
+            }
+            ours.push((item, file, path));
+        }
+        let imported = rig.db.legacy_path_entries().await.unwrap().len();
+
+        for look in 1..=2 {
+            rig.daily_look().await;
+            let case = format!("{case}, look {look}");
+            let owners = rig.db.owners(arr).await.unwrap();
+            assert_eq!(owners.len(), 3, "{case}");
+            for (item, file, path) in &ours {
+                assert!(rig.db.item(*item).await.unwrap().is_some(), "{case}");
+                let owner = owners.iter().find(|o| o.item == *item).unwrap();
+                assert_eq!(owner.path, *path, "{case}");
+                // The history names downloads of the old app, so the path alone gives no id.
+                let id = (!matches!(recorded, Recorded::Owners)).then_some(*file);
+                assert_eq!(owner.file_id, id, "{case}");
+            }
+            let holds = rig.db.replacement_holds(None, Some(arr)).await.unwrap();
+            assert!(holds.is_empty(), "{case}: {holds:?}");
+            assert_eq!(rig.discovery.held().await.len(), 0, "{case}");
+            let left = rig.db.legacy_path_entries().await.unwrap().len();
+            assert_eq!(left, imported, "{case}");
+        }
+    }
+
     async fn check_imported_pointers(decypharr: bool) {
         use std::os::unix::fs::symlink;
-        use std::sync::Arc;
 
         use infinidysk_arr::Profile;
         use infinidysk_db::{HealthStatus, Item};
@@ -1561,6 +1798,7 @@ mod tests {
             mount_dir: old_mount.display().to_string(),
             uses: 0,
             last_used_ms: None,
+            ..AltmountPaths::default()
         })
         .unwrap();
         let strm_json = serde_json::to_string(&AltmountStrm {

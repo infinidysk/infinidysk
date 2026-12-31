@@ -19,7 +19,7 @@ use infinidysk_db::torrents::{
 use infinidysk_db::{Item, now_ms};
 use infinidysk_debrid::{Error as Debrid, ReadLimits, Suspension};
 use infinidysk_testkit::debrid::{ApiFault, Call, HostFault, Options, Pack, Speed, Target, When};
-use infinidysk_vfs::{Delivery, Error, Handle, Hosted, Node, Origin, Reader, Vfs};
+use infinidysk_vfs::{Delivery, Error, Handle, Hosted, Node, Origin, Reader, Tracing, Vfs};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 
 fn origin(delivery: Delivery) -> Origin {
@@ -138,6 +138,23 @@ async fn a_torrent_of_one_file_without_a_folder_opens() {
         let mut file = open(&library, &vfs, 0).await.unwrap();
         assert_eq!(read(&mut file, &library, 0, 0..MB).await.unwrap(), MB);
     }
+}
+
+#[tokio::test]
+async fn a_traced_read_tells_what_the_service_did() {
+    let library = Library::torbox(&[MB]).await;
+    let vfs = library.vfs("/mnt");
+    vfs.sessions().set_tracing(Some(Tracing {
+        until: Instant::now() + Duration::from_mins(1),
+        capacity: 1000,
+    }));
+    let mut file = open(&library, &vfs, 0).await.unwrap();
+    read(&mut file, &library, 0, 0..MB).await.unwrap();
+    drop(file);
+    let traced = vfs.sessions().traced();
+    let summary = traced[0].trace.as_ref().unwrap().summary();
+    assert!(summary.stalls > 0 && summary.causes.link > 0, "{summary:?}");
+    assert!(summary.first_byte_ns.is_some());
 }
 
 #[tokio::test]

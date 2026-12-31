@@ -75,6 +75,7 @@ colors:
   sidebar-border-dark: "oklch(1 0 0 / 8%)"
   sidebar-ring-dark: "oklch(0.64 0.18 248)"
   # Stall causes: `causes` in ui/src/pages/traces.tsx; same in both themes
+  stall-link: "oklch(0.7 0.17 55)"
   stall-budget: "oklch(0.62 0.17 300)"
   stall-permit: "oklch(0.74 0.15 75)"
   stall-connection: "oklch(0.66 0.18 40)"
@@ -310,6 +311,7 @@ Stall causes on trace timelines (`causes` in `pages/traces.tsx`):
 
 | Cause | Token | Value |
 |---|---|---|
+| Link (torrent files only) | `stall-link` | `oklch(0.7 0.17 55)` |
 | Budget | `stall-budget` | `oklch(0.62 0.17 300)` |
 | Permit | `stall-permit` | `oklch(0.74 0.15 75)` |
 | Connection | `stall-connection` | `oklch(0.66 0.18 40)` |
@@ -935,7 +937,8 @@ The optional API browser at `/api/v1/docs` is Scalar's own page, not part of thi
 - **Health** has one section for torrent files, a box for each account: the server's sentence, when it was last checked, and a link to the Debrid page when the account needs something. Files that are lost, failing or in doubt follow below their account, the worst first, each with one next step. An account that serves nothing is one row and lists none of its files. Overview, the sidebar and the Debrid page count only the files a person can do something about: lost, back again, or a read of them failed. Those that wait for another check are on Health alone, because one outage can put every file there. Overview and the sidebar leave out accounts that serve nothing.
 - **A file kept for its replacement** (`ui/src/pages/kept-files.tsx`) says so in an `Alert` on its page: which Arr, since when, and **Stop keeping it** behind a confirmation. Health names those that have waited for more than a day in one panel. When the server knows what keeps the new file from being confirmed, both show its sentence in `lang="en"`: the page under the first line, the panel once above the list. Ending the wait deletes a Usenet file that no Arr has any more, so that confirmation is `destructive`. A torrent file stays until a cleanup finds it unused. The text says which of the two it is.
 - **An install with debrid accounts and no provider** (`useDebridOnly`) is complete. Overview drops what stays at zero there (connections, article memory, provider misses, the plot of provider downloads) and shows what came from debrid and how often a read waited. The Queue item in the sidebar opens the Torrents tab, and the live block leaves out Connections.
-- Stats shows debrid traffic in a card of its own, counted since the last start, so it never looks like part of the selected window.
+- A trace of a torrent file says in one sentence how its waiting time splits into link, first byte (latency), transfer and the rest, and leaves out what only segments have. The timeline then has one row for each request, with the wait for a link and every try at the file host.
+- Stats shows debrid traffic in a card of its own. It follows the selected window like the providers above it; only **Open now** is the current value, and the description says so. An account that left the settings keeps its numbers as "Removed account".
 - Never merge the two sources into one number. Debrid traffic, requests and health stand apart from those of Usenet providers.
 
 ### PAR2 work

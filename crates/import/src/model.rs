@@ -56,3 +56,28 @@ pub struct ArrInstance {
     pub api_key: String,
     pub enabled: bool,
 }
+
+/// A debrid login from an imported install. No `Debug`: it holds the token.
+#[derive(Clone)]
+pub struct DebridAccount {
+    /// The same in every attempt of one import, because files that an earlier attempt wrote
+    /// name it.
+    pub id: Uuid,
+    pub service: DebridService,
+    pub name: String,
+    pub token: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebridService {
+    TorBox,
+    RealDebrid,
+}
+
+/// An Arr that added torrents through an imported install, and needs a login here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TorrentClient {
+    pub name: String,
+    /// The [`DebridAccount`] its torrents went to; `None` when that is not clear.
+    pub account: Option<Uuid>,
+}

@@ -3625,10 +3625,17 @@
       "waiting": "Waiting to upload"
     },
     "debrid": {
-      "description": "Traffic since the last start or token change. The time window does not change it.",
+      "description": {
+        "all": "Traffic of each account, all time. Open now does not depend on the time window",
+        "day": "Traffic of each account, last 24 h. Open now does not depend on the time window",
+        "hour": "Traffic of each account, last hour. Open now does not depend on the time window",
+        "month": "Traffic of each account, last 30 days. Open now does not depend on the time window",
+        "week": "Traffic of each account, last 7 days. Open now does not depend on the time window"
+      },
       "file_requests_one": "{{count, number}} for files",
       "file_requests_other": "{{count, number}} for files",
       "received": "Received",
+      "removed": "Removed account",
       "sent_line": "{{size}} sent to players, waited {{time}}",
       "served": "Sent to players",
       "settings": "Debrid settings",
@@ -4134,6 +4141,8 @@
       "disk_hint": "Reading the segment from the disk cache",
       "latency": "Latency",
       "latency_hint": "Waiting for the provider to answer",
+      "link": "Link",
+      "link_hint": "Waiting for the debrid service to make a link",
       "other": "Other",
       "other_hint": "Before the segment was scheduled",
       "permit": "Permit",
@@ -4147,6 +4156,13 @@
     },
     "dropped_one": "{{count, number}} event from the middle of the read was dropped; totals cover only what was kept.",
     "dropped_other": "{{count, number}} events from the middle of the read were dropped; totals cover only what was kept.",
+    "hosted": {
+      "column": "Request",
+      "not_sent": "Not sent",
+      "row": "Request {{request}} timings",
+      "split": "Reads waited {{total}}: {{link}} for a link from the debrid service, {{latency}} for the first byte of a file (latency), {{transfer}} for the transfer and {{other}} for anything else, such as a pause before another try.",
+      "title": "Requests for the file"
+    },
     "legend": {
       "served": "Served",
       "stall": "Stall"
@@ -4156,6 +4172,7 @@
       "failed": "failed ({{reason}})",
       "failed_server": "failed (<server>{{reason}}</server>)",
       "not_found": "not found",
+      "parked": "stopped while the reader paused",
       "retrieved": "retrieved",
       "unfinished": "unfinished"
     },
@@ -4263,6 +4280,8 @@
         "decode": "decode {{time}}",
         "disk": "disk {{time}}",
         "latency": "latency {{time}}",
+        "link": "link {{time}}",
+        "link_renewed": "renewed link {{time}}",
         "other": "other {{time}}",
         "permit": "permit {{time}}",
         "pipeline": "pipeline {{time}}",

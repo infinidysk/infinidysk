@@ -5857,6 +5857,32 @@ async fn a_failed_torrent_ends_the_wait_without_another_request() {
     assert!(rig.db.is_held(rig.item.id).await.unwrap());
 }
 
+/// A replacement that a person removed while it waited did not end for what it waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_torrent_is_not_said_to_have_failed_for_its_last_wait() {
+    let rig = TorrentRepair::new().await;
+    rig.repair().await;
+    rig.arr.log.1.store(false, Ordering::Relaxed);
+    let job = rig.torrent(1).await;
+    assert_eq!(rig.look(false).await.state, HealthState::Hidden);
+    let now = infinidysk_db::now_ms();
+    let wait = "Waiting for its turn.";
+    rig.db
+        .wait_torrent(&job.stamp(), now, wait, now)
+        .await
+        .unwrap();
+    rig.db
+        .detach_torrents(uuid::Uuid::from_u128(1), &[job.id], now)
+        .await
+        .unwrap();
+    assert_eq!(rig.look(false).await.state, HealthState::ActionNeeded);
+    let message = rig.message().await;
+    assert!(
+        message.contains("it was removed") && !message.contains(wait),
+        "{message}"
+    );
+}
+
 /// A replacement that a person took out of the queue brings nothing any more, although its
 /// torrent did not fail. What the Arr has decides then, as for a Usenet download.
 #[tokio::test(flavor = "multi_thread")]

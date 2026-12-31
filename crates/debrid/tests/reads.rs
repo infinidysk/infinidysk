@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{Rig, bind, skip};
+use infinidysk_core::trace::{Causes, Event, HostedStep, Trace};
 use infinidysk_debrid::{
     Account, Error, FileRef, Proof, RangeReader, ReadEvent, ReadEvents, ReadLimits, ReadMode,
     Suspension,
@@ -568,6 +569,73 @@ async fn an_expired_link_is_renewed_once_for_all_readers() {
         }
         assert_eq!(rig.fake.calls(Call::Link), 2, "one new link");
     }
+}
+
+#[tokio::test]
+async fn a_trace_tells_how_a_link_was_renewed() {
+    for rig in Rig::both().await {
+        let (pack, file) = video(&rig, 9 * MB).await;
+        let trace = Arc::new(Trace::new(10_000));
+        let mut reader = play(&rig, &file).with_trace(Arc::clone(&trace));
+        reader.set_end(MB);
+        read(&mut reader, &pack, 0, 1000).await.unwrap();
+        settle().await;
+        rig.fake.host().expire_links();
+        // Real-Debrid hands out the same dead link for a while.
+        rig.fake.advance(Duration::from_mins(2));
+        reader.set_end(u64::MAX);
+        let rest = read(&mut reader, &pack, 1000, u64::MAX).await;
+        assert_eq!(rest, Ok(9 * MB - 1000));
+        settle().await;
+        drop(reader);
+
+        let (records, _) = trace.records();
+        let is_wait = |step: &HostedStep| {
+            matches!(step, HostedStep::Waiting { .. } | HostedStep::Waited { .. })
+        };
+        let steps: Vec<String> = records
+            .iter()
+            .filter_map(|record| match record.event {
+                Event::Hosted { step } if !is_wait(&step) => {
+                    Some(serde_json::to_string(&step).unwrap())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                r#"{"step":"link_asked","request":1}"#,
+                r#"{"step":"link_given","request":1,"renewed":false}"#,
+                r#"{"step":"sent","request":1,"start":0,"end":1000000}"#,
+                r#"{"step":"answered","request":1}"#,
+                r#"{"step":"ended","request":1,"how":"complete"}"#,
+                r#"{"step":"sent","request":2,"start":1000000,"end":9000000}"#,
+                r#"{"step":"ended","request":2,"how":{"failed":"link_refused"}}"#,
+                r#"{"step":"link_asked","request":2}"#,
+                r#"{"step":"link_given","request":2,"renewed":true}"#,
+                // The new link has to serve the same bytes first.
+                r#"{"step":"sent","request":2,"start":0,"end":65536}"#,
+                r#"{"step":"answered","request":2}"#,
+                r#"{"step":"ended","request":2,"how":"complete"}"#,
+                r#"{"step":"sent","request":2,"start":1000000,"end":9000000}"#,
+                r#"{"step":"answered","request":2}"#,
+                r#"{"step":"ended","request":2,"how":"complete"}"#,
+            ]
+        );
+        let summary = trace.summary();
+        assert!(summary.stalls > 0 && summary.first_byte_ns.is_some());
+        let causes = summary.causes;
+        assert!(causes.link > 0 && causes.latency > 0, "{causes:?}");
+        let split = causes.link + causes.latency + causes.transfer + causes.other;
+        assert_eq!(split, summary.stall_ns);
+        let word = |failed| serde_json::to_string(&HostedStep::Waited { ns: 1, failed }).unwrap();
+        assert_eq!(word(None), r#"{"step":"waited","ns":1}"#);
+        let failed = r#"{"step":"waited","ns":1,"failed":"quota"}"#;
+        assert_eq!(word(Some("quota")), failed);
+    }
+    let usenet = serde_json::to_string(&Causes::default()).unwrap();
+    assert!(!usenet.contains("link"), "a Usenet trace stays as it was");
 }
 
 #[tokio::test]

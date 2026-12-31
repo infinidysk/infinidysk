@@ -40,6 +40,7 @@ use uuid::Uuid;
 
 use crate::admin::{Admin, Fail};
 
+mod debrid;
 mod idle_trim;
 mod runtime;
 pub(crate) mod unread;
@@ -87,6 +88,7 @@ pub struct Sources {
     pub health: Arc<Health>,
     pub cache: Arc<Cache>,
     pub maintenance: Arc<crate::maintenance::Tracker>,
+    pub debrid: Arc<infinidysk_debrid::Accounts>,
     /// FUSE mount state: the kernel's limits while mounted.
     pub mount: watch::Receiver<Result<Kernel, String>>,
 }
@@ -796,6 +798,8 @@ pub struct Overview {
     rescues: Vec<RescueView>,
     /// Rescues in the window just before this one; none for `all`.
     previous_rescues: Option<u64>,
+    /// Traffic of the debrid accounts, which no other number here contains.
+    debrid: Vec<debrid::DebridTraffic>,
     records: RecordsView,
     catalogue: CatalogueView,
     /// Newest first.
@@ -1387,6 +1391,7 @@ impl Metrics {
         ] {
             t.insert(key.to_owned(), value);
         }
+        debrid::count(&mut t, &self.sources.debrid);
         t
     }
 
@@ -1963,6 +1968,7 @@ impl Metrics {
             workloads: workloads(&sums),
             rescues: rescues(&sums, &name),
             previous_rescues,
+            debrid: debrid::traffic(&sums),
             records: RecordsView {
                 busiest_hour: records.busiest_hour.map(|(at, bytes)| Mark { at, bytes }),
                 busiest_day: records.busiest_day.map(|(at, bytes)| Mark { at, bytes }),
@@ -3401,15 +3407,27 @@ pub async fn get_live(State(admin): State<Arc<Admin>>) -> Json<LiveView> {
     (status = 200, content_type = "text/plain", body = String),
     (status = 404, description = "Prometheus metrics are turned off")))]
 pub async fn get_prometheus(State(admin): State<Arc<Admin>>) -> Response {
-    if !admin.config.read().await.settings().metrics.prometheus {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+    let accounts = {
+        let config = admin.config.read().await;
+        if !config.settings().metrics.prometheus {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        config.settings().debrid.accounts.clone()
+    };
+    let mut text = admin.metrics.prometheus();
+    debrid::export(
+        &mut text,
+        admin.vfs.db(),
+        &accounts,
+        admin.debrid.accounts(),
+    )
+    .await;
     (
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        admin.metrics.prometheus(),
+        text,
     )
         .into_response()
 }

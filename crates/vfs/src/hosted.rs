@@ -154,6 +154,10 @@ impl Vfs {
                 Some(hosted),
             )
             .ok_or(Error::ShuttingDown)?;
+        let reader = match session.trace() {
+            Some(trace) => reader.with_trace(trace),
+            None => reader,
+        };
         let reader = Reader::Hosted(Box::new(reader));
         Ok(Handle::new(reader, Some(session)))
     }

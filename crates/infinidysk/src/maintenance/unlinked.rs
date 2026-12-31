@@ -309,7 +309,7 @@ enum Last {
 }
 
 /// Why the Arr's root folder `root` is not inside a library folder, starting with its path.
-/// One that cannot be resolved here is judged by its path alone.
+/// One that is missing here is judged by its path alone.
 fn uncovered(dirs: &[LibraryDir], root: &str) -> Option<String> {
     let local: Vec<PathBuf> = dirs
         .iter()
@@ -333,7 +333,21 @@ fn uncovered(dirs: &[LibraryDir], root: &str) -> Option<String> {
     if walked.is_empty() || real.iter().any(inside) {
         return None;
     }
-    let real = real.first()?.display();
+    let Some(real) = real.first() else {
+        // The walk passes a link out of its folders by, so whatever is used behind it looks
+        // unlinked. The link can also lead to an empty mount point.
+        let link = local
+            .iter()
+            .flat_map(|path| path.ancestors())
+            .filter(|at| dirs.iter().any(|d| at.starts_with(&d.path)))
+            .find(|at| at.is_symlink() && !fs::canonicalize(at).is_ok_and(|to| inside(&to)))?;
+        return Some(format!(
+            "{root} leads through the link {} to a folder that infinidysk does not see. Mount the \
+             disk behind the link in this container too",
+            link.display()
+        ));
+    };
+    let real = real.display();
     Some(format!(
         "{root} leads to {real}, which is not inside a library folder. Add {real} as a library \
          folder"
@@ -474,5 +488,19 @@ mod tests {
         assert_eq!(uncovered(&both, "/data/tv"), None);
         assert_eq!(uncovered(&[dir("alias", "/data")], "/data/movies"), None);
         assert_eq!(uncovered(&[dir("away", "/data")], "/data/movies"), None);
+        // Only the Arr has the disk the link leads to. A missing folder alone says nothing.
+        symlink(at("disk3/tv"), at("media/shows")).unwrap();
+        for lost in ["/data/shows", "/data/shows/en"] {
+            let why = uncovered(&media, lost).expect("nobody walks it");
+            let link = format!("{lost} leads through the link {}/shows to", media[0].path);
+            assert!(why.starts_with(&link), "{why}");
+        }
+        // Here the disk is an empty mount point.
+        fs::create_dir(at("disk4")).unwrap();
+        symlink(at("disk4"), at("media/more")).unwrap();
+        assert!(uncovered(&media, "/data/more/tv").is_some());
+        for missing in ["/data/movies/not-there", "/data/anime/not-there"] {
+            assert_eq!(uncovered(&media, missing), None, "{missing}");
+        }
     }
 }
