@@ -922,12 +922,12 @@
       "delete": "Delete files",
       "deleted_one": "Deleted {{count, number}} file",
       "deleted_other": "Deleted {{count, number}} files",
-      "description": "These Arrs no longer list many files they imported from here. That is more than 5% of their files at once, so nothing was deleted. Confirm to delete the files the Arr still lacks, or keep them all.",
       "found": "Found {{time}}",
       "keep_all": "Keep all",
       "lacks_one": "{{arr}} lacks {{missing, number}} of {{count, number}} file",
       "lacks_other": "{{arr}} lacks {{missing, number}} of {{count, number}} files",
-      "title": "Library cleanup on hold"
+      "title": "Library cleanup on hold",
+      "why": "These Arrs no longer list some files they imported from here. Nothing was deleted, because it is more than 5% of the Arr's files, or because part of its library cannot be seen from here. Confirm to delete the files the Arr still lacks, or keep them all."
     },
     "rejected": {
       "expires": "Expires",
