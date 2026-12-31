@@ -25,6 +25,10 @@ const MAX_TOKEN: usize = 1000;
 const MAX_FOLDER: usize = 248;
 /// Longest old path that is taken over.
 pub(super) const MAX_PATH: usize = 4096;
+/// Most parts of a path. A torrent may have no more.
+const MAX_PARTS: usize = 32;
+/// Longest file name of a file system.
+const MAX_NAME: usize = 255;
 /// Longest new path or name. PostgreSQL refuses a row with a longer one, because its
 /// indexes hold at most 2,704 bytes.
 const MAX_INDEXED: usize = 2600;
@@ -561,8 +565,11 @@ pub(super) fn destination_category(category: &str) -> String {
     names::sanitize(category).unwrap_or_else(|| "uncategorized".to_owned())
 }
 
-/// The name of a torrent as the first part of its paths.
+/// The name of a torrent as the first part of its paths, which all repeat it.
 fn top_folder(name: &str, hash: InfoHash) -> String {
+    if name.len() > MAX_NAME {
+        return hash.to_string();
+    }
     let name = name.replace('/', "_");
     if is_safe_component(&name) && !name.contains('\\') {
         name
@@ -573,6 +580,9 @@ fn top_folder(name: &str, hash: InfoHash) -> String {
 
 /// The path in the torrent of the file `name`, from what was recorded for it.
 fn torrent_path(home: Home, top: &str, recorded: &str, name: &str) -> Vec<String> {
+    // Measured before it is split and copied: a damaged record can hold anything.
+    let bounded = recorded.len() <= MAX_PATH && recorded.split('/').nth(MAX_PARTS).is_none();
+    let recorded = if bounded { recorded } else { "" };
     let recorded: Vec<&str> = recorded
         .split('/')
         .filter(|part| !part.is_empty())
@@ -640,7 +650,7 @@ mod tests {
 
     #[test]
     fn a_path_starts_with_the_torrent_and_holds_only_known_folders() {
-        let torbox = |recorded| torrent_path(Home::TorBox, "1", recorded, "2.mkv").join("/");
+        let torbox = |recorded: &str| torrent_path(Home::TorBox, "1", recorded, "2.mkv").join("/");
         assert_eq!(torbox("/own/a/2.mkv"), "own/a/2.mkv");
         for recorded in ["", "2.mkv", "1/3.mkv", "1/../2.mkv"] {
             assert_eq!(torbox(recorded), "1/2.mkv", "{recorded}");
@@ -648,8 +658,18 @@ mod tests {
         let real_debrid = torrent_path(Home::RealDebrid, "1", "a/2.mkv", "2.mkv");
         assert_eq!(real_debrid, ["1", "a", "2.mkv"]);
 
+        // A path that no torrent can have says nothing.
+        let (deep, long) = ("a/".repeat(MAX_PARTS), format!("{}/", "a".repeat(MAX_PATH)));
+        for damaged in [deep, long] {
+            let recorded = damaged + "2.mkv";
+            assert_eq!(torbox(&recorded), "1/2.mkv");
+        }
+
         let hash = InfoHash([7; 20]);
         assert_eq!(top_folder("a/b", hash), "a_b");
+        let longest = "a".repeat(MAX_NAME);
+        assert_eq!(top_folder(&longest, hash), longest);
+        assert_eq!(top_folder(&(longest + "a"), hash), hash.to_string());
         for name in ["", "..", "..\\a"] {
             assert_eq!(top_folder(name, hash), hash.to_string(), "{name}");
         }
