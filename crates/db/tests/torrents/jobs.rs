@@ -6,7 +6,7 @@ use infinidysk_db::torrents::{
     AccountBinding, AccountState, TORRENT_LEASE_MS, TorrentChange, TorrentClaim, TorrentIntent,
     TorrentList, TorrentQuery, TorrentState, TorrentStep, TorrentSubmission, TorrentWork,
 };
-use infinidysk_db::{Change, Error, Handoff};
+use infinidysk_db::{Change, Error, Handoff, ListingChange};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -547,9 +547,9 @@ async fn lists_page_search_and_forget() {
         assert_eq!(page(finished).await, (vec![ids[2], ids[1], ids[0]], 3));
         assert_eq!(page(some).await, (vec![ids[3], ids[4]], 2));
 
-        // History forgets them, but the client is still offered them until it removes them.
-        assert_eq!(db.prune_torrents(None, 1002).await.expect("prune"), 2);
-        assert_eq!(page(finished).await, (vec![ids[2]], 1));
+        // The history keeps what the client is still offered, whatever its age.
+        assert_eq!(db.prune_torrents(None, 1002).await.expect("prune"), 0);
+        assert_eq!(page(finished).await.1, 3);
         assert_eq!(db.client_torrents(client).await.expect("query").len(), 5);
         let mut changes = db.subscribe();
         db.detach_torrents(client, &ids, 1100)
@@ -557,9 +557,56 @@ async fn lists_page_search_and_forget() {
             .expect("detach");
         assert_eq!(changes.try_recv(), Ok(Change::Torrents));
         assert_eq!(db.client_torrents(client).await.expect("query"), []);
-        db.prune_torrents(None, 1002).await.expect("prune");
+        assert_eq!(db.prune_torrents(None, 1002).await.expect("prune"), 2);
         assert_eq!(db.torrent_job(ids[0]).await.expect("query"), None);
         assert!(db.torrent_job(ids[2]).await.expect("query").is_some());
+        f.close().await;
+    }
+}
+
+/// Nobody can remove what was offered to a login that is gone from the settings.
+#[tokio::test]
+async fn offers_end_with_their_login() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let (kept, gone, account) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let (theirs, _) = completed(db, &torrent(Some(kept), account, 1, 100), "a", &["a"]).await;
+        let (ended, _) = completed(db, &torrent(Some(gone), account, 1, 100), "b", &["b"]).await;
+        let (by_hand, _) = completed(db, &torrent(None, account, 1, 100), "c", &["c"]).await;
+        let failed = created(db, &torrent(Some(gone), account, 2, 100)).await;
+        let fail = db.fail_torrent(&failed.stamp(), "no", false, 200).await;
+        assert!(fail.expect("fail"));
+        let running = created(db, &torrent(Some(gone), account, 3, 100)).await;
+
+        let mut listings = db.subscribe_listings();
+        let end = async || db.withdraw_torrents_without_login(&[kept], 300).await;
+        assert_eq!(end().await.expect("withdraw"), 2);
+        assert!(matches!(listings.try_recv(), Ok(ListingChange::Completed)));
+        assert_eq!(end().await.expect("withdraw"), 0);
+        for (id, offered) in [
+            (theirs.id, true),
+            (ended.id, false),
+            (by_hand.id, true),
+            (failed.id, false),
+            (running.id, true),
+        ] {
+            let job = job(db, id).await;
+            assert_eq!((job.client_visible, job.history_visible), (offered, true));
+            assert!(!job.is_refused(), "it was accepted");
+        }
+        let tv = category(db, "tv").await;
+        let dirs = db.completed_dirs(tv.id).await.expect("query");
+        let mut names: Vec<_> = dirs.iter().map(|d| d.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["a", "c"]);
+
+        // Only what a login of the settings is offered stays in the history for ever.
+        let pruned = db.prune_torrents(Some(i64::MAX), i64::MAX).await;
+        assert_eq!(pruned.expect("prune"), 3);
+        assert!(job(db, theirs.id).await.history_visible);
+        let by_hand = job(db, by_hand.id).await;
+        assert!(!by_hand.history_visible && !by_hand.client_visible);
+        assert_eq!(db.torrent_job(failed.id).await.expect("query"), None);
         f.close().await;
     }
 }
