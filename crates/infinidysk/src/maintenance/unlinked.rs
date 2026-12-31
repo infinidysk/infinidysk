@@ -334,15 +334,16 @@ fn uncovered(dirs: &[LibraryDir], root: &str) -> Option<String> {
         return None;
     }
     let Some(real) = real.first() else {
-        // The walk passes such a link by, so whatever is used behind it looks unlinked.
+        // The walk passes a link out of its folders by, so whatever is used behind it looks
+        // unlinked. The link can also lead to an empty mount point.
         let link = local
             .iter()
             .flat_map(|path| path.ancestors())
             .filter(|at| dirs.iter().any(|d| at.starts_with(&d.path)))
-            .find(|at| at.is_symlink() && !at.exists())?;
+            .find(|at| at.is_symlink() && !fs::canonicalize(at).is_ok_and(|to| inside(&to)))?;
         return Some(format!(
-            "{root} leads through the link {}, which infinidysk cannot follow. Mount the target \
-             of the link in this container too",
+            "{root} leads through the link {} to a folder that infinidysk does not see. Mount the \
+             disk behind the link in this container too",
             link.display()
         ));
     };
@@ -491,9 +492,15 @@ mod tests {
         symlink(at("disk3/tv"), at("media/shows")).unwrap();
         for lost in ["/data/shows", "/data/shows/en"] {
             let why = uncovered(&media, lost).expect("nobody walks it");
-            let link = format!("{lost} leads through the link {}/shows,", media[0].path);
+            let link = format!("{lost} leads through the link {}/shows to", media[0].path);
             assert!(why.starts_with(&link), "{why}");
         }
-        assert_eq!(uncovered(&media, "/data/movies/not-there"), None);
+        // Here the disk is an empty mount point.
+        fs::create_dir(at("disk4")).unwrap();
+        symlink(at("disk4"), at("media/more")).unwrap();
+        assert!(uncovered(&media, "/data/more/tv").is_some());
+        for missing in ["/data/movies/not-there", "/data/anime/not-there"] {
+            assert_eq!(uncovered(&media, missing), None, "{missing}");
+        }
     }
 }
