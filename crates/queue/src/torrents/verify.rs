@@ -88,8 +88,9 @@ impl Torrents {
             let found = remote.files.iter().find(|f| f.id == *id && f.selected);
             let Some(file) = found else {
                 return Err(Stop::End(format!(
-                    "A wanted file is not selected in the {} account. Remove the torrent \
-                     there, then try again.",
+                    "A wanted file is not selected in the {} account. If no file in your library \
+                     plays from the torrent, remove it there and try again. Otherwise take another \
+                     release.",
                     service.title()
                 )));
             };

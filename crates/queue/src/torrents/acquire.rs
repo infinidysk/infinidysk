@@ -23,6 +23,11 @@ use super::select::{Choice, NEEDS_FILE};
 use super::submit::{is_unnamed, layout_from};
 use super::{Step, Stop, Torrents, doubled, moved, ms, sentence};
 
+/// What a person can do about an item with other files than a job needs. The library may play
+/// from that very item.
+const OTHER_FILES: &str = "If no file in your library plays from it, remove it there and try \
+     again. Otherwise take another release.";
+
 /// Whether an answer to an add or a selection leaves open what the service did.
 const fn is_unclear(error: &Error) -> bool {
     matches!(
@@ -313,9 +318,8 @@ impl Torrents {
         if fit.is_empty() {
             if unfit && !sent {
                 return Err(Stop::End(format!(
-                    "This torrent is in the {} account already, with other files selected. If no \
-                     file in your library plays from it, remove it there and try again. \
-                     Otherwise take another release.",
+                    "This torrent is in the {} account already, with other files selected. \
+                     {OTHER_FILES}",
                     service.title()
                 )));
             }
@@ -497,11 +501,9 @@ impl Torrents {
             self.choose_there(job, account, remote, &layout, &choice)
                 .await?;
         } else if service == Service::RealDebrid && !covered(remote, &layout, &choice) {
-            return Err(Stop::End(
-                "This torrent has other files selected in the Real-Debrid account. Remove it \
-                 there, then try again."
-                    .to_owned(),
-            ));
+            return Err(Stop::End(format!(
+                "This torrent has other files selected in the Real-Debrid account. {OTHER_FILES}"
+            )));
         }
         let encoded = layout.encode();
         let encoded = encoded.map_err(|e| Stop::End(sentence(&e.to_string())))?;
