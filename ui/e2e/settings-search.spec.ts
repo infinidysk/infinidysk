@@ -202,6 +202,12 @@ test("what loads late does not push the setting out of sight, until the user goe
 });
 
 test("a job lands on its card and does not start", async ({ signedIn: page }) => {
+  // Catch attempted starts even when this fresh install has no library folders and would refuse the job.
+  const starts: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "POST" && path.startsWith("/api/v1/maintenance/")) starts.push(path);
+  });
   await page.goto("/settings/webdav");
   await find(page, msg("maintenance.jobs.remove_unlinked.title"));
   await results(page).first().click();
@@ -214,8 +220,10 @@ test("a job lands on its card and does not start", async ({ signedIn: page }) =>
   await page.keyboard.press("Escape");
   await expectLanded(card);
   const view = (await api(page).get("/api/v1/maintenance")).json<Schemas["MaintenanceView"]>();
-  expect(view.running ?? null).toBeNull();
-  expect(view.runs).toEqual([]);
+  expect(starts).toEqual([]);
+  // The daily maintenance window can start jobs independently of the browser.
+  const runs = view.running ? [view.running, ...view.runs] : view.runs;
+  expect(runs.filter((run) => run.trigger !== "window")).toEqual([]);
 });
 
 test("an address leads to its setting, also when it is edited by hand", async ({ signedIn: page }) => {
