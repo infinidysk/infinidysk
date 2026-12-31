@@ -138,7 +138,7 @@ impl Torrents {
             .chain(probed.into_iter().map(|at| (at, false)))
             .collect();
         self.show(job.id, |live| {
-            (live.checked, live.to_check) = (0, wanted.len())
+            (live.checked, live.to_check) = (0, wanted.len());
         });
 
         let (hash, remote) = (draft.hash, &draft.remote_id);

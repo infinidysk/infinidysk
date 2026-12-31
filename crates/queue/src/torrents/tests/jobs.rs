@@ -262,7 +262,7 @@ async fn a_late_answer_changes_nothing_but_is_remembered() {
         let job = worker.await.unwrap();
         assert_eq!((job.state, job.intent), (TorrentState::Cancelled, None));
         let made = job.remote_id.expect("the answer named the item");
-        assert_eq!(rig.fake.created(), [made.clone()]);
+        assert_eq!(rig.fake.created(), std::slice::from_ref(&made));
 
         // The next job uses that item, also when nothing is selected in it yet.
         let next = torrents.submit(grab(&pack)).await.unwrap().job;
@@ -328,7 +328,7 @@ async fn a_pause_of_everything_survives_a_restart() {
 
 /// All slots are taken. The account's new downloads wait, and nothing is refused.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_full_account_holds_new_downloads_until_it_takes_one_again() {
+async fn a_full_account_holds_new_downloads_for_a_while() {
     for (options, error) in [
         (Options::torbox as fn() -> Options, "COOLDOWN_LIMIT"),
         (Options::real_debrid, "21"),
@@ -349,11 +349,24 @@ async fn a_full_account_holds_new_downloads_until_it_takes_one_again() {
             let due = rig.db().due_torrents(now_ms(), 10).await.unwrap();
             assert!(due.is_empty(), "{due:?}");
 
+            let after = account.retry_at.max(job.retry_at).unwrap();
+            let due = rig.db().due_torrents(after + 1, 10).await.unwrap();
+            assert_eq!(due.len(), 1, "the hold ends by its time");
             // A new client: this one adds to Real-Debrid only every 20 seconds.
             let job = rig.boot().finish_job(id).await;
             assert_eq!(job.state, TorrentState::Completed);
-            let account = rig.db().debrid_account(ACCOUNT).await.unwrap().unwrap();
-            assert_eq!(account.state, AccountState::Ready);
+
+            // A hold never frees an account that is held for another reason.
+            let db = rig.db();
+            let (plan, now) = (AccountState::Plan, now_ms());
+            let held = db.set_debrid_account_state(ACCOUNT, plan, Some("ended"), None, now);
+            held.await.unwrap();
+            let again = torrents
+                .hold_account(ACCOUNT, Duration::from_secs(1), "full")
+                .await;
+            again.unwrap();
+            let account = db.debrid_account(ACCOUNT).await.unwrap().unwrap();
+            assert_eq!((account.state, account.retry_at), (plan, None));
             rig.database.close().await;
         }
     }

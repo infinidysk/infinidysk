@@ -105,10 +105,7 @@ impl Torrents {
         #[cfg(test)]
         self.crash.at(super::tests::Point::AddAnswered).await;
         let refused = match answer {
-            Ok(Added::Item(id)) => {
-                self.release_account(job.account).await?;
-                return self.have(job, &id, layout).await;
-            }
+            Ok(Added::Item(id)) => return self.have(job, &id, layout).await,
             Ok(Added::Existing(found)) => {
                 match self.fitting(job, account, &found, layout, true).await? {
                     Some(remote) => return self.have(job, &remote.id, layout).await,

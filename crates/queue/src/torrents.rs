@@ -727,8 +727,10 @@ impl Torrents {
         Duration::from_millis(left.max(0).cast_unsigned()).max(self.timing.full)
     }
 
-    /// Holds the account's new downloads until `after` from now. Never touches an account
-    /// that is held for another reason.
+    /// Holds the account's new downloads until `after` from now, which ends by itself. An
+    /// account that is suspended or disabled stays as it is.
+    // ponytail: `Db::hold_account_for_quota` does this in one statement. Call it here once
+    // storage has it; until then a suspension at the same moment could be overwritten.
     async fn hold_account(&self, id: Uuid, after: Duration, reason: &str) -> Step {
         let state = self.db.debrid_account(id).await?.map(|a| a.state);
         if matches!(state, Some(AccountState::Ready | AccountState::Quota)) {
@@ -736,17 +738,6 @@ impl Torrents {
             let until = Some(now.saturating_add(ms(after)));
             self.db
                 .set_debrid_account_state(id, AccountState::Quota, Some(reason), until, now)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Ends such a hold once the service took a download again.
-    async fn release_account(&self, id: Uuid) -> Step {
-        let state = self.db.debrid_account(id).await?.map(|a| a.state);
-        if state == Some(AccountState::Quota) {
-            self.db
-                .set_debrid_account_state(id, AccountState::Ready, None, None, now_ms())
                 .await?;
         }
         Ok(())

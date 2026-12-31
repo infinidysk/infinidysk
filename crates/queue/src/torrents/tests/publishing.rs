@@ -349,7 +349,7 @@ async fn a_detached_job_is_read_back_where_it_still_is() {
             seen.iter()
                 .all(|(path, offered)| path.starts_with("/content/tv/") && !offered)
         );
-        assert!(rig.db().pending_refreshes().await.unwrap().is_empty());
+        assert_eq!(rig.db().pending_refreshes().await.unwrap(), []);
         rig.database.close().await;
     }
 }
@@ -406,7 +406,7 @@ async fn a_sweep_removes_only_what_nobody_can_import_any_more() {
             .await;
         sweep().await;
         assert_eq!(rig.on_disk(), ["strm/tv/Pack/Season 1/Subs/Part One.srt"]);
-        assert!(rig.db().stale_torrent_handoffs().await.unwrap().is_empty());
+        assert_eq!(rig.db().stale_torrent_handoffs().await.unwrap(), []);
         assert!(
             rig.tree().await.contains(&"tv/Pack/".into()),
             "the files stay"

@@ -315,13 +315,11 @@ impl CommittedReader for Reads {
                 Ok(_) => reader.read_exact(&mut bytes).await.map(drop),
                 Err(error) => Err(error),
             };
+            drop(reader);
             read.map_err(|e| infinidysk_debrid::Error::of(&e).unwrap().clone())?;
-            let packs = self.packs.lock().unwrap();
             let hash = hosted.info_hash.to_string();
-            let pack = packs
-                .iter()
-                .find(|p| p.hash() == hash)
-                .expect("a known torrent");
+            let known = self.packs.lock().unwrap().clone();
+            let pack = known.iter().find(|p| p.hash() == hash).unwrap();
             // Without the torrent's own list the file is found by its path.
             let index = hosted.index.unwrap_or_else(|| {
                 let ends = |f: &&fake::PackFile| hosted.path.ends_with(&f.joined());
