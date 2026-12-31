@@ -46,8 +46,11 @@ async fn an_arr_is_known_by_the_login_its_own_test_uses() {
     let arrs = [sonarr.arr.clone()];
 
     // Its first calls come before anyone looked, and so does its first torrent.
+    let before = now_ms();
     let sid = rig.session(1).await;
     assert!(!asked_to_look(&rig).await, "a login alone says nothing");
+    let view = serde_json::to_value(rig.qbit.view().await.unwrap()).unwrap();
+    assert!(view[0]["last_call_at"].as_i64() >= Some(before), "{view}");
     rig.rows(&sid).await;
     assert!(asked_to_look(&rig).await);
     rig.rows(&sid).await;

@@ -320,6 +320,7 @@ impl Qbit {
     fn signed_in(&self, client: Uuid, caller: auth::throttle::Client) {
         let mut calls = self.calls();
         let seen = calls.entry(client).or_default();
+        seen.last = now_ms();
         if seen.callers.len() >= MAX_CALLERS {
             seen.callers.clear();
         }
