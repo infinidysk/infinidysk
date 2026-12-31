@@ -1,7 +1,9 @@
 //! Torrent jobs from submission to pruning: the steps a worker takes, what a person or a
 //! client changes, and the lists.
 
-use infinidysk_core::{InfoHash, JobId, name::fold};
+use std::collections::HashMap;
+
+use infinidysk_core::{InfoHash, ItemId, JobId, name::fold};
 use uuid::Uuid;
 
 use super::{
@@ -159,6 +161,8 @@ pub enum TorrentList {
 pub struct TorrentQuery<'a> {
     pub list: TorrentList,
     pub state: Option<TorrentState>,
+    /// Jobs whose submission was refused, or all but them; see [`TorrentJob::is_refused`].
+    pub refused: Option<bool>,
     pub client: Option<Uuid>,
     pub account: Option<Uuid>,
     pub category: Option<&'a str>,
@@ -921,6 +925,26 @@ impl Db {
         }
     }
 
+    /// The paths of the job folders among `ids` that exist, for a list of jobs.
+    pub async fn torrent_folders(&self, ids: &[ItemId]) -> Result<HashMap<ItemId, String>, Error> {
+        // Bounded `IN` lists, as in `legacy_external_ids`.
+        const BATCH: usize = 500;
+        let mut paths = HashMap::with_capacity(ids.len());
+        for batch in ids.chunks(BATCH) {
+            let rows: Vec<(Uuid, String)> = on!(self, pool => {
+                let mut sql = sqlx::QueryBuilder::new("SELECT id, path FROM items WHERE id IN (");
+                let mut list = sql.separated(", ");
+                for id in batch {
+                    list.push_bind(id.0);
+                }
+                sql.push(")");
+                sql.build_query_as().persistent(false).fetch_all(pool).await?
+            });
+            paths.extend(rows.into_iter().map(|(id, path)| (ItemId(id), path)));
+        }
+        Ok(paths)
+    }
+
     pub async fn torrent_job(&self, id: JobId) -> Result<Option<TorrentJob>, Error> {
         let row: Option<JobRow> = on!(self, pool => sqlx::query_as(select_jobs!("WHERE id = $1"))
             .bind(id.0)
@@ -1081,14 +1105,16 @@ impl Db {
                     $list,
                     " AND ($1 IS NULL OR state = $1) AND ($2 IS NULL OR client_id = $2) \
                      AND ($3 IS NULL OR account_id = $3) AND ($4 IS NULL OR category = $4) \
-                     AND ($5 IS NULL OR name_folded LIKE $5 ESCAPE '\\')"
+                     AND ($5 IS NULL OR name_folded LIKE $5 ESCAPE '\\') \
+                     AND ($6 IS NULL OR (state = 7 AND NOT client_visible \
+                         AND finished_at = updated_at) = $6)"
                 )
             };
         }
         macro_rules! page {
             ($list:literal, $order:literal) => {
                 (
-                    select_jobs!(concat!(filter!($list), $order, " LIMIT $6 OFFSET $7")),
+                    select_jobs!(concat!(filter!($list), $order, " LIMIT $7 OFFSET $8")),
                     concat!("SELECT COUNT(*) FROM torrent_jobs ", filter!($list)),
                 )
             };
@@ -1109,6 +1135,7 @@ impl Db {
                 .bind(q.account)
                 .bind(q.category)
                 .bind(search.as_deref())
+                .bind(q.refused)
                 .bind(q.limit)
                 .bind(q.offset)
                 .fetch_all(pool)
@@ -1119,6 +1146,7 @@ impl Db {
                 .bind(q.account)
                 .bind(q.category)
                 .bind(search.as_deref())
+                .bind(q.refused)
                 .fetch_one(pool)
                 .await?;
             (rows, total)
