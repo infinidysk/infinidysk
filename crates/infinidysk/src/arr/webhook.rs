@@ -239,26 +239,25 @@ impl Discovery {
     /// delivery could not be applied is tried again with backoff, by itself: one that is
     /// offline holds up no other. Deliveries from instances no longer enabled are dropped.
     pub async fn apply_events(&self, instances: watch::Receiver<Vec<Arr>>) {
-        let logins = self.config.read().await.settings().torrents.clients.len();
-        if logins > 0 {
-            // What an event means depends on the torrent clients of its Arr. Cannot fail:
-            // `self` holds the sender.
-            let _ = self.discovered.subscribe().wait_for(|d| *d).await;
-        }
         let db = self.queue.db();
+        let mut looked = self.discovered.subscribe();
         let mut busy = BTreeSet::new();
         // Until when an instance waits after a failure, and how long that was.
         let mut pauses: BTreeMap<Uuid, (Instant, Duration)> = BTreeMap::new();
         let mut steps = FuturesUnordered::new();
         loop {
             let now = Instant::now();
-            let mut due = self.lookups();
+            let waits = self.awaits_look().await;
+            let mut due = BTreeMap::new();
             let mut next = None;
-            match db.arr_event_instances().await {
-                Ok(instances) => due.extend(instances.into_iter().map(|id| (id, now))),
-                Err(error) => {
-                    tracing::warn!(reason = %error, "reading Arr webhook deliveries failed");
-                    next = Some(now + RETRY_MIN);
+            if !waits {
+                due = self.lookups();
+                match db.arr_event_instances().await {
+                    Ok(instances) => due.extend(instances.into_iter().map(|id| (id, now))),
+                    Err(error) => {
+                        tracing::warn!(reason = %error, "reading Arr webhook deliveries failed");
+                        next = Some(now + RETRY_MIN);
+                    }
                 }
             }
             for (instance, at) in due {
@@ -277,35 +276,59 @@ impl Discovery {
                 steps.push(async move { (instance, self.turn(db, instances, instance).await) });
             }
             tokio::select! {
-                Some((instance, applied)) = steps.next() => {
+                Some((instance, (applied, last))) = steps.next() => {
                     busy.remove(&instance);
                     let paused = pauses.remove(&instance);
-                    if !applied {
-                        let pause = paused.map_or(Duration::ZERO, |(_, pause)| pause * 2);
-                        let pause = pause.clamp(RETRY_MIN, RETRY_MAX);
+                    if last == Step::Failed {
+                        let pause = pause_after(paused.map(|(_, pause)| pause), applied);
                         pauses.insert(instance, (Instant::now() + pause, pause));
                     }
                 }
+                // Cannot fail: `self` holds the sender.
+                _ = looked.wait_for(|looked| *looked), if waits => {}
                 () = self.wake.notified() => {}
                 () = tokio::time::sleep_until(next.unwrap_or(now)), if next.is_some() => {}
             }
         }
     }
 
+    /// Whether no event may be applied yet: what one means depends on the torrent clients of
+    /// its Arr, and nobody has looked for those since this app started.
+    async fn awaits_look(&self) -> bool {
+        !self.has_looked()
+            && !self
+                .config
+                .read()
+                .await
+                .settings()
+                .torrents
+                .clients
+                .is_empty()
+    }
+
     /// Applies up to [`TURN`] deliveries of `instance`: finding out which instances have some
-    /// reads all that are stored. `false` when one has to be tried again.
-    async fn turn(&self, db: &Db, instances: &watch::Receiver<Vec<Arr>>, instance: Uuid) -> bool {
+    /// reads all that are stored. Whether it applied any, and what the last step did.
+    async fn turn(
+        &self,
+        db: &Db,
+        instances: &watch::Receiver<Vec<Arr>>,
+        instance: Uuid,
+    ) -> (bool, Step) {
+        let (mut applied, mut last) = (false, Step::Idle);
         for _ in 0..TURN {
+            if self.awaits_look().await {
+                break;
+            }
             // As the settings are now.
             let arrs = instances.borrow().clone();
             let arr = arrs.iter().find(|a| a.id == instance);
-            match self.step(db, instance, arr).await {
-                Step::Applied => {}
-                Step::Idle => break,
-                Step::Failed => return false,
+            last = self.step(db, instance, arr).await;
+            if last != Step::Applied {
+                break;
             }
+            applied = true;
         }
-        true
+        (applied, last)
     }
 
     /// Does the lookups that are due for `instance`, then applies its oldest delivery.
@@ -978,6 +1001,15 @@ impl Unproved {
     }
 }
 
+/// How long an instance waits after a failure: longer each time, from the start once one of
+/// its deliveries was `applied` since.
+fn pause_after(previous: Option<Duration>, applied: bool) -> Duration {
+    let doubled = previous
+        .filter(|_| !applied)
+        .map_or(Duration::ZERO, |p| p * 2);
+    doubled.clamp(RETRY_MIN, RETRY_MAX)
+}
+
 fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1039,6 +1071,17 @@ fn relative(dir: &str, dropped: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pause_grows_until_something_was_applied() {
+        let mut pause = None;
+        let mut fail = |applied| {
+            pause = Some(pause_after(pause, applied));
+            pause.unwrap().as_secs() / 60
+        };
+        assert_eq!([(); 6].map(|()| fail(false)), [1, 2, 4, 8, 15, 15]);
+        assert_eq!((fail(true), fail(false)), (1, 2));
+    }
 
     #[test]
     fn finds_the_file_below_the_job_wherever_the_arr_mounted_us() {

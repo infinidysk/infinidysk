@@ -1532,6 +1532,50 @@ async fn a_dead_link_does_not_stop_the_daily_look() {
     }
 }
 
+/// The first login is added while an Arr hangs. From then on what an event means depends on the
+/// look that has not ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_wait_from_the_first_login_on() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        rig.know(arr, true, false);
+        let event = async || {
+            let body = json!({ "eventType": "Grab" }).to_string();
+            let pushed = rig.db.push_arr_event(arr.arr.id, body.as_bytes()).await;
+            pushed.unwrap();
+            rig.discovery.wake.notify_one();
+        };
+        let stored = async || !rig.db.arr_event_instances().await.unwrap().is_empty();
+        let applied = async || {
+            while stored().await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let (_instances, arrs) = watch::channel(vec![arr.arr.clone()]);
+        let sequence = async {
+            event().await;
+            applied().await;
+            rig.save(|settings| {
+                settings.torrents.clients = vec![crate::config::TorrentClient {
+                    account: None,
+                    ..crate::qbit::tests::client(1, None)
+                }];
+            })
+            .await;
+            event().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(stored().await, "nobody looked yet");
+            rig.discovery.discovered.send_replace(true);
+            applied().await;
+        };
+        tokio::select! {
+            () = rig.discovery.apply_events(arrs) => unreachable!("it runs on"),
+            done = tokio::time::timeout(Duration::from_secs(20), sequence) => done.unwrap(),
+        }
+        rig.close().await;
+    }
+}
+
 /// Without a torrent client the meaning of an event depends on no look at the Arrs, so events
 /// do not wait for one that hangs. Many are applied in one turn, as the settings are then.
 #[tokio::test(flavor = "multi_thread")]
