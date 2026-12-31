@@ -41,6 +41,7 @@ use uuid::Uuid;
 
 pub use publish::{Committed, CommittedReader, CommittedStrm, ReadBackError};
 pub use submit::{Input, NewTorrent, SubmitError, Submitted};
+pub use verify::places;
 
 use crate::Queue;
 use crate::service::{ImportReport, UNNAMED};

@@ -164,18 +164,4 @@ impl Db {
         });
         Ok(forgotten)
     }
-
-    pub async fn forget_handoffs(&self, paths: &[String]) -> Result<(), Error> {
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            for path in paths {
-                sqlx::query("DELETE FROM handoff_files WHERE path = $1")
-                    .bind(path)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            tx.commit().await?;
-        });
-        Ok(())
-    }
 }

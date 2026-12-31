@@ -84,14 +84,6 @@ async fn a_client_is_offered_a_torrent_once_until_it_removes_it() {
         // Added again it is a new job of a newer generation, also at the same time.
         let second = created(db, &torrent(Some(client), account, 1, 100)).await;
         assert!(second.generation > gone[0].generation);
-        let known: Vec<_> = db
-            .torrent_generations(Some(client), hash(1))
-            .await
-            .expect("query")
-            .into_iter()
-            .map(|j| j.id)
-            .collect();
-        assert_eq!(known, [second.id, first.id]);
         f.close().await;
     }
 }

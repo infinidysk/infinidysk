@@ -1095,24 +1095,6 @@ impl Db {
         row.map(TorrentJob::try_from).transpose()
     }
 
-    /// Every job `client` ever had for torrent `hash` that is still stored, newest
-    /// generation first: who a late Arr event can be about.
-    pub async fn torrent_generations(
-        &self,
-        client: Option<Uuid>,
-        hash: InfoHash,
-    ) -> Result<Vec<TorrentJob>, Error> {
-        let sql = select_jobs!(
-            "WHERE info_hash = $1 AND client_id IS NOT DISTINCT FROM $2 \
-             ORDER BY generation DESC, id"
-        );
-        jobs(on!(self, pool => sqlx::query_as(sql)
-            .bind(hash.to_string())
-            .bind(client)
-            .fetch_all(pool)
-            .await?))
-    }
-
     /// The job an event of Arr `instance` about torrent `hash` means. The Arr names no
     /// generation, so `path`, where it took the file from, decides between them: the job that
     /// handed that path off, then the one whose folder holds it, then the only one with a

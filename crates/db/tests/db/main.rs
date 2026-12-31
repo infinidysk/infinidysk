@@ -600,9 +600,7 @@ async fn exercise(db: &Db) {
         [gone[0].clone(), gone[1].clone()],
         "job or item gone"
     );
-    db.forget_handoffs(&[gone[0].path.clone(), gone[1].path.clone()])
-        .await
-        .expect("forget");
+    db.forget_exact_handoffs(&gone[..2]).await.expect("forget");
     assert_eq!(db.stale_handoffs().await.expect("query"), []);
     let category = job.category.to_lowercase();
     let pending = db.pending_refreshes().await.expect("query");

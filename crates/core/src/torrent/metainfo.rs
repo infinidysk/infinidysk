@@ -100,7 +100,7 @@ impl Metainfo {
     /// `None` for a torrent with v2 fields, which is forwarded as its magnet link only.
     /// Clients refuse a hybrid file without its `piece layers`. Those are beside `info`, and
     /// we forward no bytes from there that nothing here has checked.
-    pub fn sanitized(&self) -> Option<Vec<u8>> {
+    pub(super) fn sanitized(&self) -> Option<Vec<u8>> {
         let info = self.info.as_ref()?;
         let mut out = b"d".to_vec();
         if let Some(first) = self.trackers.first() {

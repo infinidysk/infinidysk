@@ -42,7 +42,7 @@ const MAX_PAUSE: Duration = Duration::from_secs(65);
 pub(super) type Copies = Vec<Option<Vec<u8>>>;
 
 /// The head, the middle and the tail of a file of `size` bytes; all of a short one.
-fn places(size: u64) -> Vec<Range<u64>> {
+pub fn places(size: u64) -> Vec<Range<u64>> {
     if size == 0 {
         return Vec::new();
     }
