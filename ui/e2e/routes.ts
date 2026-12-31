@@ -29,6 +29,7 @@ export const MAIN = {
 /** In the order of the Settings navigation. */
 export const SETTINGS: Route[] = [
   { path: "/settings/providers", title: "settings.title", section: "settings.category.providers.title" },
+  { path: "/settings/debrid", title: "settings.title", section: "settings.category.debrid.title" },
   { path: "/settings/webdav", title: "settings.title", section: "settings.category.webdav.title" },
   { path: "/settings/mount", title: "settings.title", section: "settings.category.mount.title" },
   { path: "/settings/performance", title: "settings.title", section: "settings.category.performance.title" },

@@ -1,7 +1,9 @@
 //! Torrent jobs from submission to pruning: the steps a worker takes, what a person or a
 //! client changes, and the lists.
 
-use infinidysk_core::{InfoHash, JobId, name::fold};
+use std::collections::HashMap;
+
+use infinidysk_core::{InfoHash, ItemId, JobId, name::fold};
 use uuid::Uuid;
 
 use super::{
@@ -159,6 +161,8 @@ pub enum TorrentList {
 pub struct TorrentQuery<'a> {
     pub list: TorrentList,
     pub state: Option<TorrentState>,
+    /// Jobs whose submission was refused, or all but them; see [`TorrentJob::is_refused`].
+    pub refused: Option<bool>,
     pub client: Option<Uuid>,
     pub account: Option<Uuid>,
     pub category: Option<&'a str>,
@@ -183,6 +187,17 @@ pub(super) const DUE: &str = select_jobs!(concat!(
     " AND NOT (state < 2 AND ",
     account_out_of_quota!("account_id", "$1"),
     ") ORDER BY COALESCE(retry_at, created_at), id LIMIT $2"
+));
+
+/// Ended jobs to settle at `$1`. Each half reads its own small index; an `OR` of the two
+/// would read every job.
+pub(super) const UNSETTLED: &str = select_jobs!(concat!(
+    "WHERE id IN (SELECT id FROM torrent_jobs \
+         WHERE intent IS NOT NULL AND state >= 6 AND NOT ",
+    account_held!("account_id"),
+    " UNION ALL SELECT id FROM torrent_jobs WHERE reserved_parent IS NOT NULL AND (state = 8 \
+         OR (state = 7 AND NOT client_visible AND NOT history_visible))) \
+     AND (retry_at IS NULL OR retry_at <= $1) ORDER BY id"
 ));
 
 /// Whether a job used remote item `$2` of account `$1`.
@@ -447,7 +462,7 @@ impl Db {
              remote_id = COALESCE($6, remote_id), name = COALESCE($7, name), \
              name_folded = COALESCE($8, name_folded), total_bytes = COALESCE($9, total_bytes), \
              done_bytes = COALESCE($10, done_bytes), \
-             progress_at = CASE WHEN $4 = 3 AND (state <> 3 OR $10 > done_bytes) THEN $5 \
+             progress_at = CASE WHEN state <> $4 OR $10 > done_bytes THEN $5 \
                  ELSE progress_at END \
              WHERE ",
             stamped!(),
@@ -533,10 +548,10 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Counts an attempt that did not get further and holds the job until `until`. An
-    /// unanswered remote change stays recorded. A job that ended takes it while
-    /// [`Db::unsettled_torrents`] can return it, and keeps the reason it ended for. `false`,
-    /// changing nothing, when the job moved on.
+    /// Counts an attempt that failed and holds the job until `until`. An unanswered remote
+    /// change stays recorded. A job that ended takes it while [`Db::unsettled_torrents`] can
+    /// return it, and keeps the reason it ended for. `false`, changing nothing, when the job
+    /// moved on.
     pub async fn delay_torrent(
         &self,
         stamp: &TorrentStamp,
@@ -544,10 +559,33 @@ impl Db {
         reason: &str,
         now: i64,
     ) -> Result<bool, Error> {
+        self.postpone_torrent(stamp, until, reason, 1, now).await
+    }
+
+    /// As [`Db::delay_torrent`] for a job that only waits: no attempt failed, so none is
+    /// counted.
+    pub async fn wait_torrent(
+        &self,
+        stamp: &TorrentStamp,
+        until: i64,
+        reason: &str,
+        now: i64,
+    ) -> Result<bool, Error> {
+        self.postpone_torrent(stamp, until, reason, 0, now).await
+    }
+
+    async fn postpone_torrent(
+        &self,
+        stamp: &TorrentStamp,
+        until: i64,
+        reason: &str,
+        failed: i32,
+        now: i64,
+    ) -> Result<bool, Error> {
         const DELAY: &str = concat!(
             "UPDATE torrent_jobs SET retry_at = $4, updated_at = $6, \
              last_error = CASE WHEN state < 6 THEN $5 ELSE last_error END, \
-             attempts = CASE WHEN attempts < 2147483647 THEN attempts + 1 ELSE attempts END WHERE ",
+             attempts = CASE WHEN attempts < 2147483647 THEN attempts + $7 ELSE attempts END WHERE ",
             stamped!(),
             " AND (state < 6 OR intent IS NOT NULL OR reserved_parent IS NOT NULL)"
         );
@@ -558,6 +596,7 @@ impl Db {
             .bind(until)
             .bind(reason)
             .bind(now)
+            .bind(failed)
             .execute(pool)
             .await?
             .rows_affected());
@@ -698,11 +737,14 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Starts the clocks of all remote downloads anew, after all torrent work was held: that
-    /// time does not count as a download that stands still.
+    /// Starts the clocks of all remote work anew, after all torrent work was held: that time
+    /// does not count as a torrent that stands still.
     pub async fn restart_torrent_clocks(&self, now: i64) -> Result<(), Error> {
         on!(self, pool => {
-            sqlx::query("UPDATE torrent_jobs SET progress_at = $1 WHERE state = 3 AND NOT paused")
+            sqlx::query(
+                "UPDATE torrent_jobs SET progress_at = $1 \
+                 WHERE state < 6 AND state IN (2, 3) AND NOT paused",
+            )
                 .bind(now)
                 .execute(pool)
                 .await?;
@@ -748,9 +790,10 @@ impl Db {
         paused: bool,
         now: i64,
     ) -> Result<u64, Error> {
-        // The time spent paused does not count as a download that stands still.
+        // The time spent paused does not count as a torrent that stands still.
         const PAUSE: &str = "UPDATE torrent_jobs SET updated_at = $3, \
-             progress_at = CASE WHEN paused AND NOT $2 AND state = 3 THEN $3 ELSE progress_at END, \
+             progress_at = CASE WHEN paused AND NOT $2 AND state IN (2, 3) THEN $3 \
+                 ELSE progress_at END, \
              paused = $2 WHERE id = $1 AND state < 6";
         let mut changed = 0;
         on!(self, pool => {
@@ -944,6 +987,26 @@ impl Db {
         }
     }
 
+    /// The paths of the job folders among `ids` that exist, for a list of jobs.
+    pub async fn torrent_folders(&self, ids: &[ItemId]) -> Result<HashMap<ItemId, String>, Error> {
+        // Bounded `IN` lists, as in `legacy_external_ids`.
+        const BATCH: usize = 500;
+        let mut paths = HashMap::with_capacity(ids.len());
+        for batch in ids.chunks(BATCH) {
+            let rows: Vec<(Uuid, String)> = on!(self, pool => {
+                let mut sql = sqlx::QueryBuilder::new("SELECT id, path FROM items WHERE id IN (");
+                let mut list = sql.separated(", ");
+                for id in batch {
+                    list.push_bind(id.0);
+                }
+                sql.push(")");
+                sql.build_query_as().persistent(false).fetch_all(pool).await?
+            });
+            paths.extend(rows.into_iter().map(|(id, path)| (ItemId(id), path)));
+        }
+        Ok(paths)
+    }
+
     pub async fn torrent_job(&self, id: JobId) -> Result<Option<TorrentJob>, Error> {
         let row: Option<JobRow> = on!(self, pool => sqlx::query_as(select_jobs!("WHERE id = $1"))
             .bind(id.0)
@@ -1082,13 +1145,6 @@ impl Db {
     /// cancelled, or failed and is on no list anymore. A search for a change waits with the
     /// account; outputs do not need it.
     pub async fn unsettled_torrents(&self, now: i64) -> Result<Vec<TorrentJob>, Error> {
-        const UNSETTLED: &str = select_jobs!(concat!(
-            "WHERE ((intent IS NOT NULL AND state >= 6 AND NOT ",
-            account_held!("account_id"),
-            ") OR (reserved_parent IS NOT NULL AND (state = 8 \
-                 OR (state = 7 AND NOT client_visible AND NOT history_visible)))) \
-             AND (retry_at IS NULL OR retry_at <= $1) ORDER BY id"
-        ));
         jobs(on!(self, pool => sqlx::query_as(UNSETTLED).bind(now).fetch_all(pool).await?))
     }
 
@@ -1104,14 +1160,16 @@ impl Db {
                     $list,
                     " AND ($1 IS NULL OR state = $1) AND ($2 IS NULL OR client_id = $2) \
                      AND ($3 IS NULL OR account_id = $3) AND ($4 IS NULL OR category = $4) \
-                     AND ($5 IS NULL OR name_folded LIKE $5 ESCAPE '\\')"
+                     AND ($5 IS NULL OR name_folded LIKE $5 ESCAPE '\\') \
+                     AND ($6 IS NULL OR (state = 7 AND NOT client_visible \
+                         AND finished_at = updated_at) = $6)"
                 )
             };
         }
         macro_rules! page {
             ($list:literal, $order:literal) => {
                 (
-                    select_jobs!(concat!(filter!($list), $order, " LIMIT $6 OFFSET $7")),
+                    select_jobs!(concat!(filter!($list), $order, " LIMIT $7 OFFSET $8")),
                     concat!("SELECT COUNT(*) FROM torrent_jobs ", filter!($list)),
                 )
             };
@@ -1132,6 +1190,7 @@ impl Db {
                 .bind(q.account)
                 .bind(q.category)
                 .bind(search.as_deref())
+                .bind(q.refused)
                 .bind(q.limit)
                 .bind(q.offset)
                 .fetch_all(pool)
@@ -1142,6 +1201,7 @@ impl Db {
                 .bind(q.account)
                 .bind(q.category)
                 .bind(search.as_deref())
+                .bind(q.refused)
                 .fetch_one(pool)
                 .await?;
             (rows, total)

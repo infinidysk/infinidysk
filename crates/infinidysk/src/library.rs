@@ -1822,7 +1822,6 @@ impl Library {
         Ok(())
     }
 
-    #[allow(clippy::significant_drop_tightening)] // The reader ends with the function.
     async fn copy(&self, settings: &Settings, f: &Found, item: &Item) -> Result<(), Fault> {
         let size = item.size.unwrap_or_default();
         if size > MAX_SUBTITLE_BYTES {

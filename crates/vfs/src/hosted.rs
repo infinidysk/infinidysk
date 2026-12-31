@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::io;
 use std::ops::Range;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -16,8 +15,8 @@ use infinidysk_core::{ByteRange, ItemId};
 use infinidysk_db::torrents::{FailedRead, FaultKind, Presence, TorrentFile, VerifiedRead};
 use infinidysk_db::{Db, Item, now_ms};
 use infinidysk_debrid::{
-    self as debrid, Accounts, FileRef, RangeReader, ReadEvent, ReadEvents, ReadMode, Service,
-    Suspended, Suspension,
+    self as debrid, Accounts, FileRef, Proof, RangeReader, ReadEvent, ReadEvents, ReadMode,
+    Service, Suspended, Suspension,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -72,6 +71,12 @@ impl Error {
     #[must_use]
     pub const fn is_account_suspended(&self) -> bool {
         matches!(self, Self::Hosted(debrid::Error::Suspended(_)))
+    }
+
+    /// [`Self::is_account_suspended`] for the error of a read.
+    #[must_use]
+    pub fn is_suspended_read(error: &io::Error) -> bool {
+        matches!(debrid::Error::of(error), Some(debrid::Error::Suspended(_)))
     }
 
     /// The error of a read, with the hosted failure it may carry.
@@ -236,13 +241,14 @@ struct Report {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
-    /// No byte was requested before `since`.
-    Read { since: i64 },
+    /// The first byte was requested at `since`. Bytes read ahead can be older than a fault
+    /// that is known by now.
+    Read {
+        since: i64,
+    },
     Fault {
         kind: FaultKind,
         reason: String,
-        /// The service itself said that it no longer has the item.
-        gone: bool,
     },
 }
 
@@ -253,22 +259,43 @@ impl Outcome {
 }
 
 /// How `error` counts against a file. `None` for what is wrong with the account or its
-/// limits: that says nothing about any one file.
-const fn fault_kind(error: &debrid::Error) -> Option<FaultKind> {
+/// limits: that says nothing about any one file. Neither does a service that did not answer,
+/// unless others were served meanwhile: an outage must not mark a whole library.
+const fn fault_kind(error: &debrid::Error, others_served: bool) -> Option<FaultKind> {
     use debrid::Error as E;
     match error {
         E::Changed => Some(FaultKind::Changed),
         E::Malformed(_) => Some(FaultKind::Invalid),
-        E::NotCached | E::Refused(_) | E::Gone | E::Unavailable(_) | E::Timeout => {
-            Some(FaultKind::Unavailable)
-        }
-        E::Unauthorized
+        E::NotCached | E::Refused(_) | E::Gone => Some(FaultKind::Unavailable),
+        E::Unavailable(_) | E::Timeout if others_served => Some(FaultKind::Unavailable),
+        E::Unavailable(_)
+        | E::Timeout
+        | E::Unauthorized
         | E::Plan(_)
         | E::Quota { .. }
         | E::Throttled { .. }
         | E::Busy
         | E::Suspended(_) => None,
     }
+}
+
+/// Whether only a lookup can tell what is wrong with the file: the service said that it no
+/// longer has the item, or nothing arrived and nobody else was served who shows that it is
+/// not the service.
+const fn needs_lookup(error: &debrid::Error, others_served: bool) -> bool {
+    match error {
+        debrid::Error::Gone => true,
+        debrid::Error::Unavailable(_) | debrid::Error::Timeout => !others_served,
+        _ => false,
+    }
+}
+
+/// What reads of one file showed since the last write.
+#[derive(Default)]
+struct Gathered {
+    reports: Vec<Report>,
+    /// The file to look up, and since when that is known.
+    lookup: Option<(Arc<Binding>, i64)>,
 }
 
 /// Gathers what reads show and writes it in batches, oldest first.
@@ -281,7 +308,7 @@ struct Reports {
 
 #[derive(Default)]
 struct Pending {
-    files: HashMap<ItemId, Vec<Report>>,
+    files: HashMap<ItemId, Gathered>,
     /// A task is there to write them.
     scheduled: bool,
 }
@@ -299,55 +326,57 @@ impl Reports {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The callback of one open file, which was opened now.
+    /// The callback of one open file.
     fn events(self: &Arc<Self>, binding: Binding) -> ReadEvents {
         let (reports, binding) = (Arc::clone(self), Arc::new(binding));
-        // ponytail: bytes read ahead are newer than the open, but the event does not say
-        // when they were requested. So a file that stays open cannot end a fault another
-        // one had meanwhile; opening it again can.
-        let since = AtomicI64::new(now_ms());
         Arc::new(move |event| {
             let at = now_ms();
-            let (range, proof, outcome) = match event {
-                ReadEvent::Verified { range, proof, .. } => {
-                    let since = since.load(Ordering::Relaxed);
-                    (range, Some(proof), Outcome::Read { since })
-                }
-                ReadEvent::Failed {
-                    range,
-                    proof,
-                    error,
-                    ..
-                } => {
-                    // The read that failed had used up everything read ahead.
-                    since.store(at, Ordering::Relaxed);
-                    let Some(kind) = fault_kind(&error) else {
-                        return;
-                    };
-                    let outcome = Outcome::Fault {
-                        kind,
-                        reason: error.to_string(),
-                        gone: *error == debrid::Error::Gone,
-                    };
-                    (range, proof, outcome)
-                }
-            };
-            reports.gather(Report {
+            let report = |range, proof: Option<Proof>, outcome| Report {
                 binding: Arc::clone(&binding),
                 range,
                 proof: proof.map(|p| p.as_str().to_owned()),
                 at,
                 outcome,
-            });
+            };
+            match event {
+                ReadEvent::Verified {
+                    range,
+                    proof,
+                    requested_at: since,
+                } => {
+                    let read = report(range, Some(proof), Outcome::Read { since });
+                    reports.gather(binding.item, |file| merge(&mut file.reports, read));
+                }
+                ReadEvent::Failed {
+                    range,
+                    proof,
+                    error,
+                    others_served,
+                } => {
+                    let fault = fault_kind(&error, others_served).map(|kind| {
+                        let reason = error.to_string();
+                        report(range, proof, Outcome::Fault { kind, reason })
+                    });
+                    let lookup = needs_lookup(&error, others_served);
+                    if fault.is_none() && !lookup {
+                        return;
+                    }
+                    reports.gather(binding.item, |file| {
+                        if let Some(fault) = fault {
+                            merge(&mut file.reports, fault);
+                        }
+                        if lookup {
+                            file.lookup = Some((Arc::clone(&binding), at));
+                        }
+                    });
+                }
+            }
         })
     }
 
-    fn gather(self: &Arc<Self>, report: Report) {
+    fn gather(self: &Arc<Self>, item: ItemId, add: impl FnOnce(&mut Gathered)) {
         let mut pending = self.lock();
-        merge(
-            pending.files.entry(report.binding.item).or_default(),
-            report,
-        );
+        add(pending.files.entry(item).or_default());
         // Without a runtime the next report, or the shutdown, takes these along.
         if !pending.scheduled
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
@@ -363,26 +392,27 @@ impl Reports {
         let _order = self.writing.lock().await;
         let files = std::mem::take(&mut self.lock().files);
         let mut result = Ok(());
-        for (item, reports) in files {
+        for (item, mut gathered) in files {
             if result.is_ok() {
                 let _writing = self.db.write_permit().await;
-                result = self.write_file(item, &reports).await;
+                result = self.write_file(item, &mut gathered).await;
             }
             if result.is_err() {
-                self.put_back(item, reports);
+                self.put_back(item, gathered);
             }
         }
         result
     }
 
     /// Puts `older` before what has gathered meanwhile.
-    fn put_back(&self, item: ItemId, older: Vec<Report>) {
+    fn put_back(&self, item: ItemId, older: Gathered) {
         let mut pending = self.lock();
         let slot = pending.files.entry(item).or_default();
         let newer = std::mem::replace(slot, older);
-        for report in newer {
-            merge(slot, report);
+        for report in newer.reports {
+            merge(&mut slot.reports, report);
         }
+        slot.lookup = newer.lookup.or_else(|| slot.lookup.take());
         drop(pending);
     }
 
@@ -393,55 +423,77 @@ impl Reports {
         !pending.scheduled
     }
 
+    /// Writes what was gathered about `item` and takes it out of `gathered`, so that after
+    /// an error only the rest is left. Telling it all again would bring back a fault that a
+    /// read has ended.
     async fn write_file(
         &self,
         item: ItemId,
-        reports: &[Report],
+        gathered: &mut Gathered,
     ) -> Result<(), infinidysk_db::Error> {
         let Some(file) = self.db.torrent_file(item).await? else {
+            *gathered = Gathered::default();
             return Ok(());
         };
         // Reports about another remote file say nothing about this one.
         let bound = Binding::of(&file);
-        let reports: Vec<&Report> = reports.iter().filter(|r| *r.binding == bound).collect();
+        gathered.reports.retain(|r| *r.binding == bound);
+        gathered.lookup.take_if(|(binding, _)| **binding != bound);
+        if let Some((_, at)) = &gathered.lookup {
+            self.db.request_torrent_check(item, *at).await?;
+            gathered.lookup = None;
+        }
         // While there is no fault to end and no return to prove, one read says it all.
         let mut open = file.fault.is_some() || file.access.presence == Presence::Returned;
-        let last = reports.iter().rposition(|r| r.outcome.is_read());
-        for (i, report) in reports.into_iter().enumerate() {
-            let range = ByteRange {
-                start: report.range.start,
-                end: report.range.end,
-            };
-            let proof = report.proof.as_deref();
-            match &report.outcome {
-                Outcome::Read { since } => {
-                    if open || last == Some(i) {
-                        let read = VerifiedRead {
-                            generation: bound.generation,
-                            range,
-                            proof: proof.unwrap_or_default(),
-                            started_at: *since,
-                            at: report.at,
-                        };
-                        self.db.record_torrent_read(item, &read).await?;
-                    }
-                }
-                Outcome::Fault { kind, reason, gone } => {
-                    open = true;
-                    let failed = FailedRead {
-                        generation: bound.generation,
-                        range: Some(range),
-                        proof,
-                        kind: *kind,
-                        reason,
-                        at: report.at,
-                    };
-                    self.db.record_torrent_fault(item, &failed).await?;
-                    if *gone {
-                        // Only lookups can tell whether the item is really lost.
-                        self.db.request_torrent_check(item, report.at).await?;
-                    }
-                }
+        let last = gathered.reports.iter().rposition(|r| r.outcome.is_read());
+        let mut written = 0;
+        let mut result = Ok(());
+        for (i, report) in gathered.reports.iter().enumerate() {
+            open |= !report.outcome.is_read();
+            if open || last == Some(i) {
+                result = self.write_report(item, report).await;
+            }
+            if result.is_err() {
+                break;
+            }
+            written = i + 1;
+        }
+        gathered.reports.drain(..written);
+        result
+    }
+
+    async fn write_report(
+        &self,
+        item: ItemId,
+        report: &Report,
+    ) -> Result<(), infinidysk_db::Error> {
+        let generation = report.binding.generation;
+        let range = ByteRange {
+            start: report.range.start,
+            end: report.range.end,
+        };
+        let proof = report.proof.as_deref();
+        match &report.outcome {
+            Outcome::Read { since } => {
+                let read = VerifiedRead {
+                    generation,
+                    range,
+                    proof: proof.unwrap_or_default(),
+                    started_at: *since,
+                    at: report.at,
+                };
+                self.db.record_torrent_read(item, &read).await?;
+            }
+            Outcome::Fault { kind, reason } => {
+                let failed = FailedRead {
+                    generation,
+                    range: Some(range),
+                    proof,
+                    kind: *kind,
+                    reason,
+                    at: report.at,
+                };
+                self.db.record_torrent_fault(item, &failed).await?;
             }
         }
         Ok(())
@@ -526,7 +578,6 @@ mod tests {
                 || Outcome::Fault {
                     kind: FaultKind::Unavailable,
                     reason: format!("failed at {at}"),
-                    gone: false,
                 },
                 |since| Outcome::Read { since },
             ),

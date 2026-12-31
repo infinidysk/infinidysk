@@ -65,13 +65,12 @@ pub struct DebridAccount {
     pub listing_cursor: Option<String>,
 }
 
-/// Without the token's digest.
+/// Without what the provider user or the token could be found by.
 impl fmt::Debug for DebridAccount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DebridAccount")
             .field("id", &self.id)
             .field("service", &self.service)
-            .field("identity", &self.identity)
             .field("verified_at", &self.verified_at)
             .field("state", &self.state)
             .field("state_reason", &self.state_reason)
@@ -137,6 +136,21 @@ macro_rules! select_accounts {
         )
     };
 }
+
+/// Files and files in trouble per account. Two counts over two indexes, so that no row of a
+/// healthy file is read. Without `MATERIALIZED`, SQLite groups the troubled files over the
+/// index of all files.
+pub(super) const ACCOUNT_FILES: &str = "WITH troubled AS MATERIALIZED \
+         (SELECT account_id FROM torrent_files WHERE fault IS NOT NULL OR presence > 1) \
+     SELECT f.account_id AS account, f.files, \
+         (SELECT COUNT(*) FROM troubled t WHERE t.account_id = f.account_id) AS troubled \
+     FROM (SELECT account_id, COUNT(*) AS files FROM torrent_files GROUP BY account_id) f \
+     ORDER BY f.account_id";
+
+/// Starts the clocks of the resolving and downloading jobs of account `$1` again at `$2`. With
+/// `account_id = $1`, SQLite would read every job the account ever had, not the active ones.
+pub(super) const RESUME: &str = "UPDATE torrent_jobs SET progress_at = $2 \
+     WHERE state < 6 AND state IN (2, 3) AND NOT account_id <> $1";
 
 /// Files of account `$1` that need a lookup after its complete listing begun at `$2`: it did
 /// not name them, or their last lookup left a doubt and none is set, as after an import of a
@@ -233,9 +247,7 @@ impl Db {
         retry_at: Option<i64>,
         now: i64,
     ) -> Result<bool, Error> {
-        // The time an account was held does not count as a download that stands still.
-        const RESUME: &str = "UPDATE torrent_jobs SET progress_at = $2 \
-             WHERE account_id = $1 AND state = 3";
+        // The time an account was held does not count as a torrent that stands still.
         let changed = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             let changed = sqlx::query(
@@ -315,12 +327,7 @@ impl Db {
 
     /// How many files each account serves, and how many of them are in trouble.
     pub async fn debrid_account_files(&self) -> Result<Vec<AccountFiles>, Error> {
-        Ok(on!(self, pool => sqlx::query_as(
-            "SELECT account_id AS account, CAST(COUNT(*) AS BIGINT) AS files, \
-             CAST(SUM(CASE WHEN fault IS NOT NULL OR presence > 1 THEN 1 ELSE 0 END) AS BIGINT) \
-                 AS troubled \
-             FROM torrent_files GROUP BY account_id ORDER BY account_id",
-        )
+        Ok(on!(self, pool => sqlx::query_as(ACCOUNT_FILES)
         .fetch_all(pool)
         .await?))
     }
@@ -364,12 +371,17 @@ impl Db {
     /// looked at since, are due for a lookup of their own: a gap in a listing proves
     /// nothing. A lookup that is set for later stays there. Returns how many it asks for, or
     /// `None` when another listing replaced this one.
+    ///
+    /// Sets the lookups in batches, so a large account does not keep other writers waiting,
+    /// and ends the listing last: one that stopped in between is still under way, and asks
+    /// for the rest when it is run again.
     pub async fn finish_account_listing(
         &self,
         id: Uuid,
         started: i64,
         now: i64,
     ) -> Result<Option<u64>, Error> {
+        const BATCH: usize = 500;
         const UNLISTED: &str = concat!(
             "SELECT item_id FROM torrent_files WHERE ",
             unanswered!(),
@@ -379,8 +391,44 @@ impl Db {
             "UPDATE torrent_files SET next_check_at = $3 WHERE item_id = $4 AND ",
             unanswered!()
         );
-        let unlisted = on!(self, pool => {
-            let mut tx = pool.begin_with(self.begin_write()).await?;
+        // Nobody starts another listing during a batch.
+        let current = if self.is_postgres() {
+            "SELECT 1 FROM debrid_accounts WHERE id = $1 AND listing_started_at = $2 FOR SHARE"
+        } else {
+            "SELECT 1 FROM debrid_accounts WHERE id = $1 AND listing_started_at = $2"
+        };
+        let mut unlisted = 0;
+        on!(self, pool => {
+            let items: Vec<Uuid> = sqlx::query_scalar(UNLISTED)
+                .bind(id)
+                .bind(started)
+                .fetch_all(pool)
+                .await?;
+            for batch in items.chunks(BATCH) {
+                let mut tx = pool.begin_with(self.begin_write()).await?;
+                let current: Option<i32> = sqlx::query_scalar(current)
+                    .bind(id)
+                    .bind(started)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                if current.is_none() {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+                // One by one in id order, as every writer of several files, and only while
+                // the file still asks for it.
+                for item in batch {
+                    unlisted += sqlx::query(DUE)
+                        .bind(id)
+                        .bind(started)
+                        .bind(now)
+                        .bind(item)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected();
+                }
+                tx.commit().await?;
+            }
             let ended = sqlx::query(
                 "UPDATE debrid_accounts SET listed_at = $3, listing_started_at = NULL, \
                  listing_cursor = NULL WHERE id = $1 AND listing_started_at = $2",
@@ -388,33 +436,12 @@ impl Db {
             .bind(id)
             .bind(started)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(pool)
             .await?
             .rows_affected();
             if ended == 0 {
-                tx.rollback().await?;
                 return Ok(None);
             }
-            // One by one in id order, as every writer of several files, and only while the
-            // file still asks for it.
-            let items: Vec<Uuid> = sqlx::query_scalar(UNLISTED)
-                .bind(id)
-                .bind(started)
-                .fetch_all(&mut *tx)
-                .await?;
-            let mut unlisted = 0;
-            for item in items {
-                unlisted += sqlx::query(DUE)
-                    .bind(id)
-                    .bind(started)
-                    .bind(now)
-                    .bind(item)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-            }
-            tx.commit().await?;
-            unlisted
         });
         Ok(Some(unlisted))
     }

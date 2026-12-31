@@ -24,7 +24,7 @@ test("a provider that cannot be reached is refused with the reason, and can stil
   const providers = SETTINGS[0]!;
   // The Overview of a new install leads here.
   await page.goto(MAIN.overview.path);
-  const prompt = page.getByRole("link", { name: msg("overview.attention.no_provider") });
+  const prompt = page.getByRole("link", { name: msg("overview.start.usenet") });
   await prompt.press("Enter");
   await arrived(page, providers);
   await expect(page.getByText(msg("providers.empty.title"))).toBeVisible();

@@ -62,9 +62,9 @@ pub async fn run(
             retry_at.restart();
             drop(writing);
             let writing = db.write_permit().await;
-            // No import may write or take over a path between the look and the removal.
-            let publishing = queue.hold_publishing().await;
             handoff.sweep(&db).await;
+            // No torrent may take over a path between the look and the removal.
+            let publishing = queue.hold_publishing().await;
             if let Err(error) = queue.sweep_torrent_handoffs(&publishing).await {
                 warn!(reason = %error, "could not sweep the handed-off files of torrents");
             }
@@ -126,6 +126,14 @@ async fn daily(db: &Db, history_days: Option<u32>) {
         Ok(0) => {}
         Ok(n) => info!(jobs = n, "removed expired download history entries"),
         Err(error) => warn!(reason = %error, "could not prune history"),
+    }
+    match db
+        .prune_torrents(completed_before, now - FAILED_HISTORY_MS)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => info!(torrents = n, "removed expired torrents from the history"),
+        Err(error) => warn!(reason = %error, "could not prune the torrent history"),
     }
     expire(db).await;
     let now = now_ms().to_string();

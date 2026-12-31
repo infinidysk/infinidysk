@@ -5,6 +5,8 @@
 //! never changes one the user added.
 
 use std::collections::HashMap;
+use std::sync::PoisonError;
+use std::time::Duration;
 
 use infinidysk_core::torrent::{Manifest, Source};
 use infinidysk_db::now_ms;
@@ -12,12 +14,14 @@ use infinidysk_db::torrents::{
     TorrentChange, TorrentClaim, TorrentIntent, TorrentJob, TorrentState, TorrentStep, TorrentWork,
 };
 use infinidysk_debrid::{
-    Account, Added, Error, Lookup, Remote, RemoteFileId, RemoteId, Service, match_files,
+    Account, Added, Error, Lookup, Remote, RemoteFileId, RemoteId, RemoteState, Service,
+    match_files,
 };
+use uuid::Uuid;
 
 use super::select::Choice;
 use super::submit::{is_unnamed, layout_from};
-use super::{Phase, Step, Stop, Torrents, doubled, moved, ms, phase, sentence};
+use super::{Step, Stop, Torrents, moved, ms, sentence};
 
 /// Whether an answer to an add or a selection leaves open what the service did.
 const fn is_unclear(error: &Error) -> bool {
@@ -43,49 +47,92 @@ impl Torrents {
             Some((TorrentIntent::Add, at)) => Some(at),
             _ => None,
         };
+        // TorBox answers an add with the item it has. Real-Debrid makes another one each time.
+        let makes_items = job.downloads && service == Service::RealDebrid;
+        let first = makes_items && sent.is_none();
+        if first {
+            self.take_turn(job.account)?;
+        }
         let mut known = Vec::new();
-        // Without permission nothing can be running, so a first add needs no search.
-        if job.downloads || sent.is_some() {
-            let found = account
-                .find(job.info_hash)
-                .await
-                .map_err(|e| self.on_error(&e))?;
-            let fitting = self.fitting(job, &account, &found, layout.as_ref(), sent.is_some());
-            if let Some(remote) = fitting.await? {
-                return self.have(job, &remote.id, layout.as_ref()).await;
+        if makes_items || sent.is_some() {
+            match self.search(job, &account, layout.as_ref(), sent).await {
+                Ok(Some(ids)) => known = ids,
+                // Nothing is added now, so the turn is for the next job.
+                done => {
+                    if first {
+                        self.next_turn(job.account, Duration::ZERO);
+                    }
+                    return done.map(drop);
+                }
             }
-            // TorBox answers a repeated add with the item it has. Real-Debrid makes another.
-            if let Some(at) = sent.filter(|_| job.downloads && service == Service::RealDebrid) {
-                return Err(self.search_on(job, at, service));
-            }
-            known = found.iter().map(|r| r.id.as_str().to_owned()).collect();
         }
         self.add(job, &account, &source, &known, layout.as_ref())
             .await
     }
 
-    /// An add that nobody can find yet.
-    fn search_on(&self, job: &TorrentJob, sent: i64, service: Service) -> Stop {
-        let service = service.title();
-        if now_ms() - sent < ms(self.timing.search) {
-            return Stop::Wait(
-                self.glance(job),
-                format!(
-                    "{service} did not answer clearly. Looking in the account for the torrent \
-                     before adding it again."
-                ),
-            );
+    /// Looks for the torrent in the account and takes an item that fits: then it returns
+    /// `None`. Otherwise it returns the ids of what is there, and an add may follow.
+    async fn search(
+        &self,
+        job: &mut TorrentJob,
+        account: &Account,
+        layout: Option<&Manifest>,
+        sent: Option<i64>,
+    ) -> Step<Option<Vec<String>>> {
+        let service = account.service();
+        let found = account.find(job.info_hash).await;
+        let found = found.map_err(|e| self.on_error(job, &e))?;
+        let fitting = self.fitting(job, account, &found, layout, sent.is_some());
+        if let Some(remote) = fitting.await? {
+            self.have(job, &remote.id, layout).await?;
+            return Ok(None);
         }
-        Stop::End(format!(
-            "{service} did not answer clearly when the torrent was added, and it does not show \
-             up in the account. Check the account, then try again."
+        if let Some(at) = sent.filter(|_| job.downloads && service == Service::RealDebrid) {
+            if now_ms() - at < ms(self.timing.search) {
+                return Err(Stop::Wait(
+                    self.glance(job),
+                    "Real-Debrid did not answer clearly. Looking in the account for the torrent \
+                     before adding it again."
+                        .to_owned(),
+                ));
+            }
+            // The search is over, so nothing is open any more and a retry may add it again.
+            let writing = self.db.write_permit().await;
+            self.db.settle_torrent_change(&job.stamp()).await?;
+            drop(writing);
+            job.intent = None;
+            return Err(Stop::End(
+                "Real-Debrid did not answer clearly when the torrent was added, and it does not \
+                 show up in the account. Check the account, then try again."
+                    .to_owned(),
+            ));
+        }
+        let ids = found.iter().map(|r| r.id.as_str().to_owned());
+        Ok(Some(ids.collect()))
+    }
+
+    /// Takes the account's turn to add at Real-Debrid. Every other job waits without asking.
+    fn take_turn(&self, account: Uuid) -> Step {
+        let now = now_ms();
+        let after = now.saturating_add(ms(self.timing.between_adds));
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = *turns.get(&account).unwrap_or(&0);
+        if next <= now {
+            turns.insert(account, after);
+        }
+        drop(turns);
+        if next <= now {
+            return Ok(());
+        }
+        Err(Stop::Wait(
+            Duration::from_millis((next - now).cast_unsigned()),
+            "Real-Debrid takes a new torrent every 20 seconds. Waiting for its turn.".to_owned(),
         ))
     }
 
-    /// A short wait that grows with every attempt.
-    pub(super) fn glance(&self, job: &TorrentJob) -> std::time::Duration {
-        const MOST: std::time::Duration = std::time::Duration::from_mins(1);
-        doubled(self.timing.glance, job.attempts, MOST)
+    fn next_turn(&self, account: Uuid, after: Duration) {
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.insert(account, now_ms().saturating_add(ms(after)));
     }
 
     /// Records the add, sends it once and records the answer.
@@ -98,14 +145,19 @@ impl Torrents {
         layout: Option<&Manifest>,
     ) -> Step {
         let ids: Vec<&str> = known.iter().map(String::as_str).collect();
-        let sent = now_ms();
-        self.begin(job, TorrentChange::Add { known: &ids }, sent)
-            .await?;
+        self.begin(job, TorrentChange::Add { known: &ids }).await?;
         #[cfg(test)]
         self.crash.at(super::tests::Point::AddRecorded).await;
         let answer = account.add(source, job.downloads).await;
         #[cfg(test)]
         self.crash.at(super::tests::Point::AddAnswered).await;
+        if account.service() == Service::RealDebrid && job.downloads {
+            let after = match &answer {
+                Err(Error::Throttled { after }) => *after,
+                _ => self.timing.between_adds,
+            };
+            self.next_turn(job.account, after);
+        }
         let refused = match answer {
             Ok(Added::Item(id)) => return self.have(job, &id, layout).await,
             Ok(Added::Existing(found)) => {
@@ -116,16 +168,17 @@ impl Torrents {
             }
             Err(error) => error,
         };
-        self.refused_change(job, sent, &refused).await?;
+        self.refused_change(job, &refused).await?;
         Err(match refused {
             Error::NotCached => Stop::End(not_ready(account.service(), source)),
-            error => self.on_error(&error),
+            error => self.on_error(job, &error),
         })
     }
 
     /// Stores a change before it is sent.
-    async fn begin(&self, job: &mut TorrentJob, change: TorrentChange<'_>, sent: i64) -> Step {
-        let stamp = job.stamp();
+    async fn begin(&self, job: &mut TorrentJob, change: TorrentChange<'_>) -> Step {
+        let _writing = self.db.write_permit().await;
+        let (stamp, sent) = (job.stamp(), now_ms());
         match self.db.begin_torrent_change(&stamp, change, sent).await? {
             TorrentClaim::Taken(stamp) => {
                 moved(job, stamp);
@@ -136,25 +189,23 @@ impl Torrents {
                 Ok(())
             }
             TorrentClaim::Held(_) => Err(Stop::Wait(
-                self.timing.glance,
+                self.glance(job),
                 "Another job is adding the same torrent to this account.".to_owned(),
             )),
             TorrentClaim::Stale => Err(Stop::Stale),
         }
     }
 
-    /// What an answer other than success means for the change sent at `sent`. Returns when
-    /// it is clear that the service did nothing.
-    async fn refused_change(&self, job: &mut TorrentJob, sent: i64, error: &Error) -> Step {
+    /// What an answer other than success means for the change just sent. Returns when it is
+    /// clear that the service did nothing. An unclear one stays recorded, and the next step
+    /// looks what came of it.
+    async fn refused_change(&self, job: &mut TorrentJob, error: &Error) -> Step {
+        let reason = sentence(&error.to_string());
         if is_unclear(error) {
-            // The change stays recorded, and the next step looks what came of it. That step
-            // can repeat an add, which costs some of an hourly allowance.
-            let after = doubled(self.timing.glance, job.attempts, self.timing.backoff_most);
-            return Err(Stop::Wait(after, sentence(&error.to_string())));
+            return Err(Stop::Backoff(reason));
         }
+        let _writing = self.db.write_permit().await;
         if !self.db.settle_torrent_change(&job.stamp()).await? {
-            // The job ended while this was under way.
-            self.db.settle_ended_torrent(job.id, sent, None).await?;
             return Err(Stop::Stale);
         }
         job.intent = None;
@@ -163,12 +214,22 @@ impl Torrents {
             Error::Busy => self.timing.full,
             _ => return Ok(()),
         };
-        let reason = sentence(&error.to_string());
-        self.hold_account(job.account, hold, &reason).await
+        // Its other new downloads wait too. The hold ends by itself.
+        let (account, now) = (job.account, now_ms());
+        let until = Some(now.saturating_add(ms(hold)));
+        self.db
+            .hold_account_for_quota(account, &reason, until, now)
+            .await?;
+        Ok(())
     }
 
     /// Records the remote item of a job.
-    async fn have(&self, job: &mut TorrentJob, id: &RemoteId, layout: Option<&Manifest>) -> Step {
+    pub(super) async fn have(
+        &self,
+        job: &mut TorrentJob,
+        id: &RemoteId,
+        layout: Option<&Manifest>,
+    ) -> Step {
         let encoded = layout.map(Manifest::encode).transpose();
         let encoded = encoded.map_err(|e| Stop::End(sentence(&e.to_string())))?;
         let step = TorrentStep {
@@ -186,6 +247,7 @@ impl Torrents {
         step: &TorrentStep<'_>,
         made: Option<&RemoteId>,
     ) -> Step {
+        let _writing = self.db.write_permit().await;
         let stored = self
             .db
             .advance_torrent(&job.stamp(), step, now_ms())
@@ -195,8 +257,8 @@ impl Torrents {
             job.intent = None;
             return Ok(());
         }
-        if let Some((_, sent)) = job.intent {
-            let made = made.map(RemoteId::as_str);
+        if let (Some((_, sent)), Some(made)) = (job.intent, made) {
+            let made = Some(made.as_str());
             self.db.settle_ended_torrent(job.id, sent, made).await?;
         }
         Err(Stop::Stale)
@@ -215,9 +277,9 @@ impl Torrents {
         let service = account.service();
         let (mut fit, mut unfit) = (Vec::new(), false);
         for remote in found {
-            let ready = match phase(&remote.state) {
-                Phase::Ended(_) => continue,
-                Phase::Ready => true,
+            let ready = match remote.state {
+                RemoteState::Expired | RemoteState::Failed(_) => continue,
+                RemoteState::Complete => true,
                 _ => false,
             };
             // Without permission only what is there already counts.
@@ -286,7 +348,8 @@ impl Torrents {
         Ok(covered(remote, &layout, &choice))
     }
 
-    /// Asks the service about the job's item.
+    /// Asks the service about the job's item. What it returns has not ended, and lists files
+    /// when it is complete.
     pub(super) async fn look(&self, job: &mut TorrentJob, account: &Account) -> Step<Remote> {
         let Some(id) = job.remote_id.clone() else {
             return Err(Stop::End(
@@ -313,10 +376,25 @@ impl Torrents {
                     "The torrent is no longer in the {service} account."
                 )));
             }
-            Err(error) => return Err(self.on_error(&error)),
+            Err(error) => return Err(self.on_error(job, &error)),
         };
-        if let Phase::Ended(why) = phase(&remote.state) {
-            return Err(Stop::Lost(sentence(&why)));
+        // These are the only bad ends. Anything else can still become ready, also when it
+        // went back.
+        match &remote.state {
+            RemoteState::Expired => {
+                return Err(Stop::Lost(format!(
+                    "{service} no longer keeps the files of this torrent."
+                )));
+            }
+            RemoteState::Failed(why) => return Err(Stop::Lost(sentence(why))),
+            RemoteState::Complete if remote.files.is_empty() => {
+                let why = format!("{service} does not list the finished files yet.");
+                return Err(match self.standing(job, &why) {
+                    Stop::Rest => Stop::Backoff(why),
+                    ended => ended,
+                });
+            }
+            _ => {}
         }
         if remote.id != id {
             // It waited in the service's own queue under another id.
@@ -335,30 +413,39 @@ impl Torrents {
         Ok(remote)
     }
 
-    /// The file layout of a job: the torrent's own, or what the service lists. It waits
-    /// while neither is known.
+    /// Rests, unless the job stood still for a day: then it ends for this reason.
+    fn standing(&self, job: &TorrentJob, why: &str) -> Stop {
+        let since = job.progress_at.unwrap_or(job.generation);
+        if now_ms() - since < ms(self.timing.stall) {
+            return Stop::Rest;
+        }
+        Stop::End(format!("{why} It stayed so for 24 hours."))
+    }
+
+    /// The file layout of a job: the torrent's own, or what the service lists. `None` while
+    /// neither is known.
     pub(super) async fn layout(
         &self,
         job: &TorrentJob,
         service: Service,
         given: Option<&Manifest>,
         remote: &Remote,
-    ) -> Step<Manifest> {
+    ) -> Step<Option<Manifest>> {
         if let Some(id) = job.manifest {
             let stored = self.db.torrent_manifest(id).await?;
             let manifest = stored.and_then(|(_, data)| Manifest::decode(&data).ok());
-            return manifest.ok_or_else(|| {
+            return manifest.map(Some).ok_or_else(|| {
                 Stop::End("The stored file list of this torrent is damaged.".to_owned())
             });
         }
         let source = self.source(job.id).await?;
         if let Some(layout) = layout_from(given, &source).await {
-            return Ok(layout);
+            return Ok(Some(layout));
         }
         if remote.files.is_empty() {
-            return Err(self.waiting(job));
+            return Ok(None);
         }
-        listed(job, service, remote)
+        listed(job, service, remote).map(Some)
     }
 
     /// The service has the torrent. Finds out its files and has them fetched.
@@ -369,15 +456,38 @@ impl Torrents {
         }
         let account = self.account(job)?;
         let remote = self.look(job, &account).await?;
+        self.resolve_as(job, &account, &remote, given).await
+    }
+
+    pub(super) async fn resolve_as(
+        &self,
+        job: &mut TorrentJob,
+        account: &Account,
+        remote: &Remote,
+        given: Option<&Manifest>,
+    ) -> Step {
+        const NO_DETAILS: &str =
+            "The debrid service finds no details of this torrent. Nobody may be sharing it.";
         let service = account.service();
-        let layout = self.layout(job, service, given, &remote).await?;
+        let running = TorrentStep {
+            // What an earlier item had says nothing about this one.
+            done_bytes: Some(0),
+            ..TorrentStep::to(TorrentWork::Downloading)
+        };
+        let Some(layout) = self.layout(job, service, given, remote).await? else {
+            if matches!(remote.state, RemoteState::Downloading { .. }) {
+                // It comes back here once its files are listed.
+                return self.advance(job, &running, None).await;
+            }
+            return Err(self.standing(job, NO_DETAILS));
+        };
         let choice = self
             .choose(job, &layout, service)
             .await
             .map_err(Stop::End)?;
         if service == Service::RealDebrid && !remote.files.iter().any(|f| f.selected) {
-            if !matches!(phase(&remote.state), Phase::Unselected) {
-                return Err(self.waiting(job));
+            if remote.state != RemoteState::NeedsSelection {
+                return Err(self.standing(job, NO_DETAILS));
             }
             if !job.downloads {
                 return Err(Stop::End(
@@ -386,9 +496,9 @@ impl Torrents {
                         .to_owned(),
                 ));
             }
-            self.choose_there(job, &account, &remote, &layout, &choice)
+            self.choose_there(job, account, remote, &layout, &choice)
                 .await?;
-        } else if service == Service::RealDebrid && !covered(&remote, &layout, &choice) {
+        } else if service == Service::RealDebrid && !covered(remote, &layout, &choice) {
             return Err(Stop::End(
                 "This torrent has other files selected in the Real-Debrid account. Remove it \
                  there, then try again."
@@ -397,19 +507,16 @@ impl Torrents {
         }
         let encoded = layout.encode();
         let encoded = encoded.map_err(|e| Stop::End(sentence(&e.to_string())))?;
-        let ready = matches!(phase(&remote.state), Phase::Ready);
         let total = choice.fetch.iter().map(|&at| layout.files[at].size).sum();
-        let step = TorrentStep {
+        let mut step = TorrentStep {
             manifest: Some(&encoded),
             name: is_unnamed(job).then_some(layout.name.as_str()),
             total_bytes: Some(total),
-            done_bytes: ready.then_some(total),
-            ..TorrentStep::to(if ready {
-                TorrentWork::Verifying
-            } else {
-                TorrentWork::Downloading
-            })
+            ..running
         };
+        if remote.state == RemoteState::Complete {
+            (step.to, step.done_bytes) = (TorrentWork::Verifying, Some(total));
+        }
         self.advance(job, &step, None).await
     }
 
@@ -422,30 +529,17 @@ impl Torrents {
         layout: &Manifest,
         choice: &Choice,
     ) -> Step {
-        let all = match_files(remote, &layout.files).map_err(|e| self.on_error(&e))?;
+        let all = match_files(remote, &layout.files).map_err(|e| self.on_error(job, &e))?;
         let files: Vec<RemoteFileId> = choice.fetch.iter().map(|&at| all[at].clone()).collect();
-        let sent = now_ms();
-        self.begin(job, TorrentChange::Select, sent).await?;
+        self.begin(job, TorrentChange::Select).await?;
         #[cfg(test)]
         self.crash.at(super::tests::Point::SelectRecorded).await;
         let answer = account.select(&remote.id, &files, job.downloads).await;
         #[cfg(test)]
         self.crash.at(super::tests::Point::SelectAnswered).await;
         let Err(error) = answer else { return Ok(()) };
-        self.refused_change(job, sent, &error).await?;
-        Err(self.on_error(&error))
-    }
-
-    /// The service is still looking for the torrent. Fails it after a day without a change.
-    fn waiting(&self, job: &TorrentJob) -> Stop {
-        if now_ms() - job.updated_at.max(job.generation) < ms(self.timing.stall) {
-            return Stop::Rest;
-        }
-        Stop::End(
-            "The debrid service found no details of this torrent for 24 hours. Nobody may be \
-             sharing it."
-                .to_owned(),
-        )
+        self.refused_change(job, &error).await?;
+        Err(self.on_error(job, &error))
     }
 
     /// Looks how far the service's download got.
@@ -455,14 +549,32 @@ impl Torrents {
         self.note(job, &remote).await
     }
 
-    /// Stores what the service says about a download. Returns when it finished.
-    async fn note(&self, job: &mut TorrentJob, remote: &Remote) -> Step {
-        let to = match phase(&remote.state) {
-            Phase::Ready => TorrentWork::Verifying,
-            Phase::Unselected => TorrentWork::Resolving,
-            Phase::Unknown => return Err(self.standing(job, job.done_bytes)),
-            Phase::Ended(why) => return Err(Stop::Lost(sentence(&why))),
-            Phase::Running {
+    /// Stores what the service says about a download. Returns when that takes it further.
+    pub(super) async fn note(&self, job: &mut TorrentJob, remote: &Remote) -> Step {
+        const STILL: &str =
+            "The debrid service makes no progress with this download. Nobody may be sharing it.";
+        let step = match remote.state {
+            // Now it is known what is in it, so that decides first.
+            _ if job.manifest.is_none() && !remote.files.is_empty() => {
+                TorrentStep::to(TorrentWork::Resolving)
+            }
+            RemoteState::Complete => TorrentStep {
+                done_bytes: Some(job.total_bytes),
+                ..TorrentStep::to(TorrentWork::Verifying)
+            },
+            RemoteState::NeedsSelection => {
+                // It was just selected, and the item can take a moment to show it.
+                let since = job.progress_at.unwrap_or(job.generation);
+                if now_ms() - since < ms(self.timing.settle) {
+                    return Err(Stop::Rest);
+                }
+                return Err(Stop::End(
+                    "Real-Debrid did not start this download although its files were selected. \
+                     Try again."
+                        .to_owned(),
+                ));
+            }
+            RemoteState::Downloading {
                 done,
                 total,
                 speed,
@@ -473,75 +585,81 @@ impl Torrents {
                 // new bytes are progress.
                 let done = done.max(job.done_bytes);
                 let total = if total == 0 { job.total_bytes } else { total };
+                let grew = done > job.done_bytes;
                 if (done, total) != (job.done_bytes, job.total_bytes) {
+                    let _writing = self.db.write_permit().await;
                     let stamp = job.stamp();
                     self.db
                         .note_torrent_progress(&stamp, done, total, now_ms())
                         .await?;
                 }
-                return Err(self.standing(job, done));
+                return Err(if grew {
+                    Stop::Rest
+                } else {
+                    self.standing(job, STILL)
+                });
+            }
+            // `look` ends a job for the last two.
+            RemoteState::Resolving | RemoteState::Expired | RemoteState::Failed(_) => {
+                return Err(self.standing(job, STILL));
             }
         };
         self.show(job.id, |live| (live.speed, live.seeds) = (0, 0));
-        let step = TorrentStep {
-            done_bytes: matches!(to, TorrentWork::Verifying).then_some(job.total_bytes),
-            ..TorrentStep::to(to)
-        };
         self.advance(job, &step, None).await
     }
 
-    /// Rests, unless the download stood still for a day.
-    fn standing(&self, job: &TorrentJob, done: u64) -> Stop {
-        let since = job.progress_at.unwrap_or(job.generation);
-        if done > job.done_bytes || now_ms() - since < ms(self.timing.stall) {
-            return Stop::Rest;
-        }
-        Stop::End(
-            "The debrid service made no progress with this download for 24 hours. Nobody may \
-             be sharing it."
-                .to_owned(),
-        )
-    }
-
     /// Looks after many downloads of one account with a listing instead of a request each.
+    /// What the listing does not settle is due by itself after this.
     pub(super) async fn ask_together(&self, jobs: Vec<TorrentJob>) {
+        let Some(account) = jobs.first().and_then(|job| self.account(job).ok()) else {
+            return self.all_rest(&jobs, self.timing.held);
+        };
         let mut seen: HashMap<String, Remote> = HashMap::new();
-        if let Some(account) = jobs.first().and_then(|job| self.account(job).ok()) {
-            let mut cursor = None;
-            // New items come first, so the jobs' own are usually on the first page. More pages
-            // than this would cost more than asking about each.
-            for _ in 0..jobs.len().div_ceil(super::LISTING_FROM) {
-                let Ok(page) = account.page(cursor).await else {
-                    break;
-                };
-                seen.extend(
-                    page.items
-                        .into_iter()
-                        .map(|r| (r.id.as_str().to_owned(), r)),
-                );
-                let listed = |job: &TorrentJob| {
-                    job.remote_id
-                        .as_ref()
-                        .is_some_and(|id| seen.contains_key(id))
-                };
-                cursor = page.next;
-                if cursor.is_none() || jobs.iter().all(listed) {
-                    break;
+        let mut cursor = None;
+        // New items come first, so the jobs' own are usually on the first page. More pages
+        // than this would cost more than asking about each.
+        for _ in 0..jobs.len().div_ceil(super::LISTING_FROM) {
+            let page = match account.page(cursor).await {
+                Ok(page) => page,
+                Err(error) => {
+                    // Asking about each would meet the same trouble, many times.
+                    let after = match error {
+                        Error::Throttled { after } => after,
+                        _ => self.timing.backoff,
+                    };
+                    return self.all_rest(&jobs, after);
                 }
+            };
+            let items = page.items.into_iter();
+            seen.extend(items.map(|r| (r.id.as_str().to_owned(), r)));
+            cursor = page.next;
+            let listed = |job: &TorrentJob| {
+                job.remote_id
+                    .as_ref()
+                    .is_some_and(|id| seen.contains_key(id))
+            };
+            if cursor.is_none() || jobs.iter().all(listed) {
+                break;
             }
         }
         for mut job in jobs {
             let listed = job.remote_id.as_ref().and_then(|id| seen.get(id));
-            // Everything but plain progress is looked up: a listing can be old.
-            match listed.filter(|r| matches!(phase(&r.state), Phase::Running { .. })) {
+            match listed.filter(|r| matches!(r.state, RemoteState::Downloading { .. })) {
                 Some(remote) => {
-                    let _writing = self.db.write_permit().await;
                     if let Err(stop) = self.note(&mut job, remote).await {
                         self.stopped(&job, stop, None).await;
                     }
                 }
-                None => self.drive(job, None, None).await,
+                None => self.watched().entry(job.id).or_default().direct = 0,
             }
+        }
+    }
+
+    fn all_rest(&self, jobs: &[TorrentJob], after: Duration) {
+        let next = now_ms().saturating_add(ms(after));
+        let mut watched = self.watched();
+        for job in jobs {
+            watched.entry(job.id).or_default().next = next;
         }
     }
 
@@ -579,14 +697,15 @@ impl Torrents {
         if !known {
             return false;
         }
-        let settled = self.db.settle_ended_torrent(job.id, sent, made.as_deref());
-        match settled.await {
-            Ok(_) => true,
-            Err(error) => {
-                tracing::warn!(job = %job.id, reason = %error, "could not settle an ended torrent job");
-                false
-            }
+        let _writing = self.db.write_permit().await;
+        let settled = self
+            .db
+            .settle_ended_torrent(job.id, sent, made.as_deref())
+            .await;
+        if let Err(error) = &settled {
+            tracing::warn!(job = %job.id, reason = %error, "could not settle an ended torrent job");
         }
+        settled.is_ok()
     }
 }
 

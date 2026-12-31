@@ -51,7 +51,7 @@ const CHUNK: u64 = 450_000;
 const FIRST_WINDOW: u64 = PIECE;
 /// Free window at which the next request follows a complete one, and the memory that
 /// read-ahead wants before it opens a request. With less it would take a little, wait for
-/// room and start over.
+/// room and start over. In a small window it is an eighth of it.
 const AHEAD: u64 = 4_000_000;
 const RAMP_NUM: u64 = 5;
 const RAMP_DEN: u64 = 2;
@@ -191,6 +191,8 @@ struct State {
     /// Read-ahead memory held for the buffer, and for what comes up to `reserved`.
     lease: Lease,
     reserved: u64,
+    /// The buffer drains until the lease is this small, for somebody who holds less.
+    gives: Option<u64>,
     fetch: Option<Fetch>,
     fetches: u64,
     task: Option<AbortHandle>,
@@ -274,7 +276,7 @@ enum Life {
 #[derive(Debug, Default)]
 struct Episode {
     failures: u32,
-    /// The one new link was used up.
+    /// There was a new link, so it is no use to suspect it too.
     renewed: bool,
     retry_at: Option<Instant>,
     last: Option<Failure>,
@@ -390,9 +392,10 @@ impl State {
             let (window, ahead) = (self.window(full), self.end.saturating_sub(self.pos));
             // Close behind a complete request, so that a fast player never catches up. A
             // request that found no room would only do so again.
-            let soon = !self.parked && self.stuck == 0 && ahead + AHEAD <= window;
+            let soon = !self.parked && self.stuck == 0 && ahead + start_of(window) <= window;
             if self.mode == ReadMode::Probe
-                || full == 0
+                // The first request had room for this much, and another one has no more.
+                || window <= FIRST_WINDOW
                 || self.stuck >= TRIES_AHEAD
                 || self.resting
                 || self.end >= limit.min(self.size)
@@ -439,20 +442,29 @@ impl State {
     /// Reserves memory for the first bytes of a request nobody waits for. Returns what is
     /// missing.
     fn set_aside(&mut self, end: u64, full: u64, memory: &Arc<Memory>) -> u64 {
-        let ahead = self.end.saturating_sub(self.pos);
-        let window = self.window(full);
-        if window <= FIRST_WINDOW {
+        self.reserve(end, full);
+        let missing = self.needed().saturating_sub(self.lease.bytes());
+        if let Some(lease) = memory.try_take(missing) {
+            self.lease.add(lease);
             return 0;
         }
-        let more = AHEAD.min(window.saturating_sub(ahead));
+        // Nothing comes before the memory does, and until then the buffer may drain.
+        self.reserved = 0;
+        missing
+    }
+
+    /// Keeps memory for the first bytes of a request that goes up to `end`.
+    fn reserve(&mut self, end: u64, full: u64) {
+        let (window, ahead) = (self.window(full), self.end.saturating_sub(self.pos));
+        let more = start_of(window).min(window.saturating_sub(ahead));
         self.reserved = end.min(self.end + more);
-        let missing = self.needed().saturating_sub(self.lease.bytes());
-        match memory.try_take(missing) {
-            Some(lease) => {
-                self.lease.add(lease);
-                0
-            }
-            None => missing,
+    }
+
+    /// The memory a request waited for is here.
+    fn supply(&mut self, job: &Job, full: u64, lease: Lease) {
+        if self.running(job).is_some() {
+            self.reserve(job.range.end, full);
+            self.lease.add(lease);
         }
     }
 
@@ -489,6 +501,16 @@ impl State {
         if !skipped && self.end.saturating_sub(self.pos) >= window {
             return Room::Full;
         }
+        // A full buffer takes back what it frees, so somebody who came later would never get
+        // more than it has.
+        let holds = self.lease.bytes();
+        if self.gives.is_none() && memory.least().is_some_and(|least| least + STEP < holds) {
+            self.gives = Some(holds - STEP);
+        }
+        self.gives = self.gives.filter(|to| *to < holds);
+        if self.gives.is_some() {
+            return Room::Full;
+        }
         if !self.is_short() {
             return Room::Yes;
         }
@@ -521,11 +543,6 @@ impl State {
         if self.is_short() {
             self.forget_before(self.pos);
         }
-    }
-
-    /// Whether the running request may replace its refused link: once per episode.
-    fn renew(&mut self, job: &Job) -> bool {
-        self.running(job).is_some() && !std::mem::replace(&mut self.episode.renewed, true)
     }
 
     /// The bytes that `link` has to serve again before anything else from it counts.
@@ -617,9 +634,20 @@ impl State {
         };
         let range = self.end..job.range.end;
         let blocked = self.is_blocked();
+        let renewable = !self.episode.renewed && fetch.link.is_some();
+        let mut gap = None;
         let (error, last_word, suspicious) = match fault {
-            // The one new link of this episode did not help either.
-            Fault::Link(error) | Fault::Fresh(error) | Fault::Final(error) => (error, true, false),
+            // No time to wait for this host. Another link may lead to one that is open.
+            Fault::Final(error) if renewable => (error, false, true),
+            // A player rather waits than stops in the middle of a file.
+            Fault::Gap(error, after) if self.mode == ReadMode::Playback => {
+                gap = Some(after);
+                (error, false, false)
+            }
+            Fault::Link(error)
+            | Fault::Fresh(error)
+            | Fault::Gap(error, _)
+            | Fault::Final(error) => (error, true, false),
             Fault::Host(error) => (error, false, true),
             Fault::Other(error) => {
                 let last_word = !error.is_transient();
@@ -633,7 +661,7 @@ impl State {
             self.wake_reader();
             return;
         }
-        if suspicious && !self.episode.renewed && fetch.link.is_some() {
+        if suspicious && renewable {
             self.episode.renewed = true;
             self.suspect.clone_from(&fetch.link);
         }
@@ -646,7 +674,7 @@ impl State {
         let pause = match error {
             // The host keeps everyone waiting by itself, and a new link may avoid it.
             Error::Throttled { after } if self.suspect.is_none() => after,
-            _ => backoff(self.episode.failures),
+            _ => gap.unwrap_or_else(|| backoff(self.episode.failures)),
         };
         let now = Instant::now();
         let failure = Failure { error, range };
@@ -782,16 +810,18 @@ impl State {
         self.run = 0;
     }
 
-    /// The failure of the waiting read, once it has waited long enough.
-    fn expire(&mut self) -> Failure {
-        let asked = self.pos.saturating_add(self.want.unwrap_or(1));
+    /// The failure of a read of up to `max` bytes that has no time left.
+    fn expire(&mut self, max: u64) -> Failure {
+        let asked = self.pos.saturating_add(max);
         let end = self.fetch.take().map_or(self.pos, |fetch| {
             fetch.cancel.cancel();
             fetch.end
         });
         self.reserved = 0;
         self.balance();
-        self.episode.last.take().unwrap_or_else(|| Failure {
+        let last = self.episode.last.take();
+        self.failed();
+        last.unwrap_or_else(|| Failure {
             error: Error::Timeout,
             range: self.pos..end.max(asked.min(self.size)),
         })
@@ -813,6 +843,11 @@ fn backoff(failures: u32) -> Duration {
         0 | 1 => Duration::ZERO,
         n => (Duration::from_millis(125) * 2_u32.saturating_pow(n - 1)).min(MAX_BACKOFF),
     }
+}
+
+/// How much of `window` a request ahead of the player needs to start.
+fn start_of(window: u64) -> u64 {
+    AHEAD.min(window / 8).max(STEP)
 }
 
 /// A length or offset inside one buffer.
@@ -848,6 +883,7 @@ impl Open {
             fetched: 0,
             lease: Lease::none(memory),
             reserved: 0,
+            gives: None,
             fetch: None,
             fetches: 0,
             task: None,
@@ -1002,16 +1038,18 @@ impl Task {
                     waited = true;
                     sleep(FRESH_LINK).await;
                 }
-                Fault::Link(_) | Fault::Fresh(_) if self.open.lock().renew(job) => {
+                Fault::Link(error) | Fault::Fresh(error) => {
                     let instead = Instead {
                         link: &link,
                         refused: true,
                     };
-                    let next = self.link(job, Some(instead)).await;
-                    link = match next {
+                    self.open.lock().episode.renewed = true;
+                    link = match self.link(job, Some(instead)).await {
                         Ok(link) => link,
-                        // There is no new link to try, so the first failure counts.
-                        Err(Fault::Link(_)) => return Outcome::Failed(fault),
+                        // There is no new link to try, so this failure counts.
+                        Err(Fault::Gap(_, after)) => {
+                            return Outcome::Failed(Fault::Gap(error, after));
+                        }
                         Err(fault) => return Outcome::Failed(fault),
                     };
                     waited = false;
@@ -1050,9 +1088,11 @@ impl Task {
     /// Waits for memory before a request that nobody waits for. `false` when the state has
     /// to be asked again.
     async fn wait_for_memory(&self, job: &Job) -> bool {
+        let holds = self.open.lock().lease.holds();
         tokio::select! {
-            lease = self.memory().take(job.memory) => {
-                self.keep(job, lease);
+            lease = self.memory().take(job.memory, &holds) => {
+                let full = self.account.shared.window();
+                self.open.lock().supply(job, full, lease);
                 true
             }
             () = job.urgency.raised() => false,
@@ -1181,7 +1221,8 @@ impl Task {
     /// instead: it waited too long, nobody wants more, or another one needs its place.
     async fn wait_for_room(&self, job: &Job, body: &mut Body) -> bool {
         let until = Instant::now() + PARKED;
-        let mut lease = pin!(self.memory().take(STEP));
+        let holds = self.open.lock().lease.holds();
+        let mut lease = pin!(self.memory().take(STEP, &holds));
         loop {
             let room = {
                 let full = self.account.shared.window();
@@ -1191,14 +1232,14 @@ impl Task {
                 Room::Yes => return true,
                 Room::Gone | Room::Enough => return false,
                 // Leaves the queue for memory, or others would wait behind this one.
-                Room::Full => lease.set(self.memory().take(STEP)),
+                Room::Full => lease.set(self.memory().take(STEP, &holds)),
                 Room::NoMemory => {}
             }
             tokio::select! {
                 () = self.open.wake.notified() => {}
                 more = &mut lease, if room == Room::NoMemory => {
                     self.keep(job, more);
-                    lease.set(self.memory().take(STEP));
+                    lease.set(self.memory().take(STEP, &holds));
                 }
                 () = sleep_until(until) => return false,
                 () = body.wanted() => return false,
@@ -1342,17 +1383,23 @@ impl RangeReader {
             drop(state);
             return Poll::Ready(Err(self.fail(failure)));
         }
+        let limit = self.waiting.as_ref().map_or(now, |wait| wait.since) + DEADLINE;
+        let deadline = self.until.map_or(limit, |until| until.min(limit));
+        if deadline <= now {
+            let failure = state.expire(max);
+            drop(state);
+            return Poll::Ready(Err(self.fail(failure)));
+        }
         let first = self.waiting.is_none();
         let wait = self.waiting.get_or_insert_with(|| Wait {
             since: now,
-            end: Box::pin(sleep(DEADLINE)),
+            end: Box::pin(sleep_until(deadline)),
             others: self.account.fetched_for_others(&state),
         });
-        let limit = wait.since + DEADLINE;
         state.want = Some(max);
-        state.deadline = self.until.map_or(limit, |until| until.min(limit));
-        if wait.end.deadline() != state.deadline {
-            wait.end.as_mut().reset(state.deadline);
+        state.deadline = deadline;
+        if wait.end.deadline() != deadline {
+            wait.end.as_mut().reset(deadline);
         }
         if !state
             .reader
@@ -1381,16 +1428,8 @@ impl RangeReader {
             self.open.wake.notify_one();
         }
         ready!(wait.end.as_mut().poll(cx));
-        let mut state = self.open.lock();
-        if state.pos < state.end {
-            // Bytes came in the last moment.
-            drop(state);
-            return self.poll_next(cx, max);
-        }
-        let failure = state.expire();
-        state.failed();
-        drop(state);
-        Poll::Ready(Err(self.fail(failure)))
+        // Gives out bytes that came in the last moment, or ends the read.
+        self.poll_next(cx, max)
     }
 
     /// Ends the wait of a read, if it had to wait.
@@ -1529,6 +1568,8 @@ impl Drop for RangeReader {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
+
     use super::*;
 
     const TOTAL: u64 = 256_000_000;
@@ -1594,7 +1635,7 @@ mod tests {
                     let Some(lease) = self.memory.try_take(job.memory) else {
                         return Some(Room::NoMemory);
                     };
-                    state.lease.add(lease);
+                    state.supply(job, self.full, lease);
                     job.memory = 0;
                 }
                 let left = job.range.end - state.end;
@@ -1650,6 +1691,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_file_that_was_only_looked_at_sends_one_request() {
+        let mut rig = Rig::new(ReadMode::Playback, WINDOW, TOTAL);
+        // Half of the first piece is left.
+        rig.play(3 * READ);
+        rig.park();
+        assert_eq!(rig.fill(), None, "there is no room for another one");
+        // A player that goes on is read ahead for.
+        rig.play(8 * READ);
+        assert_eq!((rig.requests.len(), rig.fill()), (2, Some(Room::Full)));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn read_ahead_shares_its_memory_and_opens_no_request_without_enough() {
         let mut rig = Rig::new(ReadMode::Playback, WINDOW, TOTAL);
         rig.play(READ);
@@ -1670,6 +1723,25 @@ mod tests {
         drop((others, more));
         assert_eq!(rig.fill(), Some(Room::Full));
         assert_eq!(rig.requests.len(), requests + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_buffer_gives_back_until_the_shares_are_equal() {
+        let mut rig = Rig::new(ReadMode::Playback, WINDOW, WINDOW);
+        rig.play(40_000_000);
+        let mut poor = Lease::none(&rig.memory);
+        let (memory, holds) = (Arc::clone(&rig.memory), poor.holds());
+        let mut more = Box::pin(memory.take(STEP, &holds));
+        for n in 1..=400 {
+            while let Some(lease) = more.as_mut().now_or_never() {
+                poor.add(lease);
+                more.set(memory.take(STEP, &holds));
+            }
+            rig.play(40_000_000 + n * READ);
+        }
+        let shares = (rig.state().lease.bytes(), poor.bytes());
+        assert_eq!(shares, (WINDOW / 2, WINDOW / 2));
+        assert!(rig.ahead() > WINDOW / 2 - 2 * STEP);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1753,7 +1825,7 @@ mod tests {
     async fn an_open_that_nobody_reads_gives_its_memory_back() {
         let wanted = async |rig: &Rig| {
             let memory = Arc::clone(&rig.memory);
-            tokio::spawn(async move { memory.take(TOTAL).await });
+            tokio::spawn(async move { memory.take(TOTAL, &Arc::default()).await });
             rig.memory.wanted().await;
         };
         for others_wait in [false, true] {

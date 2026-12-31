@@ -453,7 +453,7 @@ pub struct DatabaseUnreachable(String);
 /// 6. The queue, restored, with its rules and categories. It does not run yet.
 /// 7. The virtual filesystem and the handoff writer.
 /// 8. The queue worker, then the torrent worker. Without torrent jobs it sleeps.
-/// 9. Health checks, then the playback damage recorder.
+/// 9. Health checks, those of hosted files, then the playback damage recorder.
 /// 10. Read recording, then the FUSE mount (Linux, when it is on).
 /// 11. The task that saves read times, then metrics.
 /// 12. The counter of C# STRM key uses, `WebDAV`, the live settings, the admin account,
@@ -685,6 +685,17 @@ pub(crate) async fn run(
         let health = Arc::clone(&health);
         spawn_named("health", async move { health.run().await })
     };
+    let checks = Arc::new(debrid::checks::Checks::new(
+        Arc::clone(&debrid),
+        db.clone(),
+        health_tx.subscribe(),
+        {
+            let (queue, sessions) = (Arc::clone(&queue), Arc::clone(vfs.sessions()));
+            move || sessions.has_open() || !queue.active().is_empty()
+        },
+        Arc::clone(&notifications),
+    ));
+    let checks_task = spawn_named("hosted-health", Arc::clone(&checks).run());
     // Playback damage, batched per file so a broken stretch costs one blob rewrite.
     spawn_named(
         "playback-damage",
@@ -954,6 +965,7 @@ pub(crate) async fn run(
         queue: Arc::clone(&queue),
         client: Arc::clone(&client),
         debrid,
+        checks,
         torrents: Arc::clone(&torrents),
         vfs: Arc::clone(&vfs),
         health,
@@ -1049,6 +1061,7 @@ pub(crate) async fn run(
     }
     worker.abort();
     debrid_task.abort();
+    checks_task.abort();
     health_task.abort();
     discovery_task.abort();
     cleanup_task.abort();
@@ -1297,6 +1310,7 @@ async fn start_providers(
         max_shards = config.max_shards,
         "started NNTP I/O runtime"
     );
+    warn_without_source(settings);
     let client = Arc::new(Client::with_io_runtime(
         providers(&settings.providers, &proxy, &quotas, &bandwidth)?,
         Some(Arc::new(io_runtime)),
@@ -1780,6 +1794,7 @@ impl Applied {
         } else {
             self.proxy.clone()
         };
+        warn_without_source(settings);
         let next = providers(&settings.providers, &proxy, quotas, bandwidth)?;
         // Retire old pools on every rebuild so idle sockets close immediately,
         // queued admission waiters move to `next`, and in-flight sockets stay
@@ -2027,6 +2042,22 @@ pub(crate) fn provider_proxy(
     Ok(ProviderRoute::new(Some(Arc::new(proxy))))
 }
 
+/// Whether nothing can be played. A debrid account is a source of its own, so an install
+/// with one is complete without Usenet.
+fn without_source(settings: &Settings) -> bool {
+    !settings.providers.iter().any(|p| p.enabled)
+        && !settings.debrid.accounts.iter().any(|a| a.enabled)
+}
+
+fn warn_without_source(settings: &Settings) {
+    if without_source(settings) {
+        warn!(
+            reason = "no Usenet provider is enabled",
+            "imports and playback stay unavailable until a provider is added"
+        );
+    }
+}
+
 pub(crate) fn providers(
     providers: &[config::Provider],
     proxy: &ProviderRoute,
@@ -2035,12 +2066,6 @@ pub(crate) fn providers(
 ) -> anyhow::Result<Vec<Provider>> {
     let enabled: Vec<_> = providers.iter().filter(|p| p.enabled).collect();
     let primary = enabled.iter().map(|p| p.priority).min();
-    if enabled.is_empty() {
-        warn!(
-            reason = "no Usenet provider is enabled",
-            "imports and playback stay unavailable until a provider is added"
-        );
-    }
     let weight_large = infinidysk_core::experiment("weight-large");
     enabled
         .into_iter()
@@ -2112,6 +2137,22 @@ pub(crate) fn endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn either_source_alone_makes_an_install_complete() {
+        let mut settings = Settings::default();
+        assert!(without_source(&settings));
+        settings.debrid.accounts = serde_json::from_value(serde_json::json!([
+            {"name": "main", "service": "torbox", "token": "placeholder-token"}
+        ]))
+        .unwrap();
+        assert!(!without_source(&settings));
+        settings.debrid.accounts[0].enabled = false;
+        assert!(without_source(&settings));
+        settings.providers = vec![config::Provider::default()];
+        settings.providers[0].enabled = true;
+        assert!(!without_source(&settings));
+    }
 
     #[test]
     fn adaptive_read_ahead_respects_explicit_limits_and_low_resources() {

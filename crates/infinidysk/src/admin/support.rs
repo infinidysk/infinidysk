@@ -28,8 +28,8 @@ use crate::{metrics, quota};
 /// `traces/fuse-ops.json`; `generated_unix_ms`. 3: `status/memory.json` (process memory,
 /// glibc `mallinfo2`, tracked subsystems, THP state, thread names, recent idle trims) and
 /// `status/malloc-info.xml` on Linux glibc. 4: `status/runtime.json` (Tokio runtime load
-/// and scheduler lag). 5: `status/debrid.json`.
-const PACK_VERSION: u32 = 5;
+/// and scheduler lag). 5: `status/debrid.json`. 6: `status/torrents.json`.
+const PACK_VERSION: u32 = 6;
 const MAX_NOTE_CHARS: usize = 10_000;
 const HISTORY: usize = 50;
 const WARNINGS: usize = 1000;
@@ -55,6 +55,8 @@ keeps no copy of it.
                          health, the queue, recent history, Arr discovery, provider usage.
   status/debrid.json     Debrid accounts: state and reason, plan, traffic since the start,
                          how many files each serves and when it was last checked.
+  status/torrents.json   Torrent jobs, unfinished ones and then the latest finished ones:
+                         state, progress and the reason of a wait, failure or refusal.
   status/live.json       The latest 2 s sample. reads[].pending lists FUSE requests in the
                          daemon with their stage and age when the pack was built.
   status/resources.json  Memory evidence for the last 10 minutes, one sample per 2 s:
@@ -373,6 +375,10 @@ async fn build(
     .await;
     pack.section("status/debrid.json", async {
         admin.debrid.view().await.map_err(Fail::from)
+    })
+    .await;
+    pack.section("status/torrents.json", async {
+        super::torrents::recent(admin, i64::try_from(HISTORY).unwrap_or(i64::MAX)).await
     })
     .await;
     let report = crate::upgrade::get_upgrade_report(state());

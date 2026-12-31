@@ -8,6 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob, media, name::fold};
+use infinidysk_db::torrents::{TorrentJob, TorrentState};
 use infinidysk_db::{
     FileQuery, FileRow, FileSort, HealthState, HistoryEntry, Item, JobStatus, ProbeOutcome,
 };
@@ -19,6 +20,10 @@ use uuid::Uuid;
 
 use crate::admin::{Admin, ApiError, CheckRepair, CheckResult, Fail, HealthCheckView, ItemHealth};
 use crate::probe::MediaInfo;
+
+mod hosted;
+
+pub use hosted::HostedFile;
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
@@ -105,6 +110,15 @@ pub enum Storage {
     TorrentFile,
 }
 
+/// Where the bytes of a file come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FileSource {
+    Usenet,
+    /// A torrent that a debrid service holds.
+    Torrent,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct FileEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -115,12 +129,16 @@ pub struct FileEntry {
     /// The `/content` item behind this entry.
     pub(crate) item_id: Option<Uuid>,
     storage: Option<Storage>,
+    /// `/content` files and the links to them only.
+    source: Option<FileSource>,
+    /// The debrid side of a torrent file.
+    hosted: Option<HostedFile>,
     /// Files only.
     size: Option<u64>,
     /// Unix milliseconds.
     added: Option<i64>,
     category: Option<String>,
-    /// Files only.
+    /// Usenet files only.
     state: Option<ItemHealth>,
     /// Latest health check.
     health: Option<HealthCheckView>,
@@ -155,8 +173,17 @@ fn storage(kind: ItemKind) -> Option<Storage> {
     }
 }
 
+const fn source(kind: ItemKind) -> Option<FileSource> {
+    match kind {
+        ItemKind::Directory => None,
+        ItemKind::NzbFile | ItemKind::Multipart => Some(FileSource::Usenet),
+        ItemKind::TorrentFile => Some(FileSource::Torrent),
+    }
+}
+
 fn item_entry(item: &Item, path: String, kind: EntryKind) -> FileEntry {
     let dir = item.kind == ItemKind::Directory;
+    let source = source(item.kind);
     FileEntry {
         pin_state: None,
         name: item.name.clone(),
@@ -165,9 +192,11 @@ fn item_entry(item: &Item, path: String, kind: EntryKind) -> FileEntry {
         kind,
         item_id: Some(item.id.0),
         storage: storage(item.kind),
+        source,
+        hosted: None,
         size: (!dir).then(|| item.size.unwrap_or(0)),
         added: Some(item.created_at),
-        state: (!dir).then(|| item.health_state.into()),
+        state: (source == Some(FileSource::Usenet)).then(|| item.health_state.into()),
         health: None,
         last_check: None,
         next_check: None,
@@ -214,6 +243,8 @@ fn node_entry(node: &Node, parent: &str) -> FileEntry {
             kind,
             item_id: None,
             storage: None,
+            source: None,
+            hosted: None,
             category: None,
             state: None,
             health: None,
@@ -288,12 +319,18 @@ pub async fn get_files(
     };
     let (rows, total) = admin.vfs.db().files(&query).await?;
     let entries = rows.into_iter().map(row_entry).collect();
-    Ok(page_with_pins(&admin, entries, total).await)
+    page(&admin, entries, total).await
 }
 
-async fn page_with_pins(admin: &Admin, mut entries: Vec<FileEntry>, total: u64) -> Json<FilePage> {
+/// Adds what other tables know about `entries`.
+async fn page(
+    admin: &Admin,
+    mut entries: Vec<FileEntry>,
+    total: u64,
+) -> Result<Json<FilePage>, Fail> {
+    hosted::annotate(admin, &mut entries).await?;
     admin.pins.annotate(&mut entries).await;
-    Json(FilePage { entries, total })
+    Ok(Json(FilePage { entries, total }))
 }
 
 /// Directories outside `/content` are small or synthetic: list them whole, filter by
@@ -332,7 +369,7 @@ async fn list_vfs(
         .take(limit)
         .map(|n| node_entry(n, path))
         .collect();
-    Ok(page_with_pins(admin, entries, nodes.len() as u64).await)
+    page(admin, entries, nodes.len() as u64).await
 }
 
 #[derive(Serialize, ToSchema)]
@@ -346,6 +383,7 @@ pub enum JobState {
 pub struct JobView {
     id: Uuid,
     name: String,
+    /// The NZB's file name; the name again for a torrent.
     file_name: String,
     category: String,
     status: JobState,
@@ -365,6 +403,48 @@ impl From<HistoryEntry> for JobView {
                 JobStatus::Failed => JobState::Failed,
             },
             created_at: h.created_at,
+        }
+    }
+}
+
+/// The download a file belongs to.
+enum Job {
+    Nzb(HistoryEntry),
+    Torrent(Box<TorrentJob>),
+}
+
+impl Job {
+    /// Whether `/completed-symlinks` still offers its folder.
+    fn offered(&self) -> bool {
+        match self {
+            Self::Nzb(job) => job.status == JobStatus::Completed,
+            Self::Torrent(job) => {
+                job.client_visible
+                    && job.is_published()
+                    && matches!(
+                        job.state,
+                        TorrentState::Publishing | TorrentState::Completed
+                    )
+            }
+        }
+    }
+
+    /// What history shows of it; nothing once it was removed there.
+    fn view(self) -> Option<JobView> {
+        match self {
+            Self::Nzb(job) => Some(job.into()),
+            Self::Torrent(job) => job.history_visible.then(|| JobView {
+                id: job.id.0,
+                file_name: job.name.clone(),
+                name: job.name,
+                category: job.category,
+                status: if job.state == TorrentState::Failed {
+                    JobState::Failed
+                } else {
+                    JobState::Completed
+                },
+                created_at: job.created_at,
+            }),
         }
     }
 }
@@ -454,22 +534,26 @@ pub struct DefectView {
     seen_at: i64,
 }
 
-/// The download whose directory holds `item`, if it is still in history.
-async fn job_of(admin: &Admin, item: &Item) -> Result<Option<HistoryEntry>, Fail> {
+/// The download whose directory holds `item`, if it is still known.
+async fn job_of(admin: &Admin, item: &Item) -> Result<Option<Job>, Fail> {
     let job_dir: String = item.path.split_inclusive('/').take(4).collect();
     let db = admin.vfs.db();
     let Some((id, _)) = db.job_at(job_dir.trim_end_matches('/')).await? else {
         return Ok(None);
     };
-    Ok(db.history_entry(id).await?)
+    if let Some(job) = db.history_entry(id).await? {
+        return Ok(Some(Job::Nzb(job)));
+    }
+    let job = db.torrent_job(id).await?;
+    Ok(job.map(|job| Job::Torrent(Box::new(job))))
 }
 
 /// Mount paths that reach `item`: its `/completed-symlinks` mirror while its download is
 /// completed, and its `/.ids` entry.
-fn links(admin: &Admin, item: &Item, job: Option<&HistoryEntry>) -> Vec<String> {
+fn links(admin: &Admin, item: &Item, job: Option<&Job>) -> Vec<String> {
     let mut out = Vec::new();
     let mount = admin.live.mount_dir().trim_end_matches('/');
-    if job.is_some_and(|j| j.status == JobStatus::Completed)
+    if job.is_some_and(Job::offered)
         && let Some(rest) = item.path.strip_prefix("/content")
     {
         out.push(format!("{mount}/completed-symlinks{rest}"));
@@ -529,6 +613,7 @@ pub async fn get_file(
         next_check,
         ..item_entry(&item, item.path.clone(), kind)
     };
+    hosted::annotate(&admin, std::slice::from_mut(&mut entry)).await?;
     admin.pins.annotate(std::slice::from_mut(&mut entry)).await;
     let media = if item.meta_blob.is_some() && media::is_analyzable(&item.name) {
         let probe = db.media_probe(item.id).await?;
@@ -553,7 +638,7 @@ pub async fn get_file(
         entry,
         checks: checks.into_iter().map(Into::into).collect(),
         links: links(&admin, &item, job.as_ref()),
-        job: job.map(Into::into),
+        job: job.and_then(Job::view),
         segments,
         contents,
         has_nzb: item.nzb_blob.is_some(),
@@ -657,8 +742,8 @@ pub async fn get_nzb(
         return Err(Fail::NotFound);
     };
     let name = match job_of(&admin, &item).await? {
-        Some(job) => job.file_name,
-        None => format!("{}.nzb", item.name),
+        Some(Job::Nzb(job)) => job.file_name,
+        _ => format!("{}.nzb", item.name),
     };
     nzb_download(admin.vfs.db(), blob_id, &name).await
 }
@@ -746,7 +831,7 @@ pub async fn get_removal(
         directories: stats.directories,
         bytes: stats.bytes,
         links: links(&admin, &item, job.as_ref()),
-        job: job.map(Into::into),
+        job: job.and_then(Job::view),
         kept,
         folder: containing_folder(&item),
         path: item.path,
@@ -831,8 +916,15 @@ pub async fn delete_file(
     } else {
         db.delete_item(item.id).await?;
     }
-    if let Some(job) = job {
-        db.delete_history(&[job.id]).await?;
+    match job {
+        Some(Job::Nzb(job)) => {
+            db.delete_history(&[job.id]).await?;
+        }
+        Some(Job::Torrent(job)) => {
+            db.remove_torrents(&[job.id], infinidysk_db::now_ms())
+                .await?;
+        }
+        None => {}
     }
     tracing::info!(path = %item.path, "removed from the explorer");
     Ok(StatusCode::NO_CONTENT)

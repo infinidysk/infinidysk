@@ -461,7 +461,10 @@ async fn a_lasting_fault_ends_in_an_error_after_the_good_bytes() {
             settle().await;
             let quiet = |e: &ReadEvent| matches!(e, ReadEvent::Verified { .. });
             assert!(events.take().iter().all(quiet), "{fault:?}");
+            // Too little time to wait until another link may be made.
+            reader.set_deadline(Some(Instant::now() + Duration::from_secs(25)));
             let (good, error) = read(&mut reader, &pack, 1, u64::MAX).await.unwrap_err();
+            reader.set_deadline(None);
             assert_eq!(good + 1, 3 * MB, "{fault:?}");
             assert!(is_right(&error), "{fault:?}: {error:?}");
             let Some(ReadEvent::Failed {
@@ -519,22 +522,28 @@ async fn an_expired_link_is_renewed_once_for_all_readers() {
 }
 
 #[tokio::test]
-async fn a_new_link_that_is_refused_too_ends_the_read() {
+async fn a_player_waits_for_another_link_after_two_bad_ones() {
     for rig in Rig::both().await {
         let (pack, file) = video(&rig, 12 * MB).await;
-        rig.fake.host().refuse_new_links(100);
-        let begun = Instant::now();
-        for _ in 0..3 {
-            let mut reader = play(&rig, &file);
+        rig.fake.host().refuse_new_links(2);
+        // A check does not wait, and neither does a read with too little time.
+        for mode in [ReadMode::Probe, ReadMode::Playback, ReadMode::Playback] {
+            let mut reader = rig.account.open(file.clone(), mode, None).unwrap();
+            reader.set_deadline(Some(Instant::now() + Duration::from_secs(25)));
+            let begun = Instant::now();
             let failed = read(&mut reader, &pack, 0, 1).await;
             assert!(
                 matches!(failed, Err((0, Error::Unavailable(_)))),
                 "{failed:?}"
             );
+            assert!(begun.elapsed() < Duration::from_secs(3));
         }
-        assert!(begun.elapsed() < Duration::from_secs(5));
         assert_eq!(rig.fake.calls(Call::Link), 2, "more would not help");
         assert_eq!(rig.account.suspension(), None);
+        let (result, took) = read_while_time_flies(play(&rig, &file), &pack, 0).await;
+        assert_eq!(result, Ok(12 * MB));
+        assert!((26..=45).contains(&took), "{took} s");
+        assert_eq!(rig.fake.calls(Call::Link), 3);
     }
 }
 
@@ -594,6 +603,20 @@ async fn a_link_that_is_a_moment_old_gets_a_second_try() {
     let mut reader = play(&rig, &file);
     assert_eq!(read(&mut reader, &pack, 0, u64::MAX).await, Ok(6 * MB));
     assert_eq!(rig.fake.calls(Call::Link), 1);
+}
+
+#[tokio::test]
+async fn a_search_that_ends_early_proves_nothing() {
+    let rig = Rig::real_debrid().await;
+    let pack = Pack::season("placeholder-pack", 70, 5_000);
+    rig.fake.hold(&pack, Supply::Cached);
+    rig.fake.shape(&pack, Shape::LinksReversed);
+    let file = rig.file(&pack, 0).await;
+    let (result, _) = read_while_time_flies(play(&rig, &file), &pack, 0).await;
+    assert!(
+        matches!(result, Err((0, Error::Unavailable(_)))),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
@@ -1087,9 +1110,12 @@ async fn a_caller_can_give_up_earlier() {
             read(&mut reader, &pack, 0, 1000).await.unwrap();
             settle().await;
             reader.set_deadline(Some(Instant::now()));
-            read(&mut reader, &pack, 1000, 900_000).await.unwrap();
+            read(&mut reader, &pack, 1000, 500_000).await.unwrap();
+            let sent = rig.account.usage().file_requests;
             let late = read_at(&mut reader, &pack, 9 * MB, 1).await;
             assert_eq!(late, Err((0, Error::Timeout)));
+            settle().await;
+            assert_eq!(rig.account.usage().file_requests, sent);
             rig.fake.host().clear_faults();
             reader.set_deadline(None);
             read_at(&mut reader, &pack, 9 * MB, 1000).await.unwrap();
@@ -1176,6 +1202,66 @@ async fn too_many_connections_cost_five_seconds() {
     let (result, took) = read_while_time_flies(reader, &pack, 5 * MB).await;
     assert_eq!(result, Ok(7 * MB));
     assert!((4..=8).contains(&took), "{took} s");
+}
+
+/// Without time to wait for a host, a read asks once for a link to another one.
+#[tokio::test]
+async fn a_read_looks_for_an_open_host_before_it_gives_up() {
+    let mut options = Options::torbox();
+    options.host.names = vec!["127.0.0.1".into(), "localhost".into()];
+    let rig = Rig::new(options, ReadLimits::BALANCED).await;
+    let (pack, file) = video(&rig, 9 * MB).await;
+    read(&mut play(&rig, &file), &pack, 0, 1).await.unwrap();
+    let first = rig.fake.host().requests()[0].host.clone();
+    let closed = Target::host(first.split(':').next().unwrap());
+    let pause = HostFault::Status {
+        code: 429,
+        retry_after: Some(600),
+    };
+    rig.fake.host().fault(closed, When::Always, pause);
+    let told = read(&mut play(&rig, &file), &pack, 0, 1).await;
+    assert!(
+        matches!(told, Err((0, Error::Throttled { .. }))),
+        "{told:?}"
+    );
+    // The service repeats a link for as long as it works.
+    rig.fake.advance(Duration::from_hours(25));
+    let mut reader = play(&rig, &file);
+    assert_eq!(read(&mut reader, &pack, 0, u64::MAX).await, Ok(9 * MB));
+    assert_eq!(rig.fake.calls(Call::Link), 2);
+}
+
+#[tokio::test]
+async fn a_torbox_host_that_drops_connection_attempts_is_closed() {
+    for rig in Rig::both().await {
+        // It never says a word, so the connection is never ready.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = format!("https://{}/a", silent.local_addr().unwrap());
+        let (pack, reader) = reader_at_5_mb(&rig, HostFault::Redirect(to), When::Once).await;
+        let (result, took) = read_while_time_flies(reader, &pack, 5 * MB).await;
+        assert_eq!(result, Ok(7 * MB));
+        // Ten seconds for the attempt, and then the pause.
+        let seconds = if rig.is_torbox() { 39..=44 } else { 9..=14 };
+        assert!(seconds.contains(&took), "{took} s");
+    }
+}
+
+#[tokio::test]
+async fn a_test_of_a_closed_host_that_breaks_makes_the_pause_longer() {
+    for rig in Rig::both().await {
+        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused = format!("http://{}/a", nobody.local_addr().unwrap());
+        drop(nobody);
+        let refused = HostFault::Redirect(refused);
+        let (pack, reader) = reader_at_5_mb(&rig, refused, When::Once).await;
+        rig.fake
+            .host()
+            .fault(Target::default(), When::Once, HostFault::Drop);
+        let (result, took) = read_while_time_flies(reader, &pack, 5 * MB).await;
+        let after = Duration::from_mins(1);
+        assert_eq!(result, Err((0, Error::Throttled { after })));
+        assert!((29..=33).contains(&took), "{took} s");
+    }
 }
 
 /// All readers of a closed host wait for the same moment. None of them may hold a place that
@@ -1311,6 +1397,7 @@ async fn events_tell_how_old_bytes_are_and_whether_others_got_some() {
         let dead = dead.clone();
         rig.fake.host().fault(target.clone(), When::Always, dead);
         let mut failing = open();
+        failing.set_deadline(Some(Instant::now() + Duration::from_secs(25)));
         let failed = async { read_at(&mut failing, &pack, 50 * MB, 1).await };
         let other = async {
             if others {

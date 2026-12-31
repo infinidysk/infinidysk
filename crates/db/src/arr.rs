@@ -67,17 +67,46 @@ pub struct ArrOwner {
 /// A hosted file its Arr let go is the client's to delete, as an NZB file is.
 macro_rules! kept_from_clients {
     () => {
-        "(EXISTS (SELECT 1 FROM replacement_holds h JOIN sub ON h.item_id = sub.id) \
-         OR EXISTS (SELECT 1 FROM torrent_jobs t JOIN sub ON t.reserved_parent = sub.id) \
-         OR EXISTS (SELECT 1 FROM torrent_jobs t JOIN sub ON t.download_dir = sub.id \
-             WHERE t.client_visible OR t.state = 5) \
-         OR EXISTS (SELECT 1 FROM items i JOIN sub ON i.id = sub.id \
-             LEFT JOIN torrent_files f ON f.item_id = i.id \
+        "(EXISTS (SELECT 1 FROM replacement_holds WHERE item_id IN (SELECT id FROM sub)) \
+         OR EXISTS (SELECT 1 FROM torrent_jobs WHERE reserved_parent IN (SELECT id FROM sub)) \
+         OR EXISTS (SELECT 1 FROM torrent_jobs WHERE download_dir IN (SELECT id FROM sub) \
+             AND (client_visible OR state = 5)) \
+         OR EXISTS (SELECT 1 FROM items i LEFT JOIN torrent_files f ON f.item_id = i.id \
              LEFT JOIN torrent_jobs t ON t.id = f.job_id \
-             WHERE i.kind = 4 AND (t.id IS NULL OR f.handoff_state = 0 \
-                 OR t.client_visible OR t.state = 5)))"
+             WHERE i.id IN (SELECT id FROM sub) AND i.kind = 4 \
+             AND (t.id IS NULL OR f.handoff_state = 0 OR t.client_visible OR t.state = 5)))"
     };
 }
+
+/// Whether the tree at `$1` may go: `1` when an Arr owns or links to something in it, `3`
+/// when `$kept` holds, whatever `$more` adds, `0` when nothing keeps it; no row when `$1`
+/// does not exist.
+macro_rules! check {
+    ($kept:expr, $more:literal) => {
+        concat!(
+            "WITH RECURSIVE sub (id) AS ( \
+                SELECT id FROM items WHERE id = $1 \
+                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
+            SELECT CASE \
+                WHEN EXISTS (SELECT 1 FROM arr_owners WHERE item_id IN (SELECT id FROM sub)) \
+                OR EXISTS (SELECT 1 FROM arr_link_holds WHERE item_id IN (SELECT id FROM sub)) \
+                THEN 1 WHEN ",
+            $kept,
+            " THEN 3 ",
+            $more,
+            "ELSE 0 END FROM items WHERE id = $1"
+        )
+    };
+}
+
+pub(crate) const CHECK_AUTOMATIC: &str = check!(kept_from_cleanup!(), "");
+/// The same for a client, whose rule on hosted files is narrower.
+pub(crate) const CHECK_CLIENT: &str = check!(kept_from_clients!(), "");
+/// The same for a client's `rmdir`: `2` when `$1` still has a direct child.
+pub(crate) const CHECK_CLIENT_EXACT: &str = check!(
+    kept_from_clients!(),
+    "WHEN EXISTS (SELECT 1 FROM items WHERE parent_id = $1) THEN 2 "
+);
 
 fn under(folder: &str) -> String {
     format!("{}/", folder.trim_end_matches('/'))
@@ -116,44 +145,6 @@ impl Db {
         recursive: bool,
         forget_history: Option<JobId>,
     ) -> Result<UnownedDelete, Error> {
-        // `1` when an Arr owns or links to `$1` or anything below it, `3` when something else
-        // protects it, `0` when nothing does; no row when `$1` does not exist.
-        const CHECK_AUTOMATIC: &str = concat!(
-            "WITH RECURSIVE sub (id) AS ( \
-                SELECT id FROM items WHERE id = $1 \
-                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
-            SELECT CASE WHEN EXISTS (SELECT 1 FROM arr_owners o JOIN sub ON o.item_id = sub.id) \
-                OR EXISTS (SELECT 1 FROM arr_link_holds h JOIN sub ON h.item_id = sub.id) \
-                THEN 1 WHEN ",
-            kept_from_cleanup!(),
-            " THEN 3 ELSE 0 END FROM items WHERE id = $1"
-        );
-        // The same for a client, whose rule on hosted files is narrower.
-        const CHECK_CLIENT: &str = concat!(
-            "WITH RECURSIVE sub (id) AS ( \
-                SELECT id FROM items WHERE id = $1 \
-                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
-            SELECT CASE WHEN EXISTS (SELECT 1 FROM arr_owners o JOIN sub ON o.item_id = sub.id) \
-                OR EXISTS (SELECT 1 FROM arr_link_holds h JOIN sub ON h.item_id = sub.id) \
-                THEN 1 WHEN ",
-            kept_from_clients!(),
-            " THEN 3 ELSE 0 END FROM items WHERE id = $1"
-        );
-        // Same as `CHECK_CLIENT`, plus `2` when `$1` still has a direct child (`rmdir`).
-        const CHECK_CLIENT_EXACT: &str = concat!(
-            "WITH RECURSIVE sub (id) AS ( \
-                SELECT id FROM items WHERE id = $1 \
-                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
-            SELECT CASE \
-                WHEN EXISTS (SELECT 1 FROM arr_owners o JOIN sub ON o.item_id = sub.id) THEN 1 \
-                WHEN EXISTS (SELECT 1 FROM arr_link_holds h JOIN sub ON h.item_id = sub.id) THEN 1 \
-                WHEN ",
-            kept_from_clients!(),
-            " THEN 3 \
-                WHEN EXISTS (SELECT 1 FROM items WHERE parent_id = $1) THEN 2 \
-                ELSE 0 \
-            END FROM items WHERE id = $1"
-        );
         // Only the automatic delete climbs, and it always takes the whole tree.
         let check = match (climb, recursive) {
             (true, _) => CHECK_AUTOMATIC,

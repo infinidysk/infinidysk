@@ -12,7 +12,7 @@ use infinidysk_db::torrents::{
     NewTorrentJob, PublishedFile, Reserved, TorrentOrigin, TorrentOutput, TorrentStep,
     TorrentSubmission, TorrentWork,
 };
-use infinidysk_db::{Db, Item};
+use infinidysk_db::{Db, Item, now_ms};
 use infinidysk_debrid::{
     Account, AccountConfig, Accounts, Endpoints, Lookup, ReadLimits, Service, match_files,
 };
@@ -161,10 +161,12 @@ pub fn config(fake: &FakeDebrid) -> AccountConfig {
 }
 
 async fn publish(db: &Db, pack: &Pack, output: &TorrentOutput<'_>) {
+    // A server forgets jobs that ended long ago when it starts.
+    let now = now_ms();
     let submitted = db
         .submit_torrent(&NewTorrentJob {
             id: JobId::new(),
-            created_at: 1,
+            created_at: now,
             origin: TorrentOrigin::Client,
             client: Some(Uuid::from_u128(8)),
             arr_instance: None,
@@ -187,14 +189,14 @@ async fn publish(db: &Db, pack: &Pack, output: &TorrentOutput<'_>) {
         manifest: Some(b"layout"),
         ..TorrentStep::to(TorrentWork::Verifying)
     };
-    let stamp = db.advance_torrent(&job.stamp(), &step, 2).await.unwrap();
+    let stamp = db.advance_torrent(&job.stamp(), &step, now).await.unwrap();
     let reserved = db
-        .reserve_torrent_folder(&stamp.unwrap(), &output.items[0], b"", 3)
+        .reserve_torrent_folder(&stamp.unwrap(), &output.items[0], b"", now)
         .await
         .unwrap();
     let Reserved::Done(stamp) = reserved else {
         panic!("{reserved:?}")
     };
-    assert!(db.publish_torrent(&stamp, output, 4).await.unwrap());
-    assert!(db.finish_torrent(&stamp, 5).await.unwrap());
+    assert!(db.publish_torrent(&stamp, output, now).await.unwrap());
+    assert!(db.finish_torrent(&stamp, now).await.unwrap());
 }

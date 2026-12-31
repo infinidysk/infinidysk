@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use infinidysk_core::torrent::{Reservation, ReservedFile};
 use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_testkit::debrid::{HostFault, Shape, Stage, Target, When};
 use infinidysk_testkit::{LoopbackServer, post};
@@ -43,7 +44,7 @@ async fn files_are_written_with_the_bytes_of_the_torrent() {
             assert!(notes.is_empty(), "{notes:?}");
         } else {
             assert!(!subtitle.exists());
-            assert!(notes[0].contains("without the 1 subtitle"), "{notes:?}");
+            assert!(notes[0].contains("without 1 subtitle file of"), "{notes:?}");
             assert_eq!(job.last_error, None, "it is no failure");
         }
         // Each pointer names the item that serves its file.
@@ -295,18 +296,54 @@ async fn missing_links_are_waited_for() {
         (timing.backoff, timing.backoff_most) = (slow, slow);
         let id = torrents.store(strict(&pack)).await.id;
         torrents.bring_to(id, TorrentState::Verifying).await;
-        for looks in 1..=SHOWING + 1 {
-            // The way to this state ended with the first look.
-            if looks > 1 {
-                torrents.drive(rig.job(id).await, None, None).await;
-            }
-            let job = rig.job(id).await;
-            assert_eq!((job.state, job.attempts), (TorrentState::Verifying, looks));
-            let wait = job.retry_at.unwrap() - job.updated_at;
-            assert_eq!(wait == ms(slow), looks > SHOWING, "{looks}: {wait} ms");
-        }
+        let job = rig.job(id).await;
+        assert_eq!((job.state, job.attempts), (TorrentState::Verifying, 0));
+        assert!(job.retry_at.unwrap() - job.updated_at < ms(slow), "{job:?}");
+        tokio::time::sleep(QUICK.settle).await;
+        torrents.drive(rig.job(id).await, None, None).await;
+        let job = rig.job(id).await;
+        assert_eq!((job.state, job.attempts), (TorrentState::Verifying, 1));
+        assert_eq!(job.retry_at.unwrap() - job.updated_at, ms(slow));
         rig.database.close().await;
     }
+}
+
+/// The copies of one job are held in memory together.
+#[tokio::test(flavor = "multi_thread")]
+async fn copied_subtitles_stay_within_a_limit() {
+    let database = databases().await.swap_remove(0);
+    let rig = Rig::new(database, Options::torbox()).await;
+    rig.hand_off_to(Some("strm"));
+    let torrents = rig.boot();
+    let job = torrents.store(strict(&season("Pack"))).await;
+    let file = |n: u64, size| ReservedFile {
+        item: ItemId::new(),
+        path: vec![format!("{n}.srt")],
+        size,
+        index: None,
+        remote_file_id: n.to_string(),
+        source: vec![format!("{n}.srt")],
+        proof: String::new(),
+    };
+    let mut files: Vec<ReservedFile> = (0..14).map(|n| file(n, 9_500_000)).collect();
+    files.insert(1, file(20, 10_000_001));
+    files.push(file(21, 1_000));
+    let draft = Reservation {
+        category: String::new(),
+        folder: String::new(),
+        folder_id: ItemId::new(),
+        storage: String::new(),
+        root: String::new(),
+        remote_id: String::new(),
+        hash: job.info_hash,
+        files,
+        outputs: Vec::new(),
+    };
+    let copied = torrents.copied(&job, &draft);
+    let left_out: Vec<usize> = (0..copied.len()).filter(|&at| !copied[at]).collect();
+    // Too large by itself, and the first one that no longer fits. A small one still does.
+    assert_eq!(left_out, [1, 14]);
+    rig.database.close().await;
 }
 
 /// A large pack must not use up what the file host and its links allow a player.
@@ -390,6 +427,7 @@ async fn a_detached_job_is_read_back_where_it_still_is() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_deleted_before_the_read_back_can_be_published_again() {
     for rig in Rig::each(Options::torbox).await {
+        rig.hand_off_to(Some("strm"));
         let pack = season("Pack");
         ready(&rig, &pack, &[]);
         let first = rig.boot();
@@ -401,9 +439,17 @@ async fn a_folder_deleted_before_the_read_back_can_be_published_again() {
         let second = rig.boot();
         let job = second.finish_job(id).await;
         assert_eq!(job.state, TorrentState::Failed, "{job:?}");
+        // The files of the first publication go before their record does.
+        rig.hand_off_to(Some("other"));
         second.retry(id).await.unwrap().unwrap();
         let job = second.finish_job(id).await;
         assert_eq!(job.state, TorrentState::Completed, "{job:?}");
+        let disk = rig.on_disk();
+        assert_eq!(disk.len(), 3, "{disk:?}");
+        assert!(
+            disk.iter().all(|f| f.starts_with("other/tv/Pack/")),
+            "{disk:?}"
+        );
         rig.database.close().await;
     }
 }
