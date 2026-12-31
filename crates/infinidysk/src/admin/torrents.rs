@@ -7,14 +7,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Json;
+use axum::extract::multipart::MultipartError;
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::StatusCode;
 use bytes::Bytes;
 use futures_util::future::join_all;
 use infinidysk_core::JobId;
 use infinidysk_core::torrent::Manifest;
+use infinidysk_db::now_ms;
 use infinidysk_db::torrents::{
-    TorrentJob, TorrentList, TorrentOrigin, TorrentQuery, TorrentState as Stored,
+    AccountState, DebridAccount, TorrentJob, TorrentList, TorrentOrigin, TorrentQuery,
+    TorrentState as Stored,
 };
 use infinidysk_queue::torrents::{Input, NewTorrent, SubmitError};
 use serde::{Deserialize, Serialize};
@@ -104,14 +107,18 @@ pub(super) struct TorrentJobView {
     name: String,
     category: String,
     state: TorrentState,
-    /// Held until resumed. A download that runs at the service goes on there.
+    /// Held until resumed. A download that runs at the service keeps running there.
     paused: bool,
+    /// Nothing is done for it now, for `reason`: its account serves nothing, all torrents
+    /// are paused, or it is tried again at `retry_at`. False while it is `paused` itself.
+    waiting: bool,
     /// The submission was refused, so nothing was started and its app went on to another
     /// release at once. The app shows no reason; `reason` is the only record of it.
     refused: bool,
     /// Why it waits, failed or was refused.
     reason: Option<String>,
-    /// When it is tried again, Unix milliseconds. Absent when it does not wait for a time.
+    /// When it is tried again, or its account is, Unix milliseconds. Absent when that has no
+    /// time.
     retry_at: Option<i64>,
     /// Attempts since the job last got further.
     attempts: u32,
@@ -128,7 +135,8 @@ pub(super) struct TorrentJobView {
     /// 0 while the size is not known.
     total_bytes: u64,
     done_bytes: u64,
-    /// Of the download at the service, in bytes per second.
+    /// Of the download at the service, in bytes per second. 0 while the job is paused or
+    /// waits, because nobody asks the service then.
     speed_bps: u64,
     /// Seeds the service is connected to.
     seeds: u32,
@@ -143,19 +151,70 @@ pub(super) struct TorrentJobView {
     path: Option<String>,
 }
 
-/// What the settings call the logins and accounts of torrent jobs.
-struct Names {
+/// What every job of an answer is seen against: the names in the settings and what the
+/// accounts were last known to do.
+struct Around {
     settings: Settings,
+    accounts: Vec<DebridAccount>,
 }
 
-impl Names {
-    async fn read(admin: &Admin) -> Self {
+impl Around {
+    async fn read(admin: &Admin, jobs: &[TorrentJob]) -> Result<Self, Fail> {
         let settings = admin.config.read().await.settings().clone();
-        Self { settings }
+        // What an account does now says nothing about a job that ended.
+        let accounts = if jobs.iter().any(|job| job.state.is_active()) {
+            admin.queue.db().debrid_accounts().await?
+        } else {
+            Vec::new()
+        };
+        Ok(Self { settings, accounts })
+    }
+
+    /// What keeps an unfinished job from getting any further, whatever it last said itself,
+    /// and when that is looked at again.
+    fn hold(&self, admin: &Admin, job: &TorrentJob) -> Option<(String, Option<i64>)> {
+        if !job.state.is_active() {
+            return None;
+        }
+        let row = self.accounts.iter().find(|row| row.id == job.account);
+        let account = admin.debrid.accounts().get(job.account);
+        if account.is_none_or(|a| a.suspension().is_some()) {
+            // The stored state follows the account a moment later.
+            let told =
+                row.filter(|r| !matches!(r.state, AccountState::Ready | AccountState::Quota));
+            let reason = told
+                .and_then(|r| r.state_reason.clone())
+                .unwrap_or_else(|| {
+                    "The debrid account of this torrent serves nothing right now.".to_owned()
+                });
+            return Some((reason, told.and_then(|r| r.retry_at)));
+        }
+        if admin.torrents.is_paused() {
+            return Some(("All torrents are paused.".to_owned(), None));
+        }
+        // A spent allowance holds only what the service does not have yet.
+        let new = matches!(job.state, Stored::Submitted | Stored::Adding);
+        row.filter(|r| new && r.state == AccountState::Quota)
+            .filter(|r| r.retry_at.is_none_or(|at| at > now_ms()))
+            .and_then(|r| Some((r.state_reason.clone()?, r.retry_at)))
     }
 
     fn view(&self, admin: &Admin, job: TorrentJob, path: Option<String>) -> TorrentJobView {
-        let live = admin.torrents.live(job.id);
+        let hold = self.hold(admin, &job);
+        let retries = job.state.is_active()
+            && job.last_error.is_some()
+            && job.retry_at.is_some_and(|at| at > now_ms());
+        let waiting = !job.paused && (hold.is_some() || retries);
+        let still = job.paused || waiting;
+        let live = if still {
+            infinidysk_queue::torrents::Live::default()
+        } else {
+            admin.torrents.live(job.id)
+        };
+        let (reason, retry_at) = match hold {
+            Some((reason, at)) => (Some(reason), at),
+            None => (job.last_error.clone(), job.retry_at),
+        };
         let mut accounts = self.settings.debrid.accounts.iter();
         let account = accounts.find(|a| a.id == job.account);
         let mut clients = self.settings.torrents.clients.iter();
@@ -165,9 +224,10 @@ impl Names {
             id: job.id.0,
             state: job.state.into(),
             paused: job.paused,
+            waiting,
             refused: job.is_refused(),
-            reason: job.last_error,
-            retry_at: job.retry_at,
+            reason,
+            retry_at,
             attempts: job.attempts,
             added_by: match job.origin {
                 TorrentOrigin::Manual => AddedBy::Person,
@@ -268,12 +328,12 @@ async fn page(admin: &Admin, query: &TorrentQuery<'_>) -> Result<TorrentPage, Fa
     let (jobs, total) = db.torrent_page(query).await?;
     let folders: Vec<_> = jobs.iter().filter_map(|job| job.download_dir).collect();
     let mut paths = db.torrent_folders(&folders).await?;
-    let names = Names::read(admin).await;
+    let around = Around::read(admin, &jobs).await?;
     let torrents = jobs
         .into_iter()
         .map(|job| {
             let path = job.download_dir.and_then(|dir| paths.remove(&dir));
-            names.view(admin, job, path)
+            around.view(admin, job, path)
         })
         .collect();
     Ok(TorrentPage { torrents, total })
@@ -297,7 +357,8 @@ pub(super) async fn recent(admin: &Admin, most: i64) -> Result<[TorrentPage; 2],
 pub(super) struct TorrentFileView {
     /// Its place in the torrent, for `selection` of `POST /api/v1/torrents`.
     index: u32,
-    /// Its path in the torrent, without the torrent's own name.
+    /// Its path in the torrent, without the torrent's own name when that is known to be the
+    /// first folder.
     path: String,
     size_bytes: u64,
     /// The library file it was published as, while that exists.
@@ -341,13 +402,18 @@ async fn details(admin: &Admin, id: Uuid) -> Result<TorrentDetails, Fail> {
         .into_iter()
         .map(|file| (file.path, file.item.0))
         .collect();
-    let files = layout.map_or_default(|mut layout| {
-        // A service lists them in any order.
-        if !layout.indexed {
+    let (named, files) = layout.map_or_default(|mut layout| {
+        // A service lists them in any order, and one of them leaves out the torrent's name.
+        // Then only a folder that every file shares can stand for it.
+        let named = layout.indexed || {
             layout.files.sort_by(|a, b| a.path.cmp(&b.path));
-        }
-        layout.files
+            let mut tops = layout.files.iter().map(|file| file.path.first());
+            let first = tops.next();
+            tops.all(|top| Some(top) == first)
+        };
+        (named, layout.files)
     });
+    let around = Around::read(admin, std::slice::from_ref(&job)).await?;
     let path = match job.download_dir {
         Some(dir) => db.torrent_folders(&[dir]).await?.remove(&dir),
         None => None,
@@ -363,13 +429,13 @@ async fn details(admin: &Admin, id: Uuid) -> Result<TorrentDetails, Fail> {
                 size_bytes: file.size,
                 // A torrent of one file has nothing below its name.
                 path: match file.path.get(1..) {
-                    Some(below) if !below.is_empty() => below.join("/"),
+                    Some(below) if named && !below.is_empty() => below.join("/"),
                     _ => file.path.join("/"),
                 },
             })
             .collect(),
         notes,
-        job: Names::read(admin).await.view(admin, job, path),
+        job: around.view(admin, job, path),
     })
 }
 
@@ -389,10 +455,10 @@ pub(super) async fn get_torrent(
 #[allow(dead_code)] // OpenAPI shape only; `post_torrents` reads the form fields itself.
 pub(super) struct NewTorrents {
     /// A magnet link. May repeat, and one field may hold several, one on each line.
-    magnet: Vec<String>,
+    magnet: Option<Vec<String>>,
     /// A torrent file of at most 10 MB. May repeat.
-    #[schema(value_type = Vec<String>, format = Binary)]
-    torrent: Vec<Vec<u8>>,
+    #[schema(value_type = Option<Vec<String>>, format = Binary)]
+    torrent: Option<Vec<Vec<u8>>>,
     /// The debrid account to use: its id in the settings.
     account: Uuid,
     /// Whether the service may download what it does not hold. Without it, a torrent that
@@ -410,7 +476,8 @@ pub(super) struct NewTorrents {
 pub(super) enum AddOutcome {
     /// A new job, which goes on by itself.
     Added,
-    /// The same torrent is in the list already. `job` is that one.
+    /// The same torrent is in the list already. `job` is that one, and it did not change.
+    /// `error` says so when it cannot do what this request asked for.
     Existing,
     /// Not accepted. `error` says why, and `job` keeps the reason in the history.
     Refused,
@@ -442,28 +509,45 @@ struct Form {
     selection: Option<Vec<u32>>,
 }
 
+fn unread(error: &MultipartError) -> Fail {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return Fail::TooLarge(format!(
+            "The request is larger than {} MB. Add fewer torrent files at once.",
+            MAX_UPLOAD / 1_000_000
+        ));
+    }
+    Fail::Bad(error.body_text())
+}
+
 impl Form {
+    /// Refuses the request at the first torrent past the limit, before it reads that one.
+    fn room(&self) -> Result<(), Fail> {
+        if self.sent.len() < MAX_ADDED {
+            return Ok(());
+        }
+        let why = format!("add at most {MAX_ADDED} torrents at once");
+        Err(Fail::Bad(why))
+    }
+
     async fn read(mut form: Multipart) -> Result<Self, Fail> {
         let bad = |why: &str| Fail::Bad(why.to_owned());
         let mut read = Self::default();
-        while let Some(field) = form
-            .next_field()
-            .await
-            .map_err(|e| Fail::Bad(e.body_text()))?
-        {
+        while let Some(field) = form.next_field().await.map_err(|e| unread(&e))? {
             let name = field.name().unwrap_or_default().to_owned();
             if name == "torrent" {
+                read.room()?;
                 let file = field.file_name().unwrap_or_default().to_owned();
-                let data = field.bytes().await.map_err(|e| Fail::Bad(e.body_text()))?;
+                let data = field.bytes().await.map_err(|e| unread(&e))?;
                 read.sent.push(Sent::File(file, data));
                 continue;
             }
-            let text = field.text().await.map_err(|e| Fail::Bad(e.body_text()))?;
+            let text = field.text().await.map_err(|e| unread(&e))?;
             match name.as_str() {
                 "magnet" => {
-                    let links = text.lines().map(str::trim).filter(|line| !line.is_empty());
-                    read.sent
-                        .extend(links.map(|link| Sent::Magnet(link.to_owned())));
+                    for link in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                        read.room()?;
+                        read.sent.push(Sent::Magnet(link.to_owned()));
+                    }
                 }
                 "account" => {
                     let id = text.trim().parse().map_err(|_| bad("unknown account"))?;
@@ -486,10 +570,6 @@ impl Form {
         if read.sent.is_empty() {
             return Err(bad("no magnet link or torrent file was sent"));
         }
-        if read.sent.len() > MAX_ADDED {
-            let why = format!("add at most {MAX_ADDED} torrents at once");
-            return Err(Fail::Bad(why));
-        }
         let one_file = matches!(read.sent.as_slice(), [Sent::File(..)]);
         if read.selection.is_some() && !one_file {
             return Err(bad("selection needs exactly one torrent file"));
@@ -501,13 +581,14 @@ impl Form {
 /// Adds magnet links and torrent files, and says for each what became of it.
 ///
 /// Waits up to 20 seconds for the service. A torrent whose result is not known by then is
-/// `added`, and a later failure shows in its job. Files are listed after links.
+/// `added`, and a later failure shows in its job.
 #[utoipa::path(post, path = "/api/v1/torrents", tag = "torrents",
     request_body(content = NewTorrents, content_type = "multipart/form-data"),
     responses(
         (status = 200, body = [AddResult], description = "One result for each torrent, in the order they were sent"),
         (status = 400, body = ApiError,
             description = "Nothing to add, more than 50 torrents, an unknown account or category, or a selection without exactly one torrent file"),
+        (status = 413, body = ApiError, description = "The request is larger than 100 MB"),
     ))]
 pub(super) async fn post_torrents(
     State(admin): State<Arc<Admin>>,
@@ -548,7 +629,7 @@ pub(super) async fn post_torrents(
             Sent::File(name, _) => Some(name).filter(|name| !name.is_empty()),
             Sent::Magnet(_) => None,
         };
-        added(&admin, submitted, file_name).await
+        added(&admin, submitted, file_name, form.downloads).await
     };
     Ok(Json(join_all(form.sent.into_iter().map(add)).await))
 }
@@ -557,9 +638,15 @@ async fn added(
     admin: &Admin,
     submitted: Result<infinidysk_queue::torrents::Submitted, SubmitError>,
     file_name: Option<String>,
+    downloads: bool,
 ) -> AddResult {
     let error = match submitted {
         Ok(submitted) => {
+            // The job there keeps its own choice. Once its files are published, the choice
+            // about downloads makes no difference any more.
+            let job = &submitted.job;
+            let other = job.state.is_active() && job.downloads != downloads;
+            let stuck = submitted.existing && (job.state == Stored::Failed || other);
             return AddResult {
                 outcome: if submitted.existing {
                     AddOutcome::Existing
@@ -568,7 +655,9 @@ async fn added(
                 },
                 name: Some(submitted.job.name),
                 job: Some(submitted.job.id.0),
-                error: None,
+                error: stuck.then(|| {
+                    "Remove it from the list first to add it with this choice.".to_owned()
+                }),
             };
         }
         Err(error) => error,
@@ -602,13 +691,18 @@ async fn added(
 }
 
 async fn hold(admin: &Admin, id: Uuid, paused: bool) -> Result<StatusCode, Fail> {
+    // One that was removed while it was published still finishes, but no list shows it.
+    let job = admin.queue.db().torrent_job(JobId(id)).await?;
+    if !job.is_some_and(|job| job.history_visible) {
+        return Err(Fail::NotFound);
+    }
     match admin.torrents.pause(&[JobId(id)], paused).await? {
         0 => Err(Fail::NotFound),
         _ => Ok(StatusCode::NO_CONTENT),
     }
 }
 
-/// Holds one unfinished job. A download that runs at the service goes on there.
+/// Holds one unfinished job. A download that runs at the service keeps running there.
 #[utoipa::path(post, path = "/api/v1/torrents/{id}/pause", tag = "torrents",
     params(("id" = Uuid, Path)),
     responses((status = 204),
@@ -620,7 +714,7 @@ pub(super) async fn post_pause(
     hold(&admin, id, true).await
 }
 
-/// Lets a held job go on.
+/// Resumes a held job.
 #[utoipa::path(post, path = "/api/v1/torrents/{id}/resume", tag = "torrents",
     params(("id" = Uuid, Path)),
     responses((status = 204),
@@ -632,14 +726,15 @@ pub(super) async fn post_resume(
     hold(&admin, id, false).await
 }
 
-/// Starts a failed job again where it can go on, with its account, files and permission.
+/// Starts a failed job again from where it can resume, with its account, files and permission.
 ///
 /// A refused submission starts anew. Its app went on to another release already, so it does
 /// not see the job.
 #[utoipa::path(post, path = "/api/v1/torrents/{id}/retry", tag = "torrents",
     params(("id" = Uuid, Path)),
     responses((status = 204), (status = 404, body = ApiError),
-        (status = 409, body = ApiError, description = "The job did not fail, or its account is gone")))]
+        (status = 409, body = ApiError,
+            description = "The job did not fail, its account is gone, or the same torrent was added again")))]
 pub(super) async fn post_torrent_retry(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
@@ -704,7 +799,7 @@ pub(super) async fn get_torrents_paused(State(admin): State<Arc<Admin>>) -> Json
 }
 
 /// Holds or releases all torrent work here. The NZB queue has its own pause, and downloads
-/// that run at a service go on there.
+/// that run at a service keep running there.
 #[utoipa::path(put, path = "/api/v1/torrents/paused", tag = "torrents",
     request_body = Paused, responses((status = 200, body = Paused)))]
 pub(super) async fn put_torrents_paused(

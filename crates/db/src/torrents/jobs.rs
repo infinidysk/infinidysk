@@ -149,8 +149,11 @@ impl TorrentStep<'_> {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TorrentList {
-    /// Jobs a worker still has something to do for, oldest first.
+    /// Jobs a worker still has something to do for, oldest first, also those that were taken
+    /// off every list while they were published.
     #[default]
+    Unfinished,
+    /// The unfinished jobs people are shown, oldest first.
     Active,
     /// Ended jobs in history, newest first.
     Finished,
@@ -731,7 +734,9 @@ impl Db {
     /// Starts a failed job again from the furthest point it can resume at: its committed
     /// folder, its reservation or its remote item. Keeps the account, selection and
     /// permission, and starts a new generation unless its folder is committed: its files
-    /// carry the old one. `None` when it did not fail.
+    /// carry the old one. One that was added by hand and refused is offered again, or it could
+    /// be added a second time. `None` when it did not fail, [`Error::TorrentListed`] when the
+    /// same torrent was added again since.
     pub async fn retry_torrent(&self, id: JobId, now: i64) -> Result<Option<TorrentJob>, Error> {
         const RETRY: &str = concat!(
             "UPDATE torrent_jobs SET state = CASE \
@@ -741,6 +746,7 @@ impl Db {
             next_generation!("$2"),
             " END, finished_at = NULL, updated_at = $2, retry_at = NULL, attempts = 0, \
              last_error = NULL, paused = FALSE, \
+             client_visible = client_visible OR client_id IS NULL, \
              progress_at = CASE WHEN progress_at IS NULL THEN NULL ELSE $2 END \
              WHERE id = $1 AND state = 7 RETURNING ",
             job_columns!()
@@ -749,7 +755,12 @@ impl Db {
             .bind(id.0)
             .bind(now)
             .fetch_optional(pool)
-            .await?);
+            .await
+            // The offer is the only unique thing it changes.
+            .map_err(|error| match error {
+                sqlx::Error::Database(e) if e.is_unique_violation() => Error::TorrentListed,
+                error => error.into(),
+            })?);
         if let Some(row) = &row {
             if row.download_dir.is_some() {
                 self.listing_changed(|| ListingChange::Completed);
@@ -1137,7 +1148,7 @@ impl Db {
                      AND ($3 IS NULL OR account_id = $3) AND ($4 IS NULL OR category = $4) \
                      AND ($5 IS NULL OR name_folded LIKE $5 ESCAPE '\\') \
                      AND ($6 IS NULL OR (state = 7 AND NOT client_visible \
-                         AND finished_at = updated_at) = $6)"
+                         AND download_dir IS NULL AND finished_at = updated_at) = $6)"
                 )
             };
         }
@@ -1150,7 +1161,10 @@ impl Db {
             };
         }
         let (page, count) = match q.list {
-            TorrentList::Active => page!("state < 6", " ORDER BY created_at, id"),
+            TorrentList::Unfinished => page!("state < 6", " ORDER BY created_at, id"),
+            TorrentList::Active => {
+                page!("history_visible AND state < 6", " ORDER BY created_at, id")
+            }
             TorrentList::Finished => page!(
                 "history_visible AND state >= 6",
                 " ORDER BY finished_at DESC, id"

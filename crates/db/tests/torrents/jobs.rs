@@ -6,7 +6,7 @@ use infinidysk_db::torrents::{
     AccountBinding, AccountState, TORRENT_LEASE_MS, TorrentChange, TorrentClaim, TorrentIntent,
     TorrentList, TorrentQuery, TorrentState, TorrentStep, TorrentSubmission, TorrentWork,
 };
-use infinidysk_db::{Change, Handoff};
+use infinidysk_db::{Change, Error, Handoff};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -879,6 +879,8 @@ async fn refused_submissions_are_listed_apart_from_failures() {
         assert_eq!(list(finished, Some(false)).await, [ids[1]]);
         assert_eq!(list(TorrentList::Active, Some(true)).await, []);
         assert_eq!(list(TorrentList::Active, Some(false)).await, [ids[2]]);
+        // The worker looks after every job, whatever people are shown.
+        assert_eq!(list(TorrentList::Unfinished, None).await, [ids[2]]);
 
         // Folders by id; one that is gone is left out.
         let tv = category(db, "tv").await;
@@ -887,6 +889,83 @@ async fn refused_submissions_are_listed_apart_from_failures() {
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[&tv.id], "/content/tv");
         assert!(db.torrent_folders(&[]).await.expect("none").is_empty());
+        f.close().await;
+    }
+}
+
+/// A refused torrent that a person tries again is in the list like any other, so the same one
+/// cannot be published twice.
+#[tokio::test]
+async fn a_retry_offers_what_was_added_by_hand_again() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let (client, account) = (Uuid::now_v7(), Uuid::now_v7());
+        let refuse = async |id| {
+            let stamp = job(db, id).await.stamp();
+            let failed = db.fail_torrent(&stamp, "no", true, 200).await;
+            assert!(failed.expect("fail"));
+        };
+        let by_hand = created(db, &torrent(None, account, 1, 100)).await.id;
+        refuse(by_hand).await;
+        let again = db.retry_torrent(by_hand, 300).await.expect("retry");
+        let again = again.expect("it failed");
+        assert!(again.client_visible && !again.is_refused());
+        let same = db.submit_torrent(&torrent(None, account, 1, 400)).await;
+        assert!(
+            matches!(same.expect("submit"), TorrentSubmission::Existing(job) if job.id == by_hand)
+        );
+
+        // Added a second time after the refusal: only one of the two can run.
+        let first = created(db, &torrent(None, account, 2, 100)).await.id;
+        refuse(first).await;
+        let second = created(db, &torrent(None, account, 2, 500)).await.id;
+        assert!(matches!(
+            db.retry_torrent(first, 600).await,
+            Err(Error::TorrentListed)
+        ));
+        assert!(job(db, first).await.is_refused(), "nothing changed");
+        assert_eq!(job(db, second).await.state, TorrentState::Submitted);
+
+        // The app of a refused one took another release and must not see it come back.
+        let sent = created(db, &torrent(Some(client), account, 3, 100))
+            .await
+            .id;
+        refuse(sent).await;
+        let again = db.retry_torrent(sent, 300).await.expect("retry");
+        assert!(!again.expect("it failed").client_visible);
+        f.close().await;
+    }
+}
+
+/// Removed while it is published: people no longer see the job, and the worker finishes it.
+#[tokio::test]
+async fn a_job_removed_while_it_publishes_leaves_the_list_and_still_finishes() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let account = Uuid::now_v7();
+        db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
+            .await
+            .expect("account");
+        let new = torrent(None, account, 1, 100);
+        let (stamp, _) = published(db, &new, "Pack", &["one.mkv"]).await;
+        db.remove_torrents(&[stamp.id], 900).await.expect("remove");
+        let total = async |list| {
+            let query = TorrentQuery {
+                list,
+                ..TorrentQuery::default()
+            };
+            db.torrent_page(&query).await.expect("page").1
+        };
+        assert_eq!(total(TorrentList::Active).await, 0);
+        assert_eq!(total(TorrentList::Unfinished).await, 1);
+
+        // Without an account to read from it ends as failed at once. It was not refused.
+        let new = torrent(None, Uuid::now_v7(), 2, 100);
+        let (stamp, _) = published(db, &new, "Other", &["one.mkv"]).await;
+        db.remove_torrents(&[stamp.id], 900).await.expect("remove");
+        let ended = job(db, stamp.id).await;
+        assert_eq!(ended.state, TorrentState::Failed);
+        assert!(!ended.is_refused());
         f.close().await;
     }
 }

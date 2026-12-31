@@ -690,6 +690,8 @@ pub enum Fail {
     NotFound,
     Conflict(String),
     Unavailable(String),
+    /// The body is larger than the route takes.
+    TooLarge(String),
     /// A server-side failure the caller should read.
     Failed(String),
     Internal,
@@ -708,7 +710,10 @@ impl From<config::Error> for Fail {
 
 impl From<infinidysk_db::Error> for Fail {
     fn from(error: infinidysk_db::Error) -> Self {
-        if matches!(error, infinidysk_db::Error::Publishing) {
+        if matches!(
+            error,
+            infinidysk_db::Error::Publishing | infinidysk_db::Error::TorrentListed
+        ) {
             return Self::Conflict(error.to_string());
         }
         tracing::warn!(reason = %error, "admin API request failed");
@@ -737,6 +742,7 @@ impl IntoResponse for Fail {
             Self::NotFound => (StatusCode::NOT_FOUND, "not found".to_owned()),
             Self::Conflict(msg) => (StatusCode::CONFLICT, msg),
             Self::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
+            Self::TooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg),
             Self::Failed(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,

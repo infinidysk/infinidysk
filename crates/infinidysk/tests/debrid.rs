@@ -1012,6 +1012,7 @@ async fn torrents_are_added_together_and_each_says_what_became_of_it() {
         (&results[0]["outcome"], &results[0]["job"]),
         (&json!("existing"), &json!(added))
     );
+    assert_eq!(results[0]["error"], Value::Null, "it is complete already");
     let finished = server.get("torrents?list=finished").await;
     assert_eq!(finished["total"], 3, "{finished}");
     let refused = server.get("torrents?list=finished&state=failed").await;
@@ -1267,6 +1268,153 @@ async fn the_health_of_hosted_files_is_told_over_the_api() {
         assert_eq!(status, 400, "{action}");
     }
     assert_eq!(server.get("health/action-needed").await["total"], 0);
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_whose_account_serves_nothing_says_why_it_waits() {
+    let mut options = Options::torbox();
+    options.timings.resolve = Duration::ZERO;
+    options.timings.appear = Duration::ZERO;
+    let torbox = FakeDebrid::start(options).await.unwrap();
+    let pack = Pack::builder("slow")
+        .file("one.mkv", 90 * hosted::MB)
+        .build();
+    torbox.hold(&pack, Supply::Download { rate: 1_000_000 });
+    let home = home();
+    // Nothing listens on the discard port.
+    let server = Server::start(&home, &torbox.url(), "http://127.0.0.1:9").await;
+    let id = Uuid::now_v7();
+    let accounts = |enabled: bool| {
+        json!({"debrid": {"accounts": [{
+            "id": id, "name": "main", "service": "torbox", "token": torbox.token(),
+            "enabled": enabled,
+        }]}})
+    };
+    let (status, saved) = server.patch(accounts(true)).await;
+    assert_eq!(status, 200, "{saved}");
+    let fields = |downloads: bool| {
+        [
+            ("account", id.to_string()),
+            ("downloads", downloads.to_string()),
+        ]
+    };
+    let file: (&str, &[u8]) = ("slow.torrent", pack.torrent());
+    let (_, results) = server.add(&fields(true), &[file]).await;
+    let job = results[0]["job"].as_str().unwrap().to_owned();
+    let runs = |job: &Value| job["speed_bps"].as_u64() > Some(0);
+    let running = server.job(&job, runs).await;
+    assert_eq!(
+        (&running["waiting"], &running["reason"]),
+        (&json!(false), &Value::Null)
+    );
+
+    // The same torrent with another choice: the job there keeps its own, and that is said.
+    let (_, again) = server.add(&fields(true), &[file]).await;
+    assert_eq!(
+        (&again[0]["outcome"], &again[0]["error"]),
+        (&json!("existing"), &Value::Null)
+    );
+    let (_, again) = server.add(&fields(false), &[file]).await;
+    assert_eq!(again[0]["outcome"], "existing");
+    let why = again[0]["error"].as_str().unwrap();
+    assert!(why.starts_with("Remove it from the list first"), "{why}");
+
+    let waits = async |why: &str| {
+        let job = server.get(&format!("torrents/{job}")).await;
+        assert_eq!(job["state"], "downloading", "{job}");
+        assert_eq!(
+            (&job["waiting"], &job["speed_bps"], &job["seeds"]),
+            (&json!(true), &json!(0), &json!(0)),
+            "{job}"
+        );
+        let reason = job["reason"].as_str().unwrap();
+        assert!(reason.contains(why), "{reason}");
+        // The list says the same.
+        assert_eq!(
+            server.get("torrents").await["torrents"][0]["reason"],
+            reason
+        );
+    };
+    let pause = async |paused: bool| {
+        let body = json!({ "paused": paused });
+        assert_eq!(server.call("PUT", "torrents/paused", body).await.0, 200);
+    };
+    pause(true).await;
+    waits("All torrents are paused").await;
+    // What is wrong with the account comes first: nobody can solve it by resuming.
+    server.patch(accounts(false)).await;
+    waits("switched off").await;
+    pause(false).await;
+    waits("switched off").await;
+    server.patch(accounts(true)).await;
+    torbox.revoke_token();
+    let reconnect = format!("debrid/accounts/{id}/reconnect");
+    let (status, _) = server.call("POST", &reconnect, Value::Null).await;
+    assert_eq!(status, 409);
+    waits("rejected").await;
+    server.patch(json!({"debrid": {"accounts": []}})).await;
+    waits("no longer in the settings").await;
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_only_the_service_told_keep_the_folders_that_tell_them_apart() {
+    let mut options = Options::real_debrid();
+    options.timings.resolve = Duration::ZERO;
+    options.timings.appear = Duration::ZERO;
+    let real_debrid = FakeDebrid::start(options).await.unwrap();
+    let discs = Pack::builder("discs")
+        .file("Disc 1/placeholder.S01E01.mkv", hosted::MB)
+        .file("Disc 2/placeholder.S01E01.mkv", hosted::MB + 1)
+        .build();
+    real_debrid.hold(&discs, Supply::Cached);
+    let home = home();
+    // Nothing listens on the discard port.
+    let server = Server::start(&home, "http://127.0.0.1:9", &real_debrid.url()).await;
+    let id = Uuid::now_v7();
+    let main = json!({
+        "id": id, "name": "main", "service": "real_debrid", "token": real_debrid.token(),
+    });
+    let (status, saved) = server.patch(json!({"debrid": {"accounts": [main]}})).await;
+    assert_eq!(status, 200, "{saved}");
+    let fields = [
+        ("account", id.to_string()),
+        ("downloads", "true".to_owned()),
+        ("magnet", discs.magnet()),
+    ];
+    let (_, results) = server.add(&fields, &[]).await;
+    let job = results[0]["job"].as_str().unwrap().to_owned();
+    let job = server.job(&job, is("completed")).await;
+    let paths: Vec<&Value> = (0..2).map(|i| &job["files"][i]["path"]).collect();
+    assert_eq!(
+        paths,
+        [
+            "Disc 1/placeholder.S01E01.mkv",
+            "Disc 2/placeholder.S01E01.mkv"
+        ]
+    );
+
+    // A body past the limit is no mistake in its fields. The length alone gives it away.
+    let too_large = server
+        .http
+        .post(format!("http://{}/api/v1/torrents", server.addr))
+        .header("X-Api-Key", "adminkey")
+        .header("Content-Type", "multipart/form-data; boundary=edge")
+        .body(
+            [
+                b"--edge\r\nContent-Disposition: form-data; name=\"torrent\"\r\n\r\n".to_vec(),
+                vec![b'x'; 101_000_000],
+                b"\r\n--edge--\r\n".to_vec(),
+            ]
+            .concat(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_large.status(), 413);
     server.stop().await;
     let _ = std::fs::remove_dir_all(home);
 }
