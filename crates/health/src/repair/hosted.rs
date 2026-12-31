@@ -218,11 +218,9 @@ impl Health {
                 }
                 Ok(Wait::Pending)
             }
-            (Some(job), ..) => Ok(Wait::Failed(why_failed(&job, arr))),
-            // A download of another client.
-            (None, Some(_), _) => Ok(Wait::NoTorrent),
-            (None, None, Some(job)) => Ok(Wait::Failed(why_failed(&job, arr))),
-            (None, None, None) => Ok(Wait::NoTorrent),
+            (Some(job), ..) | (None, None, Some(job)) => Ok(Wait::Failed(why_failed(&job, arr))),
+            // A download of another client, or nothing.
+            (None, Some(_), _) | (None, None, None) => Ok(Wait::NoTorrent),
         }
     }
 }

@@ -7,7 +7,7 @@ use infinidysk_db::replacements::{Awaited, Download};
 use infinidysk_db::torrents::{FailedRead, FaultKind, HandoffState};
 use infinidysk_db::{ArrOwner, Superseded, UnownedDelete};
 
-const fn why<'a>(media: &'a [i64], at: i64) -> Superseded<'a> {
+const fn why(media: &[i64], at: i64) -> Superseded<'_> {
     Superseded {
         kind: "episode",
         media,

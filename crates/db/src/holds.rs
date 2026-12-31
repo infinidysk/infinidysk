@@ -30,11 +30,11 @@ macro_rules! hold_item {
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
         let (owner, why): (&ArrOwner, &Superseded<'_>) = ($owner, $why);
         let instance: Uuid = $instance;
-        let known: Option<HoldRow> = sqlx::query_as(concat!(
+        let known: Option<HoldRow> = sqlx::query_as(
             "SELECT id, instance_id, item_id, file_id, path, job_id, kind, media_ids, reason, \
              created_at FROM replacement_holds WHERE instance_id = $1 AND item_id = $2 \
-             ORDER BY created_at, id LIMIT 1"
-        ))
+             ORDER BY created_at, id LIMIT 1",
+        )
         .bind(instance)
         .bind(owner.item.0)
         .fetch_optional(&mut *$tx)
