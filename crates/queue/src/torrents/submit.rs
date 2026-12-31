@@ -102,6 +102,44 @@ struct Parsed {
     layout: Option<Manifest>,
 }
 
+/// Reads a submission. A torrent file is up to 10 MB to hash and compress, so not on a
+/// worker of the runtime.
+async fn read(input: Input<'_>) -> Result<Parsed, SubmitError> {
+    let parsed = match input {
+        Input::Magnet(_) => parse(input),
+        Input::File(bytes) => {
+            let bytes = bytes.to_vec();
+            blocking(move || parse(Input::File(&bytes))).await
+        }
+    };
+    parsed.inspect_err(|error| tracing::warn!(reason = %error, "torrent refused"))
+}
+
+impl Parsed {
+    /// The job of `new` for this torrent.
+    fn job<'a>(&'a self, id: JobId, new: &NewTorrent<'a>) -> NewTorrentJob<'a> {
+        let magnet = self.source.magnet();
+        let files = self.layout.iter().flat_map(|layout| &layout.files);
+        NewTorrentJob {
+            id,
+            created_at: now_ms(),
+            origin: new.origin,
+            client: new.client,
+            arr_instance: new.arr_instance,
+            info_hash: magnet.hash,
+            account: new.account.unwrap_or_default(),
+            // Without its trackers a download may never end. The service can still have the
+            // torrent.
+            downloads: new.downloads == Some(true) && !magnet.lost_trackers,
+            category: new.category,
+            name: &self.name,
+            selection: new.selection,
+            total_bytes: files.map(|f| f.size).sum(),
+            source: &self.encoded,
+        }
+    }
+}
+
 fn parse(input: Input<'_>) -> Result<Parsed, SubmitError> {
     let (source, name, layout) = match input {
         Input::Magnet(link) => {
@@ -133,51 +171,11 @@ impl Torrents {
     /// The same torrent with the same files again returns the job the client has. Never
     /// starts a download at the service unless `downloads` allows it.
     pub async fn submit(self: &Arc<Self>, new: NewTorrent<'_>) -> Result<Submitted, SubmitError> {
-        let parsed = match new.input {
-            Input::Magnet(_) => parse(new.input),
-            // Up to 10 MB to hash and compress.
-            Input::File(bytes) => {
-                let bytes = bytes.to_vec();
-                blocking(move || parse(Input::File(&bytes))).await
-            }
-        };
-        let parsed = match parsed {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                tracing::warn!(reason = %error, "torrent refused");
-                return Err(error);
-            }
-        };
+        let parsed = read(new.input).await?;
         let id = JobId::new();
         // The worker must not take the job before this call did.
         let working = self.busy.take_new(id);
-        let lost_trackers = parsed.source.magnet().lost_trackers;
-        let stored = self
-            .db
-            .submit_torrent(&NewTorrentJob {
-                id,
-                created_at: now_ms(),
-                origin: new.origin,
-                client: new.client,
-                arr_instance: new.arr_instance,
-                info_hash: parsed.source.magnet().hash,
-                account: new.account.unwrap_or_default(),
-                // Without its trackers a download may never end. The service can still have
-                // the torrent.
-                downloads: new.downloads == Some(true) && !lost_trackers,
-                category: new.category,
-                name: &parsed.name,
-                selection: new.selection,
-                total_bytes: parsed
-                    .layout
-                    .iter()
-                    .flat_map(|l| &l.files)
-                    .map(|f| f.size)
-                    .sum(),
-                source: &parsed.encoded,
-            })
-            .await?;
-        let job = match stored {
+        let job = match self.db.submit_torrent(&parsed.job(id, &new)).await? {
             TorrentSubmission::Created(job) => job,
             TorrentSubmission::Existing(job) => {
                 return Ok(Submitted {
@@ -208,6 +206,37 @@ impl Torrents {
         self.admit(job, parsed.layout, working).await
     }
 
+    /// Refuses a torrent for a `reason` of its client, and keeps it in the history with it.
+    /// The error says so, or why it could not be kept.
+    pub async fn refuse(&self, new: NewTorrent<'_>, reason: String) -> SubmitError {
+        let parsed = match read(new.input).await {
+            Ok(parsed) => parsed,
+            Err(error) => return error,
+        };
+        let id = JobId::new();
+        let _writing = self.db.write_permit().await;
+        if let Err(error) = self.db.refuse_torrent(&parsed.job(id, &new), &reason).await {
+            return error.into();
+        }
+        tracing::warn!(job = %id, %reason, "torrent refused");
+        SubmitError::Refused { job: id, reason }
+    }
+
+    /// Why debrid account `id` gets no torrents now; `None` when it does, or is about to be
+    /// checked.
+    pub fn account_fault(&self, id: Uuid) -> Option<String> {
+        let Some(account) = self.accounts.get(id) else {
+            return Some(
+                "The debrid account of this download client is not in the settings.".to_owned(),
+            );
+        };
+        match account.suspension() {
+            // Checked in a moment, and the job can wait for that.
+            None | Some(Suspension::Unchecked) => None,
+            Some(why) => Some(sentence(&why.to_string())),
+        }
+    }
+
     /// Why this torrent is refused, whatever the service would say, and also while all torrent
     /// work is paused.
     async fn policy(
@@ -226,18 +255,12 @@ impl Torrents {
                     .to_owned(),
             );
         }
-        let Some(account) = self.accounts.get(id) else {
-            return Some(
-                "The debrid account of this download client is not in the settings.".to_owned(),
-            );
-        };
-        match account.suspension() {
-            // Checked in a moment, and the job can wait for that.
-            None | Some(Suspension::Unchecked) => {}
-            Some(why) => return Some(sentence(&why.to_string())),
+        if let Some(fault) = self.account_fault(id) {
+            return Some(fault);
         }
+        let service = self.accounts.get(id)?.service();
         match layout {
-            Some(layout) => self.choose(job, layout, account.service()).await.err(),
+            Some(layout) => self.choose(job, layout, service).await.err(),
             None => new.selection.map(|_| NEEDS_FILE.to_owned()),
         }
     }
