@@ -1236,7 +1236,7 @@ async fn an_event_never_takes_a_file_by_an_id_that_moved() {
                         assert!(rig.reconcile(arr).await, "{case}");
                         assert!(rig.exists(&two, 1).await, "{case}: after the daily look");
                     }
-                    if torrents && seen != Seen::Nothing {
+                    if seen != Seen::Nothing {
                         // The links put the ids right.
                         assert_eq!(rig.owners(arr, &two).await, [Some(1)], "{case}");
                         assert!(!rig.exists(&one, 1).await, "{case}: its Arr let it go");
@@ -1297,7 +1297,7 @@ async fn a_second_rename_never_loses_a_file() {
                 arr.remove(1);
                 std::fs::remove_file(library.join("c.mkv")).unwrap();
                 rig.deliver(arr, &deleted(arr, 1, &held, "manual")).await;
-                let known = seen == Seen::All || (torrents && seen == Seen::Away);
+                let known = seen != Seen::Nothing;
                 assert_eq!(rig.exists(&one, 1).await, !known);
                 assert!(rig.reconcile(arr).await);
                 assert!(!rig.exists(&one, 1).await, "{torrents} {seen:?}");
@@ -1476,11 +1476,8 @@ async fn an_id_that_is_used_again_costs_no_other_file() {
                     assert!(rig.reconcile(arr).await);
                 }
                 let case = format!("torrents {torrents}, {what}");
-                assert!(rig.exists(&old, 1).await || !keeps_old, "{case}: old");
-                assert!(rig.exists(&new, 1).await || !keeps_new, "{case}: new");
-                if torrents {
-                    assert_eq!(rig.exists(&old, 1).await, keeps_old, "{case}: old");
-                }
+                assert_eq!(rig.exists(&old, 1).await, keeps_old, "{case}: old");
+                assert_eq!(rig.exists(&new, 1).await, keeps_new, "{case}: new");
                 rig.close().await;
             }
         }

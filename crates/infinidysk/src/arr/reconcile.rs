@@ -445,9 +445,7 @@ impl Discovery {
         let taken = self.taken(db, arr, &files, protects).await?;
         let mut linked = None;
         let mut doubtful = missing(&owners, &files, &taken);
-        if protects {
-            doubtful.extend(shifted(&owners, &files));
-        }
+        doubtful.extend(shifted(&owners, &files));
         // No Arr loses a file that its library links lead to, whatever it lists it as.
         if protects || !doubtful.is_empty() {
             linked = self.linked(db, arr, &files, &doubtful).await?;
