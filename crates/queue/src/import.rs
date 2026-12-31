@@ -1428,7 +1428,7 @@ async fn attempt(
     if let Some(inner) = inner_nzb(job, &outputs).await? {
         return Ok(Imported::Nzb(inner));
     }
-    let outputs = filter(outputs, job);
+    let outputs = filter(outputs, &job.blocklist);
     let required = rules.owners.get(&category.to_lowercase());
     require(
         &outputs,

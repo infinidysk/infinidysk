@@ -17,10 +17,13 @@ futures-util = { workspace = true, features = ["std"] }
 infinidysk-archive.workspace = true
 infinidysk-core.workspace = true
 infinidysk-db.workspace = true
+infinidysk-debrid.workspace = true
 infinidysk-nntp.workspace = true
 infinidysk-par2.workspace = true
+postcard.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
+serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
