@@ -28,7 +28,7 @@ pub enum Call {
     Link,
     /// `TorBox` `controltorrent` (delete, resume, …), Real-Debrid `/torrents/delete/{id}`.
     Control,
-    /// `TorBox` `getqueued` and `controlqueued`.
+    /// `TorBox` `getqueued`.
     Queued,
     /// Real-Debrid `activeCount` and `availableHosts`.
     Limits,
@@ -86,15 +86,17 @@ impl ApiFault {
 }
 
 /// What the file host does wrong. Positions count from the first byte of the response
-/// body, not of the file.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+/// body, not of the file. A fault of the body waits for a response that carries the file,
+/// so a redirect, an error or a HEAD does not use it up.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostFault {
     /// This status and no file.
     Status { code: u16, retry_after: Option<u64> },
     /// The link has expired, from this request on.
     Expired,
-    /// The link expires after this many bytes, and the connection closes.
+    /// The link expires after this many bytes, and the connection closes. If the response
+    /// ends before that, the link expires with it.
     ExpireAfter(u64),
     /// 200 with the whole file, whatever range was asked for.
     IgnoreRange,
@@ -122,11 +124,27 @@ pub enum HostFault {
     Drop,
 }
 
+impl HostFault {
+    /// Whether this needs a response that carries the file.
+    pub(super) const fn is_of_body(&self) -> bool {
+        !matches!(
+            self,
+            Self::Status { .. }
+                | Self::Expired
+                | Self::Page
+                | Self::Redirect(_)
+                | Self::Hang
+                | Self::Drop
+        )
+    }
+}
+
 /// Which file host requests a fault applies to. The default is all of them.
 #[derive(Clone, Debug, Default)]
 pub struct Target {
     file: Option<(String, u32)>,
     starts: Option<Range<u64>>,
+    host: Option<String>,
 }
 
 impl Target {
@@ -135,7 +153,16 @@ impl Target {
     pub fn file(pack: &Pack, index: u32) -> Self {
         Self {
             file: Some((pack.hash().to_owned(), index)),
-            starts: None,
+            ..Self::default()
+        }
+    }
+
+    /// Requests to one host name, whatever the file.
+    #[must_use]
+    pub fn host(name: &str) -> Self {
+        Self {
+            host: Some(name.to_owned()),
+            ..Self::default()
         }
     }
 
@@ -146,9 +173,11 @@ impl Target {
         self
     }
 
-    /// Whether this covers a request for `file` that starts at `start`.
-    pub(super) fn covers(&self, file: Option<&(String, u32)>, start: u64) -> bool {
-        self.file.as_ref().is_none_or(|wanted| file == Some(wanted))
+    /// Whether this covers a request to `host` for `file` that starts at `start`.
+    pub(super) fn covers(&self, host: &str, file: Option<&(String, u32)>, start: u64) -> bool {
+        let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+        self.host.as_ref().is_none_or(|wanted| name == wanted)
+            && self.file.as_ref().is_none_or(|wanted| file == Some(wanted))
             && self.starts.as_ref().is_none_or(|s| s.contains(&start))
     }
 }
@@ -198,10 +227,12 @@ impl<K, F: Clone> Script<K, F> {
     }
 
     /// The fault for a request that `matches` accepts, if one is due.
-    pub(super) fn take(&self, now: Duration, matches: impl Fn(&K) -> bool) -> Option<F> {
+    pub(super) fn take(&self, now: Duration, matches: impl Fn(&K, &F) -> bool) -> Option<F> {
         let mut rules = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         rules.retain(|rule| rule.left != Some(0) && rule.until.is_none_or(|until| now < until));
-        let rule = rules.iter_mut().find(|rule| matches(&rule.key))?;
+        let rule = rules
+            .iter_mut()
+            .find(|rule| matches(&rule.key, &rule.fault))?;
         if let Some(left) = &mut rule.left {
             *left -= 1;
         }
@@ -221,8 +252,8 @@ mod tests {
         let at = Duration::from_millis;
         script.add(Call::Add, When::Times(2), "count", at(0));
         script.add(Call::Add, When::Millis(100), "time", at(0));
-        let take = |now| script.take(at(now), |call| *call == Call::Add);
-        assert_eq!(script.take(at(0), |call| *call == Call::List), None);
+        let take = |now| script.take(at(now), |call, _| *call == Call::Add);
+        assert_eq!(script.take(at(0), |call, _| *call == Call::List), None);
         assert_eq!(take(0), Some("count"));
         assert_eq!(take(1), Some("count"));
         assert_eq!(take(2), Some("time"));

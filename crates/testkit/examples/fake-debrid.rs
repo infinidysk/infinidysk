@@ -15,7 +15,7 @@
 //! --real-debrid-token TOKEN        (placeholder-real-debrid-token)
 //! --unknown cached|never|RATE      what a torrent file nobody registered does: complete
 //!                                  at once, never, or after a download at RATE bytes per
-//!                                  second (cached)
+//!                                  second (cached). An unknown magnet never resolves
 //! --tls DIRECTORY                  serve the APIs and files over HTTPS and write the
 //!                                  certificate for clients to trust to DIRECTORY/cert.pem
 //! ```
@@ -48,7 +48,8 @@
 //! {"file_fault": {"when": "once", "fault": {"truncate": 1000000}}}
 //! {"file_fault": {"when": "always", "fault": {"status": {"code": 503}}, "hash": "…", "index": 0, "from": 0, "to": 9}}
 //! "clear_faults"
-//! {"speed": {"first_byte_ms": 150, "jitter_ms": 50, "per_connection": 20000000, "total": 50000000, "stall": {"every_bytes": 10000000, "millis": 500}}}
+//! "measured_speed"
+//! {"speed": {"connect_ms": 60, "first_byte_ms": 150, "jitter_ms": 50, "per_connection": 20000000, "total": 50000000, "stall": {"every_bytes": 10000000, "millis": 500}}}
 //! {"users_item": {"hash": "…", "stage": "waiting_for_selection"}}
 //! {"remove_item": "1"}    {"hide_from_list": "1"}    {"expire_item": "1"}
 //! {"subscribed": false}    {"quota_spent": true}    "revoke_token"
@@ -141,6 +142,7 @@ enum Command {
         to: Option<u64>,
     },
     ClearFaults,
+    MeasuredSpeed,
     Speed(Speed),
     UsersItem {
         hash: String,
@@ -223,6 +225,10 @@ impl Control {
             Command::ClearFaults => {
                 service.clear_faults();
                 service.host().clear_faults();
+            }
+            Command::MeasuredSpeed => {
+                let speed = Speed::measured(service.service());
+                service.host().set_speed(speed);
             }
             Command::Speed(speed) => service.host().set_speed(speed),
             Command::UsersItem { hash, stage } => {
