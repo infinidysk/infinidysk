@@ -488,9 +488,15 @@ async fn many_downloads_are_looked_after_together() {
             "each at its own pace"
         );
 
-        // One that is not listed any more is looked up by itself, and only that one.
+        // One that was not on the pages is left alone until it is due. Then it is looked up by
+        // itself, and only that one.
         rig.fake
             .hide_from_list(jobs[0].remote_id.as_deref().unwrap(), true);
+        torrents.all_rest(&jobs, Duration::from_mins(5));
+        due(&jobs[4..]);
+        round(&torrents).await;
+        round(&torrents).await;
+        assert_eq!(rig.fake.calls(Call::Item), items);
         due(&jobs);
         round(&torrents).await;
         assert_eq!(rig.fake.calls(Call::Item), items);
@@ -522,6 +528,13 @@ async fn a_queued_torrent_keeps_out_of_the_listing() {
             rig.fake.calls(Call::Queued),
             queue,
             "its own time has not come"
+        );
+        torrents.all_rest(&jobs[..4], Duration::from_mins(5));
+        torrents.all_rest(&jobs[4..], Duration::ZERO);
+        round(&torrents).await;
+        assert!(
+            rig.fake.calls(Call::Queued) > queue,
+            "it is asked about directly"
         );
         rig.database.close().await;
     }
