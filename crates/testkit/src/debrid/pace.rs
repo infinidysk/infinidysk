@@ -13,7 +13,7 @@ const SLACK: Duration = Duration::from_millis(20);
 /// How fast the file host is. The default is as fast as the machine allows. Rates are
 /// bytes per second, and the clock is always the real one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Speed {
     /// Milliseconds from the request to the response head.
     pub first_byte_ms: u64,

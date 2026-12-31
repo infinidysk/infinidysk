@@ -16,10 +16,11 @@ use axum::response::Response;
 use bytes::Bytes;
 use futures_util::stream;
 use rustls::ServerConfig;
+use serde::Serialize;
 use tokio::time::{sleep, sleep_until};
 use url::form_urlencoded;
 
-use super::clock::Clock;
+use super::clock::{Clock, seconds};
 use super::content::{Content, Pack, media_type};
 use super::faults::{HostFault, Script, Target, When};
 use super::pace::{Pace, Speed};
@@ -68,9 +69,10 @@ pub enum ETag {
 }
 
 /// One request to the file host.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HostRequest {
-    /// Time on the service's clock since it started.
+    /// Time on the service's clock since it started. Seconds in JSON.
+    #[serde(serialize_with = "seconds")]
     pub at: Duration,
     pub method: String,
     /// The `Host` header.

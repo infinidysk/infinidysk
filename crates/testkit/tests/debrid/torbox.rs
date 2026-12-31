@@ -244,7 +244,10 @@ async fn lists_page_age_and_change() {
     assert!(!page(0).await.contains(&newest_first[2]));
     assert!(client.item(&newest_first[2]).await.is_object());
     service.remove_item(&newest_first[2]);
-    let path = format!("/v1/api/torrents/myitem?id={}", newest_first[2]);
+    let path = format!(
+        "/v1/api/torrents/myitem?bypass_cache=true&id={}",
+        newest_first[2]
+    );
     let (status, body) = client.get(&path).await;
     assert_eq!((status, &body["success"]), (404, &json!(true)));
 
@@ -276,6 +279,34 @@ async fn a_list_without_bypass_cache_can_be_ten_minutes_old() {
     assert_eq!(done(false).await, 3);
     service.advance(Duration::from_secs(600));
     assert_eq!(done(false).await, 9);
+
+    // The user deletes the item on the website. Only a client that insists sees it.
+    let id = service.items()[0].id.clone();
+    let page = async |bypass: bool| {
+        let path = format!("/v1/api/torrents/myitem?id={id}&bypass_cache={bypass}");
+        client.get(&path).await.0
+    };
+    assert_eq!(page(true).await, 200);
+    service.remove_item(&id);
+    assert_eq!(done(false).await, 9);
+    assert_eq!((page(false).await, page(true).await), (200, 404));
+    assert_eq!(client.get(LIST).await.0, 404);
+}
+
+#[tokio::test]
+async fn names_can_have_no_top_folder_and_padding_can_be_listed() {
+    let mut options = Options::torbox();
+    options.top_folder = false;
+    options.lists_padding = true;
+    let service = FakeDebrid::start(options).await.unwrap();
+    let client = Client::new(&service);
+    let pack = pack();
+    service.hold(&pack, Supply::Cached);
+    let item = client.item(&client.add(&pack).await).await;
+    let files = item["files"].as_array().unwrap();
+    assert_eq!(files.len(), pack.files().len());
+    assert_eq!(files[0]["name"], "Season 01/episode-01.mkv");
+    assert_eq!(files[1]["name"], pack.files()[1].joined());
 }
 
 #[tokio::test]
@@ -589,6 +620,7 @@ async fn requests_that_are_wrong_fail_as_documented() {
         (status, &body["error"]),
         (405, &json!("METHOD_NOT_ALLOWED"))
     );
+    assert_eq!(client.get("/v1/api/usenet/mylist").await.0, 501);
     let (status, body) = client.get("/v1/api/nothing").await;
     assert_eq!(
         (status, &body["error"]),

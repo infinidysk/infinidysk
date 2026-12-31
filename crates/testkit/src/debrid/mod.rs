@@ -310,22 +310,24 @@ impl FakeDebrid {
         account.shape(pack.hash(), shape);
     }
 
-    // --- The user's own doings
+    // --- The user's own doings. Without `bypass_cache`, `TorBox` may show them 10 minutes late.
 
     /// Puts an item in the account as the user would, in any stage. Returns its id.
     /// Changes to it through the API show up in [`touched`](Self::touched).
     pub fn users_item(&self, pack: &Pack, stage: Stage) -> String {
-        let now = self.api.clock.now();
-        self.api.account().add_users(pack, stage, None, now)
+        self.add_users(pack, stage, None)
     }
 
     /// Like [`users_item`](Self::users_item), with only the files at these torrent indexes
     /// selected. Selections exist at Real-Debrid only.
     pub fn users_item_with(&self, pack: &Pack, stage: Stage, selected: &[u32]) -> String {
-        let now = self.api.clock.now();
-        self.api
-            .account()
-            .add_users(pack, stage, Some(selected), now)
+        self.add_users(pack, stage, Some(selected))
+    }
+
+    fn add_users(&self, pack: &Pack, stage: Stage, selected: Option<&[u32]>) -> String {
+        let mut account = self.api.account();
+        account.outdate();
+        account.add_users(pack, stage, selected, self.api.clock.now())
     }
 
     /// Deletes an item as the user would, on the service's website.
@@ -333,7 +335,11 @@ impl FakeDebrid {
     /// # Panics
     /// If there is no such item.
     pub fn remove_item(&self, id: &str) {
-        assert!(self.api.account().remove(id), "no item {id}");
+        let mut account = self.api.account();
+        account.outdate();
+        let found = account.remove(id);
+        drop(account);
+        assert!(found, "no item {id}");
     }
 
     /// Leaves an item out of lists while its own page still shows it.

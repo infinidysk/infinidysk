@@ -5,7 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::content::{Content, Pack};
 use super::faults::Call;
@@ -450,6 +450,15 @@ struct Known {
     shapes: Vec<Shape>,
 }
 
+/// Items as they were at one moment.
+#[derive(Clone, Debug)]
+pub(super) struct Snapshot {
+    pub(super) taken: Duration,
+    pub(super) items: Vec<Item>,
+    /// Something changed since, and not through the API.
+    pub(super) outdated: bool,
+}
+
 /// Counts requests over the last `period`.
 #[derive(Clone, Debug)]
 pub(super) struct Window {
@@ -505,14 +514,14 @@ pub enum ListChange {
 }
 
 /// A change somebody made to an item that was in the account before.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Touch {
     pub id: String,
     pub call: Call,
 }
 
 /// An item of the account, as a test sees it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ItemView {
     /// The service's id: a number at `TorBox`, letters and digits at Real-Debrid.
     pub id: String,
@@ -546,8 +555,8 @@ pub(super) struct Account {
     pub(super) uncached_adds: Window,
     /// `TorBox`: what `checkcached` answered, and when.
     pub(super) cache_answers: HashMap<String, (Duration, bool)>,
-    /// `TorBox`: the list and the item pages as last read, and when.
-    pub(super) snapshots: HashMap<String, (Duration, Vec<Item>)>,
+    /// `TorBox`: the list and the item pages as last read.
+    pub(super) snapshots: HashMap<String, Snapshot>,
     /// How many more list pages to serve before the change.
     pub(super) list_change: Option<(u32, ListChange)>,
     pub(super) downloads_started: Vec<String>,
@@ -623,7 +632,7 @@ impl Account {
             item.reshape_files(shape, real_debrid);
             item.reshape_links(shape);
         }
-        self.snapshots.clear();
+        self.outdate();
     }
 
     /// What a client's magnet or torrent file means to this service.
@@ -708,7 +717,6 @@ impl Account {
             };
             item.started = Some(now + resolve);
         }
-        self.snapshots.clear();
         self.items.insert(0, item);
         &mut self.items[0]
     }
@@ -783,6 +791,7 @@ impl Account {
             };
             let waiting = self.queue.remove(position);
             self.add(waiting.source, now);
+            self.outdate();
         }
     }
 
@@ -815,22 +824,30 @@ impl Account {
     pub(super) fn remove(&mut self, id: &str) -> bool {
         let before = self.items.len();
         self.items.retain(|item| item.id != id);
-        self.snapshots.clear();
         self.items.len() < before
+    }
+
+    /// Call after a change that did not come through the API. A client that accepts old
+    /// answers goes on without it.
+    // MODEL: `bypass_cache` shows such a change at once, not after 3 seconds.
+    pub(super) fn outdate(&mut self) {
+        for snapshot in self.snapshots.values_mut() {
+            snapshot.outdated = true;
+        }
     }
 
     pub(super) fn hide(&mut self, id: &str, hidden: bool) {
         for item in self.items.iter_mut().filter(|item| item.id == id) {
             item.hidden = hidden;
         }
-        self.snapshots.clear();
+        self.outdate();
     }
 
     pub(super) fn expire(&mut self, id: &str) {
         for item in self.items.iter_mut().filter(|item| item.id == id) {
             item.expired = true;
         }
-        self.snapshots.clear();
+        self.outdate();
     }
 
     /// The items a list shows now.
@@ -850,9 +867,11 @@ impl Account {
                 if let Some(first) = self.items.first().map(|item| item.id.clone()) {
                     self.remove(&first);
                 }
+                self.snapshots.clear();
             }
             Some((0 | 1, ListChange::AddFirst(pack))) => {
                 self.add_users(&pack, Stage::Ready, None, now);
+                self.snapshots.clear();
             }
             Some((pages, change)) => self.list_change = Some((pages - 1, change)),
         }

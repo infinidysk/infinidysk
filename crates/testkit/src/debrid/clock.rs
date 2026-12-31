@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
+use serde::Serializer;
 use tokio::time::Instant;
 
 /// The clock of a simulated service: real time plus whatever a test skipped. Provider
@@ -52,6 +53,11 @@ impl Clock {
     pub(crate) fn json_date(&self, at: Duration) -> String {
         format_unix(self.unix(at), "%Y-%m-%dT%H:%M:%S.000Z")
     }
+}
+
+/// Writes a time in the evidence as seconds.
+pub(super) fn seconds<S: Serializer>(at: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f64(at.as_secs_f64())
 }
 
 fn format_unix(seconds: i64, format: &str) -> String {

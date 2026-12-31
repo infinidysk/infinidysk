@@ -11,12 +11,13 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
 use bytes::Bytes;
+use serde::Serialize;
 use serde_json::Value;
 use tokio::time::sleep;
 use url::form_urlencoded;
 
 use super::account::Account;
-use super::clock::Clock;
+use super::clock::{Clock, seconds};
 use super::faults::{ApiFault, Call, Script};
 use super::host::Host;
 use super::serve::Wire;
@@ -51,9 +52,10 @@ const LOGGED: &[&str] = &[
 ];
 
 /// One API request, without secrets.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ApiRequest {
-    /// Time on the service's clock since it started.
+    /// Time on the service's clock since it started. Seconds in JSON.
+    #[serde(serialize_with = "seconds")]
     pub at: Duration,
     pub call: Call,
     pub method: String,

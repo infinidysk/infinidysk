@@ -435,6 +435,30 @@ async fn redirects_lead_to_the_file_over_other_hosts() {
     assert!(pack.matches(0, 0, &read.bytes));
 }
 
+#[tokio::test]
+async fn both_servers_can_speak_tls() {
+    let names = vec!["127.0.0.1".to_owned()];
+    let (certificate, config) =
+        infinidysk_testkit::self_signed_config(names, rustls::DEFAULT_VERSIONS).unwrap();
+    let mut options = Options::real_debrid();
+    options.tls = Some(config);
+    let service = FakeDebrid::start(options).await.unwrap();
+    let pack = Pack::single("placeholder-file.mkv", 500);
+    service.hold(&pack, Supply::Cached);
+    let mut client = Client::new(&service);
+    assert!(client.http.get(service.url()).send().await.is_err());
+    let trusted = reqwest::Certificate::from_der(&certificate).unwrap();
+    client.http = reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_only([trusted])
+        .build()
+        .unwrap();
+    let id = client.add(&pack).await;
+    let url = client.url(&id, 0).await;
+    assert!(url.starts_with("https://"));
+    assert!(pack.matches(0, 0, &client.read(&url, 0..500).await.bytes));
+}
+
 /// Swapped bytes are the one lie that nothing in the API gives away.
 #[tokio::test]
 async fn swapped_bytes_look_right_until_somebody_checks_them() {

@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::RepeatAdd;
-use super::account::{Account, Item, Phase, RemoteFile, Source, Supply, Waiting};
+use super::account::{Account, Item, Phase, RemoteFile, Snapshot, Source, Supply, Waiting};
 use super::api::{Api, Ask, Reply, not_modelled};
 use super::content::{Pack, media_type, parse_hash, parse_magnet};
 use super::faults::Call;
@@ -34,6 +34,23 @@ const NOT_MODELLED: &[&str] = &[
     "torrents/magnettofile",
     "torrents/torrentinfo",
     "torrents/edittorrent",
+];
+
+/// Documented groups of endpoints that have nothing to do with torrents.
+const GROUPS_NOT_MODELLED: &[&str] = &[
+    "assistant",
+    "changelogs",
+    "downloads",
+    "integration",
+    "notifications",
+    "rss",
+    "speedtest",
+    "stats",
+    "stream",
+    "tags",
+    "usenet",
+    "vendors",
+    "webdl",
 ];
 
 /// Documented `mylist` filters this simulation does not apply.
@@ -156,7 +173,8 @@ pub(super) fn call(ask: &Ask) -> Call {
 pub(super) fn answer(api: &Api, ask: &Ask) -> Reply {
     let now = api.clock.now();
     let path = route(&ask.path);
-    if NOT_MODELLED.contains(&path) {
+    let group = path.split('/').next().unwrap_or_default();
+    if NOT_MODELLED.contains(&path) || GROUPS_NOT_MODELLED.contains(&group) {
         return not_modelled(path);
     }
     let Some((_, methods, _)) = ROUTES.iter().find(|(known, ..)| *known == path) else {
@@ -304,6 +322,9 @@ fn create(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<
     if ask.broken_form || ask.form.is_empty() {
         return Err(named_error("BAD_REQUEST").with_data(json!("Missing boundary in multipart.")));
     }
+    if ask.form.contains_key("name") {
+        return Err(not_modelled("a name for the item"));
+    }
     let set = |name| flag("body", name, ask.field(name), false);
     let only_if_cached = set("add_only_if_cached")?;
     let as_queued = set("as_queued")?;
@@ -373,6 +394,7 @@ fn create(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<
     }
 
     let item = account.add(source, now).clone();
+    account.snapshots.clear();
     account.created.push(item.id.clone());
     if !cached {
         account.downloads_started.push(item.hash.clone());
@@ -571,16 +593,20 @@ fn snapshot(
     read: impl Fn(&Account) -> Vec<Item>,
 ) -> (Duration, Vec<Item>) {
     let most = if fresh { FRESH_AGE } else { LIST_AGE };
-    if let Some((taken, items)) = account.snapshots.get(key)
-        && now.saturating_sub(*taken) < most
+    if let Some(known) = account.snapshots.get(key)
+        && now.saturating_sub(known.taken) < most
+        && !(fresh && known.outdated)
     {
-        return (*taken, items.clone());
+        return (known.taken, known.items.clone());
     }
     // MODEL: a change through the API ends the cached answers. Progress does not.
     let items = read(account);
-    account
-        .snapshots
-        .insert(key.to_owned(), (now, items.clone()));
+    let snapshot = Snapshot {
+        taken: now,
+        items: items.clone(),
+        outdated: false,
+    };
+    account.snapshots.insert(key.to_owned(), snapshot);
     (now, items)
 }
 
@@ -884,6 +910,7 @@ fn control_queued(account: &mut Account, ask: &Ask, now: Duration) -> Result<Rep
         }
         if operation == "start" {
             account.add(waiting.source, now);
+            account.snapshots.clear();
         } else {
             account.deleted.push(waiting.id.to_string());
         }
