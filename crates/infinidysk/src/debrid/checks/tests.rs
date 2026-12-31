@@ -279,7 +279,6 @@ impl Rig {
             selection: None,
             total_bytes: pack.size(),
             source: b"",
-            change: None,
         };
         let TorrentSubmission::Created(job) = self.db.submit_torrent(&new).await.unwrap() else {
             panic!("not created")

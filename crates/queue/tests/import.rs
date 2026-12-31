@@ -1776,7 +1776,6 @@ async fn an_import_leaves_a_folder_a_torrent_reserved_alone() {
             selection: None,
             total_bytes: 0,
             source: b"",
-            change: None,
         })
         .await
         .unwrap();

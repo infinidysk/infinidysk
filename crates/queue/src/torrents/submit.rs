@@ -175,7 +175,6 @@ impl Torrents {
                     .map(|f| f.size)
                     .sum(),
                 source: &parsed.encoded,
-                change: None,
             })
             .await?;
         let job = match stored {
