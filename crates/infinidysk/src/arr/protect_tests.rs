@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use infinidysk_arr::Profile;
 use infinidysk_core::{ItemId, ItemKind, JobId};
 use infinidysk_db::torrents::{
-    FailedRead, FaultKind, HandoffState, NewTorrentJob, PublishedFile, Reserved, TorrentChange,
-    TorrentOrigin, TorrentOutput, TorrentState, TorrentStep, TorrentSubmission, TorrentWork,
+    FailedRead, FaultKind, HandoffState, NewTorrentJob, PublishedFile, Reserved, TorrentOrigin,
+    TorrentOutput, TorrentState, TorrentStep, TorrentSubmission, TorrentWork,
 };
 use infinidysk_db::{HistoryEntry, JobStatus};
 use infinidysk_nntp::Client;
@@ -182,7 +182,6 @@ impl Rig {
             selection: None,
             total_bytes: 1,
             source: b"source",
-            change: Some(TorrentChange::Add { known: &[] }),
         };
         let stored = self.db.submit_torrent(&new).await.unwrap();
         assert!(
