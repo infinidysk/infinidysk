@@ -161,7 +161,7 @@ function Reconcile() {
   return (
     <section className="mb-6">
       <h2 className="mb-1 font-medium">{t("health.reconcile.title")}</h2>
-      <p className="text-muted-foreground mb-3">{t("health.reconcile.description")}</p>
+      <p className="text-muted-foreground mb-3">{t("health.reconcile.why")}</p>
       {act.isError && <Failure error={act.error} className="mb-3" />}
       <div className="space-y-3">
         {held.data.map((run) => (

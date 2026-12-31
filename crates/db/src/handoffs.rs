@@ -127,16 +127,21 @@ impl Db {
     /// Handoff files of torrent jobs that ended, are no longer offered to their client and
     /// have no member an Arr may still import. An import event can arrive after the client
     /// removed the job, and is matched by path, so a removal alone frees none. Only remove
-    /// what still matches the job's reservation.
-    pub async fn stale_torrent_handoffs(&self) -> Result<Vec<Handoff>, Error> {
+    /// what still matches the job's reservation. With `job` only those of this one.
+    pub async fn stale_torrent_handoffs(&self, job: Option<JobId>) -> Result<Vec<Handoff>, Error> {
+        // A range, so that both reads use the index.
+        let (from, to) = job.map_or((Uuid::nil(), Uuid::max()), |job| (job.0, job.0));
         let rows: Vec<HandoffRow> = on!(self, pool => sqlx::query_as(
             "SELECT f.path, f.item_id, f.job_id, f.size FROM handoff_files f \
              JOIN torrent_jobs t ON t.id = f.job_id \
-             WHERE t.state >= 6 AND NOT t.client_visible \
+             WHERE f.job_id BETWEEN $1 AND $2 \
+             AND t.state >= 6 AND NOT t.client_visible \
              AND NOT EXISTS (SELECT 1 FROM torrent_files m \
                  WHERE m.job_id = t.id AND m.handoff_state = 0) \
              ORDER BY f.job_id, f.path",
         )
+        .bind(from)
+        .bind(to)
         .fetch_all(pool)
         .await?);
         Ok(rows.into_iter().map(Handoff::from).collect())
@@ -163,19 +168,5 @@ impl Db {
             tx.commit().await?;
         });
         Ok(forgotten)
-    }
-
-    pub async fn forget_handoffs(&self, paths: &[String]) -> Result<(), Error> {
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            for path in paths {
-                sqlx::query("DELETE FROM handoff_files WHERE path = $1")
-                    .bind(path)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            tx.commit().await?;
-        });
-        Ok(())
     }
 }

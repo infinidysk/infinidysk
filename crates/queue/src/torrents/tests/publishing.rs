@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-use infinidysk_testkit::debrid::{HostFault, Shape, Stage, Target, When};
+use infinidysk_testkit::debrid::{HostFault, Shape, Speed, Stage, Target, When};
 use infinidysk_testkit::{LoopbackServer, post};
 
 use super::*;
@@ -299,6 +299,51 @@ async fn unreadable_files_are_not_published() {
     }
 }
 
+/// A host that sends a byte now and then never lets a read time out, so each read has an end
+/// of its own: a sample, a file that is copied, and a published one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_sends_almost_nothing_is_given_up() {
+    let (short, long) = (Duration::from_millis(300), Duration::from_mins(1));
+    for (strm, sample, copy) in [(None, short, long), (Some("strm"), long, short)] {
+        for rig in Rig::each(Options::torbox).await {
+            rig.hand_off_to(strm);
+            let pack = season("Pack");
+            ready(&rig, &pack, &[]);
+            let host = rig.fake.host();
+            let slow = Speed {
+                per_connection: Some(1_000),
+                ..Speed::default()
+            };
+            host.set_speed(slow);
+            let mut torrents = rig.boot();
+            let timing = &mut Arc::get_mut(&mut torrents).unwrap().timing;
+            (timing.sample, timing.copy) = (sample, copy);
+            let id = torrents.store(strict(&pack)).await.id;
+            let given_up = async |state| {
+                let job = rig.job(id).await;
+                assert_eq!((job.state, job.attempts), (state, 1), "{job:?}");
+                let why = job.last_error.unwrap();
+                assert!(why.contains("did not answer in time"), "{why}");
+            };
+            torrents.bring_to(id, TorrentState::Verifying).await;
+            given_up(TorrentState::Verifying).await;
+            if strm.is_none() {
+                host.set_speed(Speed::default());
+                Arc::clone(&torrents).crash_at(id, Point::Committed).await;
+                host.set_speed(slow);
+                let read = torrents.drive(rig.job(id).await, None, None);
+                let read = tokio::time::timeout(Duration::from_secs(10), read);
+                read.await.expect("it ends");
+                given_up(TorrentState::Publishing).await;
+            }
+            host.set_speed(Speed::default());
+            let job = torrents.finish_job(id).await;
+            assert_eq!(job.state, TorrentState::Completed, "{job:?}");
+            rig.database.close().await;
+        }
+    }
+}
+
 /// Real-Debrid calls an item complete before it has a link for every file. The job looks
 /// again soon at first, and only later as after a failure.
 #[tokio::test(flavor = "multi_thread")]
@@ -465,7 +510,7 @@ async fn a_sweep_removes_only_what_nobody_can_import_any_more() {
             .await;
         sweep().await;
         assert_eq!(rig.on_disk(), ["strm/tv/Pack/Season 1/Subs/Part One.srt"]);
-        assert_eq!(rig.db().stale_torrent_handoffs().await.unwrap(), []);
+        assert_eq!(rig.db().stale_torrent_handoffs(None).await.unwrap(), []);
         assert!(
             rig.tree().await.contains(&"tv/Pack/".into()),
             "the files stay"

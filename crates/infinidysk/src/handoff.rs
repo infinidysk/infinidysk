@@ -288,9 +288,7 @@ impl Writer {
                 let ids = item.ids_path();
                 let key = infinidysk_webdav::strm_key(&c.strm_key, &ids);
                 let signed = text.contains(&format!("/view/{ids}?downloadKey={key}&"));
-                signed
-                    .then_some(())
-                    .ok_or_else(|| format!("{} does not play the published file", path.display()))
+                signed.ok_or_else(|| format!("{} does not play the published file", path.display()))
             },
             |()| {},
         )

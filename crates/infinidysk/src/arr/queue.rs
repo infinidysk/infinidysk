@@ -112,8 +112,9 @@ impl Discovery {
         }
     }
 
-    /// The finished torrents of ours that `arr` does not import, with what it says. Changes
-    /// nothing: a person settles them in the Arr.
+    /// The finished torrents of ours that `arr` does not import, with what it says, and those
+    /// that failed after it took them, with the reason of the job: the Arr keeps such a row for
+    /// good, and searches for nothing else. Changes nothing: a person settles them in the Arr.
     pub(super) async fn stuck_torrents(
         &self,
         db: &Db,
@@ -123,10 +124,11 @@ impl Discovery {
     ) -> Vec<ArrQueueIssue> {
         let mut found: BTreeMap<&str, (&str, Vec<String>)> = BTreeMap::new();
         for entry in entries {
-            let stuck = ours.iter().any(|c| c.eq_ignore_ascii_case(&entry.client))
-                && entry.status.eq_ignore_ascii_case("completed")
+            let finished = entry.status.eq_ignore_ascii_case("completed")
                 && SETTLED.iter().any(|s| s.eq_ignore_ascii_case(&entry.state));
-            if stuck {
+            // How an Arr shows a torrent whose client reports an error, without a message.
+            let broken = entry.status.eq_ignore_ascii_case("warning");
+            if ours.iter().any(|c| c.eq_ignore_ascii_case(&entry.client)) && (finished || broken) {
                 let (_, messages) = found
                     .entry(&entry.download_id)
                     .or_insert_with(|| (&entry.title, Vec::new()));
@@ -139,7 +141,7 @@ impl Discovery {
         }
         let mut issues = Vec::new();
         for (download, (title, messages)) in found {
-            let Some(hash) = downloads::info_hash(download).filter(|_| !messages.is_empty()) else {
+            let Some(hash) = downloads::info_hash(download) else {
                 continue;
             };
             let job = match db.torrent_in_queue(arr.id, hash).await {
@@ -149,11 +151,14 @@ impl Discovery {
                     return issues;
                 }
             };
-            let waited = job
-                .filter(|job| job.state == TorrentState::Completed)
-                .and_then(|job| job.finished_at)
-                .is_some_and(|at| now_ms().saturating_sub(at) >= GRACE_MS);
-            if waited {
+            let Some(job) = job else { continue };
+            let waited = |at| now_ms().saturating_sub(at) >= GRACE_MS;
+            let messages = match job.state {
+                TorrentState::Failed => job.last_error.into_iter().collect(),
+                TorrentState::Completed if job.finished_at.is_some_and(waited) => messages,
+                _ => Vec::new(),
+            };
+            if !messages.is_empty() {
                 issues.push(ArrQueueIssue::Download {
                     title: title.to_owned(),
                     messages,

@@ -220,6 +220,33 @@ test("a login shows the app that calls with it, and its warnings", async ({ sign
   await expect(row(page, "Sonarr").getByText("Last call")).toBeVisible();
   const [status] = (await api(page).get("/api/v1/torrents/clients")).json<Schemas["TorrentClientStatus"][]>();
   for (const warning of status!.warnings) await expect(row(page, "Sonarr").getByText(warning)).toBeVisible();
+  // Without an answer the row says why it cannot tell.
+  await page.route("/api/v1/torrents/clients", (route) => route.fulfill({ status: 500, json: { error: "placeholder-failure" } }));
+  await page.reload();
+  await expect(row(page, "Sonarr").getByText("placeholder-failure")).toBeVisible();
+});
+
+test("a long name of a login stays inside the sheet of its Arr", async ({ signedIn: page }) => {
+  const login = account(3, "torbox", "").id;
+  const long = "placeholder".repeat(9);
+  await store(page, { debrid: { accounts: [account(1, "torbox", "TorBox")] } });
+  await store(page, { torrents: { clients: [{ id: login, name: long, username: "arr", account: account(1, "torbox", "").id, downloads: false }] } });
+  const arr = { id: account(4, "torbox", "").id, name: "Arr" };
+  await store(page, { arr_instances: [{ ...arr, profile: "sonarr", url: "http://127.0.0.1:9", api_key: "placeholder-arr" }] });
+  const status: Schemas["ArrInstanceStatus"] = {
+    ...arr,
+    checked_at_ms: Date.now(),
+    clients: [],
+    torrent_clients: [{ name: "infinidysk", categories: ["tv"], login }],
+    warnings: [],
+    queue_issues: [],
+  };
+  await page.route("/api/v1/arr/status", (route) => route.fulfill({ json: { categories: [], instances: [status] } satisfies Schemas["ArrStatus"] }));
+  await page.goto("/settings/arr");
+  await page.getByRole("button", { name: msg("arr.edit", { name: "Arr" }) }).click();
+  const found = page.getByRole("dialog").getByRole("listitem").filter({ hasText: long });
+  await expect(found).toContainText("infinidysk");
+  expect(await found.evaluate((row) => row.scrollWidth - row.clientWidth)).toBeLessThanOrEqual(0);
 });
 
 test("the torrent logins come first where nothing uses Usenet", async ({ signedIn: page }) => {
@@ -232,6 +259,10 @@ test("the torrent logins come first where nothing uses Usenet", async ({ signedI
   await page.goto(CLIENTS.path);
   await arrived(page, CLIENTS);
   expect(await order()).toEqual(["settings.sab.connection", "settings.sab.default_category", "torrent_clients.title"]);
+  // Until then one line says that there is a way, and asks for nothing.
+  const group = page.getByRole("group", { name: msg("torrent_clients.title") });
+  await expect(group.getByRole("link", { name: msg("settings.category.debrid.title") })).toHaveAttribute("href", "/settings/debrid");
+  await expect(group.getByRole("button")).toHaveCount(0);
   await store(page, { debrid: { accounts: [account(1, "torbox", "TorBox")] } });
   await page.goto(CLIENTS.path);
   await arrived(page, CLIENTS);

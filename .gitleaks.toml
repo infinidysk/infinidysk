@@ -59,6 +59,14 @@ condition = "AND"
 paths = ['''^crates/infinidysk/src/notifications/adapters/tests\.rs$''']
 regexes = ['''^[a-z]{5}\.[A-Za-z0-9_-]{17}$''']
 
+# `ask(api, "v1/api/torrents/...")` reads like `api = "<secret>"` to the generic rule.
+[[allowlists]]
+description = "TorBox API paths in the debrid client"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^crates/debrid/src/torbox\.rs$''']
+regexes = ['''^v1/api/[a-z]+/[a-z]+$''']
+
 # These files are on the `v1` branch and in the older history of `main`. Their fake
 # keys are four lowercase words joined by dashes.
 [[allowlists]]

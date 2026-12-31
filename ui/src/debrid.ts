@@ -56,7 +56,10 @@ type FileState = Schemas["HostedFileState"];
 /** Files that an account cannot be relied on for. One that nobody has checked yet is no trouble. */
 export const inTrouble = (files: AccountHealth["files"]) => files.total - files.available - files.unchecked;
 
-/** How many files of serving accounts are lost, failing or in doubt. An account that serves nothing says so itself. */
+/**
+ * How many files of serving accounts a person can do something about: lost, back again, or a read of them failed. Files
+ * that only wait for another check are left to Health. An account that serves nothing says so itself.
+ */
 export const troubledFiles = (accounts: AccountView[] | undefined) =>
   accounts?.reduce((n, a) => n + (serves(a.state) ? a.troubled_files : 0), 0) ?? 0;
 

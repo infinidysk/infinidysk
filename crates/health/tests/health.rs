@@ -1529,8 +1529,9 @@ async fn carried_over_file_is_repaired_through_its_recorded_download() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn carried_over_file_without_a_download_is_replaced_by_search() {
+/// Repairs a file that was adopted from a library link, so its Arr's file id 7 is known and no
+/// download. `recorded` is where we know it. What became of it, and what was asked of the Arr.
+async fn repair_carried(recorded: &str) -> (infinidysk_db::HealthStatus, Vec<String>) {
     let (articles, len) = mkv("g");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (source, item, _) = import(&server, &articles, len).await;
@@ -1555,16 +1556,9 @@ async fn carried_over_file_without_a_download_is_replaced_by_search() {
     }
     let blobs: Vec<_> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
     db.insert(&items, &blobs).await.unwrap();
-    // Adopted from a library link: the Arr's file id, no download.
-    db.record_owner(
-        uuid::Uuid::nil(),
-        item.id,
-        Some(7),
-        "/tv/Show/S01E01.strm",
-        None,
-    )
-    .await
-    .unwrap();
+    db.record_owner(uuid::Uuid::nil(), item.id, Some(7), recorded, None)
+        .await
+        .unwrap();
     let (log, arr) = fake_sonarr().await;
     let (_settings_tx, settings) = watch::channel(Settings::default());
     let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
@@ -1572,9 +1566,16 @@ async fn carried_over_file_without_a_download_is_replaced_by_search() {
     assert!(health.request_repair(item.id).await.unwrap());
     assert!(health.step().await.unwrap());
     let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    let asked = log.0.lock().unwrap().clone();
+    (status, asked)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn carried_over_file_without_a_download_is_replaced_by_search() {
+    let (status, asked) = repair_carried("/tv/Show/S01E01.strm").await;
     assert_eq!(status.state, HealthState::Hidden);
     assert_eq!(
-        log.0.lock().unwrap().clone(),
+        asked,
         [
             "GET /api",
             "GET /api/v3/episodefile/7",
@@ -1585,6 +1586,20 @@ async fn carried_over_file_without_a_download_is_replaced_by_search() {
             "POST /api/v3/command",
         ]
     );
+}
+
+/// An Arr with a new database numbers its files anew. The file it has under the id we recorded
+/// is another one then, and nothing is wrong with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_never_deletes_another_file_by_an_id_that_moved() {
+    let (status, asked) = repair_carried("/tv/Show/S01E09.strm").await;
+    assert!(
+        asked.iter().all(|call| call.starts_with("GET ")),
+        "{asked:?}"
+    );
+    // An attempt that failed, so it ends with PAR2 or a person, not tried every hour for ever.
+    assert_eq!(status.state, HealthState::Repairing);
+    assert_eq!(status.repair_attempts, 1);
 }
 
 /// Answers like Lidarr or Chaptarr (`/api/v1`) or Whisparr v3 (`/api/v3`) for one file
@@ -5840,6 +5855,32 @@ async fn a_failed_torrent_ends_the_wait_without_another_request() {
     assert_eq!(status.state, HealthState::ActionNeeded);
     assert_eq!(rig.changes(), asked, "nothing more was asked of the Arr");
     assert!(rig.db.is_held(rig.item.id).await.unwrap());
+}
+
+/// A replacement that a person removed while it waited did not end for what it waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_torrent_is_not_said_to_have_failed_for_its_last_wait() {
+    let rig = TorrentRepair::new().await;
+    rig.repair().await;
+    rig.arr.log.1.store(false, Ordering::Relaxed);
+    let job = rig.torrent(1).await;
+    assert_eq!(rig.look(false).await.state, HealthState::Hidden);
+    let now = infinidysk_db::now_ms();
+    let wait = "Waiting for its turn.";
+    rig.db
+        .wait_torrent(&job.stamp(), now, wait, now)
+        .await
+        .unwrap();
+    rig.db
+        .detach_torrents(uuid::Uuid::from_u128(1), &[job.id], now)
+        .await
+        .unwrap();
+    assert_eq!(rig.look(false).await.state, HealthState::ActionNeeded);
+    let message = rig.message().await;
+    assert!(
+        message.contains("it was removed") && !message.contains(wait),
+        "{message}"
+    );
 }
 
 /// A replacement that a person took out of the queue brings nothing any more, although its

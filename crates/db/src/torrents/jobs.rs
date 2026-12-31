@@ -947,8 +947,40 @@ impl Db {
         jobs(rows)
     }
 
+    /// Ends the offer of jobs that ended and whose login is not among `logins`: nobody else
+    /// is left to do that. Returns how many it changed.
+    pub async fn withdraw_torrents_without_login(
+        &self,
+        logins: &[Uuid],
+        now: i64,
+    ) -> Result<u64, Error> {
+        const OWNERS: &str = "SELECT DISTINCT client_id FROM torrent_jobs \
+             WHERE state >= 6 AND client_visible AND client_id IS NOT NULL";
+        // The later time tells a failure from a refusal, see [`TorrentJob::is_refused`].
+        const WITHDRAW: &str = "UPDATE torrent_jobs \
+             SET client_visible = FALSE, updated_at = $2 \
+             WHERE client_id = $1 AND state >= 6 AND client_visible";
+        let mut withdrawn = 0;
+        on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let owners: Vec<Uuid> = sqlx::query_scalar(OWNERS).fetch_all(&mut *tx).await?;
+            for owner in owners.iter().filter(|owner| !logins.contains(owner)) {
+                withdrawn += sqlx::query(WITHDRAW)
+                    .bind(owner)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            }
+            tx.commit().await?;
+        });
+        self.torrents_withdrawn(withdrawn > 0);
+        Ok(withdrawn)
+    }
+
     /// Takes jobs that ended before their state's cutoff (Unix milliseconds) out of
-    /// history; a null cutoff never matches. A client keeps the jobs it is still offered.
+    /// history; a null cutoff never matches. One that a login is still offered stays: the
+    /// history is where a person can end that.
     /// Then deletes the jobs nothing shows that have no file, no handoff, no reserved output
     /// and no unanswered change left, and the layouts nothing uses. Returns how many left
     /// history.
@@ -959,8 +991,9 @@ impl Db {
     ) -> Result<u64, Error> {
         // Nobody else can end the offer of a job added by hand.
         const HIDE: &str = "UPDATE torrent_jobs SET history_visible = FALSE, \
-             client_visible = client_visible AND client_id IS NOT NULL \
-             WHERE history_visible AND ((state = 6 AND finished_at < $1) \
+             client_visible = FALSE \
+             WHERE history_visible AND (client_id IS NULL OR NOT client_visible) \
+             AND ((state = 6 AND finished_at < $1) \
                  OR (state IN (7, 8) AND finished_at < $2))";
         const FORGET: &str = "DELETE FROM torrent_jobs \
              WHERE state >= 6 AND NOT client_visible AND NOT history_visible \
@@ -1060,24 +1093,6 @@ impl Db {
             .fetch_optional(pool)
             .await?);
         row.map(TorrentJob::try_from).transpose()
-    }
-
-    /// Every job `client` ever had for torrent `hash` that is still stored, newest
-    /// generation first: who a late Arr event can be about.
-    pub async fn torrent_generations(
-        &self,
-        client: Option<Uuid>,
-        hash: InfoHash,
-    ) -> Result<Vec<TorrentJob>, Error> {
-        let sql = select_jobs!(
-            "WHERE info_hash = $1 AND client_id IS NOT DISTINCT FROM $2 \
-             ORDER BY generation DESC, id"
-        );
-        jobs(on!(self, pool => sqlx::query_as(sql)
-            .bind(hash.to_string())
-            .bind(client)
-            .fetch_all(pool)
-            .await?))
     }
 
     /// The job an event of Arr `instance` about torrent `hash` means. The Arr names no

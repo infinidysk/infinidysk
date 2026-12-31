@@ -18,7 +18,7 @@ use infinidysk_arr::webhook::{self, DeleteReason, Event, File, Hook, Media};
 use infinidysk_arr::{self as arr, Arr};
 use infinidysk_core::{ItemId, JobId};
 use infinidysk_db::replacements::Download;
-use infinidysk_db::{Db, OwnedFile, now_ms};
+use infinidysk_db::{ArrOwner, Db, OwnedFile, now_ms};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -42,6 +42,8 @@ const REASSIGN_SETTLE: Duration = Duration::from_secs(30);
 /// and in the end. A library folder can show the new link late, or not be mounted.
 const PROVE_MIN: Duration = Duration::from_mins(1);
 const PROVE_MAX: Duration = Duration::from_hours(6);
+/// Deliveries of one instance applied before the others are looked at again.
+const TURN: usize = 100;
 
 pub fn router(discovery: Arc<Discovery>) -> Router {
     Router::new()
@@ -178,7 +180,11 @@ impl Discovery {
         let install = self.install_id().await.map_err(|e| e.to_string())?;
         let db = self.queue.db();
         let own = if found.torrents.iter().any(|(_, login)| login.is_some()) {
-            let secret = self.hook_secrets.ensure(db, arr.id).await;
+            let store = self.config.read().await;
+            let arrs = &store.settings().arr_instances;
+            let known = arrs.iter().map(|a| a.id).collect();
+            drop(store);
+            let secret = self.hook_secrets.ensure(db, arr.id, &known).await;
             Some(secret.map_err(|e| e.to_string())?)
         } else {
             let known = self.hook_secrets.get(db, arr.id).await;
@@ -233,23 +239,26 @@ impl Discovery {
     /// delivery could not be applied is tried again with backoff, by itself: one that is
     /// offline holds up no other. Deliveries from instances no longer enabled are dropped.
     pub async fn apply_events(&self, instances: watch::Receiver<Vec<Arr>>) {
-        // What an event means depends on the clients of its Arr. Cannot fail: `self` holds
-        // the sender.
-        let _ = self.discovered.subscribe().wait_for(|d| *d).await;
         let db = self.queue.db();
+        let mut looked = self.discovered.subscribe();
         let mut busy = BTreeSet::new();
         // Until when an instance waits after a failure, and how long that was.
         let mut pauses: BTreeMap<Uuid, (Instant, Duration)> = BTreeMap::new();
         let mut steps = FuturesUnordered::new();
         loop {
             let now = Instant::now();
-            let mut due = self.lookups();
-            let mut next = None;
-            match db.arr_event_instances().await {
-                Ok(instances) => due.extend(instances.into_iter().map(|id| (id, now))),
-                Err(error) => {
-                    tracing::warn!(reason = %error, "reading Arr webhook deliveries failed");
-                    next = Some(now + RETRY_MIN);
+            let waits = self.awaits_look();
+            let mut due = BTreeMap::new();
+            // It can be a save of the settings that it waits for.
+            let mut next = waits.then(|| now + Duration::from_secs(1));
+            if !waits {
+                due = self.lookups();
+                match db.arr_event_instances().await {
+                    Ok(instances) => due.extend(instances.into_iter().map(|id| (id, now))),
+                    Err(error) => {
+                        tracing::warn!(reason = %error, "reading Arr webhook deliveries failed");
+                        next = Some(now + RETRY_MIN);
+                    }
                 }
             }
             for (instance, at) in due {
@@ -264,43 +273,73 @@ impl Discovery {
                     continue;
                 }
                 busy.insert(instance);
-                let arr = instances
-                    .borrow()
-                    .iter()
-                    .find(|a| a.id == instance)
-                    .cloned();
-                steps.push(async move {
-                    let applied = self.step(db, instance, arr.as_ref()).await;
-                    (instance, applied)
-                });
+                let instances = &instances;
+                steps.push(async move { (instance, self.turn(db, instances, instance).await) });
             }
             tokio::select! {
-                Some((instance, applied)) = steps.next() => {
+                Some((instance, (applied, last))) = steps.next() => {
                     busy.remove(&instance);
                     let paused = pauses.remove(&instance);
-                    if !applied {
-                        let pause = paused.map_or(Duration::ZERO, |(_, pause)| pause * 2);
-                        let pause = pause.clamp(RETRY_MIN, RETRY_MAX);
+                    if last == Step::Failed {
+                        let pause = pause_after(paused.map(|(_, pause)| pause), applied);
                         pauses.insert(instance, (Instant::now() + pause, pause));
                     }
                 }
+                // Cannot fail: `self` holds the sender.
+                _ = looked.wait_for(|looked| *looked), if waits => {}
                 () = self.wake.notified() => {}
                 () = tokio::time::sleep_until(next.unwrap_or(now)), if next.is_some() => {}
             }
         }
     }
 
+    /// Whether no event may be applied yet: what one means depends on the torrent clients of
+    /// its Arr, and nobody has looked for those since this app started. Also while the settings
+    /// are saved: [`Discovery::apply_events`] must not wait for them, as nobody polls a lane then
+    /// that is next to read them.
+    fn awaits_look(&self) -> bool {
+        !self.has_looked()
+            && !self
+                .config
+                .try_read()
+                .is_ok_and(|store| store.settings().torrents.clients.is_empty())
+    }
+
+    /// Applies up to [`TURN`] deliveries of `instance`: finding out which instances have some
+    /// reads all that are stored. Whether it applied any, and what the last step did.
+    async fn turn(
+        &self,
+        db: &Db,
+        instances: &watch::Receiver<Vec<Arr>>,
+        instance: Uuid,
+    ) -> (bool, Step) {
+        let (mut applied, mut last) = (false, Step::Idle);
+        for _ in 0..TURN {
+            if self.awaits_look() {
+                break;
+            }
+            // As the settings are now.
+            let arrs = instances.borrow().clone();
+            let arr = arrs.iter().find(|a| a.id == instance);
+            last = self.step(db, instance, arr).await;
+            if last != Step::Applied {
+                break;
+            }
+            applied = true;
+        }
+        (applied, last)
+    }
+
     /// Does the lookups that are due for `instance`, then applies its oldest delivery.
-    /// `false` when that has to be tried again.
-    pub(super) async fn step(&self, db: &Db, instance: Uuid, arr: Option<&Arr>) -> bool {
+    pub(super) async fn step(&self, db: &Db, instance: Uuid, arr: Option<&Arr>) -> Step {
         self.rebind_due(db, instance, arr).await;
         self.prove_due(db, instance, arr).await;
         let (id, body) = match db.next_arr_event(instance).await {
             Ok(Some(next)) => next,
-            Ok(None) => return true,
+            Ok(None) => return Step::Idle,
             Err(error) => {
                 tracing::warn!(reason = %error, "reading Arr webhook deliveries failed");
-                return false;
+                return Step::Failed;
             }
         };
         let result = match arr {
@@ -312,7 +351,7 @@ impl Discovery {
             Err(Failure::Retry(reason)) => {
                 tracing::warn!(reason, "applying an Arr webhook delivery failed; retrying");
                 self.delivered(instance, Some(reason));
-                return false;
+                return Step::Failed;
             }
             Err(Failure::Drop(reason)) => {
                 tracing::warn!(reason, "dropping an Arr webhook delivery");
@@ -323,9 +362,9 @@ impl Discovery {
         let _writing = db.write_permit().await;
         if let Err(error) = db.drop_arr_event(id).await {
             tracing::warn!(reason = %error, "removing an applied Arr webhook delivery failed");
-            return false;
+            return Step::Failed;
         }
-        true
+        Step::Applied
     }
 
     /// When the next lookup of each instance is due: the new ids of reassigned files, and
@@ -545,6 +584,130 @@ impl Discovery {
         Ok(followed)
     }
 
+    /// The records of `arr` that an event says are gone, because it deleted or replaced `file`.
+    /// See [`Discovery::apply`] for the rule. A record that only the id fits loses that id: it
+    /// is another file's now, or nobody can tell.
+    pub(super) async fn let_go(
+        &self,
+        arr: &Arr,
+        file: &File,
+        links: &Links<'_>,
+    ) -> Result<Vec<(ArrOwner, Option<JobId>)>, Failure> {
+        let db = links.db;
+        let mut gone = Vec::new();
+        let records = db.owners_named(arr.id, &which(file.id, &file.path)).await?;
+        for (owner, job) in records {
+            let by_id = file.id.is_some() && owner.file_id == file.id;
+            if by_id && owner.path == file.path {
+                gone.push((owner, job));
+                continue;
+            }
+            // Only the library conversion can restore a record that waits for a rescan.
+            if owner.remap_pending {
+                continue;
+            }
+            let lost = match links.at(&owner.path).await? {
+                Pointer::Leads(item) if item == owner.item => false,
+                // Radarr names what it replaced by the path alone. That can be a newer file
+                // which moved on before we got to this event.
+                Pointer::Leads(_) if file.id.is_some() || owner.file_id.is_none() => true,
+                // It can have moved and got a new id since.
+                Pointer::Unreadable => false,
+                _ if file.id.is_none() => self.is_unlisted(arr, &owner).await?,
+                _ => false,
+            };
+            if lost {
+                gone.push((owner, job));
+            } else if by_id {
+                let _writing = db.write_permit().await;
+                db.refit_owner(arr.id, &owner, None, &owner.path).await?;
+                tracing::info!(arr = %arr.name, item = %owner.item, file = file.id, "kept a file whose id its Arr uses for another one now");
+            }
+        }
+        Ok(gone)
+    }
+
+    /// Whether `arr` no longer lists the file of `owner`, at any path: it can have moved since.
+    async fn is_unlisted(&self, arr: &Arr, owner: &ArrOwner) -> Result<bool, Failure> {
+        let (Some(kind), Some(id)) = (protect::kind(arr), owner.file_id) else {
+            return Ok(false);
+        };
+        let path = arr_library::file_path(&self.http, arr, kind, id).await?;
+        Ok(path.is_none())
+    }
+
+    /// Lets go of `file`, which `arr` deleted, and deletes its item if nobody owns it anymore.
+    async fn release(&self, arr: &Arr, file: &File, links: &Links<'_>) -> Result<(), Failure> {
+        let db = links.db;
+        for (owner, _) in self.let_go(arr, file, links).await? {
+            let _writing = db.write_permit().await;
+            if let Some(item) = db.forget_owner(arr.id, &owner).await?
+                && db.delete_unowned(item).await?
+            {
+                tracing::info!(arr = %arr.name, item = %item, "deleted a file its Arr deleted");
+            }
+        }
+        Ok(())
+    }
+
+    /// Follows a file that `arr` moved from `previous` to where `file` says. Without a record
+    /// that both fit, the link at the new path decides for those that one of them fits. While
+    /// it cannot be read they stay as they are, and the daily look decides. Where no library
+    /// folder shows it, a record at `previous` moves without its id, which is most likely from
+    /// an earlier numbering, and one that only the id fits stays as it is.
+    async fn renamed(
+        &self,
+        arr: &Arr,
+        file: &File,
+        previous: &str,
+        links: &Links<'_>,
+    ) -> Result<(), Failure> {
+        let db = links.db;
+        let there = OwnedFile::Path(previous.to_owned());
+        let mut records = db.owners_named(arr.id, &there).await?;
+        let mut fitted = false;
+        for (owner, _) in &records {
+            if file.id.is_none() || owner.file_id == file.id {
+                let _writing = db.write_permit().await;
+                db.refit_owner(arr.id, owner, owner.file_id, &file.path)
+                    .await?;
+                fitted = true;
+            }
+        }
+        let Some(id) = file.id.filter(|_| !fitted) else {
+            return Ok(());
+        };
+        let by_id = db.owners_named(arr.id, &which(Some(id), previous)).await?;
+        records.extend(
+            by_id
+                .into_iter()
+                .filter(|(owner, _)| owner.path != previous),
+        );
+        // As in `let_go`.
+        records.retain(|(owner, _)| !owner.remap_pending);
+        if records.is_empty() {
+            return Ok(());
+        }
+        let now = links.at(&file.path).await?;
+        for (owner, _) in records {
+            let here = Pointer::Leads(owner.item);
+            if now == here {
+                let _writing = db.write_permit().await;
+                db.link_owner(arr.id, owner.item, id, &file.path, None)
+                    .await?;
+            } else if owner.path == previous {
+                if now == Pointer::Unmapped {
+                    let _writing = db.write_permit().await;
+                    db.refit_owner(arr.id, &owner, None, &file.path).await?;
+                }
+            } else if links.at(&owner.path).await? == here {
+                let _writing = db.write_permit().await;
+                db.refit_owner(arr.id, &owner, None, &owner.path).await?;
+            }
+        }
+        Ok(())
+    }
+
     fn delivered(&self, instance: Uuid, error: Option<String>) {
         if let Some(k) = self.lock().get_mut(&instance) {
             k.delivery_at_ms = Some(now_ms());
@@ -552,6 +715,14 @@ impl Discovery {
         }
     }
 
+    /// Applies one delivery of `arr`.
+    ///
+    /// An event takes a file at once only when its id and its path both fit our record. An Arr
+    /// with a new or restored database numbers its files anew, events get lost, and paths are
+    /// used again, so either alone can be another file. Then the library link at the path of
+    /// the record decides. While no link can be seen or read, nothing is let go: the daily look
+    /// decides, see [`Discovery::reconcile`]. A folder the Arr deleted with its files is the
+    /// exception, as it names no file.
     pub(super) async fn apply(&self, db: &Db, arr: &Arr, body: &[u8]) -> Result<(), Failure> {
         let event = webhook::parse(body).map_err(|e| Failure::Drop(e.to_string()))?;
         if arr.profile.link_only() {
@@ -591,6 +762,7 @@ impl Discovery {
             // Nothing is let go for these.
             _ => false,
         };
+        let links = self.links(db).await;
         match event {
             Event::Test | Event::Ignored => {}
             Event::Imported {
@@ -607,14 +779,13 @@ impl Discovery {
                     None => None,
                 };
                 if protects {
-                    self.supersede(db, arr, &replaced, job, media.as_ref(), false)
+                    self.supersede(arr, &replaced, media.as_ref(), false, &links)
                         .await?;
                 } else {
                     for file in &replaced {
-                        release(db, arr, which(file.id, &file.path)).await?;
+                        self.release(arr, file, &links).await?;
                     }
                 }
-                let links = self.links(db).await;
                 if let (Some(job), Some(download)) = (job, &download_id) {
                     self.adopt(arr, job, download, files, media.as_ref(), &links)
                         .await?;
@@ -630,13 +801,13 @@ impl Discovery {
                 reason: DeleteReason::Upgrade,
                 media,
             } if protects => {
-                self.supersede(db, arr, &files, None, media.as_ref(), media.is_some())
+                self.supersede(arr, &files, media.as_ref(), media.is_some(), &links)
                     .await?;
             }
             // A delete by hand, or our own repair's: that one held its item before it asked.
             Event::Deleted { files, .. } => {
                 for file in &files {
-                    release(db, arr, which(file.id, &file.path)).await?;
+                    self.release(arr, file, &links).await?;
                 }
             }
             Event::Reassigned { files, within } => {
@@ -656,16 +827,19 @@ impl Discovery {
                 if protects {
                     self.drop_holds_under(db, arr, &folder).await?;
                 }
-                release(db, arr, OwnedFile::Under(folder)).await?;
+                let _writing = db.write_permit().await;
+                for item in db.forget_owners(arr.id, &OwnedFile::Under(folder)).await? {
+                    if db.delete_unowned(item).await? {
+                        tracing::info!(arr = %arr.name, item = %item, "deleted a file its Arr deleted");
+                    }
+                }
             }
             Event::Reconcile => self.request_reconcile(arr.id),
             Event::Renamed(moves) => {
                 // An owner whose id a reassignment cleared moves without taking the id;
                 // the rebind lookup or daily reconciliation checks the import history first.
                 for (file, previous) in moves {
-                    let _writing = db.write_permit().await;
-                    db.rename_owner(arr.id, file.id, &previous, &file.path)
-                        .await?;
+                    self.renamed(arr, &file, &previous, &links).await?;
                 }
             }
         }
@@ -791,6 +965,16 @@ impl Discovery {
     }
 }
 
+/// What one step for an instance did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    Applied,
+    /// No delivery is left.
+    Idle,
+    /// Its oldest delivery has to be tried again.
+    Failed,
+}
+
 /// Whether an Arr really holds a hosted file it says it imported.
 pub(super) enum Proof {
     /// It does, as this library file at this path.
@@ -842,19 +1026,17 @@ impl Unproved {
     }
 }
 
-fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
+/// How long an instance waits after a failure: longer each time, from the start once one of
+/// its deliveries was `applied` since.
+fn pause_after(previous: Option<Duration>, applied: bool) -> Duration {
+    let doubled = previous
+        .filter(|_| !applied)
+        .map_or(Duration::ZERO, |p| p * 2);
+    doubled.clamp(RETRY_MIN, RETRY_MAX)
 }
 
-/// Forgets `arr`'s files matching `which` and deletes the items nobody owns anymore.
-async fn release(db: &Db, arr: &Arr, which: OwnedFile) -> Result<(), Failure> {
-    let _writing = db.write_permit().await;
-    for item in db.forget_owners(arr.id, &which).await? {
-        if db.delete_unowned(item).await? {
-            tracing::info!(arr = %arr.name, item = %item, "deleted a file its Arr deleted");
-        }
-    }
-    Ok(())
+fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(super) fn which(id: Option<i64>, path: &str) -> OwnedFile {
@@ -914,6 +1096,17 @@ fn relative(dir: &str, dropped: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pause_grows_until_something_was_applied() {
+        let mut pause = None;
+        let mut fail = |applied| {
+            pause = Some(pause_after(pause, applied));
+            pause.unwrap().as_secs() / 60
+        };
+        assert_eq!([(); 6].map(|()| fail(false)), [1, 2, 4, 8, 15, 15]);
+        assert_eq!((fail(true), fail(false)), (1, 2));
+    }
 
     #[test]
     fn finds_the_file_below_the_job_wherever_the_arr_mounted_us() {

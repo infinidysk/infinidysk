@@ -384,7 +384,7 @@ impl Gate {
         paused.is_none()
     }
 
-    /// The end of a pause that began since the caller entered.
+    /// Whether a pause holds everyone back now.
     pub(crate) fn is_paused(&self) -> bool {
         let now = Instant::now();
         self.lock().paused.is_some_and(|at| at > now)
@@ -440,7 +440,12 @@ impl Gate {
             return Try::Wait(paused);
         }
         let due = state.due.max(now) + self.limits.every;
-        let ahead = self.limits.every * self.limits.burst;
+        // The last quarter of a burst is kept for players, or they wait behind an import.
+        let burst = match place.0 {
+            Class::Player => self.limits.burst,
+            _ => self.limits.burst - self.limits.burst / 4,
+        };
+        let ahead = self.limits.every * burst;
         if due > now + ahead {
             let at = due - ahead;
             return if patience.ends_before(at) {
@@ -536,9 +541,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn background_work_leaves_a_part_of_the_burst_for_players() {
+        let gate = Gate::new(Limits::rate(Duration::from_secs(5), 40));
+        let import = Urgency::call(Class::Acquisition);
+        let begun = Instant::now();
+        let mut at_once = 0;
+        while begun.elapsed() < Duration::from_secs(1) {
+            at_once += 1;
+            gate.enter(&import).await.unwrap();
+        }
+        assert_eq!(at_once, 31, "the last one had to wait");
+        let begun = Instant::now();
+        for _ in 0..10 {
+            gate.enter(&player(60)).await.unwrap();
+        }
+        assert_eq!(begun.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn starts_stay_below_the_rate_after_a_burst() {
         let gate = Gate::new(Limits::rate(Duration::from_millis(300), 40));
-        let urgency = Urgency::call(Class::Acquisition);
+        let urgency = player(600);
         let begun = Instant::now();
         let mut in_first_minute = 0;
         while begun.elapsed() < Duration::from_mins(2) {

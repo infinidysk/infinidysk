@@ -3,7 +3,8 @@
 //! ```text
 //! offset  size  field
 //! 0       3     magic "IDB"
-//! 3       1     kind: 1 = file metadata, 2 = NZB, 3 = torrent manifest, 4 = torrent source
+//! 3       1     kind: 1 = file metadata, 2 = NZB, 3 = torrent manifest, 4 = torrent source,
+//!               5 = torrent reservation
 //! 4       2     schema version, little-endian u16
 //! 6       ..    one zstd frame
 //! ```
@@ -26,8 +27,9 @@
 //! that holds the data, so files without newer features stay readable by older readers.
 //!
 //! The torrent layouts are documented where they are encoded, on
-//! [`Manifest::encode`](crate::torrent::Manifest::encode) and
-//! [`Source::encode`](crate::torrent::Source::encode). Both are at version 1.
+//! [`Manifest::encode`](crate::torrent::Manifest::encode),
+//! [`Source::encode`](crate::torrent::Source::encode) and
+//! [`Reservation::encode`](crate::torrent::Reservation::encode). All are at version 1.
 
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;

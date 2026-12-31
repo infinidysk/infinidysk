@@ -1,7 +1,7 @@
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Copy, Info, KeyRound, Pencil, Plus, Trash2, TriangleAlert } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
-import { useTranslation } from "react-i18next";
+import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
@@ -45,7 +45,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import {
   ConfirmButton,
   EditorSheet,
-  Empty,
   Failure,
   Field,
   FieldGroup,
@@ -138,34 +137,31 @@ export function TorrentClients({ first, address, connection }: { /** Nothing is 
     });
   };
 
+  const unused = accounts.length === 0 && clients.length === 0;
   return (
     <SettingGroup id="torrent-clients" className="max-w-3xl space-y-6">
       <header className={first ? undefined : "border-t pt-6"}>
         <h2 id="torrent-clients-label" className="font-medium">
           {t("torrent_clients.title")}
         </h2>
-        <p className="text-muted-foreground mt-0.5 text-xs text-pretty">{t("torrent_clients.description")}</p>
-        <HowItWorks label={t("torrent_clients.how.label")}>
-          <li>{t("torrent_clients.how.one_each")}</li>
-          <li>{t("torrent_clients.how.refusal")}</li>
-          <li>{t("torrent_clients.how.finished")}</li>
-          <li>{t("torrent_clients.how.no_seeding")}</li>
-        </HowItWorks>
+        {unused ? (
+          // Nothing asks a Usenet install for a debrid account. One line says that there is a way.
+          <p className="text-muted-foreground mt-0.5 text-xs text-pretty">
+            <Trans i18nKey="torrent_clients.without_account" components={{ settings_link: <Link to="/settings/debrid" state={TO_TITLE} className={inlineLink} /> }} />
+          </p>
+        ) : (
+          <>
+            <p className="text-muted-foreground mt-0.5 text-xs text-pretty">{t("torrent_clients.description")}</p>
+            <HowItWorks label={t("torrent_clients.how.label")}>
+              <li>{t("torrent_clients.how.one_each")}</li>
+              <li>{t("torrent_clients.how.refusal")}</li>
+              <li>{t("torrent_clients.how.finished")}</li>
+              <li>{t("torrent_clients.how.no_seeding")}</li>
+            </HowItWorks>
+          </>
+        )}
       </header>
-      {accounts.length === 0 && clients.length === 0 ? (
-        <Empty
-          title={t("torrent_clients.no_account.title")}
-          action={
-            <Button variant="outline" asChild>
-              <Link to="/settings/debrid" state={TO_TITLE}>
-                {t("torrent_clients.no_account.action")}
-              </Link>
-            </Button>
-          }
-        >
-          {t("torrent_clients.no_account.description")}
-        </Empty>
-      ) : (
+      {!unused && (
         <>
           <SettingsPanel title={t("torrent_clients.connection")}>{connection(`${address.pathname.replace(/\/+$/, "")}${QBIT_PATH}`)}</SettingsPanel>
           <section aria-labelledby="torrent-logins" className="space-y-2">
@@ -198,6 +194,11 @@ export function TorrentClients({ first, address, connection }: { /** Nothing is 
                       <PolicyLine client={c} account={accounts.find((a) => a.id === c.account)} />
                       <AccountTrouble account={accountViews?.find((a) => a.id === c.account)} />
                       <Use status={used.data?.find((s) => s.id === c.id)} />
+                      {used.isError && (
+                        <p lang="en" className="text-destructive text-xs break-words">
+                          {used.error.message}
+                        </p>
+                      )}
                       <Login client={c} />
                     </div>
                     <div className="flex shrink-0 gap-2 max-sm:[&_button]:size-9">

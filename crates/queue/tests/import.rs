@@ -4130,7 +4130,7 @@ async fn repair_of_a_damaged_inner_nzb_keeps_the_inner_source_and_password() {
     let reports = seen.lock().unwrap();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].0, id);
-    assert_eq!(reports[0].1, "Unnamed NZB");
+    assert_eq!(reports[0].1, "Unnamed import");
 }
 
 #[tokio::test]
@@ -4360,7 +4360,7 @@ async fn a_retried_inner_nzb_opens_with_its_own_password() {
             "{file_name} retried: {:?}",
             history.fail_message
         );
-        assert_eq!(seen.lock().unwrap().last().unwrap().1, "Unnamed NZB");
+        assert_eq!(seen.lock().unwrap().last().unwrap().1, "Unnamed import");
         db.delete_item(history.download_dir.unwrap()).await.unwrap();
     }
 }
@@ -6537,7 +6537,7 @@ async fn the_import_observer_hears_each_committed_result_once() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(seen.lock().unwrap().last().unwrap().1, "Unnamed NZB");
+    assert_eq!(seen.lock().unwrap().last().unwrap().1, "Unnamed import");
     assert_eq!(queue.file_report_name(&second), "Unnamed file");
     assert_eq!(queue.file_report_name(&first), "good.mkv");
 
@@ -6550,7 +6550,7 @@ async fn the_import_observer_hears_each_committed_result_once() {
         .unwrap();
     let report = seen.lock().unwrap().pop().unwrap();
     assert_eq!(report.0, refused);
-    assert_eq!(report.1, "Unnamed NZB");
+    assert_eq!(report.1, "Unnamed import");
 }
 
 #[tokio::test(flavor = "multi_thread")]

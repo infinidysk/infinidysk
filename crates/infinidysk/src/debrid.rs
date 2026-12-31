@@ -60,10 +60,12 @@ const ANSWER: Duration = Duration::from_secs(20);
 const OTHER_USER: &str = "This token belongs to a different account. Add it as a new account.";
 const IN_LIST: &str = "This debrid account is already in the list.";
 const TWICE: &str = "This debrid account is in the list twice. Remove one of the two entries.";
-const SWITCHED_OFF: &str = "The account is switched off. Switch it on in the settings.";
+const DISABLED: &str = "The account is disabled. Enable it in the settings.";
 const REMOVED: &str = "The account is no longer in the settings. Add the same account again to \
                        restore its files.";
-const UNCONFIRMED: &str = "Waiting for the service to confirm this account";
+const UNCONFIRMED: &str = "Waiting for the service to confirm this account.";
+const USED_UP: &str = "The account has used up its allowance at the service. Files that did not \
+                       play lately have to wait.";
 const UNPAID: &str = "The account has no plan that allows access. Renew the plan at the service, \
                       then reconnect.";
 
@@ -81,6 +83,8 @@ pub struct Debrid {
     versions: AtomicU64,
     /// Looks for accounts that are due sooner than the loop planned.
     wake: Notify,
+    /// Accounts whose refusal an earlier run stored.
+    refused_before: Vec<Uuid>,
 }
 
 /// An account of the settings and what is known about it.
@@ -269,13 +273,14 @@ impl Debrid {
         let preset = settings.performance.preset;
         let accounts = Arc::new(Accounts::new(read_limits(preset), endpoints)?);
         let rows = db.debrid_accounts().await?;
-        let debrid = Self {
+        let mut debrid = Self {
             db,
             accounts,
             locked,
             entries: Mutex::default(),
             versions: AtomicU64::new(0),
             wake: Notify::new(),
+            refused_before: Vec::new(),
         };
         let mut entries: Vec<Entry> = Vec::new();
         for account in &settings.debrid.accounts {
@@ -303,6 +308,8 @@ impl Debrid {
             }
             entries.push(entry);
         }
+        let refused = entries.iter().filter(|e| e.outage.is_some());
+        debrid.refused_before = refused.map(|e| e.config.id).collect();
         debrid.set_up(&entries, |_| true);
         for row in &rows {
             let entry = entries.iter().find(|e| e.config.id == row.id);
@@ -347,7 +354,7 @@ impl Debrid {
     async fn settle_switch(&self, row: &DebridAccount, entry: Option<&Entry>) {
         let reason = match entry {
             None => REMOVED,
-            Some(entry) if !entry.config.enabled => SWITCHED_OFF,
+            Some(entry) if !entry.config.enabled => DISABLED,
             Some(entry) if entry.held && entry.outage.is_none() => UNCONFIRMED,
             Some(_) => return,
         };

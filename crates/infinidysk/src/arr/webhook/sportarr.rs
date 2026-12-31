@@ -256,9 +256,10 @@ async fn sportarr_imports_follow_links_without_releasing_items() {
     );
     assert!(db.item(next.id).await.unwrap().is_some());
 
-    db.rename_owner(arr.id, Some(7), "/data/a.mkv", "/data/before.mkv")
-        .await
-        .unwrap();
+    let owner = db.owners(arr.id).await.unwrap();
+    let owner = owner.iter().find(|o| o.item == first.id).unwrap();
+    let moved = db.refit_owner(arr.id, owner, Some(7), "/data/before.mkv");
+    assert!(moved.await.unwrap());
     assert_eq!(reconcile().await, Vec::<Uuid>::new());
     let owners = db.owners(arr.id).await.unwrap();
     assert!(

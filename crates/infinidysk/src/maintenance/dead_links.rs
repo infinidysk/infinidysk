@@ -312,8 +312,8 @@ fn retired_links(links: &[library::Found]) -> Option<String> {
         String::new()
     };
     Some(format!(
-        "{} library link(s) lead to torrent files that were removed. They stay until you review \
-         them: {}{more}",
+        "{} library link(s) lead to torrent files that were removed. infinidysk never removes \
+         these links. Delete them yourself if you do not need them: {}{more}",
         links.len(),
         named.join(", ")
     ))

@@ -56,8 +56,14 @@ impl HookSecrets {
         Ok(self.load(db, &mut read).await?.get(&arr).cloned())
     }
 
-    /// The secret of `arr`, made on first use and stored before anyone gets it.
-    pub(super) async fn ensure(&self, db: &Db, arr: Uuid) -> Result<String, infinidysk_db::Error> {
+    /// The secret of `arr`, made on first use and stored before anyone gets it. A new one
+    /// takes the place of those of Arrs that are none of `known`, the ones in the settings.
+    pub(super) async fn ensure(
+        &self,
+        db: &Db,
+        arr: Uuid,
+        known: &BTreeSet<Uuid>,
+    ) -> Result<String, infinidysk_db::Error> {
         let mut read = self.read.lock().await;
         let secrets = self.load(db, &mut read).await?;
         if let Some(known) = secrets.get(&arr) {
@@ -68,11 +74,12 @@ impl HookSecrets {
             previous: true,
         };
         let mut next = secrets.clone();
+        next.retain(|id, _| known.contains(id));
         next.insert(arr, new.clone());
         store(db, &next).await?;
+        *self.holders() = next.keys().copied().collect();
         *secrets = next;
         drop(read);
-        self.holders().insert(arr);
         Ok(new.secret)
     }
 

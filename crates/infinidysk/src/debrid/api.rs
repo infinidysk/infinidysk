@@ -30,7 +30,7 @@ pub enum DebridState {
     Unauthorized,
     /// The plan or the account's state does not allow access.
     Plan,
-    /// Its allowance or its slots are used up. Files still play, new torrents wait.
+    /// Its allowance or its slots are used up. Files may still play, new torrents wait.
     Quota,
     /// Switched off in the settings.
     Disabled,
@@ -86,8 +86,8 @@ pub struct DebridUsage {
 #[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct DebridAccountView {
     pub(super) id: Uuid,
-    /// Its name in the settings; empty once removed.
-    pub(super) name: String,
+    /// Its name in the settings; absent once it left them.
+    pub(super) name: Option<String>,
     pub(super) service: DebridService,
     pub(super) state: DebridState,
     /// Why it is not `ready`, and what to do about it, for a person.
@@ -109,7 +109,8 @@ pub struct DebridAccountView {
     /// Files this account serves. All of them are unavailable unless it is `ready` or
     /// `quota`.
     files: i64,
-    /// Files that `GET /api/v1/health/hosted/files` lists.
+    /// Files a person can do something about: lost, back again, or a read of them failed.
+    /// `GET /api/v1/health/hosted/files` also lists those that only wait for another check.
     troubled_files: i64,
     /// When the last complete listing of the account's content ended.
     pub(super) listed_at: Option<i64>,
@@ -159,9 +160,10 @@ impl Debrid {
         let quota = row.filter(|r| {
             r.state == AccountState::Quota && r.retry_at.is_none_or(|at| at > now_ms())
         });
+        let used_up = account.as_ref().and_then(Account::used_up_until);
         let state = if entry.config.enabled {
             match account.as_ref().and_then(Account::suspension) {
-                None if quota.is_some() => DebridState::Quota,
+                None if quota.is_some() || used_up.is_some() => DebridState::Quota,
                 None => DebridState::Ready,
                 Some(Suspension::Unauthorized) => DebridState::Unauthorized,
                 Some(Suspension::Plan) => DebridState::Plan,
@@ -179,11 +181,11 @@ impl Debrid {
             DebridState::Unauthorized => (told(AccountState::Unauthorized), look),
             DebridState::Plan => (told(AccountState::Plan), look),
             DebridState::Checking => (Some(super::UNCONFIRMED.to_owned()), look),
-            DebridState::Quota => (
-                quota.and_then(|r| r.state_reason.clone()),
-                quota.and_then(|r| r.retry_at),
+            DebridState::Quota => quota.map_or_else(
+                || (Some(super::USED_UP.to_owned()), used_up.map(unix_ms)),
+                |r| (r.state_reason.clone(), r.retry_at),
             ),
-            DebridState::Disabled => (Some(super::SWITCHED_OFF.to_owned()), None),
+            DebridState::Disabled => (Some(super::DISABLED.to_owned()), None),
             DebridState::Removed => (Some(super::REMOVED.to_owned()), None),
             DebridState::Ready => (None, None),
         };
@@ -198,7 +200,7 @@ impl Debrid {
         let usage = account.map_or_default(|a| a.usage());
         DebridAccountView {
             id: entry.config.id,
-            name: entry.name.clone(),
+            name: Some(entry.name.clone()),
             service: entry.config.service.into(),
             state,
             reason,
@@ -232,7 +234,7 @@ fn removed(row: &DebridAccount) -> Option<DebridAccountView> {
     let service: infinidysk_debrid::Service = row.service.parse().ok()?;
     Some(DebridAccountView {
         id: row.id,
-        name: String::new(),
+        name: None,
         service: service.into(),
         state: DebridState::Removed,
         reason: Some(super::REMOVED.to_owned()),
@@ -342,6 +344,13 @@ pub async fn post_debrid_test(
         (Some(earlier), id) if id != Some(earlier) && listed(earlier) => {
             Some(super::IN_LIST.to_owned())
         }
+        // Without a plan the service answers this question and refuses everything about
+        // torrents. An account that serves goes on until it is refused: a renewal can show late.
+        _ if !profile.paid => Some(format!(
+            "The token is right, but this account has no paid plan. {} gives no access to \
+             torrents without one.",
+            service.title()
+        )),
         _ => None,
     };
     let removed = earlier.filter(|&id| error.is_none() && !listed(id));
@@ -386,7 +395,7 @@ pub async fn post_debrid_reconnect(
     };
     let before = find(debrid.view().await?)?;
     if before.state == DebridState::Disabled {
-        return Err(Fail::Conflict(super::SWITCHED_OFF.to_owned()));
+        return Err(Fail::Conflict(super::DISABLED.to_owned()));
     }
     // A caller that goes away must not leave the account half resumed.
     let look = {

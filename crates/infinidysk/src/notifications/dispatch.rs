@@ -824,8 +824,8 @@ impl Worker {
                         self.status.discard(1);
                         continue;
                     }
-                    // A committed job only ever has one outcome. Health and provider
-                    // transitions can recur for the same id after a recovery.
+                    // Each import result has an id of its own and is told once. Health and
+                    // provider transitions can recur for the same id after a recovery.
                     let imports = match event {
                         Event::ImportFailed => Some(&mut failures),
                         Event::ImportCompleted => Some(&mut completions),
@@ -1363,7 +1363,7 @@ mod tests {
         );
         assert_eq!(
             body["message"],
-            "3 files imported from 2 NZBs.\n• job 1 — tv · 1.2 GB · 2 files\n• job 2 — tv · 1.2 GB · 1 file"
+            "3 files imported from 2 downloads.\n• job 1 — tv · 1.2 GB · 2 files\n• job 2 — tv · 1.2 GB · 1 file"
         );
         assert_eq!(app.status().dropped, 0);
         app.configure(&[]);
@@ -1466,7 +1466,7 @@ mod tests {
         assert!(imports[4].get("files").is_none());
         assert_eq!(
             body["message"],
-            "5 imports failed.\n• job 1 — tv · 1.2 GB · Missing articles.\n• Unnamed NZB — tv · 1.2 GB · Missing articles.\n• job 2 — tv · 1.2 GB · Missing articles.\n… and 2 more"
+            "5 imports failed.\n• job 1 — tv · 1.2 GB · Missing articles.\n• Unnamed import — tv · 1.2 GB · Missing articles.\n• job 2 — tv · 1.2 GB · Missing articles.\n… and 2 more"
         );
         assert!(!raw.contains("placeholder-password"));
         let retry = timeout(Duration::from_secs(5), received.recv())

@@ -922,12 +922,12 @@
       "delete": "Delete files",
       "deleted_one": "Deleted {{count, number}} file",
       "deleted_other": "Deleted {{count, number}} files",
-      "description": "These Arrs no longer list many files they imported from here. That is more than 5% of their files at once, so nothing was deleted. Confirm to delete the files the Arr still lacks, or keep them all.",
       "found": "Found {{time}}",
       "keep_all": "Keep all",
       "lacks_one": "{{arr}} lacks {{missing, number}} of {{count, number}} file",
       "lacks_other": "{{arr}} lacks {{missing, number}} of {{count, number}} files",
-      "title": "Library cleanup on hold"
+      "title": "Library cleanup on hold",
+      "why": "These Arrs no longer list some files they imported from here. Nothing was deleted, because it is more than 5% of the Arr's files, or because part of its library cannot be seen from here. Confirm to delete the files the Arr still lacks, or keep them all."
     },
     "rejected": {
       "expires": "Expires",
@@ -967,7 +967,7 @@
     "check": {
       "button": "Check access",
       "cost": "Asks {{service}} about this file and reads up to {{size}} of it. That counts as traffic of your account.",
-      "cost_unknown": "Asks {{service}} about this file and reads a little of it. That counts as traffic of your account.",
+      "cost_unknown": "Asks the service about this file and reads a little of it. That counts as traffic of your account.",
       "done_at": "Checked at {{time}}.",
       "running": "Checking. This can take up to 45 seconds.",
       "unchanged": "Checked at {{time}}, nothing changed."
@@ -978,7 +978,7 @@
       "failed_left": "{{time}}, {{size}} of it still unread",
       "missed": "Not there since",
       "read": "Last good read",
-      "seen": "Last answer from {{service}}"
+      "seen": "Last answer from the service"
     },
     "listed": "last checked {{time}}",
     "next": {
@@ -1003,6 +1003,7 @@
     "title": "Torrent files"
   },
   "kept": {
+    "arr_gone": "The Arr that it waits for is no longer in the settings. The wait began {{time}}.",
     "end": "Stop keeping it",
     "end_title": "Stop keeping this file?",
     "end_torrent": "infinidysk no longer waits for the new file. This one stays until a cleanup finds that nothing uses it. Make sure that the new file plays first.",
@@ -1013,7 +1014,6 @@
     "overdue_one": "{{count, number}} file still waits for its replacement",
     "overdue_other": "{{count, number}} files still wait for their replacements",
     "overdue_about": "infinidysk has waited for more than a day to confirm their new files, and keeps the old ones until then. Open a file to stop keeping it.",
-    "removed_arr": "An Arr that is no longer in the settings",
     "title": "Kept until its replacement is confirmed",
     "until": "infinidysk keeps this file until the new one is confirmed. If the new file already plays, you can stop keeping this one.",
     "why": {
@@ -1698,7 +1698,9 @@
       "health_action_needed": "Also when a debrid service no longer serves a torrent file.",
       "health_recovered": "Also when a debrid service has a lost torrent file again.",
       "provider_recovered": "Also when a debrid account works again.",
-      "provider_unavailable": "Also when a debrid account cannot be used."
+      "provider_unavailable": "Also when a debrid account cannot be used.",
+      "queue_import_completed": "Also when a torrent is ready.",
+      "queue_import_failed": "Also when a torrent fails after it was accepted. A refused torrent sends nothing."
     },
     "events_one": "{{count, number}} event",
     "events_other": "{{count, number}} events",
@@ -1874,8 +1876,8 @@
     "attention": {
       "action_needed_one": "{{count, number}} file needs action",
       "action_needed_other": "{{count, number}} files need action",
-      "arr_issues_one": "{{count, number}} download needs you in the Arr before it can import",
-      "arr_issues_other": "{{count, number}} downloads need you in the Arr before they can import",
+      "arr_needs_you_one": "{{count, number}} download needs you in the Arr",
+      "arr_needs_you_other": "{{count, number}} downloads need you in the Arr",
       "debrid_checking_one": "{{name}} did not answer yet, so {{count, number}} file cannot be played",
       "debrid_checking_other": "{{name}} did not answer yet, so {{count, number}} files cannot be played",
       "debrid_no_access": "The plan of {{name}} gives no access",
@@ -1884,9 +1886,9 @@
       "debrid_plan_other": "The plan of {{name}} gives no access. {{count, number}} files cannot be played",
       "debrid_removed_one": "{{count, number}} file cannot be played because its {{service}} account was removed",
       "debrid_removed_other": "{{count, number}} files cannot be played because their {{service}} account was removed",
-      "debrid_token": "{{name}} rejected the API token",
-      "debrid_token_files_one": "{{name}} rejected the API token. {{count, number}} file cannot be played",
-      "debrid_token_files_other": "{{name}} rejected the API token. {{count, number}} files cannot be played",
+      "debrid_token": "The API token of {{name}} does not work",
+      "debrid_token_files_one": "The API token of {{name}} does not work. {{count, number}} file cannot be played",
+      "debrid_token_files_other": "The API token of {{name}} does not work. {{count, number}} files cannot be played",
       "not_mounted": "Not mounted",
       "not_mounted_reason": "Not mounted: <reason>{{reason}}</reason>",
       "provider_paused": "{{name}} is paused for {{seconds}} s after errors",
@@ -2899,8 +2901,8 @@
       "downloads": "Downloads",
       "in_arr_one": "{{count, number}} in {{arr}}",
       "in_arr_other": "{{count, number}} in {{arr}}",
-      "title_one": "{{count, number}} download needs you in the Arr before it can import",
-      "title_other": "{{count, number}} downloads need you in the Arr before they can import"
+      "needs_you_one": "{{count, number}} download needs you in the Arr",
+      "needs_you_other": "{{count, number}} downloads need you in the Arr"
     },
     "jobs_size_one": "{{count, number}} job · {{size}}",
     "jobs_size_other": "{{count, number}} jobs · {{size}}",
@@ -3953,11 +3955,6 @@
     "last_call": "Last call {{time}}",
     "locked": "Torrent logins are set by environment variables and cannot be changed here.",
     "logins": "Torrent logins",
-    "no_account": {
-      "action": "Set up debrid",
-      "description": "Torrents need a TorBox or Real-Debrid account. Add one first, then make a login for each Arr here.",
-      "title": "No debrid account yet"
-    },
     "none": "No logins yet. Add one for each Arr, then add infinidysk there as a qBittorrent download client.",
     "password": "Password",
     "policy": {
@@ -4014,7 +4011,8 @@
     "unused": "No Arr uses it yet",
     "used_by": "Used by {{arrs}}",
     "username": "Username",
-    "view": "View the login of {{name}}"
+    "view": "View the login of {{name}}",
+    "without_account": "With a TorBox or Real-Debrid account, Sonarr and Radarr can send torrents here too. Add one under <settings_link>Debrid</settings_link>."
   },
   "torrents": {
     "account_removed": "removed account",
@@ -4070,7 +4068,6 @@
       "policy": "Downloads",
       "refused_client": "Nothing was started. Sonarr and Radarr try another release after a refusal, and do not show this reason.",
       "refused_in_account": "It is in your {{service}} account now. Remove it there only if no file in your library plays from it.",
-      "refused_policy": "This login may not start downloads. You can change that on the <settings_link>Download client</settings_link> page.",
       "seeds": "Seeds",
       "title": "Torrent"
     },
@@ -4097,11 +4094,13 @@
     "progress": "Download progress",
     "remove": {
       "finished": "It leaves this list, and the Arr no longer sees it. Files in your library stay.",
+      "finished_by_hand": "It leaves this list. Files in your library stay.",
       "running": "infinidysk stops working on it, and the Arr no longer sees it. A download that already runs at {{service}} keeps running there until you remove it there.",
+      "running_by_hand": "infinidysk stops working on it. A download that already runs at {{service}} keeps running there until you remove it there.",
+      "running_unknown": "infinidysk stops working on it. A download that already runs at the debrid service keeps running there until you remove it there.",
       "title": "Remove this torrent?"
     },
     "resume_all": "Resume torrents",
-    "service": "the service",
     "state": {
       "adding": "Adding to the account",
       "cancelled": "Cancelled",

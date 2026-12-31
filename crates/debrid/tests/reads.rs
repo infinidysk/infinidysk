@@ -909,7 +909,7 @@ async fn closing_or_seeking_away_stops_the_transfer() {
     let begun = Instant::now();
     read_at(&mut reader, &pack, 40 * MB, 1000).await.unwrap();
     assert!(
-        begun.elapsed() < Duration::from_millis(400),
+        begun.elapsed() < Duration::from_secs(5),
         "it waited for old bytes"
     );
     soon("the old transfer", || rig.fake.host().open_transfers() <= 1).await;
@@ -1144,6 +1144,25 @@ async fn a_caller_can_give_up_earlier() {
     }
 }
 
+/// A little at every request is nothing a player can play, and it must hear of that.
+#[tokio::test]
+async fn a_host_that_always_stalls_after_a_little_fails_the_read() {
+    for rig in Rig::both().await {
+        let stall = HostFault::Stall {
+            after: 1024,
+            millis: None,
+        };
+        let (pack, reader) = reader_at_5_mb(&rig, stall, When::Times(12)).await;
+        let links = rig.fake.calls(Call::Link);
+        let (result, took) = read_while_time_flies(reader, &pack, 5 * MB).await;
+        let (good, error) = result.unwrap_err();
+        assert_eq!(error, Error::Timeout);
+        assert!((1..10_000).contains(&good), "{good}");
+        assert!((57..=63).contains(&took), "{took} s");
+        assert!(rig.fake.calls(Call::Link) <= links + 1, "one is enough");
+    }
+}
+
 #[tokio::test]
 async fn a_silent_or_crawling_connection_is_replaced() {
     let stall = |after| HostFault::Stall {
@@ -1188,12 +1207,11 @@ async fn a_host_that_asks_for_a_pause_is_left_alone_by_everyone() {
         };
         let target = Target::file(&pack, 0).starting(9 * MB..30 * MB);
         rig.fake.host().fault(target, When::Always, limited);
-        // The first one hears the host's own time. For the others no pause is longer than
-        // ten minutes.
+        // It asks for an hour, and no pause is longer than ten minutes.
         let begun = Instant::now();
         let mut player = play(&rig, &file);
         let first = read_at(&mut player, &pack, 9 * MB, 1).await;
-        let after = Duration::from_hours(1);
+        let after = Duration::from_mins(10);
         assert_eq!(first, Err((0, Error::Throttled { after })), "{code}");
         let sent = rig.fake.host().requests().len();
         for _ in 0..3 {

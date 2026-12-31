@@ -171,9 +171,10 @@ fn success(detail: &str, data: Value) -> Reply {
     Reply::json(200, envelope(true, None, detail, data))
 }
 
-/// Documented: a missing item is a 404 that calls itself a success.
+/// Documented: a missing item is a 404 that calls itself a success. Measured: its data is an
+/// empty object.
 fn nothing(detail: &str) -> Reply {
-    let body = envelope(true, Some("ITEM_NOT_FOUND"), detail, Value::Null);
+    let body = envelope(true, Some("ITEM_NOT_FOUND"), detail, json!({}));
     Reply::json(404, body)
 }
 

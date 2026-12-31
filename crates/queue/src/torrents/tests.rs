@@ -98,6 +98,8 @@ const QUICK: Timing = Timing {
     held: Duration::from_millis(50),
     full: Duration::from_millis(300),
     between_adds: Duration::from_millis(20),
+    sample: Duration::from_mins(2),
+    copy: Duration::from_mins(5),
 };
 
 const ACCOUNT: Uuid = Uuid::from_u128(7);
@@ -353,7 +355,11 @@ struct Rig {
     dir: TempDir,
     /// Whether jobs are handed off as files, and below which folder.
     files: Arc<Files>,
+    /// What the application was told for its notifications.
+    reports: Arc<Mutex<Vec<Report>>>,
 }
+
+type Report = (JobId, String, Result<usize, &'static str>);
 
 impl Rig {
     async fn new(database: Database, mut options: Options) -> Self {
@@ -366,6 +372,7 @@ impl Rig {
             packs: Arc::default(),
             dir: tempfile::tempdir().unwrap(),
             files: Arc::new(Files(Mutex::new(None))),
+            reports: Arc::default(),
         };
         let service = rig.service().as_str();
         let digest = "0123456789abcdef".repeat(4);
@@ -441,7 +448,12 @@ impl Rig {
             enabled: true,
         }]);
         assert!(accounts.get(ACCOUNT).unwrap().resume());
-        let queue = Arc::new(Queue::new(self.db().clone(), Arc::new(client)));
+        let reports = Arc::clone(&self.reports);
+        let queue = Queue::new(self.db().clone(), Arc::new(client));
+        let queue = Arc::new(queue.with_import_observer(move |report| {
+            let ended = (report.id, report.name.to_owned(), report.result);
+            reports.lock().unwrap().push(ended);
+        }));
         queue.set_handoff(Arc::clone(&self.files) as _);
         let reader = Arc::new(Reads {
             db: self.db().clone(),

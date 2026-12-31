@@ -758,7 +758,7 @@ function Debrid() {
             <TableRow key={a.id}>
               <TableCell className="w-full max-w-0">
                 <Status tone={accountTones[a.state]} className="max-w-full min-w-0">
-                  <span className="truncate font-medium" title={a.name}>
+                  <span className="truncate font-medium" title={a.name ?? undefined}>
                     {a.name}
                   </span>
                   <span className="sr-only">{t(accountStates[a.state])}</span>

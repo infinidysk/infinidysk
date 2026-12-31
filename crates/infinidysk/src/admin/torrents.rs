@@ -133,6 +133,7 @@ pub(super) struct TorrentJobView {
     account: Option<Uuid>,
     /// The account's name in the settings; absent once it left them.
     account_name: Option<String>,
+    /// The service of that account, also after it left the settings.
     service: Option<DebridService>,
     /// Whether the service may download what it does not hold.
     downloads: bool,
@@ -165,8 +166,13 @@ struct Around {
 impl Around {
     async fn read(admin: &Admin, jobs: &[TorrentJob]) -> Result<Self, Fail> {
         let settings = admin.config.read().await.settings().clone();
-        // What an account does now says nothing about a job that ended.
-        let accounts = if jobs.iter().any(|job| job.state.is_active()) {
+        let known = |id| settings.debrid.accounts.iter().any(|a| a.id == id);
+        // What an account does now says nothing about a job that ended. Its row still names
+        // the service of one that left the settings.
+        let accounts = if jobs
+            .iter()
+            .any(|job| job.state.is_active() || !known(job.account))
+        {
             admin.queue.db().debrid_accounts().await?
         } else {
             Vec::new()
@@ -178,6 +184,15 @@ impl Around {
     fn account(&self, job: &TorrentJob) -> Option<&crate::config::DebridAccount> {
         let mut accounts = self.settings.debrid.accounts.iter();
         accounts.find(|account| account.id == job.account)
+    }
+
+    /// The service of `job`, also after its account left the settings.
+    fn service(&self, job: &TorrentJob) -> Option<DebridService> {
+        self.account(job).map(|a| a.service).or_else(|| {
+            let row = self.accounts.iter().find(|row| row.id == job.account)?;
+            let service: infinidysk_debrid::Service = row.service.parse().ok()?;
+            Some(service.into())
+        })
     }
 
     /// What keeps an unfinished job from getting any further, whatever it last said itself,
@@ -246,7 +261,7 @@ impl Around {
             client: client.map(|c| c.name.clone()),
             account: (!job.account.is_nil()).then_some(job.account),
             account_name: account.map(|a| a.name.clone()),
-            service: account.map(|a| a.service),
+            service: self.service(&job),
             downloads: job.downloads,
             total_bytes: job.total_bytes,
             done_bytes: job.done_bytes,
@@ -415,10 +430,10 @@ async fn details(admin: &Admin, id: Uuid) -> Result<TorrentDetails, Fail> {
         .map(|file| (file.path, file.item.0))
         .collect();
     let around = Around::read(admin, std::slice::from_ref(&job)).await?;
-    let service = around.account(&job).map(|account| account.service);
+    let service = around.service(&job);
     let (named, files) = layout.map_or_default(|mut layout| {
         // A service lists them in any order, and Real-Debrid leaves out the torrent's name.
-        // Without the account, a folder that every file shares is taken for it.
+        // Of a service nobody knows, a folder that every file shares is taken for it.
         let named = layout.indexed || {
             layout.files.sort_by(|a, b| a.path.cmp(&b.path));
             let mut tops = layout.files.iter().map(|file| file.path.first());
@@ -660,7 +675,23 @@ async fn added(
             // about downloads makes no difference any more.
             let job = &submitted.job;
             let other = job.state.is_active() && job.downloads != downloads;
-            let stuck = submitted.existing && (job.state == Stored::Failed || other);
+            // Also when only its files went and the empty folder is still there.
+            let files = admin.queue.db().torrent_job_files(job.id);
+            let deleted = submitted.existing
+                && job.state == Stored::Completed
+                && files.await.is_ok_and(|files| files.is_empty());
+            let stuck = if !submitted.existing {
+                None
+            } else if job.state == Stored::Failed {
+                Some(
+                    "This torrent failed before. Retry it in the list, or remove it there \
+                     first to add it again.",
+                )
+            } else if deleted {
+                Some("Its files were deleted. Remove it from the list first to add it again.")
+            } else {
+                other.then_some("Remove it from the list first to add it with this choice.")
+            };
             return AddResult {
                 outcome: if submitted.existing {
                     AddOutcome::Existing
@@ -669,9 +700,7 @@ async fn added(
                 },
                 name: Some(submitted.job.name),
                 job: Some(submitted.job.id.0),
-                error: stuck.then(|| {
-                    "Remove it from the list first to add it with this choice.".to_owned()
-                }),
+                error: stuck.map(str::to_owned),
             };
         }
         Err(error) => error,

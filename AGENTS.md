@@ -85,7 +85,7 @@ The maintainer's Rust rules are in the private [`hoivikaj/rust-skills`](https://
 - `unsafe` only in crates that need it for FFI or SIMD intrinsics (today only yEnc), which opt in with `#![allow(unsafe_code)]`; every block needs a `// SAFETY:` comment (enforced by clippy).
 - No `unwrap` / `expect` outside tests and provably infallible cases (state the proof in the `expect` message).
 - `thiserror` in library crates, `anyhow` only at the binary edge.
-- `tracing` with structured fields. Never log secrets (provider passwords, API keys, WebDAV credentials).
+- `tracing` with structured fields. Never log secrets (provider passwords, API keys, WebDAV credentials, debrid tokens, delivery links of a debrid service, torrent logins, tracker passkeys).
 - Encode streaming lifecycle invariants as types and `Drop` guards, not conventions (see `infinidysk-crates`).
 - A new lock-free state machine whose correctness depends on what another thread does at the same time (a flag one thread sets and another acts on, several atomics that must agree) gets a loom model in a `loom_models.rs` child module. `crates/nntp/src/downloads/loom_models.rs` shows the pattern and the command. Independent counters and telemetry need none.
 - Tests use deterministic generated data, a loopback NNTP server and the simulated debrid services in `testkit`. Never require live Usenet providers or debrid accounts in CI.

@@ -135,17 +135,19 @@ pub(super) async fn name(outputs: Vec<Output>, release: &str, limit: usize) -> V
 /// The first `limit` of `outputs`, with a ` (n)` suffix for duplicate paths.
 pub(crate) async fn unique<T: Candidate>(outputs: Vec<T>, limit: usize) -> Vec<T> {
     let mut taken = HashSet::new();
+    // For each path before its suffix, the last number tried: all up to that are taken.
+    let mut last: HashMap<String, u32> = HashMap::new();
     let mut out = Vec::new();
     for mut output in outputs.into_iter().take(limit) {
         tokio::task::consume_budget().await;
         let base = output.path().last().cloned().unwrap_or_default();
-        let mut n = 1;
+        let n = last.entry(fold(&output.path().join("/"))).or_insert(1);
         // Case-insensitive, as Windows clients see the tree.
         while !taken.insert(fold(&output.path().join("/"))) {
             tokio::task::consume_budget().await;
-            n += 1;
+            *n += 1;
             if let Some(file) = output.path_mut().last_mut() {
-                *file = numbered(&base, n);
+                *file = numbered(&base, *n);
             }
         }
         out.push(output);
@@ -226,5 +228,45 @@ async fn deobfuscate(outputs: &mut [Output], release: &str) {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A path that counts how often it was changed.
+    struct Named([String; 1], usize);
+
+    impl Candidate for Named {
+        fn path(&self) -> &[String] {
+            &self.0
+        }
+
+        fn path_mut(&mut self) -> &mut [String] {
+            self.1 += 1;
+            &mut self.0
+        }
+
+        fn size(&self) -> u64 {
+            0
+        }
+    }
+
+    #[tokio::test]
+    async fn equal_names_are_numbered_without_counting_up_each_time() {
+        let mut names = vec!["A (3).mkv", "a.mkv", "a (2).mkv", "B"];
+        names.extend(["A.mkv", "a.MKV", "a (2).mkv", "b", "a.mkv"]);
+        names.resize(1_000, "a.mkv");
+        let named = names.iter().map(|&name| Named([name.to_owned()], 0));
+        let named = unique(named.collect(), usize::MAX).await;
+        let got: Vec<&str> = named.iter().map(|n| n.0[0].as_str()).collect();
+        let first = ["A (3).mkv", "a.mkv", "a (2).mkv", "B"];
+        let later = ["A (4).mkv", "a (5).MKV", "a (2) (2).mkv", "b (2)"];
+        assert_eq!(got[..4], first);
+        assert_eq!(got[4..8], later);
+        assert_eq!((got[8], got[999]), ("a (6).mkv", "a (997).mkv"));
+        let changed: usize = named.iter().map(|n| n.1).sum();
+        assert!(changed <= 1_002, "{changed}");
     }
 }

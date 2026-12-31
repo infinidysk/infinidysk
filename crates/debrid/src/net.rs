@@ -76,11 +76,16 @@ fn builder() -> ClientBuilder {
 }
 
 pub(crate) fn api_client() -> Result<Client, Error> {
-    builder().build().map_err(|_| no_client())
+    builder().build().map_err(|error| no_client(&error))
 }
 
-fn no_client() -> Error {
-    Error::unavailable("the HTTP client could not start")
+/// Says the innermost cause, such as missing CA certificates.
+fn no_client(error: &reqwest::Error) -> Error {
+    let mut cause: &dyn std::error::Error = error;
+    while let Some(inner) = cause.source() {
+        cause = inner;
+    }
+    Error::unavailable(format!("the HTTP client could not start: {cause}"))
 }
 
 /// Why no byte came, and what may help.
@@ -164,7 +169,7 @@ impl HostLimit {
 
     /// The host asked everyone to wait.
     fn pause(&self, host: &str, after: Duration) {
-        if self.gate.pause(after.min(MAX_PAUSE)) && after >= LONG {
+        if self.gate.pause(after) && after >= LONG {
             Self::warn(host, "it asked for a pause", after);
         }
     }
@@ -229,7 +234,7 @@ impl Hosts {
             })
             .pool_idle_timeout(IDLE)
             .build()
-            .map_err(|_| no_client())?;
+            .map_err(|error| no_client(&error))?;
         *http = Some(client.clone());
         drop(http);
         Ok(client)
@@ -500,8 +505,8 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         at.duration_since(std::time::SystemTime::now())
             .unwrap_or_default()
     };
-    // At once is what brought the refusal.
-    Some(after.max(Duration::from_secs(1)))
+    // At once is what brought the refusal, and a huge value overflows the clock.
+    Some(after.clamp(Duration::from_secs(1), MAX_PAUSE))
 }
 
 /// The error for a request without a usable answer. Nothing of `error` is kept, as its
@@ -601,8 +606,6 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         || a >= 224
         // Shared address space (CGNAT), 100.64.0.0/10.
         || (a == 100 && b & 0xc0 == 64)
-        // Benchmarking, 198.18.0.0/15.
-        || (a == 198 && b & 0xfe == 18)
         // IETF protocol assignments, 192.0.0.0/24.
         || (a == 192 && b == 0 && c == 0))
 }
@@ -663,6 +666,8 @@ mod tests {
         for public in [
             "1.1.1.1",
             "100.128.0.1",
+            // A home proxy that answers every name with an address of its own.
+            "198.18.0.5",
             "2606:4700::1111",
             "::ffff:1.1.1.1",
         ] {
@@ -754,6 +759,14 @@ mod tests {
     }
 
     #[test]
+    fn a_client_that_cannot_start_says_why() {
+        let error = Client::builder().user_agent("a\nb").build().unwrap_err();
+        let inner = std::error::Error::source(&error).unwrap().to_string();
+        let said = no_client(&error).to_string();
+        assert!(said.ends_with(&inner) && said.contains("start: "), "{said}");
+    }
+
+    #[test]
     fn retry_after_takes_seconds_and_dates() {
         let after = |value: String| {
             let mut headers = HeaderMap::new();
@@ -769,5 +782,6 @@ mod tests {
         let second = Some(Duration::from_secs(1));
         assert_eq!(after(httpdate::fmt_http_date(past)), second);
         assert_eq!(after("0".into()), second);
+        assert_eq!(after(u64::MAX.to_string()), Some(MAX_PAUSE));
     }
 }

@@ -364,14 +364,8 @@ impl Qbit {
             }
             Err(refused) => {
                 self.warn_login(&caller, refused);
-                match refused {
-                    sessions::Refused::Credentials => REFUSED.into_response(),
-                    sessions::Refused::Blocked => (
-                        StatusCode::FORBIDDEN,
-                        "Too many failed logins. Try again later.",
-                    )
-                        .into_response(),
-                }
+                // Not why: unknown names are blocked together, so that tells which exist.
+                REFUSED.into_response()
             }
         }
     }
@@ -664,28 +658,27 @@ impl Qbit {
                 Ok(form) => self.take(&client, form).await,
                 Err(error) => Err(Refusal::Asked(error.to_string())),
             };
-            let new = match &taken {
-                Ok(taken) if !taken.existing => Some(taken.job.id),
-                _ => None,
-            };
-            let answer = match taken {
+            let answer = match &taken {
                 Ok(_) => "Ok.".into_response(),
                 Err(Refusal::Kept) => REFUSED.into_response(),
                 Err(Refusal::Asked(reason)) => {
                     tracing::warn!(client = %client.id, %reason, "torrent refused");
                     REFUSED.into_response()
                 }
-                Err(Refusal::Db(error)) => failed(&error),
+                Err(Refusal::Db(error)) => failed(error),
             };
             // An app that hung up counts the grab as failed and takes another release.
             if reply.send(answer).is_err()
-                && let Some(job) = new
+                && let Ok(taken) = taken
             {
-                tracing::warn!(%job, reason = "the app stopped waiting for the answer",
-                    "torrent cancelled");
-                let _writing = self.db().write_permit().await;
-                if let Err(error) = self.torrents.detach(client.id, &[job]).await {
-                    tracing::warn!(%job, reason = %error, "could not cancel a torrent");
+                let job = taken.job.id;
+                match self.torrents.take_back(client.id, &taken).await {
+                    Ok(true) => tracing::warn!(%job,
+                        reason = "the app stopped waiting for the answer", "torrent cancelled"),
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%job, reason = %error, "could not cancel a torrent");
+                    }
                 }
             }
         });
@@ -721,9 +714,18 @@ impl Qbit {
         let job = &taken.job;
         // The app looks for its download in the category it asked for, and would wait for one
         // that is not there or never finishes.
-        if taken.existing && (job.category != category || job.state == TorrentState::Failed) {
-            let reason = "This torrent is already in another category or has failed. Remove it \
-                          there first.";
+        // Its files can go without its folder.
+        let ended = match job.state {
+            TorrentState::Failed => true,
+            TorrentState::Completed if taken.existing => {
+                let files = self.queue.db().torrent_job_files(job.id).await;
+                files.map_err(Refusal::Db)?.is_empty()
+            }
+            _ => false,
+        };
+        if taken.existing && (job.category != category || ended) {
+            let reason = "This torrent is already in another category, has failed or lost its \
+                          files. Remove it there first.";
             let refused = self.torrents.refuse(new, reason.to_owned()).await;
             return Err(refusal(refused));
         }
