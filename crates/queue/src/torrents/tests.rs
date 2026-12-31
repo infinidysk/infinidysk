@@ -97,6 +97,7 @@ const QUICK: Timing = Timing {
     stall: Duration::from_secs(20),
     held: Duration::from_millis(50),
     full: Duration::from_millis(300),
+    between_adds: Duration::from_millis(20),
 };
 
 const ACCOUNT: Uuid = Uuid::from_u128(7);
@@ -538,8 +539,8 @@ impl Torrents {
                 "stuck: {job:?}"
             );
             // The submission may still be at it.
-            if let Some(_working) = self.busy.take([id]) {
-                self.drive(job, None, None).await;
+            if let Some(working) = self.busy.take([id]) {
+                working.run(self.drive(job, None, None)).await;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -569,7 +570,7 @@ impl Torrents {
 
     /// Waits until no task works on a job any more.
     async fn at_rest(&self) {
-        while !self.busy.ids().is_empty() {
+        while !self.busy.jobs().is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -589,16 +590,14 @@ impl Torrents {
     /// Settles what ended jobs left open, as the worker does in its rounds.
     async fn settle_all(&self) {
         let started = Instant::now();
-        while !self
-            .db
-            .unsettled_torrents(i64::MAX)
-            .await
-            .unwrap()
-            .is_empty()
-        {
-            assert!(started.elapsed() < Duration::from_secs(10), "unsettled");
+        loop {
             // A change that was just sent has a minute to be answered.
-            self.settle_ended(i64::MAX).await;
+            let open = self.db.unsettled_torrents(i64::MAX).await.unwrap();
+            if open.is_empty() {
+                return;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "{open:?}");
+            self.settle_ended(open).await;
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }

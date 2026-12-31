@@ -453,6 +453,43 @@ async fn an_ended_plan_suspends_until_it_is_renewed() {
 }
 
 #[tokio::test]
+async fn neither_a_look_nor_a_new_token_lifts_an_unpaid_plan() {
+    let rig = Rig::new().await;
+    let (running, mut settings) = with_account(&rig).await;
+    // Nobody takes note of the suspension before the look does.
+    running.task.abort();
+    rig.torbox.set_subscribed(false);
+    running.account(MAIN).page(None).await.unwrap_err();
+    let unpaid = Look::Suspended(UNPAID.to_owned());
+    assert_eq!(running.debrid.look(MAIN, true).await, unpaid);
+
+    rig.torbox.log_in("placeholder-new", 1);
+    let retoken = |token: &'static str| {
+        move |s: &mut Settings| s.debrid.accounts[0].token = Secret(token.to_owned())
+    };
+    running
+        .save(&mut settings, retoken("placeholder-new"))
+        .await
+        .unwrap();
+    assert_eq!(running.account(MAIN).suspension(), Some(Suspension::Plan));
+    let row = rig.row(MAIN).await;
+    assert_eq!(
+        (row.state, row.state_reason.as_deref()),
+        (AccountState::Plan, Some(UNPAID))
+    );
+    assert_eq!(rig.log.count("the debrid account works again"), 0);
+    rig.torbox.set_subscribed(true);
+    rig.torbox.log_in("placeholder-newer", 1);
+    running
+        .save(&mut settings, retoken("placeholder-newer"))
+        .await
+        .unwrap();
+    assert_eq!(running.account(MAIN).suspension(), None);
+    assert_eq!(rig.log.count("the debrid account works again"), 1);
+    assert_eq!(rig.log.count("a debrid account is suspended"), 1);
+}
+
+#[tokio::test]
 async fn a_refusal_keeps_the_words_of_the_service() {
     let rig = Rig::new().await;
     let token = rig.real_debrid.token();
@@ -562,6 +599,9 @@ async fn a_state_the_database_refuses_is_stored_later() {
     assert_eq!(rig.row(MAIN).await.state, AccountState::Disabled);
     assert!(!is_due(&rig.db, job).await);
     accept().await;
+    // It takes no other answer of the service.
+    rig.torbox
+        .fault(Call::User, When::Always, ApiFault::Status(502));
     skip(HELD).await;
     running
         .viewed(MAIN, |v| v.state == DebridState::Ready && v.since.is_some())
@@ -757,10 +797,65 @@ async fn a_start_trusts_only_the_token_that_was_confirmed() {
     running
         .viewed(MAIN, |v| v.reason.as_deref() == Some(OTHER_USER))
         .await;
+    // That is not the state of the token that was confirmed.
+    let row = rig.row(MAIN).await;
+    assert_eq!(
+        (row.state, row.state_reason.as_deref()),
+        (AccountState::Disabled, Some(OTHER_USER))
+    );
+    drop(running);
+    down();
+    settings.debrid.accounts[0].token = Secret("placeholder-new".to_owned());
+    let running = rig.start(&settings, true).await;
+    running.viewed(MAIN, |v| v.unanswered.is_some()).await;
+    let view = running.view(MAIN).await;
+    assert_eq!(view.state, DebridState::Checking);
+    assert_eq!(view.reason.as_deref(), Some(UNCONFIRMED));
+    rig.torbox.clear_faults();
+    rig.torbox.log_in("placeholder-new", 1);
+    skip(HELD).await;
+    running.until(MAIN, None).await;
+    drop(running);
+
+    // A state without a reason still says what to do.
+    let plan = AccountState::Plan;
+    let stored = rig
+        .db
+        .set_debrid_account_state(MAIN, plan, None, None, now_ms());
+    stored.await.unwrap();
+    down();
+    let running = rig.start(&settings, true).await;
+    let reason = running.view(MAIN).await.reason;
+    assert_eq!(reason, Some(refused(Service::TorBox, plan)));
+    drop(running);
+    rig.torbox.clear_faults();
+
+    // The id belongs to an account at the other service, which gets no token of this one.
+    let mut moved = settings.clone();
+    moved.debrid.accounts[0].service = DebridService::RealDebrid;
+    let running = rig.start(&moved, true).await;
+    running
+        .viewed(MAIN, |v| {
+            v.reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("This id belongs to a TorBox account."))
+        })
+        .await;
+    assert_eq!(rig.real_debrid.calls(Call::User), 0);
+    drop(running);
+
+    // Two entries of one user.
+    let mut twice = settings.clone();
+    let token = settings.debrid.accounts[0].token.0.clone();
+    let twin = account(OTHER, DebridService::TorBox, &token);
+    twice.debrid.accounts.push(twin);
+    let running = rig.start(&twice, true).await;
+    running
+        .viewed(OTHER, |v| v.reason.as_deref() == Some(TWICE))
+        .await;
     drop(running);
 
     // The user is known, but the variable gives the account another id.
-    rig.torbox.log_in("placeholder-other", 1);
     settings.debrid.accounts[0].id = OTHER;
     let running = rig.start(&settings, true).await;
     running.until(OTHER, Some(Suspension::Unauthorized)).await;

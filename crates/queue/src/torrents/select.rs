@@ -7,8 +7,10 @@ use infinidysk_core::torrent::{Manifest, ManifestFile};
 use infinidysk_core::{media, name::fold};
 use infinidysk_debrid::Service;
 
-use crate::handoff::{MAX_SUBTITLE_BYTES, is_subtitle};
-use crate::import::{Candidate, filter, name, require};
+use crate::handoff::is_subtitle;
+use crate::import::{
+    Candidate, filter, in_sample_folder, is_named_sample, numbered, require, unique,
+};
 use crate::names::{self, Kind};
 
 /// What decides about the files of one job.
@@ -20,8 +22,6 @@ pub(super) struct Policy<'a> {
     pub(super) kinds: &'a [media::Kind],
     /// Extra filename globs to drop.
     pub(super) blocklist: &'a [String],
-    /// Names obfuscated files.
-    pub(super) release: &'a str,
 }
 
 /// A file to publish.
@@ -56,9 +56,13 @@ pub(super) struct Choice {
     /// Places in [`Manifest::files`] the service has to fetch. It can be more than what is
     /// published: Real-Debrid's cache depends on the exact selection.
     pub(super) fetch: Vec<usize>,
-    /// Wanted subtitles the service cannot deliver.
+    /// Wanted subtitles, and other wanted media, of a kind the service cannot deliver.
     pub(super) lost_subtitles: usize,
+    pub(super) lost_media: usize,
 }
+
+const ONLY_COMMON: &str = "Real-Debrid delivers common video files and MP3, FLAC and M4A audio, \
+     and the wanted files of this torrent are of other kinds.";
 
 /// Chooses the files of a torrent. The error is the reason to refuse it, for a person.
 pub(super) async fn choose(manifest: &Manifest, policy: &Policy<'_>) -> Result<Choice, String> {
@@ -84,19 +88,27 @@ pub(super) async fn choose(manifest: &Manifest, policy: &Policy<'_>) -> Result<C
             archives = true;
             continue;
         }
-        let below = &file.path[usize::from(top)..];
-        let path: Vec<String> = below.iter().filter_map(|p| names::sanitize(p)).collect();
-        if !path.is_empty() {
-            let size = file.size;
-            picks.push(Pick { at, path, size });
-        }
+        // Without a name of its own it cannot be published. It must not get its folder's.
+        let Some(name) = names::sanitize(leaf) else {
+            continue;
+        };
+        let dirs = &file.path[usize::from(top)..file.path.len() - 1];
+        let mut path: Vec<String> = dirs.iter().filter_map(|p| names::sanitize(p)).collect();
+        path.push(name);
+        let size = file.size;
+        picks.push(Pick { at, path, size });
     }
     // Files a person chose are wanted, whatever their names say.
     if policy.selection.is_none() {
         picks = filter(picks, policy.blocklist);
     }
-    let is_media = |p: &Pick| p.path.last().is_some_and(|n| media::kind(n).is_some());
-    if archives && !picks.iter().any(is_media) {
+    // Beside archives, a sample is all that could be played, and its size shows nothing.
+    let is_release = |p: &Pick| {
+        p.path.split_last().is_some_and(|(name, dirs)| {
+            media::kind(name).is_some() && !in_sample_folder(dirs) && !is_named_sample(name)
+        })
+    };
+    if archives && !picks.iter().any(is_release) {
         return Err(
             "This torrent holds its files in archives, which cannot be streamed.".to_owned(),
         );
@@ -104,48 +116,63 @@ pub(super) async fn choose(manifest: &Manifest, policy: &Policy<'_>) -> Result<C
 
     let fetch = match policy.service {
         Service::TorBox => (0..files.len()).collect(),
-        Service::RealDebrid => streamable(files),
+        Service::RealDebrid => streamable(files, &picks, policy),
     };
     let before = picks.len();
     let served: HashSet<usize> = fetch.iter().copied().collect();
-    let mut lost_subtitles = 0;
+    let (mut lost_subtitles, mut lost_media) = (0, 0);
     picks.retain(|p| {
         let kept = served.contains(&p.at);
-        let subtitle = p.path.last().is_some_and(|n| is_subtitle(n));
-        lost_subtitles += usize::from(!kept && subtitle);
+        let name = p.path.last().map_or("", String::as_str);
+        if !kept && !policy.service.streams(name) {
+            lost_subtitles += usize::from(is_subtitle(name));
+            lost_media += usize::from(media::kind(name).is_some());
+        }
         kept
     });
     if picks.is_empty() && before > 0 {
-        return Err(
-            "Real-Debrid can only deliver video and audio files, and the wanted files are of \
-             another type."
-                .to_owned(),
-        );
+        return Err(ONLY_COMMON.to_owned());
     }
-    require(&picks, policy.kinds, None).map_err(|e| e.to_string())?;
-    let mut picks = name(picks, policy.release, usize::MAX).await;
+    require(&picks, policy.kinds, None).map_err(|error| {
+        if lost_media > 0 {
+            ONLY_COMMON.to_owned()
+        } else {
+            error.to_string()
+        }
+    })?;
+    let mut picks = unique(picks, usize::MAX).await;
     leave_folders(&mut picks);
     Ok(Choice {
         picks,
         fetch,
         lost_subtitles,
+        lost_media,
     })
 }
 
-/// Everything Real-Debrid can be asked for together: every video, or every audio file of a
-/// torrent without one.
-fn streamable(files: &[ManifestFile]) -> Vec<usize> {
-    let of_kind = |video: bool| -> Vec<usize> {
+/// Everything Real-Debrid can be asked for together: every video, or every audio file when
+/// audio is wanted or there is no video.
+fn streamable(files: &[ManifestFile], picks: &[Pick], policy: &Policy<'_>) -> Vec<usize> {
+    let kind = |f: &ManifestFile| f.path.last().and_then(|name| media::kind(name));
+    let picked = |wanted| picks.iter().any(|p| kind(&files[p.at]) == Some(wanted));
+    let only_audio = if policy.selection.is_some() {
+        !picked(media::Kind::Video)
+    } else {
+        policy.kinds.contains(&media::Kind::Audio) && !policy.kinds.contains(&media::Kind::Video)
+    };
+    let of_kind = |wanted| -> Vec<usize> {
         let is = |f: &ManifestFile| {
-            f.path.last().is_some_and(|name| {
-                Service::RealDebrid.streams(name) && names::is_video(name) == video
-            })
+            let name = f.path.last().map_or("", String::as_str);
+            kind(f) == Some(wanted) && policy.service.streams(name)
         };
         (0..files.len()).filter(|&at| is(&files[at])).collect()
     };
-    let videos = of_kind(true);
+    if only_audio && picked(media::Kind::Audio) {
+        return of_kind(media::Kind::Audio);
+    }
+    let videos = of_kind(media::Kind::Video);
     if videos.is_empty() {
-        of_kind(false)
+        of_kind(media::Kind::Audio)
     } else {
         videos
     }
@@ -192,10 +219,7 @@ fn leave_folders(picks: &mut [Pick]) {
         while taken.contains(&folded(&pick.path)) {
             n += 1;
             if let Some(name) = pick.path.last_mut() {
-                *name = match base.rsplit_once('.') {
-                    Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
-                    _ => format!("{base} ({n})"),
-                };
+                *name = numbered(&base, n);
             }
         }
         taken.insert(folded(&pick.path));
@@ -210,11 +234,6 @@ pub(super) fn folder(name: &str) -> String {
         _ => name,
     };
     names::sanitize(stem).unwrap_or_else(|| "job".to_owned())
-}
-
-/// Whether a handoff can hold a copy of a subtitle of `size` bytes.
-pub(super) const fn fits_copy(size: u64) -> bool {
-    size <= MAX_SUBTITLE_BYTES
 }
 
 #[cfg(test)]
@@ -237,7 +256,6 @@ mod tests {
             selection: None,
             kinds,
             blocklist: &[],
-            release: "Release Name",
         }
     }
 
@@ -257,7 +275,9 @@ mod tests {
                 ("Pack/Season 1/Subs/Part One.srt", 9),
                 ("Pack/Season 1/Part One.sample.mkv", 20),
                 ("Pack/Sample/Part Two.mkv", 800),
-                ("Pack/Season 2/x1.mkv", 900),
+                ("Pack/Season 2/01.mkv", 900),
+                ("Pack/Season 2/02.mkv", 900),
+                ("Pack/Season 2/...", 900),
                 ("Pack/info.nfo", 1),
                 ("Pack/run.exe", 1),
                 ("Pack/notes.txt", 1),
@@ -269,7 +289,8 @@ mod tests {
         let kept = [
             "Season 1/Part One.mkv",
             "Season 1/Subs/Part One.srt",
-            "Season 2/Season 2.mkv",
+            "Season 2/01.mkv",
+            "Season 2/02.mkv",
             "notes.txt",
             "Part_ Three.mkv",
             "Part_ Three (2).mkv",
@@ -317,12 +338,37 @@ mod tests {
 
         let books = manifest(true, &[("Pack/a.epub", 5)]);
         let refused = choose(&books, &policy(Service::RealDebrid, &[])).await;
-        assert!(
-            refused
-                .unwrap_err()
-                .contains("only deliver video and audio")
-        );
+        assert!(refused.unwrap_err().contains("are of other kinds"));
         assert!(choose(&books, &policy(Service::TorBox, &[])).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn real_debrid_fetches_the_audio_when_that_is_wanted() {
+        const AUDIO: &[media::Kind] = &[media::Kind::Audio];
+        let album = |ext: &str| {
+            let (one, two) = (format!("Pack/One.{ext}"), format!("Pack/Two.{ext}"));
+            manifest(true, &[(&one, 9), ("Pack/Bonus.mkv", 900), (&two, 9)])
+        };
+        let flac = album("flac");
+        let arr = policy(Service::RealDebrid, AUDIO);
+        let person = Policy {
+            selection: Some(&[0, 2]),
+            ..policy(Service::RealDebrid, &[])
+        };
+        for policy in [&arr, &person] {
+            let choice = choose(&flac, policy).await.unwrap();
+            assert_eq!((choice.fetch, choice.picks.len()), (vec![0, 2], 2));
+        }
+        let refused = choose(&album("ogg"), &arr).await.unwrap_err();
+        assert!(refused.contains("MP3, FLAC and M4A audio"), "{refused}");
+        assert!(
+            choose(&album("ogg"), &policy(Service::TorBox, AUDIO))
+                .await
+                .is_ok()
+        );
+        let mixed = manifest(true, &[("Pack/One.flac", 9), ("Pack/Two.ogg", 9)]);
+        let choice = choose(&mixed, &arr).await.unwrap();
+        assert_eq!((choice.picks.len(), choice.lost_media), (1, 1));
     }
 
     #[tokio::test]
@@ -340,6 +386,16 @@ mod tests {
             (&volumes, VIDEO, "in archives"),
             (&volumes, &[][..], "in archives"),
             (&manifest(true, &[("Pack/a.zip", 9)]), &[], "in archives"),
+            (
+                &manifest(true, &[("Pack/a.rar", 9), ("Pack/Release sample.mkv", 5)]),
+                VIDEO,
+                "in archives",
+            ),
+            (
+                &manifest(true, &[("Pack/a.rar", 9), ("Pack/Sample/Release.mkv", 5)]),
+                &[],
+                "in archives",
+            ),
             (
                 &manifest(true, &[("Pack/a.mkv.001", 9)]),
                 &[],

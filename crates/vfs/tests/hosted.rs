@@ -411,9 +411,12 @@ async fn an_outage_marks_a_file_only_while_others_are_served() {
         file.set_deadline(tokio::time::Instant::now() + Duration::from_millis(300));
         let error = file.read(&mut [0; 10]).await.unwrap_err();
         assert_eq!(*hosted(&error), Debrid::Timeout);
-        saved(&library, &vfs, 0).await.fault
+        saved(&library, &vfs, 0).await
     };
-    assert_eq!(try_it().await, None, "nobody was served");
+    let alone = try_it().await;
+    assert_eq!(alone.fault, None, "nobody was served");
+    let due = alone.access.next_check_at.expect("a lookup can tell more");
+    assert!(due <= now_ms());
 
     host.set_speed(Speed {
         per_connection: Some(20 * MB),
@@ -421,9 +424,44 @@ async fn an_outage_marks_a_file_only_while_others_are_served() {
     });
     let mut other = open(&library, &vfs, 1).await.unwrap();
     let served = read(&mut other, &library, 1, 0..12 * MB);
-    let (fault, served) = tokio::join!(try_it(), served);
+    let (faulty, served) = tokio::join!(try_it(), served);
     assert_eq!(served.unwrap(), 12 * MB);
-    assert_eq!(fault.unwrap().kind, FaultKind::Unavailable);
+    assert_eq!(faulty.fault.unwrap().kind, FaultKind::Unavailable);
+}
+
+#[tokio::test]
+async fn after_an_error_only_what_was_not_written_is_written_again() {
+    let library = Library::torbox(&[40 * MB]).await;
+    let vfs = library.vfs("/mnt");
+    let mut file = open(&library, &vfs, 0).await.unwrap();
+    let sql = async |sql: &'static str| {
+        let pool = sqlx::SqlitePool::connect(&library.url).await.unwrap();
+        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        pool.close().await;
+    };
+    // Two places fail one after the other, and each is read right after.
+    for at in [10 * MB, 30 * MB] {
+        let elsewhere = HostFault::Redirect("https://169.254.1.1/a".into());
+        let host = library.fake.host();
+        host.fault(Target::default(), When::Always, elsewhere);
+        let missed = read(&mut file, &library, 0, at..at + MB).await;
+        assert!(missed.is_err());
+        host.clear_faults();
+        read(&mut file, &library, 0, at..at + MB).await.unwrap();
+    }
+    // The last read cannot be stored.
+    sql(
+        "CREATE TRIGGER stop BEFORE UPDATE OF read_ok_at ON torrent_files \
+         WHEN OLD.fault_found LIKE '30%' BEGIN SELECT RAISE(ABORT, 'stop'); END",
+    )
+    .await;
+    assert_eq!(
+        left(&saved(&library, &vfs, 0).await),
+        [(30 * MB, 31 * MB)],
+        "the first fault has ended"
+    );
+    sql("DROP TRIGGER stop").await;
+    assert_eq!(saved(&library, &vfs, 0).await.fault, None);
 }
 
 #[tokio::test]
