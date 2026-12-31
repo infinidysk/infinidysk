@@ -21,7 +21,7 @@ Dependencies point downward only. Parsers do no I/O. No traits just for mocking.
 | | `arr` | Arr HTTP client: profiles, system status, SAB download-client discovery, repair calls |
 | L2 | `stream` | multi-segment seekable stream, prefetch |
 | L3 | `vfs` | tree shared by WebDAV and FUSE: lookup, listing, `/.ids`, `/completed-symlinks`, read handles |
-| | `queue` | NZB → archive/multipart → PAR2 → items |
+| | `queue` | NZB → archive/multipart → PAR2 → items; torrent jobs through `debrid`, published beside them |
 | | `health` | health checks and repair |
 | L4 | `webdav` | axum WebDAV |
 | | `mount` | FUSE mount on `infinidysk-fuse`; Linux only (`cfg(target_os = "linux")`), so macOS dev builds skip it |
