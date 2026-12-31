@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use super::{Magnet, Metainfo};
+use super::{Error, Magnet, Metainfo};
 use crate::blob::{self, Blob, Kind};
 
 const VERSION: u16 = 1;
@@ -56,7 +56,8 @@ impl Source {
     }
 
     /// A torrent source blob. Version 1 is the postcard tuple (magnet link, whether every
-    /// tracker was lost, optional torrent file).
+    /// tracker was lost, optional torrent file). A change to what
+    /// [`Metainfo::sanitized`] writes needs a new version, as reading compares with it.
     pub fn encode(&self) -> Result<Vec<u8>, blob::Error> {
         let v1 = (
             self.magnet.to_uri(),
@@ -79,11 +80,18 @@ impl Source {
                 });
             }
         };
+        let magnet = Magnet {
+            lost_trackers,
+            ..Magnet::parse(magnet)?
+        };
+        if let Some(torrent) = torrent {
+            let metainfo = Metainfo::read(torrent)?;
+            if metainfo.hash != magnet.hash || metainfo.sanitized() != torrent {
+                return Err(Error::Malformed("its stored form was changed").into());
+            }
+        }
         Ok(Self {
-            magnet: Magnet {
-                lost_trackers,
-                ..Magnet::parse(magnet)?
-            },
+            magnet,
             torrent: torrent.map(<[u8]>::to_vec),
         })
     }
@@ -91,6 +99,7 @@ impl Source {
 
 #[cfg(test)]
 mod tests {
+    use super::super::MAX_TORRENT_BYTES;
     use super::super::testing::{dict, info, int, text};
     use super::*;
 
@@ -160,6 +169,51 @@ mod tests {
             Source::decode(&broken),
             Err(blob::Error::Torrent(_))
         ));
+    }
+
+    #[test]
+    fn a_stored_torrent_must_be_the_sanitized_one_of_the_link() {
+        let metainfo = metainfo();
+        let clean = metainfo.sanitized();
+        let decode = |hash: &str, torrent: &[u8]| {
+            let link = format!("magnet:?xt=urn:btih:{hash}");
+            let v1 = postcard::to_stdvec(&(link, false, Some(torrent))).unwrap();
+            Source::decode(&blob::encode(Kind::TorrentSource, 1, &v1).unwrap())
+        };
+        let hash = metainfo.hash.to_string();
+        assert!(decode(&hash, &clean).is_ok());
+        let commented = [b"d7:comment6:5ecre7", &clean[1..]].concat();
+        assert_eq!(Metainfo::parse(&commented).unwrap(), metainfo);
+        for (hash, torrent) in [
+            (&*"0".repeat(40), &*clean),
+            (&hash, &commented),
+            (&hash, &[&*clean, b"\n"].concat()),
+            (&hash, &clean[..clean.len() - 1]),
+            (&hash, b""),
+        ] {
+            assert!(matches!(
+                decode(hash, torrent),
+                Err(blob::Error::Torrent(Error::Malformed(_)))
+            ));
+        }
+    }
+
+    #[test]
+    fn the_largest_torrent_survives_storage() {
+        let input = |filler: usize| {
+            let mut info = info(5);
+            info.extend([("length", int(5)), ("x", text(vec![b'x'; filler]))]);
+            dict([
+                ("announce", text("udp://t.example:1")),
+                ("info", dict(info)),
+            ])
+        };
+        let around = input(MAX_TORRENT_BYTES).len() - MAX_TORRENT_BYTES;
+        let input = input(MAX_TORRENT_BYTES - around);
+        let source = Source::from(&Metainfo::parse(&input).unwrap());
+        // The tracker is written twice, so the forwarded file is over the upload limit.
+        assert!(source.torrent().unwrap().len() > MAX_TORRENT_BYTES);
+        assert_eq!(Source::decode(&source.encode().unwrap()).unwrap(), source);
     }
 
     #[test]

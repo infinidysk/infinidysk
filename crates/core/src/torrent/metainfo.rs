@@ -47,6 +47,12 @@ impl Metainfo {
         if input.len() > MAX_TORRENT_BYTES {
             return Err(Error::TooLarge);
         }
+        Self::read(input)
+    }
+
+    /// Reads a torrent file whose size is already bounded. A sanitized file can be a little
+    /// longer than the one it was made from.
+    pub(super) fn read(input: &[u8]) -> Result<Self, Error> {
         let [info, private, announce, tiers, layers] = Raw::parse(input)?.fields([
             "info",
             "private",
