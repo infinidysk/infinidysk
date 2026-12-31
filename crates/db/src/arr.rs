@@ -519,6 +519,53 @@ impl Db {
         Ok(updated > 0)
     }
 
+    /// Gives `owner` of Arr `instance` the library file `file_id` at `path`, whose link leads
+    /// to its item, unless it changed since it was read or a library conversion still waits
+    /// for it or for `path`. Another owner can hold the id from an earlier numbering. One
+    /// recorded for this very file loses it, so that no event takes both. Returns whether
+    /// `owner` took the file.
+    pub async fn refit_owner(
+        &self,
+        instance: Uuid,
+        owner: &ArrOwner,
+        file_id: i64,
+        path: &str,
+    ) -> Result<bool, Error> {
+        const TAKE: &str = "UPDATE arr_owners SET file_id = $5, path = $6 \
+                            WHERE instance_id = $1 AND item_id = $2 AND file_id IS NOT DISTINCT \
+                            FROM $3 AND path = $4 AND remap_pending = FALSE \
+                            AND NOT EXISTS (SELECT 1 FROM arr_owners \
+                              WHERE instance_id = $1 AND remap_pending AND path = $6)";
+        const CLEAR: &str = "UPDATE arr_owners SET file_id = NULL WHERE instance_id = $1 \
+                             AND item_id <> $2 AND file_id = $3 AND path = $4";
+        let taken = on!(self, pool => {
+            let mut tx = pool.begin().await?;
+            let taken = sqlx::query(TAKE)
+                .bind(instance)
+                .bind(owner.item.0)
+                .bind(owner.file_id)
+                .bind(&owner.path)
+                .bind(file_id)
+                .bind(path)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                > 0;
+            if taken {
+                sqlx::query(CLEAR)
+                    .bind(instance)
+                    .bind(owner.item.0)
+                    .bind(file_id)
+                    .bind(path)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            taken
+        });
+        Ok(taken)
+    }
+
     /// Every Arr file that is `item`, with its instance.
     pub async fn item_owners(&self, item: ItemId) -> Result<Vec<(Uuid, ArrOwner)>, Error> {
         let sql =

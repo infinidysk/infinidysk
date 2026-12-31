@@ -582,4 +582,6 @@ mod holyarrs;
 #[cfg(test)]
 mod replacement;
 #[cfg(test)]
+mod reused_ids;
+#[cfg(test)]
 mod sportarr;

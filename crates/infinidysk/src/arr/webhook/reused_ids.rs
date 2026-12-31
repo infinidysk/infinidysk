@@ -1,0 +1,234 @@
+//! An Arr with a new or restored database numbers its files anew, and paths are used again.
+//! None of that may cost a file that its library still links to.
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use axum::http::Uri;
+use axum::{Json, Router};
+use infinidysk_arr::{Arr, Profile};
+use infinidysk_core::{ItemId, ItemKind};
+use infinidysk_db::{Db, HealthStatus, Item};
+use infinidysk_nntp::Client;
+use infinidysk_queue::Queue;
+use serde_json::{Value, json};
+use tokio::sync::RwLock;
+use uuid::Uuid;
+
+use super::sportarr::download;
+use crate::arr::{Discovery, Probes};
+use crate::config::{ConfigStore, LibraryDir};
+
+/// The files the simulated Arr lists, by id and path.
+type Listed = Arc<Mutex<Vec<(i64, &'static str)>>>;
+
+struct Rig {
+    db: Db,
+    discovery: Discovery,
+    arr: Arr,
+    listed: Listed,
+    category: Item,
+    dir: tempfile::TempDir,
+}
+
+async fn radarr(listed: Listed) -> Arr {
+    let api = Router::new().fallback(move |uri: Uri| {
+        let files: Vec<Value> = listed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, path)| json!({ "id": id, "path": path }))
+            .collect();
+        async move {
+            Json(match uri.path() {
+                "/api/v3/system/status" => json!({ "appName": "Radarr", "version": "5.0" }),
+                "/api/v3/movie" => json!([{ "id": 1 }]),
+                "/api/v3/moviefile" => files.into(),
+                "/api/v3/history" => json!({ "records": [] }),
+                _ => json!([]),
+            })
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    Arr {
+        id: Uuid::now_v7(),
+        name: "movies".to_owned(),
+        profile: Profile::Radarr,
+        url,
+        api_key: "placeholder-arr".to_owned(),
+    }
+}
+
+impl Rig {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let category = Item::child(&content, "films", ItemKind::Directory).unwrap();
+        db.import_items(&[(category.clone(), HealthStatus::default())], &[])
+            .await
+            .unwrap();
+        let cache = dir.path().join("cache").display().to_string();
+        let mut store = ConfigStore::load_in(db.clone(), [], cache).await.unwrap();
+        let mut settings = store.settings().clone();
+        settings.mount.dir = "/mnt/test".into();
+        // The shows are another Arr's.
+        settings.imports.library_dirs = ["movies", "shows"]
+            .map(|name| {
+                let path = dir.path().join(name);
+                fs::create_dir(&path).unwrap();
+                LibraryDir {
+                    path: path.display().to_string(),
+                    arr_path: format!("/{name}"),
+                }
+            })
+            .into();
+        fs::write(dir.path().join("shows/a.mkv"), []).unwrap();
+        store.save(settings).await.unwrap();
+        let queue = Arc::new(Queue::new(db.clone(), Arc::new(Client::new([]))));
+        let config = Arc::new(RwLock::new(store));
+        let discovery = Discovery::new(config, Arc::new(Probes::default()), queue).unwrap();
+        let listed = Listed::default();
+        let arr = radarr(Arc::clone(&listed)).await;
+        assert!(discovery.discover(std::slice::from_ref(&arr)).await);
+        Self {
+            db,
+            discovery,
+            arr,
+            listed,
+            category,
+            dir,
+        }
+    }
+
+    /// Where the library file that the Arr has at `path` is here.
+    fn local(&self, path: &str) -> PathBuf {
+        self.dir.path().join(path.trim_start_matches('/'))
+    }
+
+    fn link(&self, item: &Item, path: &str) {
+        let target = format!("/mnt/test/{}", item.id.ids_path());
+        symlink(target, self.local(path)).unwrap();
+    }
+
+    fn list(&self, files: &[(i64, &'static str)]) {
+        *self.listed.lock().unwrap() = files.to_vec();
+    }
+
+    /// A download the Arr imported to `path` as its file `id`.
+    async fn imported(&self, name: &str, id: i64, path: &str) -> Item {
+        let (item, job) = download(&self.db, &self.category, name).await;
+        self.db
+            .record_owner(self.arr.id, item.id, Some(id), path, Some(job))
+            .await
+            .unwrap();
+        self.link(&item, path);
+        item
+    }
+
+    /// Whether the daily look went through.
+    async fn reconcile(&self) -> bool {
+        let failed = self.discovery.reconcile(vec![self.arr.clone()]).await;
+        failed.is_empty()
+    }
+
+    async fn exists(&self, item: &Item) -> bool {
+        self.db.item(item.id).await.unwrap().is_some()
+    }
+
+    /// The file id and path recorded for `item`.
+    async fn record(&self, item: &Item) -> (Option<i64>, String) {
+        let (_, owner) = self.db.item_owners(item.id).await.unwrap().remove(0);
+        (owner.file_id, owner.path)
+    }
+}
+
+fn at(id: i64, path: &str) -> (Option<i64>, String) {
+    (Some(id), path.to_owned())
+}
+
+/// A movie was taken out of the Arr with its file left, and added again: a new path, and an id
+/// that we know another file by. Only its library link tells that it is the same file.
+#[tokio::test]
+async fn the_daily_look_deletes_nothing_that_a_library_link_leads_to() {
+    let rig = Rig::new().await;
+    let moved = rig.imported("1", 5, "/movies/a.mkv").await;
+    let other = rig.imported("2", 8, "/movies/b.mkv").await;
+    // Enough files that one missing file needs no confirmation.
+    for n in 100..120 {
+        let (item, job) = download(&rig.db, &rig.category, &n.to_string()).await;
+        rig.db
+            .record_owner(rig.arr.id, item.id, Some(n), "/movies/rest.mkv", Some(job))
+            .await
+            .unwrap();
+    }
+    let rest = (100, "/movies/rest.mkv");
+    fs::write(rig.local(rest.1), []).unwrap();
+    rig.list(&[(8, "/movies/new/a.mkv"), (9, "/movies/b.mkv"), rest]);
+    fs::remove_file(rig.local("/movies/a.mkv")).unwrap();
+
+    // The new place cannot be read (`ENOTDIR`, also as root), and then nothing is there.
+    fs::write(rig.local("/movies/new"), []).unwrap();
+    assert!(!rig.reconcile().await);
+    assert!(rig.exists(&moved).await);
+    fs::remove_file(rig.local("/movies/new")).unwrap();
+    fs::create_dir(rig.local("/movies/new")).unwrap();
+    assert!(!rig.reconcile().await);
+    assert!(rig.exists(&moved).await);
+
+    rig.link(&moved, "/movies/new/a.mkv");
+    assert!(rig.reconcile().await);
+    assert_eq!(rig.record(&moved).await, at(8, "/movies/new/a.mkv"));
+    assert_eq!(rig.record(&other).await, at(9, "/movies/b.mkv"));
+
+    // Taken out of the Arr with its file left, it stays as long as that does. Neither that
+    // another Arr's folder is empty nor a file of another download client matters.
+    fs::remove_file(rig.local("/shows/a.mkv")).unwrap();
+    fs::write(rig.local("/movies/other.mkv"), []).unwrap();
+    rig.list(&[(9, "/movies/b.mkv"), rest, (10, "/movies/other.mkv")]);
+    assert!(rig.reconcile().await);
+    assert!(rig.exists(&moved).await);
+
+    // What the Arr and its library no longer have goes.
+    fs::remove_file(rig.local("/movies/new/a.mkv")).unwrap();
+    assert!(rig.reconcile().await);
+    assert!(!rig.exists(&moved).await);
+    assert!(rig.exists(&other).await);
+}
+
+/// Too many files are gone at once, so a person is asked. Two are back by the time they answer,
+/// one of them where the Arr does not list it.
+#[tokio::test]
+async fn a_confirmed_loss_spares_what_a_library_link_leads_to() {
+    let rig = Rig::new().await;
+    let back = rig.imported("1", 5, "/movies/a.mkv").await;
+    let gone = rig.imported("2", 6, "/shows/b.mkv").await;
+    rig.imported("3", 7, "/movies/c.mkv").await;
+    let left = rig.imported("4", 9, "/movies/e.mkv").await;
+    rig.list(&[(7, "/movies/c.mkv")]);
+    for path in ["/movies/a.mkv", "/shows/b.mkv", "/movies/e.mkv"] {
+        fs::remove_file(rig.local(path)).unwrap();
+    }
+    assert!(rig.reconcile().await);
+    let held = rig.discovery.held().await.remove(0);
+    assert_eq!(held.files.len(), 3);
+
+    rig.link(&left, "/movies/e.mkv");
+    rig.link(&back, "/movies/d.mkv");
+    rig.list(&[(7, "/movies/c.mkv"), (8, "/movies/d.mkv")]);
+    // An empty library folder can be a disk that is not there, so the question stays open.
+    let confirm = async || rig.discovery.confirm_held(rig.arr.id, held.at_ms).await;
+    let other = rig.local("/shows/a.mkv");
+    fs::remove_file(&other).unwrap();
+    let unreadable = "a file of its library cannot be read here";
+    assert_eq!(confirm().await, Err(unreadable.to_owned()));
+    fs::write(&other, []).unwrap();
+    assert_eq!(confirm().await, Ok(Some(1)));
+    assert_eq!(rig.record(&back).await, at(8, "/movies/d.mkv"));
+    assert!(rig.exists(&left).await);
+    assert!(!rig.exists(&gone).await);
+}
