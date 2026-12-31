@@ -321,7 +321,8 @@ test("a running torrent shows its progress, and only its own pause holds it", as
   await row(page, "slow").getByRole("button", { name: msg("common.more_actions", { name: "slow" }) }).click();
   await page.getByRole("menuitem", { name: msg("queue.action.remove") }).click();
   const confirm = page.getByRole("alertdialog", { name: msg("torrents.remove.title") });
-  await expect(confirm).toContainText(msg("torrents.remove.running", { service: "TorBox" }));
+  // It was added by hand, so there is no Arr to speak of.
+  await expect(confirm).toContainText(msg("torrents.remove.running_by_hand", { service: "TorBox" }));
   await confirm.getByRole("button", { name: msg("queue.action.remove") }).click();
   await expect(page.getByText(msg("torrents.empty.title"))).toBeVisible();
   expect(await jobs(page, "active")).toEqual([]);

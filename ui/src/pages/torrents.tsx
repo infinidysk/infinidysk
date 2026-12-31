@@ -301,6 +301,8 @@ function Row({ job, busy, onAct, onDetails }: { job: Job; busy: boolean; onAct: 
   const at = job.finished_at ?? job.created_at;
   const time = stamp(at);
   const live = isRunning(job.state);
+  const sent = job.added_by === "client";
+  const service = job.service ? serviceNames[job.service] : t("torrents.service");
   const size = job.total_bytes > 0 ? bytes(job.total_bytes) : "–";
   return (
     <TableRow>
@@ -351,9 +353,14 @@ function Row({ job, busy, onAct, onDetails }: { job: Job; busy: boolean; onAct: 
               onSelect: () => onAct("remove"),
               confirm: {
                 title: t("torrents.remove.title"),
+                // Only a job of a login has an Arr that sees it.
                 message: live
-                  ? t("torrents.remove.running", { service: job.service ? serviceNames[job.service] : t("torrents.service") })
-                  : t("torrents.remove.finished"),
+                  ? sent
+                    ? t("torrents.remove.running", { service })
+                    : t("torrents.remove.running_by_hand", { service })
+                  : sent
+                    ? t("torrents.remove.finished")
+                    : t("torrents.remove.finished_by_hand"),
                 confirm: t("queue.action.remove"),
               },
             },
@@ -437,15 +444,6 @@ function Details({ id, onClose }: { id: string; onClose: () => void }) {
                   )}
                   {job.state === "failed" && !job.refused && job.added_by === "client" && (
                     <p className="text-muted-foreground text-xs">{t("torrents.details.failed_client")}</p>
-                  )}
-                  {/* When the service has it already, its files were the reason and not the permission. */}
-                  {job.refused && !job.downloads && !job.in_account && job.added_by === "client" && (
-                    <p className="text-muted-foreground text-xs">
-                      <Trans
-                        i18nKey="torrents.details.refused_policy"
-                        components={{ settings_link: <Link to="/settings/download-client#torrent-clients" className={inlineLink} /> }}
-                      />
-                    </p>
                   )}
                   {job.retry_at != null && isRunning(job.state) && (
                     <p className="text-muted-foreground text-xs">{t("queue.error.next_try", { time: stamp(job.retry_at) })}</p>
