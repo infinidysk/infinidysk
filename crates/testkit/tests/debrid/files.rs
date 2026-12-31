@@ -23,6 +23,18 @@ async fn one_file(size: u64) -> (FakeDebrid, Pack, String) {
     (service, pack, url)
 }
 
+/// Sets the speed of the file host, starting from no limits at all.
+fn speed(service: &FakeDebrid, change: impl FnOnce(&mut Speed)) {
+    let mut speed = Speed::default();
+    change(&mut speed);
+    service.host().set_speed(speed);
+}
+
+const fn status(code: u16) -> HostFault {
+    let retry_after = None;
+    HostFault::Status { code, retry_after }
+}
+
 async fn wait_for(what: &str, done: impl Fn() -> bool) {
     timeout(Duration::from_secs(5), async {
         while !done() {
@@ -125,6 +137,7 @@ async fn each_fault_breaks_what_it_says() {
 
     let shifted = read_with(HostFault::ShiftedRange(5)).await;
     assert_eq!(shifted.header("content-range"), "bytes 1005-301004/1000000");
+    assert_eq!(shifted.bytes.len(), 300_000);
     assert!(pack.matches(0, 1_005, &shifted.bytes));
 
     let wrong = read_with(HostFault::WrongBytes(5)).await;
@@ -162,19 +175,27 @@ async fn each_fault_breaks_what_it_says() {
     assert!(client.read_as(&url, "bytes=0-9").await.is_err());
     assert_eq!(host.requests().last().unwrap().status, None);
 
-    // A fault of the body waits for one, and the log says where it struck.
+    // A fault waits for a response in which it can happen, and the log says where it did.
+    // Of two that can, the older one comes first.
+    host.fault(Target::default(), When::Once, HostFault::Truncate(9));
+    host.fault(Target::default(), When::Once, status(503));
+    assert_eq!(client.read(&url, asked.clone()).await.bytes.len(), 9);
+    assert_eq!(client.read(&url, asked.clone()).await.status, 503);
     host.fault(Target::default(), When::Once, HostFault::Truncate(9));
     client.http.head(&url).send().await.unwrap();
-    assert_eq!(
-        client.read_as(&url, "bytes=1000000-").await.unwrap().status,
-        416
-    );
-    assert_eq!(client.read(&url, asked.clone()).await.bytes.len(), 9);
+    client.read_as(&url, "bytes=1000000-").await.unwrap();
+    assert!(client.read(&url, 0..9).await.complete);
+    assert!(!client.read(&url, 0..10).await.complete);
     let faults: Vec<_> = host.requests().into_iter().rev().map(|r| r.fault).collect();
-    assert_eq!(faults[..3], [Some(HostFault::Truncate(9)), None, None]);
+    let cut = Some(HostFault::Truncate(9));
+    assert_eq!(
+        faults[..6],
+        [cut.clone(), None, None, None, Some(status(503)), cut]
+    );
 
     let good = client.read(&url, asked).await;
-    assert!(good.complete && pack.matches(0, 1_000, &good.bytes));
+    assert_eq!((good.complete, good.bytes.len()), (true, 300_000));
+    assert!(pack.matches(0, 1_000, &good.bytes));
 }
 
 #[tokio::test]
@@ -248,6 +269,14 @@ async fn a_stalled_body_ends_when_the_client_leaves() {
     assert_eq!((host.open_transfers(), got), (1, 100_000));
     drop(response);
     wait_for("the transfer ends", || host.open_transfers() == 0).await;
+    assert!(host.requests().last().unwrap().fault.is_some());
+
+    // A client that leaves before the cut never met it, and the log does not say so.
+    let cut = HostFault::Truncate(19 * MB);
+    host.fault(Target::default(), When::Once, cut);
+    drop(client.http.get(&url).send().await.unwrap());
+    wait_for("the transfer ends", || host.open_transfers() == 0).await;
+    assert_eq!(host.requests().last().unwrap().fault, None);
 
     let pause = HostFault::Stall {
         after: 100_000,
@@ -269,18 +298,15 @@ async fn links_expire_and_renewed_links_can_be_refused() {
     assert_eq!(client.url(&id, 0).await, url, "the same link for hours");
 
     // Documented: a started download goes on after its link has expired.
-    let slow = Speed {
-        per_connection: Some(10 * MB),
-        ..Speed::default()
-    };
-    host.set_speed(slow);
+    speed(&service, |speed| speed.per_connection = Some(10 * MB));
     let during = async |change: &dyn Fn()| {
         wait_for("the read starts", || host.open_transfers() == 1).await;
         change();
     };
     let later = || service.advance(Duration::from_hours(24));
     let (read, ()) = tokio::join!(client.read(&url, 0..5 * MB), during(&later));
-    assert!(read.complete && pack.matches(0, 0, &read.bytes));
+    assert_eq!((read.complete, read.bytes.len()), (true, 5_000_000));
+    assert!(pack.matches(0, 0, &read.bytes));
     let ended = client.read(&url, 0..5).await;
     assert_eq!(
         (ended.status, ended.header("content-type")),
@@ -305,7 +331,14 @@ async fn links_expire_and_renewed_links_can_be_refused() {
     host.configure(|options| options.cuts_expired = true);
     let end = || host.expire_links();
     let (read, ()) = tokio::join!(client.read(&renewed, 0..5 * MB), during(&end));
-    assert!(!read.complete && pack.matches(0, 0, &read.bytes));
+    assert!(!read.complete && !read.bytes.is_empty());
+    assert!(pack.matches(0, 0, &read.bytes));
+
+    // A new token comes with new links, even while the old ones still work.
+    let old = client.url(&id, 0).await;
+    service.log_in("placeholder-new-token", 1);
+    let new = client.url(&id, 0).await;
+    assert!(new != old && new.ends_with("placeholder-new-token"));
 }
 
 #[tokio::test]
@@ -344,11 +377,16 @@ async fn links_can_outlive_their_item_and_the_token() {
             );
             service.expire_item(&mine);
             assert_eq!(status_of(&kept).await, status);
-            let url = client
-                .url(&service.users_item(&pack, Stage::Ready), 0)
-                .await;
-            service.revoke_token();
-            assert_eq!(status_of(&url).await, status);
+            let revoke = |service: &FakeDebrid| service.revoke_token();
+            let renew = |service: &FakeDebrid| service.log_in("placeholder-new", 1);
+            for change in [revoke, renew] {
+                let url = client
+                    .url(&service.users_item(&pack, Stage::Ready), 0)
+                    .await;
+                change(service);
+                assert_eq!(status_of(&url).await, status);
+                service.log_in("placeholder-next-token", 1);
+            }
         }
     }
 }
@@ -366,13 +404,19 @@ async fn real_debrid_repeats_a_dead_link_for_a_while() {
         (ended.status, ended.header("x-error")),
         (404, "invalid_download_code")
     );
-    assert_eq!(client.url(&id, 0).await, url);
-    service.advance(Duration::from_secs(80));
-    let renewed = client.url(&id, 0).await;
-    assert_ne!(renewed, url);
+    // Each time it is the newest one that comes back, however many are dead by then.
+    let mut newest = url;
+    for _ in 0..6 {
+        service.host().expire_links();
+        assert_eq!(client.url(&id, 0).await, newest);
+        service.advance(Duration::from_secs(80));
+        let renewed = client.url(&id, 0).await;
+        assert_ne!(renewed, newest);
+        newest = renewed;
+    }
 
     service.set_quota_spent(true);
-    let spent = client.read(&renewed, 0..5).await;
+    let spent = client.read(&newest, 0..5).await;
     assert_eq!(
         (spent.status, spent.header("x-error")),
         (503, "bytes_limit_reached")
@@ -446,15 +490,15 @@ async fn faults_can_wait_for_one_file_and_one_place() {
     let client = Client::new(&service);
     let id = client.add(&pack).await;
     let (first, second) = (client.url(&id, 0).await, client.url(&id, 1).await);
-    let gone = HostFault::Status {
-        code: 503,
-        retry_after: None,
-    };
     let target = Target::file(&pack, 0).starting(1_000..2_000);
-    service.host().fault(target, When::Always, gone);
+    service.host().fault(target, When::Always, status(503));
+    let head = Target::file(&pack, 0).starting(0..1);
+    service.host().fault(head, When::Always, status(503));
     assert_eq!(client.read(&second, 1_500..1_600).await.status, 206);
-    assert_eq!(client.read(&first, 0..1_600).await.status, 206);
+    assert_eq!(client.read(&first, 1..1_600).await.status, 206);
     assert_eq!(client.read(&first, 1_500..1_600).await.status, 503);
+    // A range past the end starts nowhere.
+    assert_eq!(client.read(&first, 9_000..9_001).await.status, 416);
     service.host().clear_faults();
     assert_eq!(client.read(&first, 1_500..1_600).await.status, 206);
 
@@ -478,26 +522,20 @@ async fn speed_is_real_time() {
         assert!(client.read(&url, from..from + len).await.complete);
         u64::try_from(started.elapsed().as_millis()).unwrap()
     };
-    let speed = Speed::default();
-
-    host.set_speed(Speed {
-        first_byte_ms: 200,
-        ..speed
-    });
+    speed(&service, |speed| speed.first_byte_ms = 200);
     assert!(timed(0, 1).await >= 200);
 
+    // The first MiB is slow, and the rest is not.
+    speed(&service, |speed| speed.first_mib_ms = 200);
+    let (first, all) = (timed(0, 1 << 20).await, timed(0, 8 << 20).await);
+    assert!(first >= 190 && all < 4 * first, "{first} ms, {all} ms");
+
     // Two connections of 10 MB/s each, and then 10 MB/s for both together.
-    host.set_speed(Speed {
-        per_connection: Some(10 * MB),
-        ..speed
-    });
+    speed(&service, |speed| speed.per_connection = Some(10 * MB));
     let (one, two) = tokio::join!(timed(0, 3 * MB), timed(0, 3 * MB));
     let apart = one.max(two);
     assert!(apart >= 280, "3 MB in {apart} ms");
-    host.set_speed(Speed {
-        total: Some(10 * MB),
-        ..speed
-    });
+    speed(&service, |speed| speed.total = Some(10 * MB));
     let (one, two) = tokio::join!(timed(0, 3 * MB), timed(0, 3 * MB));
     let shared = one.max(two);
     assert!(
@@ -511,7 +549,7 @@ async fn speed_is_real_time() {
         every_bytes: MB,
         millis: 100,
     });
-    host.set_speed(Speed { stall, ..speed });
+    speed(&service, |speed| speed.stall = stall);
     assert!(timed(0, 4 * MB - 1).await >= 300);
     let started = Instant::now();
     for step in 0..7 {
@@ -520,10 +558,7 @@ async fn speed_is_real_time() {
     assert!(started.elapsed() >= Duration::from_millis(300));
 
     // Only the first request on a connection pays for it.
-    host.set_speed(Speed {
-        connect_ms: 300,
-        ..speed
-    });
+    speed(&service, |speed| speed.connect_ms = 300);
     let fresh = Client::new(&service);
     let mut times = [Duration::ZERO; 2];
     for time in &mut times {
@@ -544,11 +579,7 @@ async fn a_cancelled_response_gives_its_time_back() {
     let client = Client::new(&service);
     let host = service.host();
     // 1,000 bytes a second in blocks of 1,024. Nobody waits for the ones that never went.
-    let total = Some(1_000);
-    host.set_speed(Speed {
-        total,
-        ..Speed::default()
-    });
+    speed(&service, |speed| speed.total = Some(1_000));
     for _ in 0..5 {
         let response = client.http.get(&url).send().await.unwrap();
         drop(response);
@@ -591,10 +622,7 @@ async fn each_host_name_has_its_own_limits() {
         .url(&service.users_item(&pack, Stage::Ready), 0)
         .await;
     let other = url.replace("127.0.0.1", "localhost");
-    host.set_speed(Speed {
-        per_connection: Some(MB),
-        ..Speed::default()
-    });
+    speed(&service, |speed| speed.per_connection = Some(MB));
     let running = client.http.get(&url).send().await.unwrap();
     let busy = client.read(&url, 0..5).await;
     assert_eq!((busy.status, busy.header("retry-after")), (429, ""));
@@ -603,7 +631,26 @@ async fn each_host_name_has_its_own_limits() {
     assert!(running.bytes().await.is_err());
     wait_for("the first body ends", || host.open_transfers() == 0).await;
 
-    // The sixth request in a minute closes the name: silence, then no connection.
+    // A request that hangs takes a place, and so does one that waits for its first byte.
+    host.fault(Target::default(), When::Once, HostFault::Hang);
+    let hanging = client.read_as(&other, "bytes=0-4");
+    let second = async {
+        wait_for("it hangs", || host.open_transfers() == 1).await;
+        client.read(&other, 0..5).await.status
+    };
+    tokio::select! {
+        _ = hanging => panic!("it answered"),
+        status = second => assert_eq!(status, 429),
+    }
+    wait_for("the client leaves", || host.open_transfers() == 0).await;
+    speed(&service, |speed| speed.first_byte_ms = 200);
+    host.configure(|options| options.requests_per_minute = Some(7));
+    let (one, two) = tokio::join!(client.read(&url, 0..5), client.read(&url, 0..5));
+    assert_eq!(one.status.max(two.status), 429);
+    assert_eq!(one.status.min(two.status), 206);
+    speed(&service, |_| {});
+
+    // The eighth request in a minute closes the name: silence, then no connection.
     for _ in 0..3 {
         assert_eq!(client.read(&url, 0..5).await.status, 206);
     }

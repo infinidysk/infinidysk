@@ -11,15 +11,23 @@
 //!
 //! ```no_run
 //! # async fn example() -> std::io::Result<()> {
-//! use infinidysk_testkit::debrid::{ApiFault, Call, FakeDebrid, Pack, Supply, When};
+//! use infinidysk_testkit::debrid::{
+//!     ApiFault, Call, FakeDebrid, Options, Pack, RepeatAdd, Supply, When,
+//! };
 //!
-//! let service = FakeDebrid::torbox().await?;
+//! // A client that adds again without looking makes a second item.
+//! let mut options = Options::torbox();
+//! options.repeat_add = RepeatAdd::NewItem;
+//! options.timings.appear = std::time::Duration::from_secs(60);
+//! let service = FakeDebrid::start(options).await?;
 //! let pack = Pack::season("placeholder-pack", 3, 20_000_000_000);
 //! service.hold(&pack, Supply::Cached);
 //! service.fault(Call::Add, When::Once, ApiFault::LostReply);
-//! // Point a client at `service.url()` with `service.token()`, then:
+//! // Point a client at `service.url()` with `service.token()` and let it add the pack.
+//! service.advance(std::time::Duration::from_secs(60));
+//! // When it is done:
+//! assert_eq!(service.items().len(), 1);
 //! assert_eq!(service.downloads_started(), Vec::<String>::new());
-//! assert!(service.host().requests().iter().all(|request| !request.credentials));
 //! # Ok(())
 //! # }
 //! ```
@@ -29,14 +37,18 @@
 //!   misrepresents it.
 //! - [`FakeDebrid::fault`] breaks API calls, [`FileHost::fault`] breaks file responses.
 //! - [`FakeDebrid::advance`] skips time for downloads, links, caches and limits. File bytes
-//!   always take real time, at the [`Speed`] a test sets.
+//!   always take real time, at the [`Speed`] a test sets. Both follow Tokio's clock, so a
+//!   paused one moves the service along with it. Do not `advance` the same time again.
 //! - [`FakeDebrid::log`], [`FileHost::requests`] and the counters are the evidence. They
 //!   hold no token, link, tracker or magnet. A [`Submission`] keeps what a client sent, but
 //!   does not print it.
 //!
-//! A lost reply to an add only proves something when a second add would do harm and the
-//! first one is hard to see: set [`RepeatAdd::NewItem`] and a [`Timings::appear`].
-//! Otherwise a client that adds again without looking passes too.
+//! A lost reply to an add only proves something as above: with [`RepeatAdd::NewItem`] and
+//! [`Timings::appear`]. Otherwise a client that adds again without looking passes too.
+//!
+//! By default the file host is as fast as it can be, sends no `ETag`, and a new item is known
+//! at once. The `fake-debrid` example differs in two ways: a new item is unknown for a second,
+//! and a torrent file nobody registered is cached.
 //!
 //! Known simplifications: one user logged in at a time, HTTP/1.1 only, and one server
 //! behind all host names. An endpoint, parameter or filter that is documented but not
@@ -89,8 +101,6 @@ pub enum RepeatAdd {
     SameItem,
     /// Makes a second item for the same hash.
     NewItem,
-    /// Refuses, with `DUPLICATE_ITEM` or "Torrent already active".
-    Refuse,
 }
 
 /// What an uncached add at `TorBox` does while all download slots are taken. Clients
@@ -101,15 +111,6 @@ pub enum WhenFull {
     Refuse,
     /// Puts the torrent in the queue, which starts it when a slot is free.
     Queue,
-}
-
-/// What Real-Debrid's `instantAvailability` says. Its page no longer shows the endpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InstantAvailability {
-    /// The documented error 37, "Disabled endpoint".
-    Disabled,
-    /// An empty list for every hash, cached or not.
-    Empty,
 }
 
 /// How a simulated service is set up. Start from [`Options::torbox`] or
@@ -138,13 +139,6 @@ pub struct Options {
     pub top_folder: bool,
     // MODEL: padding files are not listed.
     pub lists_padding: bool,
-    /// Measured: `TorBox` answers 404 for an account without torrents. Documented: filters
-    /// that match nothing give an empty list.
-    pub empty_list_is_404: bool,
-    /// Measured: Real-Debrid answers an empty page with 204 and no body, not with `[]`.
-    pub empty_list_is_204: bool,
-    /// Measured: Real-Debrid refuses with the error for a disabled endpoint.
-    pub instant_availability: InstantAvailability,
     pub host: HostOptions,
 }
 
@@ -186,7 +180,7 @@ impl Options {
                 } else {
                     Duration::from_secs(318)
                 },
-                appear: Duration::from_millis(200),
+                appear: Duration::ZERO,
                 keep: if torbox { 30 * day } else { Duration::MAX },
             },
             active_limit: 10,
@@ -198,9 +192,6 @@ impl Options {
             when_full: WhenFull::Queue,
             top_folder: torbox,
             lists_padding: false,
-            empty_list_is_404: torbox,
-            empty_list_is_204: !torbox,
-            instant_availability: InstantAvailability::Disabled,
             host: HostOptions {
                 names: vec!["127.0.0.1".to_owned()],
                 etag: ETag::Missing,
@@ -324,7 +315,8 @@ impl FakeDebrid {
 
     // --- The user's own doings. `TorBox` may show them late, as it does every change.
 
-    /// Puts an item in the account as the user would, in any stage. Returns its id.
+    /// Puts an item in the account as the user would, in any stage. Returns its id. At
+    /// Real-Debrid the video and audio files are selected, or all files if there are none.
     /// Changes to it through the API show up in [`touched`](Self::touched).
     pub fn users_item(&self, pack: &Pack, stage: Stage) -> String {
         self.add_users(pack, stage, None)
