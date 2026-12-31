@@ -189,14 +189,6 @@ pub struct FailedRead<'a> {
     pub at: i64,
 }
 
-/// One entry of an account listing.
-#[derive(Clone, Copy, Debug)]
-pub struct ListedMember<'a> {
-    pub remote_id: &'a str,
-    /// `None` when the listing vouches for every file of the item.
-    pub remote_file_id: Option<&'a str>,
-}
-
 impl Access {
     /// The evidence after `check`; `None` when something newer is known already.
     fn after(&self, check: &AccessCheck<'_>) -> Option<Self> {
@@ -599,42 +591,36 @@ impl Db {
             .await?))
     }
 
-    /// Records what a page of account `account`'s listing begun at `started` named. It shows
-    /// a file present that nothing was known about, as of `started`, so a lookup that ran
-    /// meanwhile still counts; it never ends an absence. Returns how many files it named;
-    /// none once another listing replaced it.
+    /// Records that a page of account `account`'s listing begun at `started` showed `files`,
+    /// each with its generation, ready at the account. It shows a file present that nothing
+    /// was known about, as of `started`, so a lookup that ran meanwhile still counts; it never
+    /// ends an absence. Returns how many it recorded: a file bound anew since is left out,
+    /// and so are all once another listing replaced this one.
     pub async fn note_torrents_listed(
         &self,
         account: Uuid,
         started: i64,
-        members: &[ListedMember<'_>],
+        files: &[(ItemId, i64)],
         now: i64,
     ) -> Result<u64, Error> {
-        const NAMED: &str = "SELECT item_id FROM torrent_files \
-             WHERE account_id = $1 AND remote_id = $2 AND ($3 IS NULL OR remote_file_id = $3)";
-        const LISTED: &str = "UPDATE torrent_files SET listed_at = $4, \
-             presence_at = CASE WHEN presence = 0 THEN $3 ELSE presence_at END, \
+        const LISTED: &str = "UPDATE torrent_files SET listed_at = $5, \
+             presence_at = CASE WHEN presence = 0 THEN $4 ELSE presence_at END, \
              presence = CASE WHEN presence = 0 THEN 1 ELSE presence END \
-             WHERE item_id = $1 AND account_id = $2 \
+             WHERE item_id = $1 AND generation = $2 AND account_id = $3 \
              AND EXISTS (SELECT 1 FROM debrid_accounts a \
-                 WHERE a.id = $2 AND a.listing_started_at = $3)";
-        let mut named = 0;
+                 WHERE a.id = $3 AND a.listing_started_at = $4)";
+        // In id order, as every writer of several files.
+        let files: std::collections::BTreeMap<Uuid, i64> = files
+            .iter()
+            .map(|(id, generation)| (id.0, *generation))
+            .collect();
+        let mut listed = 0;
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            // In id order, as every writer of several files.
-            let mut items = std::collections::BTreeSet::new();
-            for member in members {
-                let found: Vec<Uuid> = sqlx::query_scalar(NAMED)
-                    .bind(account)
-                    .bind(member.remote_id)
-                    .bind(member.remote_file_id)
-                    .fetch_all(&mut *tx)
-                    .await?;
-                items.extend(found);
-            }
-            for item in items {
-                named += sqlx::query(LISTED)
+            for (item, generation) in files {
+                listed += sqlx::query(LISTED)
                     .bind(item)
+                    .bind(generation)
                     .bind(account)
                     .bind(started)
                     .bind(now)
@@ -644,7 +630,7 @@ impl Db {
             }
             tx.commit().await?;
         });
-        Ok(named)
+        Ok(listed)
     }
 
     /// Makes the lookup of hosted item `id` due at `at`, unless it is due before. `false`
@@ -872,19 +858,21 @@ impl Db {
 
     /// Deletes hosted item `id`, and its job folder with the last file, if nothing in the
     /// database needs it anymore, checked in the same transaction: its binding is still
-    /// `generation`, its import is settled, no Arr owns, links to or holds it, and its job
-    /// ended and is on no list. `in_use` says whether a reader has it open; the caller has
+    /// `generation`, its import is settled, no Arr owns, links to or holds it, its job ended and
+    /// is on no list, and cleanup has found it unused without a break since `unused_by` or
+    /// earlier. `in_use` says whether a reader has it open; the caller has
     /// checked that no library pointer leads to it.
     pub async fn delete_settled_torrent_file(
         &self,
         id: ItemId,
         generation: i64,
+        unused_by: i64,
         in_use: impl Fn() -> bool,
     ) -> Result<bool, Error> {
         const FREE: &str = "SELECT EXISTS (SELECT 1 FROM torrent_files f \
              JOIN torrent_jobs j ON j.id = f.job_id \
              WHERE f.item_id = $1 AND f.generation = $2 AND f.handoff_state IN (2, 3) \
-             AND j.state >= 6 AND NOT j.client_visible AND NOT j.history_visible \
+             AND f.unused_at <= $3 AND j.state >= 6 AND NOT j.client_visible AND NOT j.history_visible \
              AND NOT EXISTS (SELECT 1 FROM arr_owners o WHERE o.item_id = $1) \
              AND NOT EXISTS (SELECT 1 FROM arr_link_holds h WHERE h.item_id = $1) \
              AND NOT EXISTS (SELECT 1 FROM replacement_holds h WHERE h.item_id = $1))";
@@ -894,6 +882,7 @@ impl Db {
             let free: bool = sqlx::query_scalar(FREE)
                 .bind(id.0)
                 .bind(generation)
+                .bind(unused_by)
                 .fetch_one(&mut *tx)
                 .await?;
             let mut deleted = false;

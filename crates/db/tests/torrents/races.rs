@@ -2,7 +2,7 @@
 
 use super::{Publication, category, created, exists, fixtures, job, published, reserved, torrent};
 use infinidysk_core::ItemId;
-use infinidysk_db::torrents::{ListedMember, TorrentChange, TorrentClaim, TorrentState};
+use infinidysk_db::torrents::{TorrentChange, TorrentClaim, TorrentState};
 use infinidysk_db::{Db, Error, OwnedFile, ReplacementHold};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -373,12 +373,13 @@ async fn a_listing_and_a_delete_do_not_deadlock() {
                     .await
                     .expect("begin")
             );
-            let members = [ListedMember {
-                remote_id: "remote",
-                remote_file_id: None,
-            }];
+            let files: Vec<_> = out
+                .hosted()
+                .iter()
+                .map(|id| (*id, stamp.generation))
+                .collect();
             let (listed, deleted) = tokio::join!(
-                db.note_torrents_listed(account, started, &members, started + 1),
+                db.note_torrents_listed(account, started, &files, started + 1),
                 db.delete_item(out.dir().id),
             );
             listed.expect("no deadlock");
