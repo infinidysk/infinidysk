@@ -7,7 +7,7 @@ use infinidysk_db::replacements::{Awaited, Download};
 use infinidysk_db::torrents::{FailedRead, FaultKind, HandoffState};
 use infinidysk_db::{
     ArrOwner, HELD_AS_MISSING, HELD_BY_REPAIR, HELD_FOR_UPGRADE, HealthState, HealthStatus,
-    OwnedFile, Recheck, Superseded, UnownedDelete,
+    HoldEnd, OwnedFile, Recheck, Superseded, UnownedDelete,
 };
 
 const fn why(media: &[i64], at: i64) -> Superseded<'_> {
@@ -198,6 +198,7 @@ async fn a_person_ends_a_hold_unless_a_repair_runs() {
         let hold = db.hold_before(arr, &read, None, &why(&[1], 5)).await;
         let hold = hold.expect("hold").expect("held");
         assert_eq!(told(), 1);
+        let end = async |in_repair| db.end_hold(hold.id, in_repair).await.expect("end");
         for state in [HealthState::Repairing, HealthState::Hidden] {
             let status = HealthStatus {
                 state,
@@ -207,7 +208,7 @@ async fn a_person_ends_a_hold_unless_a_repair_runs() {
                 .await
                 .expect("health");
             told();
-            assert!(!db.end_hold(hold.id).await.expect("end"), "{state:?}");
+            assert_eq!(end(false).await, HoldEnd::Repairing, "{state:?}");
             assert!(db.is_held(old).await.expect("query"));
             assert_eq!(told(), 0);
         }
@@ -219,9 +220,10 @@ async fn a_person_ends_a_hold_unless_a_repair_runs() {
             .await
             .expect("health");
         told();
-        assert!(db.end_hold(hold.id).await.expect("end"));
+        assert_eq!(end(false).await, HoldEnd::Ended);
         assert_eq!(told(), 1);
-        assert!(!db.end_hold(hold.id).await.expect("end"), "once");
+        assert_eq!(end(false).await, HoldEnd::Unknown, "once");
+        assert!(exists(db, old).await, "the Arr has it");
         f.close().await;
     }
 }
@@ -236,7 +238,7 @@ async fn a_hold_ends_with_covers_that_still_hold() {
         let (entry, items) = nzb_download(db, &tv, "Old").await;
         let (arr, old) = (Uuid::now_v7(), items[1].id);
         let new = torrent(Some(Uuid::now_v7()), Uuid::now_v7(), 1, 1000);
-        let (job, out) = completed(db, &new, "New", &["a.mkv"]).await;
+        let (job, out) = published(db, &new, "New", &["a.mkv"]).await;
         let file = out.hosted()[0];
         db.record_owner(arr, old, Some(1), "/tv/old.mkv", Some(entry.id))
             .await
@@ -256,6 +258,11 @@ async fn a_hold_ends_with_covers_that_still_hold() {
         assert_eq!(db.hosted_owned(arr).await.expect("query").len(), 1);
         assert!(!release(&[(file, 3)]).await, "another file of the Arr");
         assert!(!release(&[(old, 1)]).await, "a file cannot replace itself");
+        assert!(
+            !release(&[(file, 2)]).await,
+            "its job did not read it back yet"
+        );
+        assert!(db.finish_torrent(&job, 1003).await.expect("finish"));
         let failed = FailedRead {
             generation: job.generation,
             range: None,

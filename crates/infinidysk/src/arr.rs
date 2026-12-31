@@ -361,6 +361,9 @@ pub struct Discovery {
     rebinds: Mutex<HashMap<(Uuid, arr::library::Media), tokio::time::Instant>>,
     /// Torrent files whose import could not be confirmed yet, by instance and item.
     unproved: Mutex<HashMap<(Uuid, ItemId), webhook::Unproved>>,
+    /// The holds that waited for a file outside the library folders when they were last looked
+    /// at.
+    unseen: Mutex<HashSet<Uuid>>,
     /// Library paths Arrs imported from us since the library converter last looked, as
     /// the Arrs see them.
     pub imported: Mutex<Vec<String>>,
@@ -417,6 +420,7 @@ impl Discovery {
             reconcile_wake: Notify::new(),
             rebinds: Mutex::default(),
             unproved: Mutex::default(),
+            unseen: Mutex::default(),
             imported: Mutex::default(),
         })
     }

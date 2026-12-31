@@ -11,7 +11,7 @@ use infinidysk_db::torrents::{
     TorrentClaim, TorrentOrigin, TorrentOutput, TorrentState, TorrentStep, TorrentSubmission,
     TorrentWork,
 };
-use infinidysk_db::{HistoryEntry, JobStatus};
+use infinidysk_db::{HELD_BY_REPAIR, HistoryEntry, JobStatus};
 use infinidysk_nntp::Client;
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
@@ -388,6 +388,13 @@ impl Rig {
             .await
     }
 
+    /// The Arr's library file `name` leads to file `n` of `job`, in the folder `library`.
+    fn link(library: &std::path::Path, name: &str, job: &Job, n: usize) {
+        let to = format!("/mnt/{}", job.files[n - 1].ids_path());
+        let _ = std::fs::remove_file(library.join(name));
+        std::os::unix::fs::symlink(to, library.join(name)).unwrap();
+    }
+
     /// Makes the Arr's `/tv` a folder here.
     async fn map_library(&self) -> PathBuf {
         let root = self.dir.path().join("library");
@@ -676,19 +683,10 @@ async fn a_hash_means_the_job_the_file_came_from_or_none() {
         assert!(rig.reconcile(arr).await);
         assert_eq!(rig.owners(arr, &again).await, [None, Some(1)]);
         assert_eq!(rig.handoff(&first, 2).await, HandoffState::Pending);
-        rig.close().await;
-    }
-}
-
-/// The Arr knows a torrent by its hash alone. The id of our job, which it cannot have, proves
-/// nothing, neither in an event nor in its history.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_id_of_a_torrent_job_is_no_download_id() {
-    for rig in Rig::all(Profile::Sonarr).await {
-        let arr = &rig.arr;
-        let mut job = rig.hosted("pack", 1, 1).await;
+        // The id of our job, which the Arr cannot have, proves nothing.
+        let mut job = rig.hosted("another pack", 2, 1).await;
         job.download = job.id.to_string();
-        rig.import(arr, &job, 1, 1, &[1], &[]).await;
+        rig.import(arr, &job, 1, 4, &[4], &[]).await;
         assert!(rig.reconcile(arr).await);
         assert_eq!(rig.owners(arr, &job).await, [None]);
         assert_eq!(rig.handoff(&job, 1).await, HandoffState::Pending);
@@ -743,6 +741,166 @@ async fn a_hold_ends_when_the_arr_forgets_the_episode() {
         rig.settle(arr).await;
         assert_eq!(rig.holds().await, []);
         assert!(!rig.exists(&old, 1).await);
+        rig.close().await;
+    }
+}
+
+/// The Arr lost its record of a file and lists it again under a new id. Its link still leads to
+/// the held file, so that is no replacement.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_file_the_arr_finds_again_is_its_own_again() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        let library = rig.map_library().await;
+        for usenet in [true, false] {
+            let old = rig.of(usenet, &format!("old {usenet}"), 1, 1).await;
+            let (file, media) = (10 + i64::from(usenet), 1 + i64::from(usenet));
+            Rig::link(&library, &format!("{file}.mkv"), &old, 1);
+            rig.import(arr, &old, 1, file, &[media], &[]).await;
+            let held = arr.lib().files[&file].clone();
+            arr.remove(file);
+            rig.deliver(arr, &deleted(arr, file, &held, "upgrade"))
+                .await;
+            assert_eq!(rig.holds().await.len(), 1);
+            arr.lib().files.insert(file + 100, held);
+            rig.settle(arr).await;
+            assert_eq!(rig.holds().await, []);
+            assert_eq!(rig.owners(arr, &old).await, [Some(file + 100)]);
+            assert!(rig.exists(&old, 1).await);
+        }
+        rig.close().await;
+    }
+}
+
+/// An import whose event was lost, and one by hand that names no download, end the hold when
+/// the link of the new file leads to a file of ours.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_proves_a_replacement_nobody_told_of() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        let library = rig.map_library().await;
+        for (n, usenet) in [(1_u8, true), (2, false)] {
+            let old = rig.usenet(&format!("old {n}"), 1).await;
+            let new = rig.of(usenet, &format!("new {n}"), n, 1).await;
+            let media = i64::from(n);
+            rig.import(arr, &old, 1, media, &[media], &[]).await;
+            let file = media + 100;
+            let events = Rig::import_events(arr, &new, 1, file, &[media], &[media]);
+            rig.deliver(arr, &events[0]).await;
+            // The other event is lost. The file was renamed since, or its history is gone.
+            arr.lib().files.get_mut(&file).unwrap().path = format!("/tv/renamed {n}.mkv");
+            if usenet {
+                arr.lib().history.clear();
+            }
+            Rig::link(&library, &format!("renamed {n}.mkv"), &new, 1);
+            rig.settle(arr).await;
+            assert_eq!(rig.holds().await, []);
+            assert!(!rig.exists(&old, 1).await);
+            assert_eq!(rig.owners(arr, &new).await, [Some(file)]);
+            let jobs = rig.db.owner_jobs(new.files[0]).await.unwrap();
+            assert_eq!(jobs, [(arr.arr.id, new.id)]);
+        }
+        rig.close().await;
+    }
+}
+
+/// An upgrade to the same library path, of which no event arrived, takes the old file. An Arr
+/// without torrents keeps the rules it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_daily_look_finds_an_upgrade_at_the_same_path() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        // Enough files that one loss is no reason to ask a person.
+        let library = rig.usenet("library", 40).await;
+        for n in 1..=40 {
+            let id = 100 + i64::try_from(n).unwrap();
+            Rig::import_events(arr, &library, n, id, &[id], &[]);
+        }
+        for (n, torrents) in [(1, false), (2, true)] {
+            rig.know(arr, true, torrents);
+            let old = rig.usenet(&format!("old {n}"), 1).await;
+            rig.import(arr, &old, 1, n, &[n], &[]).await;
+            assert!(rig.reconcile(arr).await);
+            let new = rig.usenet(&format!("new {n}"), 1).await;
+            let path = format!("/tv/{n}.mkv");
+            let dropped = format!("/mnt/completed-symlinks/tv/{}/1.mkv", new.folder);
+            arr.import(&new.download, &dropped, n + 10, &path, &[n]);
+            arr.remove(n);
+            assert!(rig.reconcile(arr).await);
+            assert_eq!(rig.owners(arr, &new).await, [Some(n + 10)]);
+            assert_eq!(rig.exists(&old, 1).await, !torrents);
+            assert_eq!(rig.holds().await, []);
+        }
+        rig.close().await;
+    }
+}
+
+/// A repair holds a file its Arr still has. A new numbering of the episodes takes neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_episode_does_not_take_the_file_a_repair_holds() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        let old = rig.usenet("old", 1).await;
+        rig.import(arr, &old, 1, 1, &[1], &[]).await;
+        let owner = rig.db.owners(arr.arr.id).await.unwrap().remove(0);
+        let why = infinidysk_db::Superseded {
+            kind: "episode",
+            media: &[1],
+            reason: HELD_BY_REPAIR,
+            at: now_ms(),
+        };
+        let hold = rig.db.hold_before(arr.arr.id, &owner, None, &why).await;
+        assert!(hold.unwrap().is_some());
+        let status = |state| infinidysk_db::HealthStatus {
+            state,
+            ..Default::default()
+        };
+        let hidden = status(infinidysk_db::HealthState::Hidden);
+        let set = async |status| {
+            let recheck = infinidysk_db::Recheck::None;
+            let set = rig.db.set_health(old.files[0], &status, recheck).await;
+            set.unwrap();
+        };
+        set(hidden).await;
+        arr.lib().media.clear();
+        rig.settle(arr).await;
+        assert_eq!(rig.holds().await.len(), 1);
+        assert_eq!(rig.owners(arr, &old).await, [Some(1)]);
+        set(status(infinidysk_db::HealthState::ActionNeeded)).await;
+        rig.settle(arr).await;
+        assert_eq!(rig.holds().await, [], "the Arr has the file itself");
+        assert!(rig.exists(&old, 1).await);
+        rig.close().await;
+    }
+}
+
+/// A hold that waits for a file outside the library folders says so, until that changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_knows_that_it_cannot_see_the_new_file() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        let old = rig.usenet("old", 1).await;
+        rig.import(arr, &old, 1, 1, &[1], &[]).await;
+        let foreign = Job {
+            download: "another-client".to_owned(),
+            id: JobId::new(),
+            folder: "x".to_owned(),
+            files: Vec::new(),
+        };
+        rig.import(arr, &foreign, 1, 2, &[1], &[1]).await;
+        let hold = rig
+            .db
+            .replacement_holds(None, None)
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(rig.discovery.cannot_see(hold.id));
+        let library = rig.map_library().await;
+        rig.settle(arr).await;
+        assert!(!rig.discovery.cannot_see(hold.id), "it is not there yet");
+        std::fs::write(library.join("2.mkv"), "a real file").unwrap();
+        rig.settle(arr).await;
+        assert_eq!(rig.holds().await, []);
         rig.close().await;
     }
 }
@@ -868,6 +1026,14 @@ async fn an_arr_added_again_finds_its_torrents_by_their_links() {
         drop(store);
         assert!(rig.reconcile(&again).await);
         assert_eq!(rig.owners(&again, &job).await, [Some(7)]);
+        // The one that is gone would keep it for ever.
+        assert_eq!(rig.owners(&rig.arr, &job).await, [None]);
+        assert_eq!(rig.handoff(&job, 1).await, HandoffState::Imported);
+        let held = again.lib().files[&7].clone();
+        again.remove(7);
+        rig.deliver(&again, &deleted(&again, 7, &held, "manual"))
+            .await;
+        assert_eq!(rig.handoff(&job, 1).await, HandoffState::Released);
         rig.close().await;
     }
 }
@@ -1052,10 +1218,27 @@ async fn the_library_entry_must_lead_to_the_hosted_file() {
         );
         assert!(rig.reconcile(arr).await);
         assert_eq!(rig.discovery.unproved.lock().unwrap().len(), 1);
+        let pause = || {
+            let unproved = rig.discovery.unproved.lock().unwrap();
+            unproved.values().next().unwrap().pause()
+        };
+        let first = pause();
+        arr.lib().down = true;
+        assert!(rig.step(arr).await);
+        assert_eq!(pause(), first, "nobody looked");
+        arr.lib().down = false;
         let calls = arr.lib().calls;
         assert!(rig.step(arr).await);
         assert_eq!(arr.lib().calls, calls + 1);
+        assert_eq!(pause(), first * 2);
         assert_eq!(rig.owners(arr, &new).await, [None, None]);
+        rig.settle(arr).await;
+        assert_eq!(rig.holds().await.len(), 1);
+        assert_eq!(
+            rig.owners(arr, &new).await,
+            [None, None],
+            "a wrong link proves nothing"
+        );
         link(&new, 1, 2);
         assert!(rig.step(arr).await);
         assert_eq!(rig.discovery.unproved.lock().unwrap().len(), 0);

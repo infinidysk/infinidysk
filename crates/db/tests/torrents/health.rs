@@ -2,10 +2,10 @@
 
 use super::{completed, fixtures, held, torrent};
 use infinidysk_core::{ByteRange, ItemId};
-use infinidysk_db::Db;
 use infinidysk_db::torrents::{
     AccessCheck, Attention, CheckResult, FailedRead, FaultKind, HOSTED_MISS_GAP_MS, HostedState,
 };
+use infinidysk_db::{Db, HoldEnd};
 use uuid::Uuid;
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
@@ -349,7 +349,8 @@ async fn cleanup_sees_open_imports_of_detached_jobs_and_files_nothing_needs() {
         db.forget_owner(arr, owner).await.expect("forget");
         let hold = held(db, arr, b, "/tv/b").await.expect("held");
         assert_eq!(settled().await, [(a, None)]);
-        assert!(db.release_hold(hold.id).await.expect("release"));
+        let ended = db.end_hold(hold.id, false).await;
+        assert_eq!(ended.expect("end"), HoldEnd::Ended);
         assert_eq!(settled().await, [(a, None), (b, None)]);
         f.close().await;
     }

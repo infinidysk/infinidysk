@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use infinidysk_core::{ItemId, JobId};
 use uuid::Uuid;
 
-use crate::torrents::follow_owner;
+use crate::torrents::{TorrentState, follow_owner};
 use crate::{ArrOwner, Change, Db, Error, HealthState, Pool, on};
 
 /// SQL that is true while item `$id` is held for a replacement.
@@ -20,83 +20,6 @@ macro_rules! held {
     };
 }
 pub(crate) use held;
-
-/// Holds, on transaction `$tx`, the item of `$owner` for Arr `$instance`; evaluates to the
-/// hold. The caller has the item for itself, see `lock_items`.
-macro_rules! hold_item {
-    ($tx:ident, $instance:expr, $owner:expr, $job:expr, $why:expr) => {{
-        const HOLD: &str = "INSERT INTO replacement_holds (id, instance_id, item_id, file_id, \
-             path, job_id, kind, media_ids, reason, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
-        let (owner, why): (&ArrOwner, &Superseded<'_>) = ($owner, $why);
-        let instance: Uuid = $instance;
-        let known: Option<HoldRow> = sqlx::query_as(
-            "SELECT id, instance_id, item_id, file_id, path, job_id, kind, media_ids, reason, \
-             created_at FROM replacement_holds WHERE instance_id = $1 AND item_id = $2 \
-             ORDER BY created_at, id LIMIT 1",
-        )
-        .bind(instance)
-        .bind(owner.item.0)
-        .fetch_optional(&mut *$tx)
-        .await?;
-        match known.map(ReplacementHold::try_from).transpose()? {
-            Some(mut hold) => {
-                let media: BTreeSet<i64> = hold.media.iter().chain(why.media).copied().collect();
-                hold.media = media.into_iter().collect();
-                // The Arr has another file now, so a repair has nothing left to ask it for.
-                if hold.reason == HELD_BY_REPAIR && why.reason == HELD_FOR_UPGRADE {
-                    why.reason.clone_into(&mut hold.reason);
-                }
-                sqlx::query(
-                    "UPDATE replacement_holds SET media_ids = $2, reason = $3 WHERE id = $1",
-                )
-                .bind(hold.id)
-                .bind(stored_media(hold.media.iter().copied()))
-                .bind(&hold.reason)
-                .execute(&mut *$tx)
-                .await?;
-                hold
-            }
-            None => {
-                let media: BTreeSet<i64> = why.media.iter().copied().collect();
-                let hold = ReplacementHold {
-                    id: Uuid::now_v7(),
-                    instance,
-                    item: owner.item,
-                    file_id: owner.file_id,
-                    path: owner.path.clone(),
-                    job: $job,
-                    kind: why.kind.to_owned(),
-                    media: media.into_iter().collect(),
-                    reason: why.reason.to_owned(),
-                    created_at: why.at,
-                };
-                sqlx::query(HOLD)
-                    .bind(hold.id)
-                    .bind(hold.instance)
-                    .bind(hold.item.0)
-                    .bind(hold.file_id)
-                    .bind(&hold.path)
-                    .bind(hold.job.map(|j| j.0))
-                    .bind(&hold.kind)
-                    .bind(stored_media(hold.media.iter().copied()))
-                    .bind(&hold.reason)
-                    .bind(hold.created_at)
-                    .execute(&mut *$tx)
-                    .await?;
-                // Cleanup starts over once the hold ends.
-                sqlx::query(
-                    "UPDATE torrent_files SET unused_at = NULL, unused_seen_at = NULL \
-                     WHERE item_id = $1",
-                )
-                .bind(hold.item.0)
-                .execute(&mut *$tx)
-                .await?;
-                hold
-            }
-        }
-    }};
-}
 
 /// A repair is about to ask the Arr for another file.
 pub const HELD_BY_REPAIR: &str = "repair";
@@ -133,6 +56,16 @@ pub struct Superseded<'a> {
     pub reason: &'a str,
     /// Unix milliseconds.
     pub at: i64,
+}
+
+/// What [`Db::end_hold`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldEnd {
+    Ended,
+    /// Nothing: a repair of the file runs.
+    Repairing,
+    /// There is no such hold.
+    Unknown,
 }
 
 /// The stored form of media ids: ascending, each once.
@@ -215,30 +148,7 @@ impl Db {
         job: Option<JobId>,
         why: &Superseded<'_>,
     ) -> Result<Option<ReplacementHold>, Error> {
-        const FORGET: &str = "DELETE FROM arr_owners WHERE instance_id = $1 AND item_id = $2 \
-             AND file_id IS NOT DISTINCT FROM $3 AND path = $4 AND remap_pending = $5";
-        on!(self, pool => {
-            let mut tx = pool.begin_with(self.begin_write()).await?;
-            lock_items!(self, tx, &[owner.item.0]);
-            let gone = sqlx::query(FORGET)
-                .bind(instance)
-                .bind(owner.item.0)
-                .bind(owner.file_id)
-                .bind(&owner.path)
-                .bind(owner.remap_pending)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-            if gone == 0 {
-                tx.rollback().await?;
-                return Ok(None);
-            }
-            let hold = hold_item!(tx, instance, owner, job, why);
-            follow_owner!(tx, owner.item.0);
-            tx.commit().await?;
-            self.notify(Change::Torrents);
-            Ok(Some(hold))
-        })
+        self.hold(instance, owner, job, why, true).await
     }
 
     /// Holds the item of `owner` before something that can make Arr `instance` let it go. The
@@ -250,28 +160,120 @@ impl Db {
         job: Option<JobId>,
         why: &Superseded<'_>,
     ) -> Result<Option<ReplacementHold>, Error> {
-        on!(self, pool => {
+        self.hold(instance, owner, job, why, false).await
+    }
+
+    /// See [`Db::hold_owner`] and, without `take`, [`Db::hold_before`].
+    async fn hold(
+        &self,
+        instance: Uuid,
+        owner: &ArrOwner,
+        job: Option<JobId>,
+        why: &Superseded<'_>,
+        take: bool,
+    ) -> Result<Option<ReplacementHold>, Error> {
+        const TAKE: &str = "DELETE FROM arr_owners WHERE instance_id = $1 AND item_id = $2 \
+             AND file_id IS NOT DISTINCT FROM $3 AND path = $4 AND remap_pending = $5 RETURNING 1";
+        const KNOWN: &str = "SELECT id, instance_id, item_id, file_id, path, job_id, kind, \
+             media_ids, reason, created_at FROM replacement_holds \
+             WHERE instance_id = $1 AND item_id = $2 ORDER BY created_at, id LIMIT 1";
+        const JOIN: &str = "UPDATE replacement_holds SET media_ids = $2, reason = $3 WHERE id = $1";
+        const HOLD: &str = "INSERT INTO replacement_holds (id, instance_id, item_id, file_id, \
+             path, job_id, kind, media_ids, reason, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
+        let item = owner.item.0;
+        let hold = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            lock_items!(self, tx, &[owner.item.0]);
-            let exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM items WHERE id = $1")
-                .bind(owner.item.0)
-                .fetch_optional(&mut *tx)
-                .await?;
-            if exists.is_none() {
+            lock_items!(self, tx, &[item]);
+            let there: Option<i32> = if take {
+                sqlx::query_scalar(TAKE)
+                    .bind(instance)
+                    .bind(item)
+                    .bind(owner.file_id)
+                    .bind(&owner.path)
+                    .bind(owner.remap_pending)
+            } else {
+                sqlx::query_scalar("SELECT 1 FROM items WHERE id = $1").bind(item)
+            }
+            .fetch_optional(&mut *tx)
+            .await?;
+            if there.is_none() {
                 tx.rollback().await?;
                 return Ok(None);
             }
-            let hold = hold_item!(tx, instance, owner, job, why);
+            let known: Option<HoldRow> = sqlx::query_as(KNOWN)
+                .bind(instance)
+                .bind(item)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let hold = if let Some(mut hold) =
+                known.map(ReplacementHold::try_from).transpose()?
+            {
+                let media: BTreeSet<i64> = hold.media.iter().chain(why.media).copied().collect();
+                hold.media = media.into_iter().collect();
+                // The Arr has another file now, so a repair has nothing left to ask it for.
+                if hold.reason == HELD_BY_REPAIR && why.reason == HELD_FOR_UPGRADE {
+                    why.reason.clone_into(&mut hold.reason);
+                }
+                sqlx::query(JOIN)
+                    .bind(hold.id)
+                    .bind(stored_media(hold.media.iter().copied()))
+                    .bind(&hold.reason)
+                    .execute(&mut *tx)
+                    .await?;
+                hold
+            } else {
+                let media: BTreeSet<i64> = why.media.iter().copied().collect();
+                let hold = ReplacementHold {
+                    id: Uuid::now_v7(),
+                    instance,
+                    item: owner.item,
+                    file_id: owner.file_id,
+                    path: owner.path.clone(),
+                    job,
+                    kind: why.kind.to_owned(),
+                    media: media.into_iter().collect(),
+                    reason: why.reason.to_owned(),
+                    created_at: why.at,
+                };
+                sqlx::query(HOLD)
+                    .bind(hold.id)
+                    .bind(hold.instance)
+                    .bind(item)
+                    .bind(hold.file_id)
+                    .bind(&hold.path)
+                    .bind(hold.job.map(|j| j.0))
+                    .bind(&hold.kind)
+                    .bind(stored_media(hold.media.iter().copied()))
+                    .bind(&hold.reason)
+                    .bind(hold.created_at)
+                    .execute(&mut *tx)
+                    .await?;
+                // Cleanup starts over once the hold ends.
+                sqlx::query(
+                    "UPDATE torrent_files SET unused_at = NULL, unused_seen_at = NULL \
+                     WHERE item_id = $1",
+                )
+                .bind(item)
+                .execute(&mut *tx)
+                .await?;
+                hold
+            };
+            if take {
+                follow_owner!(tx, item);
+            }
             tx.commit().await?;
-            self.notify(Change::Torrents);
-            Ok(Some(hold))
-        })
+            hold
+        });
+        self.notify(Change::Torrents);
+        Ok(Some(hold))
     }
 
     /// Ends `hold` because Arr `hold.instance` holds other files for all it served: `covers`
     /// are those that are ours, by item and Arr file id. Takes the Arr's old reference with
     /// it, if one is left. `false`, changing nothing, when the hold changed since it was
-    /// read, a cover is no longer the Arr's, or a hosted one has an open fault or absence.
+    /// read, a cover is no longer the Arr's, or a hosted one has an open fault or absence or
+    /// was not read back yet by its job.
     pub async fn release_covered(
         &self,
         hold: &ReplacementHold,
@@ -280,8 +282,9 @@ impl Db {
         const UNCHANGED: &str = "SELECT 1 FROM replacement_holds WHERE id = $1 AND media_ids = $2";
         const COVERS: &str = "SELECT 1 FROM arr_owners o JOIN items i ON i.id = o.item_id \
              WHERE o.instance_id = $1 AND o.item_id = $2 AND o.file_id = $3 \
-             AND NOT EXISTS (SELECT 1 FROM torrent_files f WHERE f.item_id = o.item_id \
-                 AND (f.fault IS NOT NULL OR f.presence IN (2, 3, 4)))";
+             AND NOT EXISTS (SELECT 1 FROM torrent_files f JOIN torrent_jobs t ON t.id = f.job_id \
+                 WHERE f.item_id = o.item_id \
+                 AND (f.fault IS NOT NULL OR f.presence IN (2, 3, 4) OR t.state <> $4))";
         const FORGET: &str = "DELETE FROM arr_owners WHERE instance_id = $1 AND item_id = $2 \
              AND file_id IS NOT DISTINCT FROM $3 AND path = $4";
         let mut items: BTreeSet<Uuid> = covers.iter().map(|(item, _)| item.0).collect();
@@ -302,6 +305,7 @@ impl Db {
                     .bind(hold.instance)
                     .bind(item.0)
                     .bind(file)
+                    .bind(TorrentState::Completed as i16)
                     .fetch_optional(&mut *tx)
                     .await?
                     .is_some();
@@ -360,7 +364,7 @@ impl Db {
                  WHERE i.id = $4 AND i.health_state IN ($5, $6))";
         let ended = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            // A repair that is about to begin takes the item first as well, see `hold_before`.
+            // A repair that is about to begin takes the item first as well, see `hold`.
             lock_items!(self, tx, &[hold.item.0]);
             let ended = sqlx::query(END)
                 .bind(hold.id)
@@ -381,35 +385,47 @@ impl Db {
         Ok(ended)
     }
 
-    /// Ends hold `id`, also when nothing proves a replacement, as when its Arr deleted
-    /// everything. The rules for owners decide about the file then, as for any file an Arr let
-    /// go: a Usenet file that no Arr owns or holds any more is deleted, a hosted one is left to
-    /// its own cleanup. `false` when there is no such hold.
-    pub async fn release_hold(&self, id: Uuid) -> Result<bool, Error> {
-        const END: &str = "DELETE FROM replacement_holds WHERE id = $1 RETURNING item_id";
-        self.delete_hold(END, id).await
-    }
-
-    /// As [`Db::release_hold`] for a person, but not while a repair of the item runs: only
-    /// the hold protects the file then.
-    pub async fn end_hold(&self, id: Uuid) -> Result<bool, Error> {
-        // 4 is `Repairing`, 5 is `Hidden`.
-        const END: &str = "DELETE FROM replacement_holds WHERE id = $1 AND item_id NOT IN \
-             (SELECT id FROM items WHERE health_state IN (4, 5)) RETURNING item_id";
-        self.delete_hold(END, id).await
-    }
-
-    async fn delete_hold(&self, sql: &'static str, id: Uuid) -> Result<bool, Error> {
-        let item: Option<Uuid> = on!(self, pool => sqlx::query_scalar(sql)
-            .bind(id)
-            .fetch_optional(pool)
-            .await?);
+    /// Ends hold `id`, also when nothing proves a replacement: a person gave up on it, or its
+    /// Arr deleted everything. The rules for owners decide about the file then, as for any
+    /// file an Arr let go: a Usenet file that no Arr owns or holds any more is deleted, a
+    /// hosted one is left to its own cleanup. Only `in_repair` also while a repair of the item
+    /// runs, as nothing but the hold protects the file then.
+    pub async fn end_hold(&self, id: Uuid, in_repair: bool) -> Result<HoldEnd, Error> {
+        const HELD: &str = "SELECT item_id FROM replacement_holds WHERE id = $1";
+        const REPAIR: &str = "SELECT 1 FROM items WHERE id = $1 AND health_state IN ($2, $3)";
+        let item: Option<Uuid> =
+            on!(self, pool => sqlx::query_scalar(HELD).bind(id).fetch_optional(pool).await?);
         let Some(item) = item else {
-            return Ok(false);
+            return Ok(HoldEnd::Unknown);
         };
+        let ended = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            // A repair that is about to begin takes the item first as well, see `hold`.
+            lock_items!(self, tx, &[item]);
+            let repair: Option<i32> = sqlx::query_scalar(REPAIR)
+                .bind(item)
+                .bind(HealthState::Repairing as i16)
+                .bind(HealthState::Hidden as i16)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if repair.is_some() && !in_repair {
+                tx.rollback().await?;
+                return Ok(HoldEnd::Repairing);
+            }
+            let ended = sqlx::query("DELETE FROM replacement_holds WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            tx.commit().await?;
+            ended > 0
+        });
+        if !ended {
+            return Ok(HoldEnd::Unknown);
+        }
         self.notify(Change::Torrents);
         self.delete_unowned(ItemId(item)).await?;
-        Ok(true)
+        Ok(HoldEnd::Ended)
     }
 
     /// The holds on `item` and of Arr `instance`, oldest first; `None` matches any.

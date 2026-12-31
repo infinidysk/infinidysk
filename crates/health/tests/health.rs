@@ -1022,7 +1022,8 @@ async fn missing_article_is_replaced_through_sonarr() {
         !health.step().await.unwrap(),
         "not due before the next hour"
     );
-    assert!(db.release_hold(hold.id).await.unwrap());
+    let ended = db.end_hold(hold.id, true).await.unwrap();
+    assert_eq!(ended, infinidysk_db::HoldEnd::Ended);
 
     // Hourly reconciliation sees the replacement and drops the broken file.
     let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
@@ -5850,7 +5851,8 @@ async fn a_replaced_file_goes_only_when_nothing_holds_it() {
         .await
         .unwrap()
         .remove(0);
-    assert!(rig.db.release_hold(hold.id).await.unwrap());
+    let ended = rig.db.end_hold(hold.id, true).await.unwrap();
+    assert_eq!(ended, infinidysk_db::HoldEnd::Ended);
     let (_, mut status) = rig.db.health(rig.item.id).await.unwrap().unwrap();
     status.state = HealthState::Hidden;
     status.hidden_until = Some(i64::MAX);

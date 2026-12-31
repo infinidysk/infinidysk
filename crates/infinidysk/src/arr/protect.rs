@@ -10,14 +10,18 @@
 //! An Arr without torrents keeps the rules of import policy §10.4 as they are.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::{Arc, PoisonError};
 
+use infinidysk_arr::inventory::LibraryFile;
 use infinidysk_arr::library::Holder;
 use infinidysk_arr::webhook::{File, Media};
 use infinidysk_arr::{self as arr, Arr, Profile, library as arr_library, queue as arr_queue};
 use infinidysk_core::{ItemId, JobId};
-use infinidysk_db::{ArrOwner, Db, OwnedFile, ReplacementHold, Superseded, now_ms};
+use infinidysk_db::{ArrOwner, Db, HELD_BY_REPAIR, OwnedFile, ReplacementHold, Superseded, now_ms};
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
+use super::reconcile::{adopt_link, made_by};
 use super::webhook::Failure;
 use super::{Discovery, MISSING, UPGRADE, downloads};
 use crate::config::Settings;
@@ -36,6 +40,40 @@ pub(super) enum Pointer {
     Unreadable,
 }
 
+/// What the library folders of the settings show. What reads a pointer is loaded once for an
+/// event or a look at many files.
+pub(super) struct Links<'a> {
+    pub db: &'a Db,
+    settings: Settings,
+    resolver: OnceCell<Arc<PointerResolver>>,
+}
+
+impl Links<'_> {
+    /// What `path`, as an Arr names it, holds.
+    pub(super) async fn at(&self, path: &str) -> Result<Pointer, Failure> {
+        let Some(local) = library::local(&self.settings.imports.library_dirs, path) else {
+            return Ok(Pointer::Unmapped);
+        };
+        let load = async || {
+            let resolver = PointerResolver::load(self.db, &self.settings).await;
+            resolver.map(Arc::new).map_err(Failure::Retry)
+        };
+        let resolver = Arc::clone(self.resolver.get_or_try_init(load).await?);
+        let read = tokio::task::spawn_blocking(move || match resolver.pointed(&local) {
+            Ok(Some(item)) => Pointer::Leads(item),
+            // It answers the same for a path where nothing is.
+            Ok(None) if std::fs::metadata(&local).is_ok_and(|m| m.is_file()) => Pointer::Foreign,
+            Ok(None) | Err(_) => Pointer::Unreadable,
+        });
+        read.await.map_err(|e| Failure::Retry(e.to_string()))
+    }
+
+    /// The Arrs of the settings.
+    fn arrs(&self) -> HashSet<Uuid> {
+        self.settings.arr_instances.iter().map(|a| a.id).collect()
+    }
+}
+
 /// How one episode or movie is covered now.
 enum Cover {
     /// By a file of ours: its item and the Arr's file id.
@@ -52,7 +90,7 @@ enum Cover {
 }
 
 /// The downloads an Arr still works on, read in full.
-pub(super) struct InFlight {
+struct InFlight {
     media: HashSet<(&'static str, i64)>,
     any: bool,
 }
@@ -68,7 +106,28 @@ pub(super) const fn kind(arr: &Arr) -> Option<&'static str> {
     }
 }
 
+/// Why a hold waits while nothing here shows the new file of the Arr.
+const UNSEEN: &str = "no library folder shows the new file";
+
 impl Discovery {
+    /// The library folders as the settings are now.
+    pub(super) async fn links<'a>(&self, db: &'a Db) -> Links<'a> {
+        Links {
+            db,
+            settings: self.config.read().await.settings().clone(),
+            resolver: OnceCell::new(),
+        }
+    }
+
+    /// Whether hold `id` waits for a file that is in none of the library folders, as far as the
+    /// last look at it tells.
+    pub(crate) fn cannot_see(&self, id: Uuid) -> bool {
+        self.unseen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&id)
+    }
+
     /// Whether Arr `arr` signs in as one of our torrent clients, so a torrent can replace
     /// what it has. One that got a webhook secret counts as such until its clients were read
     /// since this app started, and while the test of one with our address fails.
@@ -198,23 +257,42 @@ impl Discovery {
         Ok(ids.into_iter().collect())
     }
 
-    /// Ends the holds of `arr` whose media other files cover now, and deletes what nobody
-    /// needs any more. With `touched`, only holds that share some of its media. `flight` says
-    /// what is still on its way, for files that went without a replacement. Returns how many
-    /// holds are left of those looked at.
-    pub(super) async fn settle_holds(
-        &self,
-        db: &Db,
-        arr: &Arr,
-        touched: Option<&Media>,
-        flight: Option<&InFlight>,
-    ) -> Result<usize, Failure> {
-        let mut holds = db.replacement_holds(None, Some(arr.id)).await?;
-        if let Some(touched) = touched {
+    /// Looks at the holds that an import for `media` can end. What is not proved now is
+    /// looked at again after every discovery.
+    pub(super) async fn settle_now(&self, arr: &Arr, media: &Media, links: &Links<'_>) {
+        let settled = async {
+            let mut holds = links.db.replacement_holds(None, Some(arr.id)).await?;
             holds.retain(|hold| {
-                hold.kind == touched.kind && hold.media.iter().any(|id| touched.ids.contains(id))
+                hold.kind == media.kind && hold.media.iter().any(|id| media.ids.contains(id))
             });
+            self.settle_holds(arr, &holds, None, links).await
+        };
+        if let Err(reason) = settled.await {
+            tracing::debug!(arr = %arr.name, %reason, "could not check what an import replaced");
         }
+    }
+
+    /// Looks at every hold of `arr`; returns how many are left.
+    pub(super) async fn settle_every(&self, db: &Db, arr: &Arr) -> Result<usize, Failure> {
+        let holds = db.replacement_holds(None, Some(arr.id)).await?;
+        if holds.is_empty() {
+            return Ok(0);
+        }
+        let flight = self.in_flight(arr).await?;
+        self.settle_holds(arr, &holds, flight.as_ref(), &self.links(db).await)
+            .await
+    }
+
+    /// Ends those of `holds`, all of `arr`, whose media other files cover now, and deletes what
+    /// nobody needs any more. `flight` says what is still on its way, for files that went
+    /// without a replacement. Returns how many are left.
+    async fn settle_holds(
+        &self,
+        arr: &Arr,
+        holds: &[ReplacementHold],
+        flight: Option<&InFlight>,
+        links: &Links<'_>,
+    ) -> Result<usize, Failure> {
         if holds.is_empty() {
             return Ok(0);
         }
@@ -230,9 +308,9 @@ impl Discovery {
             }
         }
         let mut left = 0;
-        for hold in &holds {
+        for hold in holds {
             let holders = now.get(hold.kind.as_str());
-            if !self.settle_hold(db, arr, hold, holders, flight).await? {
+            if !self.settle_hold(arr, hold, holders, flight, links).await? {
                 left += 1;
             }
         }
@@ -242,12 +320,15 @@ impl Discovery {
     /// Whether `hold` ended.
     async fn settle_hold(
         &self,
-        db: &Db,
         arr: &Arr,
         hold: &ReplacementHold,
         holders: Option<&BTreeMap<i64, Holder>>,
         flight: Option<&InFlight>,
+        links: &Links<'_>,
     ) -> Result<bool, Failure> {
+        let db = links.db;
+        let unseen = || self.unseen.lock().unwrap_or_else(PoisonError::into_inner);
+        unseen().remove(&hold.id);
         // Without a word why the file went, it was removed unless something may replace it.
         let removed = hold.reason == MISSING
             && flight.is_some_and(|flight| flight.nothing_for(&hold.kind, &hold.media));
@@ -257,7 +338,7 @@ impl Discovery {
         let (mut covers, mut old, mut gone) = (Vec::new(), 0, 0);
         for id in &hold.media {
             let holder = holders.and_then(|holders| holders.get(id));
-            match self.cover(db, arr, hold, *id, holder).await? {
+            match self.cover(arr, hold, *id, holder, links).await? {
                 Cover::Ours(item, file) => covers.push((item, file)),
                 Cover::Elsewhere => {}
                 Cover::Nothing if removed => {}
@@ -266,10 +347,24 @@ impl Discovery {
                 Cover::Old => old += 1,
                 Cover::Nothing | Cover::Gone => return Ok(false),
                 Cover::Unproved(why) => {
+                    if why == UNSEEN {
+                        unseen().insert(hold.id);
+                    }
                     tracing::debug!(arr = %arr.name, item = %hold.item, reason = why, "a held file waits for its replacement");
                     return Ok(false);
                 }
             }
+        }
+        // A repair holds a file its Arr still has. The Arr can have forgotten just the episode,
+        // such as after a new numbering.
+        if gone > 0
+            && hold.reason == HELD_BY_REPAIR
+            && let Some(file) = hold.file_id
+            && arr_library::file_path(&self.http, arr, &hold.kind, file)
+                .await?
+                .is_some()
+        {
+            (old, gone) = (old + gone, 0);
         }
         let _writing = db.write_permit().await;
         if old > 0 {
@@ -288,12 +383,13 @@ impl Discovery {
 
     async fn cover(
         &self,
-        db: &Db,
         arr: &Arr,
         hold: &ReplacementHold,
         media: i64,
         holder: Option<&Holder>,
+        links: &Links<'_>,
     ) -> Result<Cover, Failure> {
+        let db = links.db;
         let (file, path) = match holder {
             Some(Holder::File { id, path }) => (*id, path),
             Some(Holder::NoFile) => return Ok(Cover::Nothing),
@@ -317,13 +413,29 @@ impl Discovery {
         }
         // A file of another client, or one somebody added by hand. Only a path that can be
         // read here proves it is there and does not lead to us.
-        let settings = self.config.read().await.settings().clone();
-        match self.pointer(db, &settings, path).await? {
-            Pointer::Leads(item) if item == hold.item => return Ok(Cover::Old),
-            Pointer::Leads(_) => return Ok(Cover::Unproved("its import is not recorded yet")),
-            Pointer::Unmapped => {
-                return Ok(Cover::Unproved("no library folder shows the new file"));
+        match links.at(path).await? {
+            Pointer::Leads(_) if self.is_disputed(arr.id, file) => {
+                return Ok(Cover::Unproved("its import is not confirmed yet"));
             }
+            // The event was lost, or the Arr lost its record of the file and found it again.
+            // The link proves more than both.
+            Pointer::Leads(item) => {
+                let Some(item) = db.item(item).await? else {
+                    return Ok(Cover::Unproved("the new file leads to nothing"));
+                };
+                let file = LibraryFile {
+                    id: file,
+                    path: path.clone(),
+                };
+                let made = made_by(db, &item).await?;
+                adopt_link(db, arr, &item, made, &file, &links.arrs()).await?;
+                return Ok(if item.id == hold.item {
+                    Cover::Old
+                } else {
+                    Cover::Ours(item.id, file.id)
+                });
+            }
+            Pointer::Unmapped => return Ok(Cover::Unproved(UNSEEN)),
             Pointer::Unreadable => return Ok(Cover::Unproved("the new file cannot be read")),
             Pointer::Foreign => {}
         }
@@ -362,7 +474,7 @@ impl Discovery {
         for hold in db.replacement_holds(None, Some(arr.id)).await? {
             if hold.path.starts_with(&folder) {
                 let _writing = db.write_permit().await;
-                db.release_hold(hold.id).await?;
+                db.end_hold(hold.id, true).await?;
             }
         }
         Ok(())
@@ -372,59 +484,25 @@ impl Discovery {
     pub(super) async fn settle_all(&self, arrs: &[&Arr]) {
         let db = self.queue.db();
         for arr in arrs {
-            match db.replacement_holds(None, Some(arr.id)).await {
-                Ok(holds) if holds.is_empty() => continue,
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(reason = %error, "reading files held for a replacement failed");
-                    return;
-                }
-            }
-            let settled = match self.in_flight(arr).await {
-                Ok(flight) => self.settle_holds(db, arr, None, flight.as_ref()).await,
-                Err(error) => Err(error.into()),
-            };
-            match settled {
+            match self.settle_every(db, arr).await {
                 Ok(0) => {}
                 Ok(left) => {
                     tracing::debug!(arr = %arr.name, files = left, "files wait for the proof of their replacement");
                 }
-                Err(Failure::Retry(reason) | Failure::Drop(reason)) => {
-                    tracing::debug!(arr = %arr.name, reason, "could not check what replaced the held files");
+                Err(reason) => {
+                    tracing::debug!(arr = %arr.name, %reason, "could not check what replaced the held files");
                 }
             }
         }
     }
 
     /// What `arr` still works on; `None` when its queue is too long to read in full.
-    pub(super) async fn in_flight(&self, arr: &Arr) -> Result<Option<InFlight>, arr::Error> {
+    async fn in_flight(&self, arr: &Arr) -> Result<Option<InFlight>, arr::Error> {
         let queue = arr_queue::queue(&self.http, arr).await?;
         Ok(queue.completeness.is_complete().then(|| InFlight {
             any: !queue.entries.is_empty(),
             media: queue.entries.into_iter().flat_map(|e| e.media).collect(),
         }))
-    }
-
-    /// What `path`, as an Arr names it, holds.
-    pub(super) async fn pointer(
-        &self,
-        db: &Db,
-        settings: &Settings,
-        path: &str,
-    ) -> Result<Pointer, Failure> {
-        let Some(local) = library::local(&settings.imports.library_dirs, path) else {
-            return Ok(Pointer::Unmapped);
-        };
-        let resolver = PointerResolver::load(db, settings)
-            .await
-            .map_err(Failure::Retry)?;
-        let read = tokio::task::spawn_blocking(move || match resolver.pointed(&local) {
-            Ok(Some(item)) => Pointer::Leads(item),
-            // It answers the same for a path where nothing is.
-            Ok(None) if std::fs::metadata(&local).is_ok_and(|m| m.is_file()) => Pointer::Foreign,
-            Ok(None) | Err(_) => Pointer::Unreadable,
-        });
-        read.await.map_err(|e| Failure::Retry(e.to_string()))
     }
 }
 

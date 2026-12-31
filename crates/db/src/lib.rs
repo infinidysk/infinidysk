@@ -58,7 +58,9 @@ pub use health::{
     RejectedRelease, Rejection, Repair, StepWrite, Structural, UserAction, UserRequest,
 };
 pub use history::{HistoryEntry, HistoryQuery, JobStatus};
-pub use holds::{HELD_AS_MISSING, HELD_BY_REPAIR, HELD_FOR_UPGRADE, ReplacementHold, Superseded};
+pub use holds::{
+    HELD_AS_MISSING, HELD_BY_REPAIR, HELD_FOR_UPGRADE, HoldEnd, ReplacementHold, Superseded,
+};
 pub use library::{Conversion, ConversionOwner};
 pub use maintenance::{UnlinkedRecord, UnreadMember, UnreadRoot};
 pub use media_probe::{Defect, MediaProbe, ProbeAttempt, ProbeOutcome};

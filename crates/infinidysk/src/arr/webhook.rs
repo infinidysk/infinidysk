@@ -23,7 +23,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::protect::{self, Pointer};
+use super::protect::{self, Links, Pointer};
 use super::{ArrBinding, Discovery, Found, RETRY_MAX, RETRY_MIN, downloads, item_at};
 
 /// Basic auth user name. The password is our SAB API key, which an Arr with a SAB client
@@ -371,13 +371,14 @@ impl Discovery {
     }
 
     /// Looks again at hosted `item`, whose import by `arr` as `look.file` could not be
-    /// confirmed. A newer event about it takes the place of an earlier one.
-    pub(super) fn prove_later(&self, arr: &Arr, item: ItemId, look: Unproved) {
+    /// confirmed, for the reason `why`. A newer event about it takes the place of an earlier
+    /// one.
+    pub(super) fn prove_later(&self, arr: &Arr, item: ItemId, look: Unproved, why: &str) {
         let known = locked(&self.unproved).insert((arr.id, item), look);
         if known.is_none() {
             tracing::warn!(
                 arr = %arr.name, item = %item,
-                reason = "the library file does not lead to it",
+                reason = why,
                 "could not confirm the import of a torrent file; looking again later"
             );
         }
@@ -389,53 +390,68 @@ impl Discovery {
         locked(&self.unproved).contains_key(&(arr, item))
     }
 
+    /// Whether an import of library file `file` of Arr `arr` waits to be confirmed.
+    pub(super) fn is_disputed(&self, arr: Uuid, file: i64) -> bool {
+        locked(&self.unproved)
+            .iter()
+            .any(|((of, _), look)| *of == arr && look.file.id == Some(file))
+    }
+
     /// Records the imports of `instance` that can be confirmed now, of those due for another
-    /// look. The others wait longer each time. An Arr that does not answer is asked once.
+    /// look. The others wait longer each time. An Arr that does not answer is asked once, and
+    /// that was no look.
     async fn prove_due(&self, db: &Db, instance: Uuid, arr: Option<&Arr>) {
+        let Some(arr) = arr else {
+            locked(&self.unproved).retain(|(of, _), _| *of != instance);
+            return;
+        };
         let now = Instant::now();
+        // Each stays in the list until it is settled: meanwhile its link proves nothing.
         let due: Vec<(ItemId, Unproved)> = locked(&self.unproved)
-            .extract_if(|(of, _), look| *of == instance && look.at <= now)
-            .map(|((_, item), look)| (item, look))
+            .iter()
+            .filter(|((of, _), look)| *of == instance && look.at <= now)
+            .map(|((_, item), look)| (*item, look.clone()))
             .collect();
-        let Some(arr) = arr else { return };
+        if due.is_empty() {
+            return;
+        }
+        let links = self.links(db).await;
         let mut answers = true;
         for (item, mut look) in due {
-            let settled = if answers {
-                self.prove(db, arr, item, &mut look).await
-            } else {
-                Ok(false)
-            };
-            if let Err(reason) = &settled {
-                tracing::debug!(arr = %arr.name, item = %item, %reason, "could not look at a torrent file again");
-                answers = false;
+            if answers {
+                match self.prove(arr, item, &mut look, &links).await {
+                    Ok(true) => {
+                        locked(&self.unproved).remove(&(instance, item));
+                        continue;
+                    }
+                    Ok(false) => look.pause = (look.pause * 2).min(PROVE_MAX),
+                    Err(reason) => {
+                        tracing::debug!(arr = %arr.name, item = %item, %reason, "could not look at a torrent file again");
+                        answers = false;
+                    }
+                }
             }
-            if settled.is_ok_and(|settled| settled) {
-                continue;
-            }
-            look.pause = (look.pause * 2).min(PROVE_MAX);
             look.at = Instant::now() + look.pause;
-            // Reconciliation can have found it meanwhile.
-            let mut unproved = locked(&self.unproved);
-            unproved.entry((instance, item)).or_insert(look);
+            locked(&self.unproved).insert((instance, item), look);
         }
     }
 
     /// Whether nothing is left to find out about the import `look` of `item`.
     async fn prove(
         &self,
-        db: &Db,
         arr: &Arr,
         item: ItemId,
         look: &mut Unproved,
+        links: &Links<'_>,
     ) -> Result<bool, Failure> {
-        match self.proved(db, arr, look.job, item, &look.file).await? {
+        match self.proved(arr, look.job, item, &look.file, links).await? {
             Proof::Current(id, path) => (look.file.id, look.file.path) = (Some(id), path),
             Proof::Stale => return Ok(true),
-            Proof::Later => return Ok(false),
+            Proof::Later(_) => return Ok(false),
         }
-        self.own(db, arr, item, look).await?;
+        self.own(links.db, arr, item, look).await?;
         if let Some(media) = &look.media {
-            self.settle_now(db, arr, media).await;
+            self.settle_now(arr, media, links).await;
         }
         Ok(true)
     }
@@ -465,15 +481,6 @@ impl Discovery {
         }
         locked(&self.imported).push(file.path.clone());
         Ok(())
-    }
-
-    /// Looks at the holds that an import for `media` can end. What is not proved now is
-    /// looked at again after every discovery.
-    async fn settle_now(&self, db: &Db, arr: &Arr, media: &Media) {
-        let settled = self.settle_holds(db, arr, Some(media), None).await;
-        if let Err(reason) = settled {
-            tracing::debug!(arr = %arr.name, %reason, "could not check what an import replaced");
-        }
     }
 
     /// Lists the files of every series or movie in `media`, then reads the import history
@@ -574,7 +581,16 @@ impl Discovery {
             }
             return Ok(());
         }
-        let protects = self.protects(db, arr).await?;
+        let protects = match event {
+            Event::Imported { .. }
+            | Event::FolderDeleted(_)
+            | Event::Deleted {
+                reason: DeleteReason::Upgrade,
+                ..
+            } => self.protects(db, arr).await?,
+            // Nothing is let go for these.
+            _ => false,
+        };
         match event {
             Event::Test | Event::Ignored => {}
             Event::Imported {
@@ -598,13 +614,14 @@ impl Discovery {
                         release(db, arr, which(file.id, &file.path)).await?;
                     }
                 }
+                let links = self.links(db).await;
                 if let (Some(job), Some(download)) = (job, &download_id) {
-                    self.adopt(db, arr, job, download, files, media.as_ref())
+                    self.adopt(arr, job, download, files, media.as_ref(), &links)
                         .await?;
                 }
                 if protects && let Some(media) = &media {
                     // The import counts whatever this finds.
-                    self.settle_now(db, arr, media).await;
+                    self.settle_now(arr, media, &links).await;
                 }
             }
             // The import that replaces it is still to come.
@@ -663,13 +680,14 @@ impl Discovery {
     /// after the file went, so what it says is checked against the Arr and the library link.
     async fn adopt(
         &self,
-        db: &Db,
         arr: &Arr,
         job: JobId,
         download: &str,
         files: Vec<File>,
         media: Option<&Media>,
+        links: &Links<'_>,
     ) -> Result<(), Failure> {
+        let db = links.db;
         let Some(dir) = db.job_dir(job).await? else {
             return Ok(());
         };
@@ -715,7 +733,7 @@ impl Discovery {
                 ..Unproved::new(job, download.clone(), file)
             };
             if torrent.is_some() {
-                let proof = self.proved(db, arr, job, item.id, &import.file).await?;
+                let proof = self.proved(arr, job, item.id, &import.file, links).await?;
                 // Whatever an earlier event left open, this one is about the file now.
                 locked(&self.unproved).remove(&(arr.id, item.id));
                 match proof {
@@ -723,8 +741,8 @@ impl Discovery {
                         (import.file.id, import.file.path) = (Some(id), path);
                     }
                     Proof::Stale => continue,
-                    Proof::Later => {
-                        self.prove_later(arr, item.id, import);
+                    Proof::Later(why) => {
+                        self.prove_later(arr, item.id, import, why);
                         continue;
                     }
                 }
@@ -738,12 +756,13 @@ impl Discovery {
     /// where it can be seen from here, leads to it.
     pub(super) async fn proved(
         &self,
-        db: &Db,
         arr: &Arr,
         job: JobId,
         item: ItemId,
         file: &File,
+        links: &Links<'_>,
     ) -> Result<Proof, Failure> {
+        let db = links.db;
         let of_job = db.torrent_file(item).await?.is_some_and(|f| f.job == job);
         let job = db.torrent_job(job).await?;
         if !of_job || job.is_none_or(|job| job.arr_instance != Some(arr.id)) {
@@ -761,11 +780,13 @@ impl Discovery {
         let Some(path) = path else {
             return Ok(Proof::Stale);
         };
-        let settings = self.config.read().await.settings().clone();
-        Ok(match self.pointer(db, &settings, &path).await? {
+        Ok(match links.at(&path).await? {
             Pointer::Unmapped => Proof::Current(id, path),
             Pointer::Leads(there) if there == item => Proof::Current(id, path),
-            Pointer::Leads(_) | Pointer::Foreign | Pointer::Unreadable => Proof::Later,
+            Pointer::Leads(_) | Pointer::Foreign => {
+                Proof::Later("the library file does not lead to it")
+            }
+            Pointer::Unreadable => Proof::Later("the library file cannot be read"),
         })
     }
 }
@@ -776,11 +797,12 @@ pub(super) enum Proof {
     Current(i64, String),
     /// It no longer does, or the file is not of that job.
     Stale,
-    /// It cannot be told now, see [`Discovery::prove_later`].
-    Later,
+    /// It cannot be told now, for this reason, see [`Discovery::prove_later`].
+    Later(&'static str),
 }
 
 /// An import that has to be confirmed before it counts.
+#[derive(Clone)]
 pub(super) struct Unproved {
     job: JobId,
     /// Whether that is a torrent job.
@@ -812,6 +834,11 @@ impl Unproved {
     #[cfg(test)]
     pub(super) fn due_now(&mut self) {
         self.at = Instant::now();
+    }
+
+    #[cfg(test)]
+    pub(super) const fn pause(&self) -> Duration {
+        self.pause
     }
 }
 

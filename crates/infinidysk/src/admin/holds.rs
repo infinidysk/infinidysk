@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use infinidysk_core::ItemId;
-use infinidysk_db::{ReplacementHold, now_ms};
+use infinidysk_db::{HoldEnd, ReplacementHold, now_ms};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
@@ -19,6 +19,9 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// Files on a page unless asked otherwise, and the most.
 const PAGE: usize = 50;
 const PAGE_MAX: usize = 1000;
+
+const UNSEEN: &str = "infinidysk cannot see the new file, because its folder is not in your \
+    library folders. Add it in the settings.";
 
 /// Why a file is kept although its Arr may not use it any more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
@@ -47,6 +50,9 @@ pub(super) struct KeptFile {
     reason: HoldReason,
     /// Unix milliseconds.
     since: i64,
+    /// What keeps the new file from ever being confirmed, and what to do about it, where that
+    /// is known.
+    note: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -108,6 +114,7 @@ pub(super) async fn get_kept(
             arr_name: arrs.find(|a| a.id == hold.instance).map(|a| a.name.clone()),
             reason: reason(&hold),
             since: hold.created_at,
+            note: admin.arr.cannot_see(hold.id).then_some(UNSEEN),
         });
     }
     Ok(Json(KeptPage {
@@ -137,20 +144,16 @@ pub(super) async fn delete_kept(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, Fail> {
     let db = admin.vfs.db();
-    if db.end_hold(id).await? {
-        tracing::info!(target: "infinidysk::admin", hold = %id, "a person ended the wait for a replacement");
-        return Ok(StatusCode::NO_CONTENT);
+    let _writing = db.write_permit().await;
+    match db.end_hold(id, false).await? {
+        HoldEnd::Ended => {
+            tracing::info!(target: "infinidysk::admin", hold = %id, "a person ended the wait for a replacement");
+            Ok(StatusCode::NO_CONTENT)
+        }
+        HoldEnd::Unknown => Err(Fail::NotFound),
+        HoldEnd::Repairing => Err(Fail::Conflict(
+            "A repair of this file runs now. Wait until it ends, then stop keeping the file."
+                .to_owned(),
+        )),
     }
-    if !db
-        .replacement_holds(None, None)
-        .await?
-        .iter()
-        .any(|h| h.id == id)
-    {
-        return Err(Fail::NotFound);
-    }
-    Err(Fail::Conflict(
-        "A repair of this file runs now. Wait until it ends, then stop keeping the file."
-            .to_owned(),
-    ))
 }

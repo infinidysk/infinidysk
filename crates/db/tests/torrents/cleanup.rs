@@ -9,7 +9,7 @@ use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::torrents::HandoffState;
 use infinidysk_db::{
     Change, Db, Error, FileQuery, Guarded, Handoff, HealthCheck, HealthResult, HealthState,
-    HealthStatus, Item, Recheck, Repair, UnownedDelete,
+    HealthStatus, HoldEnd, Item, Recheck, Repair, UnownedDelete,
 };
 use uuid::Uuid;
 
@@ -462,9 +462,10 @@ async fn a_held_usenet_file_stays_until_its_replacement_is_proved() {
         assert!(!exists(db, free[1].id).await, "nothing kept the other one");
 
         // A person ends the wait. Nothing else would ever delete a file no Arr has.
-        assert!(db.release_hold(hold.id).await.expect("release"));
+        let end = async || db.end_hold(hold.id, false).await.expect("end");
+        assert_eq!(end().await, HoldEnd::Ended);
         assert!(!exists(db, file).await);
-        assert!(!db.release_hold(hold.id).await.expect("release"), "once");
+        assert_eq!(end().await, HoldEnd::Unknown, "once");
         assert_eq!(held(db, hold.instance, file, "/tv/a.mkv").await, None);
         f.close().await;
     }

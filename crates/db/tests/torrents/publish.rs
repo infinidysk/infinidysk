@@ -354,7 +354,7 @@ async fn an_import_a_release_and_a_late_import_move_the_handoff_with_the_owner()
             .await
             .expect("owner");
         assert!(
-            db.adopt_owner(arr, b, 2, "/tv/b.mkv", Some(done.id))
+            db.adopt_owner(arr, b, 2, "/tv/b.mkv", Some(done.id), &[])
                 .await
                 .expect("adopt")
         );

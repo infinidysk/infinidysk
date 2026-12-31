@@ -74,14 +74,19 @@ enum Verdict {
     Hold(Vec<ArrOwner>),
 }
 
-/// Owned files absent from the library: neither their file id nor their path is in it.
-fn missing(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<ArrOwner> {
+/// Owned files absent from the library: neither their file id nor their path is in it. A path
+/// whose file is one of `taken` is another owner's now, so it stands for none whose own file
+/// went.
+fn missing(owners: &[ArrOwner], files: &[LibraryFile], taken: &HashSet<i64>) -> Vec<ArrOwner> {
     let ids: HashSet<i64> = files.iter().map(|f| f.id).collect();
-    let paths: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let paths: HashMap<&str, i64> = files.iter().map(|f| (f.path.as_str(), f.id)).collect();
     owners
         .iter()
         .filter(|o| {
-            !o.file_id.is_some_and(|id| ids.contains(&id)) && !paths.contains(o.path.as_str())
+            !o.file_id.is_some_and(|id| ids.contains(&id))
+                && paths
+                    .get(o.path.as_str())
+                    .is_none_or(|now| o.file_id.is_some() && taken.contains(now))
         })
         .cloned()
         .collect()
@@ -222,8 +227,8 @@ fn adoptable<'a>(
 }
 
 /// Holds when more than 5 % of the owned items would go.
-fn judge(owners: &[ArrOwner], files: &[LibraryFile]) -> Verdict {
-    let gone = missing(owners, files);
+fn judge(owners: &[ArrOwner], files: &[LibraryFile], taken: &HashSet<i64>) -> Verdict {
+    let gone = missing(owners, files, taken);
     let owned = owners.iter().map(|o| o.item).collect::<BTreeSet<_>>().len();
     let items = gone.iter().map(|o| o.item).collect::<BTreeSet<_>>().len();
     if items.saturating_mul(100) > owned.saturating_mul(5) {
@@ -417,13 +422,17 @@ impl Discovery {
         if files.is_empty() {
             return Err("it listed no files".to_owned());
         }
+        let taken = self
+            .taken(db, arr, protects)
+            .await
+            .map_err(|e| e.to_string())?;
         // Each kind by itself: many hosted files must not make a loss of Usenet files small.
         let hosted = db.hosted_owned(arr.id).await.map_err(|e| e.to_string())?;
         let (hosted, usenet): (Vec<ArrOwner>, Vec<ArrOwner>) =
             owners.into_iter().partition(|o| hosted.contains(&o.item));
         let (mut held, mut owned) = (Vec::new(), 0);
         for owners in [usenet, hosted] {
-            match judge(&owners, &files) {
+            match judge(&owners, &files, &taken) {
                 Verdict::Delete(gone) if protects => {
                     for owner in &gone {
                         self.hold_missing(db, arr, owner)
@@ -473,11 +482,25 @@ impl Discovery {
         if !protects {
             return Ok(());
         }
-        let flight = self.in_flight(arr).await.map_err(|e| e.to_string())?;
-        self.settle_holds(db, arr, None, flight.as_ref())
+        self.settle_every(db, arr)
             .await
             .map(drop)
             .map_err(|failure| failure.to_string())
+    }
+
+    /// The ids of the library files of `arr` that are ours now, also of those just adopted.
+    /// None for an Arr that can get no torrents: its rules stay as they were released.
+    async fn taken(
+        &self,
+        db: &Db,
+        arr: &Arr,
+        protects: bool,
+    ) -> Result<HashSet<i64>, infinidysk_db::Error> {
+        if !protects {
+            return Ok(HashSet::new());
+        }
+        let owners = db.owners(arr.id).await?;
+        Ok(owners.into_iter().filter_map(|o| o.file_id).collect())
     }
 
     /// Records `arr` as the owner of library files it imported from us before owners were
@@ -497,6 +520,7 @@ impl Discovery {
         importers: &HashMap<i64, Vec<&str>>,
     ) -> Result<usize, String> {
         let db = self.queue.db();
+        let links = self.links(db).await;
         let mut owned_items: HashSet<ItemId> = owners.iter().map(|o| o.item).collect();
         let mut owned_files = reserved_ids(owners, files);
         let mut adopted = 0;
@@ -520,14 +544,14 @@ impl Discovery {
                         source: None,
                     };
                     let Some(job) = job else { break };
-                    let proof = self.proved(db, arr, job, item.id, &file).await;
+                    let proof = self.proved(arr, job, item.id, &file, &links).await;
                     match proof.map_err(|failure| failure.to_string())? {
                         Proof::Current(..) => {}
                         Proof::Stale => break,
-                        Proof::Later => {
+                        Proof::Later(why) => {
                             if !self.is_unproved(arr.id, item.id) {
                                 let look = Unproved::new(job, import.download_id.clone(), file);
-                                self.prove_later(arr, item.id, look);
+                                self.prove_later(arr, item.id, look, why);
                             }
                             break;
                         }
@@ -535,7 +559,7 @@ impl Discovery {
                 }
                 let _writing = db.write_permit().await;
                 if db
-                    .adopt_owner(arr.id, item.id, file_id, &import.imported, job)
+                    .adopt_owner(arr.id, item.id, file_id, &import.imported, job, &[])
                     .await
                     .map_err(|e| e.to_string())?
                 {
@@ -733,30 +757,22 @@ impl Discovery {
             // Files with a download record are adopted through import history. For a torrent
             // that came with a library, or through an Arr that is not in the settings any
             // more, that names nothing of this Arr, so only the link can tell.
-            let carried = carried_over(db, &item, &arrs)
-                .await
-                .map_err(|e| e.to_string())?;
-            let job_dir: String = item.path.split_inclusive('/').take(4).collect();
-            let job_dir = job_dir.trim_end_matches('/');
-            if (carried.is_none()
-                && db
-                    .job_at(job_dir)
+            let made = made_by(db, &item).await.map_err(|e| e.to_string())?;
+            let carried = match made {
+                Some(job) => carried_over(db, job, &arrs)
                     .await
-                    .map_err(|e| e.to_string())?
-                    .is_some())
-                || !db
-                    .owner_jobs(id)
-                    .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?,
+                None => true,
+            };
+            let owners = db.owner_jobs(id).await.map_err(|e| e.to_string())?;
+            if !carried
+                || owners
                     .iter()
-                    .all(|(owner, _)| carried.is_some() && !arrs.contains(owner))
+                    .any(|(owner, _)| made.is_none() || arrs.contains(owner))
             {
                 continue;
             }
-            let file = &files[i];
-            let _writing = db.write_permit().await;
-            if db
-                .adopt_owner(arr.id, id, file.id, &file.path, carried)
+            if adopt_link(db, arr, &item, made, &files[i], &arrs)
                 .await
                 .map_err(|e| e.to_string())?
             {
@@ -790,15 +806,6 @@ impl Discovery {
         })
     }
 
-    /// The whole library; `None` when there is none to compare against.
-    async fn library(&self, arr: &Arr) -> Result<Option<Vec<LibraryFile>>, String> {
-        match inventory::files(&self.http, arr).await {
-            Ok(Some(files)) if files.is_empty() => Err("it listed no files".to_owned()),
-            Ok(files) => Ok(files),
-            Err(error) => Err(error.to_string()),
-        }
-    }
-
     /// Runs held for the user, oldest first.
     pub async fn held(&self) -> Vec<HeldReconcile> {
         match self.queue.db().config().await {
@@ -830,13 +837,22 @@ impl Discovery {
             .get(&instance)
             .map(|k| k.arr.clone())
             .ok_or("the instance is not enabled")?;
-        let Some(files) = self.library(&arr).await? else {
-            return Err("its profile cannot list library files".to_owned());
-        };
+        let files = inventory::files(&self.http, &arr)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("its profile cannot list library files")?;
+        if files.is_empty() {
+            return Err("it listed no files".to_owned());
+        }
         let reviewed: Vec<ArrOwner> = held.files.iter().map(ArrOwner::from).collect();
-        let gone = missing(&reviewed, &files);
         let db = self.queue.db();
-        let deleted = if self.protects(db, &arr).await.map_err(|e| e.to_string())? {
+        let protects = self.protects(db, &arr).await.map_err(|e| e.to_string())?;
+        let taken = self
+            .taken(db, &arr, protects)
+            .await
+            .map_err(|e| e.to_string())?;
+        let gone = missing(&reviewed, &files, &taken);
+        let deleted = if protects {
             self.let_go(db, &arr, &gone).await?
         } else {
             forget(db, &arr, &gone).await.map_err(|e| e.to_string())?
@@ -897,25 +913,48 @@ impl Discovery {
     }
 }
 
-/// The torrent job of `item`, when it came with an existing library or through none of `arrs`.
+/// The job that made `item`, where that is recorded.
+pub(super) async fn made_by(db: &Db, item: &Item) -> Result<Option<JobId>, infinidysk_db::Error> {
+    if item.kind == ItemKind::TorrentFile {
+        return Ok(db.torrent_file(item.id).await?.map(|file| file.job));
+    }
+    // `/content/<category>/<job>`
+    let dir: String = item.path.split_inclusive('/').take(4).collect();
+    let job = db.job_at(dir.trim_end_matches('/')).await?;
+    Ok(job.map(|(id, _)| id))
+}
+
+/// Whether `job` is a torrent that came with an existing library or through none of `arrs`.
 async fn carried_over(
     db: &Db,
-    item: &Item,
+    job: JobId,
     arrs: &HashSet<Uuid>,
-) -> Result<Option<JobId>, infinidysk_db::Error> {
-    if item.kind != ItemKind::TorrentFile {
-        return Ok(None);
+) -> Result<bool, infinidysk_db::Error> {
+    Ok(db.torrent_job(job).await?.is_some_and(|job| {
+        job.origin == TorrentOrigin::Library
+            || job.arr_instance.is_some_and(|arr| !arrs.contains(&arr))
+    }))
+}
+
+/// Records `arr` as the owner of `item`, made by `job`, because its library file `file` leads
+/// there. A torrent file loses its owners that are none of `arrs`: they never let it go, and
+/// its cleanup waits for every owner.
+pub(super) async fn adopt_link(
+    db: &Db,
+    arr: &Arr,
+    item: &Item,
+    job: Option<JobId>,
+    file: &LibraryFile,
+    arrs: &HashSet<Uuid>,
+) -> Result<bool, infinidysk_db::Error> {
+    let mut gone = Vec::new();
+    if item.kind == ItemKind::TorrentFile {
+        gone = db.owner_instances(item.id).await?;
+        gone.retain(|owner| !arrs.contains(owner));
     }
-    let Some(file) = db.torrent_file(item.id).await? else {
-        return Ok(None);
-    };
-    let job = db.torrent_job(file.job).await?;
-    Ok(job
-        .filter(|job| {
-            job.origin == TorrentOrigin::Library
-                || job.arr_instance.is_some_and(|arr| !arrs.contains(&arr))
-        })
-        .map(|job| job.id))
+    let _writing = db.write_permit().await;
+    db.adopt_owner(arr.id, item.id, file.id, &file.path, job, &gone)
+        .await
 }
 
 /// Where `dropped`, a file under the Arr's completed-downloads folder wherever it
@@ -1011,19 +1050,23 @@ mod tests {
         let owners: Vec<ArrOwner> = (0..20).map(owner).collect();
         let present: Vec<LibraryFile> = (1..20).map(file).collect();
         assert_eq!(
-            judge(&owners, &present),
+            judge(&owners, &present, &HashSet::new()),
             Verdict::Delete(vec![owners[0].clone()]),
             "one in twenty is allowed"
         );
         assert!(matches!(
-            judge(&owners[..19], &present[..18]),
+            judge(&owners[..19], &present[..18], &HashSet::new()),
             Verdict::Hold(_)
         ));
         let by_path = ArrOwner {
             file_id: None,
             ..owner(5)
         };
-        assert_eq!(missing(&[by_path], &present), [], "matched by path");
+        assert_eq!(
+            missing(&[by_path], &present, &HashSet::new()),
+            [],
+            "matched by path"
+        );
     }
 
     #[test]
@@ -1119,7 +1162,7 @@ mod tests {
             LibraryFile { id: 10, ..file(3) },
             LibraryFile { id: 11, ..file(4) },
         ];
-        assert_eq!(missing(&owners, &library), []);
+        assert_eq!(missing(&owners, &library, &HashSet::new()), []);
         assert_eq!(moved(&owners, &library), [(1, 9), (2, 10)]);
     }
 

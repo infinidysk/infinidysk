@@ -261,7 +261,9 @@ impl Db {
     }
 
     /// Backfill an owner from inventory. Unlike an import notification, an
-    /// earlier listing cannot replace an owner or take a pending rescan's id.
+    /// earlier listing cannot replace an owner or take a pending rescan's id. What the Arr
+    /// instances `gone`, which are no longer in the settings, still own of the item goes with
+    /// it: nothing else would ever end that.
     pub async fn adopt_owner(
         &self,
         instance: Uuid,
@@ -269,6 +271,7 @@ impl Db {
         file_id: i64,
         path: &str,
         job: Option<JobId>,
+        gone: &[Uuid],
     ) -> Result<bool, Error> {
         let sql = "INSERT INTO arr_owners (instance_id, item_id, file_id, path, job_id) \
                    SELECT $1, $2, $3, $4, $5 \
@@ -289,6 +292,15 @@ impl Db {
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
+            if inserted > 0 {
+                for instance in gone {
+                    sqlx::query("DELETE FROM arr_owners WHERE instance_id = $1 AND item_id = $2")
+                        .bind(instance)
+                        .bind(item.0)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
             follow_owner!(tx, item.0);
             tx.commit().await?;
             inserted
