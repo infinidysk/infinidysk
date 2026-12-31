@@ -771,3 +771,6 @@ pub(super) async fn ask(account: &Account, file: &TorrentFile) -> Result<Found, 
         Err(error) => Ok(Found::Unclear(sentence(&error.to_string()))),
     }
 }
+
+#[cfg(test)]
+mod tests;
