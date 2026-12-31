@@ -22,7 +22,7 @@ Format: `<type>(<scope>): <short imperative description>`. release-please reads 
 - `chore(main): release …` is reserved for release-please. Never edit `CHANGELOG.md` by hand.
 - Small, focused commits; one logical change each. No vague messages (`wip`, `fix bug`), no unrelated changes in one commit.
 
-Scopes (smallest accurate one; omit only for small cross-cutting changes): `nntp`, `yenc`, `stream`, `archive`, `par2`, `queue`, `sab`, `webdav`, `mount`, `db`, `import`, `api`, `auth`, `health`, `ui`, `deps`, `ci`, `docs`, `test`, `agents`, `skills`, `docker`.
+Scopes (smallest accurate one; omit only for small cross-cutting changes): `nntp`, `yenc`, `stream`, `archive`, `par2`, `queue`, `sab`, `webdav`, `mount`, `debrid`, `db`, `import`, `api`, `auth`, `health`, `ui`, `deps`, `ci`, `docs`, `test`, `agents`, `skills`, `docker`.
 
 ```
 feat(queue): verify and repair multipart sets with PAR2
