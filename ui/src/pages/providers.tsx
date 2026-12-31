@@ -73,7 +73,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useOutdated } from "../connection";
 import { ago, bytes, duration, gigabytes, mbps, monthDay } from "../format";
 import type { MessageKey } from "../i18n";
-import { Empty, Failure, Field, IconButton, InfoTip, Loading, ReadFailure, SettingsSection, Status, type Tone } from "../ui";
+import { Empty, Failure, Field, IconButton, InfoTip, Loading, ReadFailure, SettingsSection, Status, Swatch, type Tone } from "../ui";
 import { active, speedConnections, speedDepth } from "../speed-test";
 import { ProviderProxy } from "./provider-proxy";
 import { blankProvider, ProviderSheet } from "./provider-sheet";
@@ -871,7 +871,7 @@ function Row({
           {backbone && (
             <Badge variant="secondary">
               {/* A bar like its lane, so it never reads as a status dot. */}
-              {color && <span className="h-2.5 w-1 rounded-full" style={{ background: color }} />}
+              {color && <Swatch color={color} className="h-2.5 w-1" />}
               {backbone}
             </Badge>
           )}

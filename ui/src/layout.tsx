@@ -237,7 +237,6 @@ function Version() {
       to="/system"
       className={cn(
         "hover:bg-sidebar-accent/60 flex items-center gap-2.5 rounded-md border px-2 py-1.5",
-        // Light `warning` is below 3:1 on the sidebar; `warning-text` passes in both themes.
         // A contrast theme shows a transparent border, so there it takes the color of the background.
         status.update ? "border-warning-text" : "border-transparent forced-colors:border-[Canvas]",
       )}

@@ -237,14 +237,16 @@ html:not(.dark) .shell {
     text-decoration: underline;
   }
   /* What is chosen: a segment, a page in a navigation, an option card, an item of an open list. */
-  [data-slot="toggle-group-item"][data-state="on"],
-  nav [aria-current="page"],
-  [role="radio"][data-state="checked"]:not([data-slot="toggle-group-item"]),
-  [data-slot="command-item"][data-selected="true"],
-  [data-slot="select-item"][data-highlighted],
-  [role="menuitem"][data-highlighted],
-  [role="menuitemradio"][data-highlighted],
-  [role="menuitemcheckbox"][data-highlighted] {
+  :is(
+    [data-slot="toggle-group-item"][data-state="on"],
+    nav [aria-current="page"],
+    [role="radio"][data-state="checked"]:not([data-slot="toggle-group-item"]),
+    [data-slot="command-item"][data-selected="true"],
+    [data-slot="select-item"][data-highlighted],
+    [role="menuitem"][data-highlighted],
+    [role="menuitemradio"][data-highlighted],
+    [role="menuitemcheckbox"][data-highlighted]
+  ):not(:focus-visible) {
     outline: 2px solid Highlight;
     outline-offset: -2px;
   }
@@ -256,9 +258,9 @@ html:not(.dark) .shell {
   [data-slot="tooltip-content"] {
     outline: 1px solid CanvasText;
   }
-  /* Last, so focus shows on what is chosen as well. `main` only receives the focus, it is no control. */
+  /* The offset stays the control's own, because one that fills a clipped box has its outline inside. `main` only receives
+     the focus, it is no control. */
   :focus-visible:not(main) {
     outline: 2px solid Highlight !important;
-    outline-offset: 2px !important;
   }
 }

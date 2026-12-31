@@ -32,11 +32,8 @@ test("a contrast theme still tells on from off, chosen from not chosen, and wher
   const chosen = windows.getByRole("radio", { checked: true });
   expect(await style(chosen, "outlineStyle")).toBe("solid");
   expect(await style(windows.getByRole("radio", { checked: false }).first(), "outlineStyle")).toBe("none");
-});
 
-test("a contrast theme keeps the colors that tell the series of a chart apart", async ({ signedIn: page }) => {
-  await page.goto("/overview");
-  await settled(page);
+  // The colors of a chart still tell its series apart.
   const legend = page.getByRole("button", { pressed: true });
   await expect(legend).toHaveCount(3);
   const colors = await legend.evaluateAll((entries) => entries.map((entry) => getComputedStyle(entry.querySelector("[data-slot=swatch]")!).backgroundColor));
