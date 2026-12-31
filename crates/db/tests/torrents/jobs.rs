@@ -1,6 +1,7 @@
 //! Submitting, moving, pausing, removing and listing jobs.
 
-use super::{begin, completed, created, fixtures, hash, job, published, torrent};
+use super::{begin, category, completed, created, fixtures, hash, job, published, torrent};
+use infinidysk_core::ItemId;
 use infinidysk_db::torrents::{
     AccountBinding, AccountState, TORRENT_LEASE_MS, TorrentChange, TorrentClaim, TorrentIntent,
     TorrentList, TorrentQuery, TorrentState, TorrentStep, TorrentSubmission, TorrentWork,
@@ -833,6 +834,59 @@ async fn a_quota_never_replaces_another_hold() {
                 .expect("hold"),
             "no such account"
         );
+        f.close().await;
+    }
+}
+
+/// A refusal is told apart from a failure the client let go of later, in the list and by
+/// the job itself.
+#[tokio::test]
+async fn refused_submissions_are_listed_apart_from_failures() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let (client, account) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut ids = Vec::new();
+        for n in 1..=3_u8 {
+            let new = torrent(Some(client), account, n, 100);
+            ids.push(created(db, &new).await.id);
+        }
+        for (id, refused, at) in [(ids[0], true, 200), (ids[1], false, 300)] {
+            let stamp = job(db, id).await.stamp();
+            let failed = db.fail_torrent(&stamp, "no", refused, at).await;
+            assert!(failed.expect("fail"));
+        }
+        // The client removes the failed one: now neither is offered any more.
+        db.detach_torrents(client, &ids[..2], 400)
+            .await
+            .expect("detach");
+        assert!(job(db, ids[0]).await.is_refused());
+        assert!(!job(db, ids[1]).await.is_refused());
+        assert!(!job(db, ids[2]).await.is_refused(), "it still runs");
+        let list = async |list, refused| {
+            let query = TorrentQuery {
+                list,
+                refused,
+                limit: 10,
+                ..TorrentQuery::default()
+            };
+            let (jobs, total) = db.torrent_page(&query).await.expect("page");
+            assert_eq!(jobs.len() as u64, total);
+            jobs.into_iter().map(|job| job.id).collect::<Vec<_>>()
+        };
+        let finished = TorrentList::Finished;
+        assert_eq!(list(finished, None).await, [ids[1], ids[0]]);
+        assert_eq!(list(finished, Some(true)).await, [ids[0]]);
+        assert_eq!(list(finished, Some(false)).await, [ids[1]]);
+        assert_eq!(list(TorrentList::Active, Some(true)).await, []);
+        assert_eq!(list(TorrentList::Active, Some(false)).await, [ids[2]]);
+
+        // Folders by id; one that is gone is left out.
+        let tv = category(db, "tv").await;
+        let gone = ItemId::new();
+        let paths = db.torrent_folders(&[tv.id, gone]).await.expect("paths");
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[&tv.id], "/content/tv");
+        assert!(db.torrent_folders(&[]).await.expect("none").is_empty());
         f.close().await;
     }
 }
