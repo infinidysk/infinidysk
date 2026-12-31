@@ -22,8 +22,13 @@ impl<'a> Raw<'a> {
         self.0
     }
 
+    /// A number in its one canonical spelling, so that every reader sees the same one.
     pub(super) fn int(self) -> Option<i64> {
-        int(self.0).map(|(value, _)| value)
+        let digits = self.0.strip_prefix(b"i")?.strip_suffix(b"e")?;
+        let digits = std::str::from_utf8(digits).ok()?;
+        let unsigned = digits.strip_prefix('-').unwrap_or(digits);
+        let canonical = digits == "0" || unsigned.starts_with(|c| matches!(c, '1'..='9'));
+        digits.parse().ok().filter(|_| canonical)
     }
 
     pub(super) fn bytes(self) -> Option<&'a [u8]> {
@@ -96,7 +101,7 @@ fn measure(input: &[u8]) -> Result<usize, Error> {
             }
             (Some(b'0'..=b'9'), _) => string(rest).ok_or(BROKEN)?.1,
             (_, Some(Next::Key)) => return Err(BROKEN),
-            (Some(b'i'), _) => int(rest).ok_or(BROKEN)?.1,
+            (Some(b'i'), _) => int_len(rest).ok_or(BROKEN)?,
             (Some(kind @ (b'l' | b'd')), _) => {
                 *open
                     .get_mut(depth)
@@ -122,31 +127,27 @@ fn measure(input: &[u8]) -> Result<usize, Error> {
     }
 }
 
-/// `i<number>e` at the start of `input`, with its encoded length.
-fn int(input: &[u8]) -> Option<(i64, usize)> {
-    let (digits, len) = number(input.strip_prefix(b"i")?, b'e')?;
-    let unsigned = digits.strip_prefix('-').unwrap_or(digits);
-    let canonical = digits == "0" || unsigned.starts_with(|c| matches!(c, '1'..='9'));
-    let value = digits.parse().ok().filter(|_| canonical)?;
-    Some((value, len + 1))
+/// The length of `i<number>e` at the start of `input`. A number of any size or spelling
+/// passes, as torrent clients take one in a field they do not read.
+fn int_len(input: &[u8]) -> Option<usize> {
+    let number = input.strip_prefix(b"i")?;
+    let digits = number.strip_prefix(b"-").unwrap_or(number);
+    let len = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+    let whole = len > 0 && digits.get(len) == Some(&b'e');
+    whole.then_some(input.len() - digits.len() + len + 1)
 }
 
 /// `<length>:<bytes>` at the start of `input`, with its encoded length.
 fn string(input: &[u8]) -> Option<(&[u8], usize)> {
-    let (digits, start) = number(input, b':')?;
+    // No length that fits the input has more digits than `u64::MAX`.
+    let colon = input.iter().take(21).position(|&b| b == b':')?;
+    let digits = std::str::from_utf8(&input[..colon]).ok()?;
     if digits.len() > 1 && digits.starts_with('0') {
         return None;
     }
+    let start = colon + 1;
     let end = start.checked_add(digits.parse().ok()?)?;
     Some((input.get(start..end)?, end))
-}
-
-/// The text before `end`, and the length of both. No number we accept is longer than the
-/// 20 characters of `i64::MIN`.
-fn number(input: &[u8], end: u8) -> Option<(&str, usize)> {
-    let len = input.iter().take(21).position(|&b| b == end)?;
-    let digits = std::str::from_utf8(&input[..len]).ok()?;
-    Some((digits, len + 1))
 }
 
 #[cfg(test)]
@@ -168,10 +169,18 @@ mod tests {
             let raw = Raw::parse(input.as_bytes()).unwrap();
             assert_eq!(raw.encoded(), value.as_bytes());
         }
-        assert_eq!(
-            Raw::parse(b"i-9223372036854775808e").unwrap().int(),
-            Some(i64::MIN)
-        );
+    }
+
+    #[test]
+    fn odd_numbers_pass_but_are_never_read() {
+        let int = |text: &str| Raw::parse(text.as_bytes()).unwrap().int();
+        assert_eq!(int("i-9223372036854775808e"), Some(i64::MIN));
+        for odd in ["i-0e", "i01e", "i-01e", "i9223372036854775808e"] {
+            assert_eq!(int(odd), None, "{odd}");
+        }
+        let huge = format!("i{}e", "9".repeat(1_000));
+        assert_eq!(int(&huge), None);
+        assert_eq!(int("1:a"), None);
     }
 
     #[test]
@@ -183,9 +192,9 @@ mod tests {
             "i",
             "ie",
             "i-e",
-            "i-0e",
-            "i01e",
             "i+1e",
+            "i--1e",
+            "i1-e",
             "i1",
             "i1.5e",
             "1",
@@ -202,10 +211,8 @@ mod tests {
             "di1ei2ee",
             "d1:ai1e1:be",
             "dlei1ee",
-            // One more than `i64::MAX`, more than `u64::MAX`, and a length that overflows
-            // once it is added to its own position.
-            "i9223372036854775808e",
-            "i99999999999999999999999e",
+            // A length that overflows once it is added to its own position, and one that
+            // is more than `u64::MAX`.
             "18446744073709551615:a",
             "99999999999999999999999:a",
         ] {
