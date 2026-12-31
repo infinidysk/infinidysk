@@ -967,7 +967,7 @@
     "check": {
       "button": "Check access",
       "cost": "Asks {{service}} about this file and reads up to {{size}} of it. That counts as traffic of your account.",
-      "cost_unknown": "Asks {{service}} about this file and reads a little of it. That counts as traffic of your account.",
+      "cost_unknown": "Asks the service about this file and reads a little of it. That counts as traffic of your account.",
       "done_at": "Checked at {{time}}.",
       "running": "Checking. This can take up to 45 seconds.",
       "unchanged": "Checked at {{time}}, nothing changed."
@@ -978,7 +978,7 @@
       "failed_left": "{{time}}, {{size}} of it still unread",
       "missed": "Not there since",
       "read": "Last good read",
-      "seen": "Last answer from {{service}}"
+      "seen": "Last answer from the service"
     },
     "listed": "last checked {{time}}",
     "next": {
@@ -1003,6 +1003,7 @@
     "title": "Torrent files"
   },
   "kept": {
+    "arr_gone": "The Arr that it waits for is no longer in the settings. The wait began {{time}}.",
     "end": "Stop keeping it",
     "end_title": "Stop keeping this file?",
     "end_torrent": "infinidysk no longer waits for the new file. This one stays until a cleanup finds that nothing uses it. Make sure that the new file plays first.",
@@ -1013,7 +1014,6 @@
     "overdue_one": "{{count, number}} file still waits for its replacement",
     "overdue_other": "{{count, number}} files still wait for their replacements",
     "overdue_about": "infinidysk has waited for more than a day to confirm their new files, and keeps the old ones until then. Open a file to stop keeping it.",
-    "removed_arr": "An Arr that is no longer in the settings",
     "title": "Kept until its replacement is confirmed",
     "until": "infinidysk keeps this file until the new one is confirmed. If the new file already plays, you can stop keeping this one.",
     "why": {
@@ -4097,10 +4097,10 @@
       "finished_by_hand": "It leaves this list. Files in your library stay.",
       "running": "infinidysk stops working on it, and the Arr no longer sees it. A download that already runs at {{service}} keeps running there until you remove it there.",
       "running_by_hand": "infinidysk stops working on it. A download that already runs at {{service}} keeps running there until you remove it there.",
+      "running_unknown": "infinidysk stops working on it. A download that already runs at the debrid service keeps running there until you remove it there.",
       "title": "Remove this torrent?"
     },
     "resume_all": "Resume torrents",
-    "service": "the service",
     "state": {
       "adding": "Adding to the account",
       "cancelled": "Cancelled",

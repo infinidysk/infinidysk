@@ -675,6 +675,11 @@ async fn added(
             // about downloads makes no difference any more.
             let job = &submitted.job;
             let other = job.state.is_active() && job.downloads != downloads;
+            // Also when only its files went and the empty folder is still there.
+            let files = admin.queue.db().torrent_job_files(job.id);
+            let deleted = submitted.existing
+                && job.state == Stored::Completed
+                && files.await.is_ok_and(|files| files.is_empty());
             let stuck = if !submitted.existing {
                 None
             } else if job.state == Stored::Failed {
@@ -682,6 +687,8 @@ async fn added(
                     "This torrent failed before. Retry it in the list, or remove it there \
                      first to add it again.",
                 )
+            } else if deleted {
+                Some("Its files were deleted. Remove it from the list first to add it again.")
             } else {
                 other.then_some("Remove it from the list first to add it with this choice.")
             };
