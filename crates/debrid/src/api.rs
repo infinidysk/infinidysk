@@ -1,0 +1,369 @@
+//! Requests to a service's API: one origin, a bounded answer, limits for the account and
+//! for each path, and no error that repeats what was sent.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
+use serde::de::DeserializeOwned;
+use serde_json::Number;
+use tokio::time::{Instant, timeout};
+
+use crate::account::Standing;
+use crate::error::Error;
+use crate::gate::{Gate, Limits, Urgency};
+use crate::net::{MAX_PAUSE, failure, retry_after};
+use crate::remote::{Lookup, RemoteId};
+
+/// One API call: connect, send and read the whole answer.
+const CALL: Duration = Duration::from_secs(30);
+/// Largest answer read. A list of 1000 torrents without their files is far below this.
+const MAX_ANSWER: usize = 64_000_000;
+/// Pause after a "too many requests" that does not say how long.
+const PAUSE: Duration = Duration::from_mins(1);
+/// Calls to one path. Above 100 a minute `TorBox` answers with 429. This starts at most 88.
+const PATH: Limits = Limits::rate(Duration::from_secs(1), 28);
+/// How long a new item can be unknown to the service that just made it.
+const NEW_ITEM: Duration = Duration::from_secs(30);
+/// Real-Debrid refuses every add for minutes when they come faster than this.
+const BETWEEN_ADDS: Duration = Duration::from_secs(20);
+/// How long a service may fail to verify the token before the token counts as wrong.
+const DOUBT: Duration = Duration::from_mins(10);
+
+/// What a service allows one account.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rates {
+    pub(crate) total: Limits,
+    /// The path that makes delivery links, and its own limits.
+    pub(crate) links: (&'static str, Limits),
+}
+
+/// The API of one account.
+pub(crate) struct Line {
+    http: Client,
+    base: Url,
+    token: String,
+    rates: Rates,
+    total: Arc<Gate>,
+    paths: Mutex<HashMap<&'static str, Arc<Gate>>>,
+    standing: Arc<Standing>,
+    requests: AtomicU64,
+    notes: Mutex<Notes>,
+}
+
+/// What the account remembers between calls.
+#[derive(Default)]
+struct Notes {
+    /// Since when the service cannot verify the token, with no good answer in between.
+    doubt: Option<Instant>,
+    /// Items we added a moment ago.
+    new: Vec<(RemoteId, Instant)>,
+    /// An add runs, or the next one has to wait until then.
+    adding: bool,
+    next_add: Option<Instant>,
+}
+
+/// Never shows the token.
+impl fmt::Debug for Line {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Line").finish_non_exhaustive()
+    }
+}
+
+/// The line as one caller uses it.
+#[derive(Clone, Copy)]
+pub(crate) struct Api<'a> {
+    pub(crate) line: &'a Line,
+    pub(crate) urgency: &'a Urgency,
+    /// Works on a suspended account too.
+    pub(crate) always: bool,
+}
+
+pub(crate) struct Answer {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: HeaderMap,
+    body: Vec<u8>,
+    path: &'static str,
+}
+
+impl Answer {
+    pub(crate) fn json<T: DeserializeOwned>(&self) -> Option<T> {
+        serde_json::from_slice(&self.body).ok()
+    }
+
+    /// The error for an answer without a readable explanation. Only the service's own
+    /// words may blame the account or the item, so nothing here does.
+    pub(crate) fn unexplained(&self) -> Error {
+        if self.status.is_server_error() {
+            Error::unavailable(format!("the debrid service is failing ({})", self.status))
+        } else {
+            Error::Malformed("an answer that does not match its documentation")
+        }
+    }
+}
+
+impl Line {
+    pub(crate) fn new(
+        http: Client,
+        base: Url,
+        token: String,
+        rates: Rates,
+        standing: Arc<Standing>,
+    ) -> Self {
+        Self {
+            http,
+            base,
+            token,
+            rates,
+            total: Gate::new(rates.total),
+            paths: Mutex::default(),
+            standing,
+            requests: AtomicU64::new(0),
+            notes: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub(crate) fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    fn gate(&self, path: &'static str) -> Arc<Gate> {
+        let (links, limits) = self.rates.links;
+        let limits = if path == links { limits } else { PATH };
+        let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(paths.entry(path).or_insert_with(|| Gate::new(limits)))
+    }
+
+    fn notes(&self) -> MutexGuard<'_, Notes> {
+        self.notes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Remembers an item that this account just got.
+    pub(crate) fn added(&self, id: &RemoteId) {
+        let now = Instant::now();
+        let mut notes = self.notes();
+        notes
+            .new
+            .retain(|(_, at)| now.duration_since(*at) < NEW_ITEM);
+        notes.new.push((id.clone(), now));
+    }
+
+    /// The service does not know the item. For one that was just added that says nothing.
+    pub(crate) fn unknown(&self, id: &RemoteId) -> Result<Lookup, Error> {
+        let new = |(known, at): &(RemoteId, Instant)| known == id && at.elapsed() < NEW_ITEM;
+        if self.notes().new.iter().any(new) {
+            return Err(Error::unavailable(
+                "the debrid service does not show the new torrent yet",
+            ));
+        }
+        Ok(Lookup::Gone)
+    }
+
+    /// The right to add one torrent to Real-Debrid now.
+    pub(crate) fn add_turn(&self) -> Result<AddTurn<'_>, Error> {
+        let now = Instant::now();
+        let mut notes = self.notes();
+        let left = notes.next_add.map(|at| at.saturating_duration_since(now));
+        let left = left.filter(|left| !left.is_zero());
+        if let Some(after) = left.or_else(|| notes.adding.then_some(BETWEEN_ADDS)) {
+            return Err(Error::Throttled { after });
+        }
+        notes.adding = true;
+        drop(notes);
+        Ok(AddTurn(self))
+    }
+
+    /// The meaning of an answer that the token could not be verified: try again, unless
+    /// nothing else has come for a while.
+    pub(crate) fn unverified(&self) -> Error {
+        let since = *self.notes().doubt.get_or_insert_with(Instant::now);
+        if since.elapsed() < DOUBT {
+            Error::unavailable("the debrid service could not verify the account's token")
+        } else {
+            Error::Unauthorized
+        }
+    }
+
+    /// The account got a good answer.
+    pub(crate) fn verified(&self) {
+        self.notes().doubt = None;
+    }
+}
+
+/// A running Real-Debrid add. The distance to the next one counts from its end.
+pub(crate) struct AddTurn<'a>(&'a Line);
+
+impl Drop for AddTurn<'_> {
+    fn drop(&mut self) {
+        let mut notes = self.0.notes();
+        notes.adding = false;
+        notes.next_add = Some(Instant::now() + BETWEEN_ADDS);
+    }
+}
+
+impl Api<'_> {
+    /// A request to `path` below the service's base address, without the token.
+    pub(crate) fn plain(&self, method: Method, path: &str) -> RequestBuilder {
+        let mut url = self.line.base.clone();
+        url.set_path(&format!("{}{path}", self.line.base.path()));
+        self.line.http.request(method, url)
+    }
+
+    /// The same with the token in its header.
+    pub(crate) fn request(&self, method: Method, path: &str) -> Result<RequestBuilder, Error> {
+        // A token that no header can hold is none the service ever issued.
+        let mut value = HeaderValue::from_str(&format!("Bearer {}", self.line.token))
+            .map_err(|_| Error::Unauthorized)?;
+        value.set_sensitive(true);
+        Ok(self
+            .plain(method, path)
+            .header(reqwest::header::AUTHORIZATION, value))
+    }
+
+    /// Waits for a turn, then sends `request` once and reads its answer. `path` names what
+    /// it counts for, without ids.
+    pub(crate) async fn send(
+        &self,
+        path: &'static str,
+        request: RequestBuilder,
+    ) -> Result<Answer, Error> {
+        let late = |after| Error::Throttled { after };
+        let gate = self.line.gate(path);
+        let _turn = loop {
+            drop(gate.enter(self.urgency).await.map_err(late)?);
+            let turn = self.line.total.enter(self.urgency).await.map_err(late)?;
+            // The path may have closed while this waited for its place among all calls.
+            if !gate.is_paused() {
+                break turn;
+            }
+        };
+        // The account may have been suspended while this waited.
+        if !self.always {
+            self.line.standing.check()?;
+        }
+        self.line.requests.fetch_add(1, Ordering::Relaxed);
+        let exchange = async {
+            let broke = |e| failure(&e, "the debrid service");
+            let mut response = request.send().await.map_err(broke)?;
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(broke)? {
+                if body.len() + chunk.len() > MAX_ANSWER {
+                    return Err(Error::Malformed("an answer larger than 64 MB"));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(Answer {
+                status: response.status(),
+                headers: std::mem::take(response.headers_mut()),
+                body,
+                path,
+            })
+        };
+        timeout(CALL, exchange).await.map_err(|_| Error::Timeout)?
+    }
+
+    /// Holds the path of `answer` back for every caller, because it gets too many calls.
+    pub(crate) fn throttled(&self, answer: &Answer) -> Error {
+        let after = retry_after(&answer.headers).unwrap_or(PAUSE);
+        self.line.gate(answer.path).pause(after.min(MAX_PAUSE));
+        Error::Throttled { after }
+    }
+}
+
+/// A number a service sends as an integer or a float, as a count. Negative and absent ones
+/// are 0.
+pub(crate) fn count(number: Option<&Number>) -> u64 {
+    number.map_or(0, |n| {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "float casts saturate, and these are display values"
+        )]
+        n.as_u64()
+            .unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as u64)
+    })
+}
+
+/// Unix seconds of a date as both services write it.
+pub(crate) fn unix(date: Option<&str>) -> Option<i64> {
+    let at: jiff::Timestamp = date?.parse().ok()?;
+    Some(at.as_second())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line() -> Line {
+        let base = "http://127.0.0.1:1/".parse().unwrap();
+        let rates = Rates {
+            total: PATH,
+            links: ("links", PATH),
+        };
+        let http = crate::net::api_client().unwrap();
+        Line::new(
+            http,
+            base,
+            "placeholder-token".into(),
+            rates,
+            Arc::default(),
+        )
+    }
+
+    #[test]
+    fn numbers_and_dates_are_read_leniently() {
+        let n = |s: &str| count(Some(&serde_json::from_str(s).unwrap()));
+        assert_eq!((n("7"), n("7.9"), n("-1"), count(None)), (7, 7, 0, 0));
+        assert_eq!(unix(Some("2026-01-01T00:00:00Z")), Some(1_767_225_600));
+        assert_eq!(unix(Some("2026-01-01T00:00:00.000Z")), Some(1_767_225_600));
+        assert_eq!(unix(Some("soon")), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_in_doubt_is_wrong_only_after_ten_minutes_without_a_good_answer() {
+        let line = line();
+        let doubtful = |line: &Line| matches!(line.unverified(), Error::Unavailable(_));
+        assert!(doubtful(&line));
+        tokio::time::advance(Duration::from_mins(9)).await;
+        line.verified();
+        assert!(doubtful(&line));
+        tokio::time::advance(Duration::from_mins(9)).await;
+        assert!(doubtful(&line));
+        tokio::time::advance(Duration::from_mins(1)).await;
+        assert_eq!(line.unverified(), Error::Unauthorized);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_item_is_not_gone_before_it_shows() {
+        let line = line();
+        let id: RemoteId = "1".to_owned().into();
+        assert_eq!(line.unknown(&id), Ok(Lookup::Gone));
+        line.added(&id);
+        assert!(matches!(line.unknown(&id), Err(Error::Unavailable(_))));
+        tokio::time::advance(NEW_ITEM).await;
+        assert_eq!(line.unknown(&id), Ok(Lookup::Gone));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adds_go_one_at_a_time_and_20_seconds_apart() {
+        let line = line();
+        let turn = line.add_turn().unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(line.add_turn().is_err(), "one still runs");
+        // The distance counts from the end of the last one.
+        drop(turn);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let after = Duration::from_secs(15);
+        assert_eq!(line.add_turn().err(), Some(Error::Throttled { after }));
+        tokio::time::advance(after).await;
+        assert!(line.add_turn().is_ok());
+    }
+}

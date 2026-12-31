@@ -17,6 +17,7 @@ Dependencies point downward only. Parsers do no I/O. No traits just for mocking.
 | | `allocator` | glibc `malloc_trim` for the idle memory trim; one `unsafe` FFI call, no dependencies |
 | L1 | `nntp` | provider pool, circuit breaker, download permits, lifecycle guards |
 | | `db` | sqlx, SQLite + PostgreSQL, per-backend migrations; one runtime SQL string per query (`$N` placeholders, portable SQL; PostgreSQL-only row locks such as `FOR UPDATE` run behind a backend check) |
+| | `debrid` | TorBox and Real-Debrid accounts, delivery links, checked range reads and their read-ahead; depends on `core` only |
 | | `arr` | Arr HTTP client: profiles, system status, SAB download-client discovery, repair calls |
 | L2 | `stream` | multi-segment seekable stream, prefetch |
 | L3 | `vfs` | tree shared by WebDAV and FUSE: lookup, listing, `/.ids`, `/completed-symlinks`, read handles |
