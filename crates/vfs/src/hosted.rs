@@ -182,14 +182,15 @@ impl Vfs {
             account: file.account,
             service: account.service(),
         };
-        Ok((account.open(file_ref(file), mode, events)?, hosted))
+        Ok((account.open(file_ref(&file), mode, events)?, hosted))
     }
 }
 
 /// The remote file a record names. The account refuses a file whose listed path does not
 /// end with this one. One service lists the torrent's top folder and the other does not, so
 /// it stays out.
-fn file_ref(file: TorrentFile) -> FileRef {
+#[must_use]
+pub fn file_ref(file: &TorrentFile) -> FileRef {
     let parts: Vec<&str> = file.path.split('/').collect();
     let below = parts.get(1..).filter(|below| !below.is_empty());
     FileRef {
@@ -199,8 +200,8 @@ fn file_ref(file: TorrentFile) -> FileRef {
             .map(|&part| part.to_owned())
             .collect(),
         hash: file.info_hash,
-        remote: file.remote_id.into(),
-        file: file.remote_file_id.into(),
+        remote: file.remote_id.clone().into(),
+        file: file.remote_file_id.clone().into(),
         size: file.size,
     }
 }

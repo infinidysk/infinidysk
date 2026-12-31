@@ -3,8 +3,8 @@
 use super::{completed, fixtures, torrent};
 use infinidysk_core::{ByteRange, ItemId};
 use infinidysk_db::torrents::{
-    AccessCheck, CheckResult, FailedRead, FaultKind, HOSTED_MISS_GAP_MS, HOSTED_RETRY_MS,
-    HOSTED_UNAVAILABLE_MS, ListedMember, Presence, VerifiedRead,
+    AccessCheck, Attention, CheckResult, FailedRead, FaultKind, HOSTED_MISS_GAP_MS,
+    HOSTED_RETRY_MS, HOSTED_UNAVAILABLE_MS, ListedMember, Presence, VerifiedRead,
 };
 use uuid::Uuid;
 
@@ -105,14 +105,19 @@ async fn a_file_is_missing_after_two_lookups_and_back_after_a_read() {
             .await
             .expect("applied");
         assert_eq!(back.presence, Presence::Returned);
-        let (troubled, total) = db.troubled_torrent_files(10, 0).await.expect("query");
-        assert_eq!((troubled[0].0.id, total), (id, 1));
+        let trouble = async || {
+            let query = Attention {
+                limit: 10,
+                ..Attention::default()
+            };
+            let (files, total) = db.hosted_attention(&query).await.expect("query");
+            assert_eq!(files.len() as u64, total);
+            files.iter().map(|(item, _)| item.id).collect::<Vec<_>>()
+        };
+        assert_eq!(trouble().await, [id]);
         assert!(!read(second + 5).await, "began before it was found again");
         assert!(read(second + 20).await);
-        assert_eq!(
-            db.troubled_torrent_files(10, 0).await.expect("query"),
-            (vec![], 0)
-        );
+        assert_eq!(trouble().await, []);
 
         // The other file was never touched, and a lookup for an old binding never applies.
         assert_eq!(
@@ -196,7 +201,7 @@ async fn a_listing_only_asks_about_what_it_left_out() {
             Some(1)
         );
         let due = async |now| {
-            let due = db.due_torrent_checks(now, 10).await.expect("due");
+            let due = db.due_account_checks(account, now, 10).await.expect("due");
             due.into_iter().map(|f| f.item).collect::<Vec<_>>()
         };
         assert_eq!(due(639).await, []);
@@ -391,13 +396,13 @@ async fn a_file_nobody_can_serve_for_a_day_is_missing() {
             reason: "timeout",
             retry_at: None,
         };
-        assert_eq!(check(almost + 1, unclear).await.unavailable_at, None);
-        let again = almost + 2;
-        assert_eq!(
-            check(again, no).await.presence,
-            Presence::Present,
-            "from the start"
-        );
+        let outage = check(almost + 1, unclear).await;
+        assert_eq!(outage.unavailable_at, Some(1000), "no answer ends nothing");
+        // A good answer does, and so does one that it is gone.
+        let served = check(almost + 2, CheckResult::Present).await;
+        assert_eq!(served.unavailable_at, None);
+        let again = almost + 3;
+        assert_eq!(check(again, no).await.presence, Presence::Present);
         let missing = check(again + HOSTED_UNAVAILABLE_MS, no).await;
         assert_eq!(
             (missing.presence, missing.next_check_at),
@@ -550,7 +555,10 @@ async fn a_listing_keeps_every_wait_and_picks_up_what_was_dropped() {
         );
         f.exec("UPDATE torrent_files SET next_check_at = 1 WHERE handoff_state = 3")
             .await;
-        assert_eq!(db.due_torrent_checks(2000, 10).await.expect("due"), []);
+        assert_eq!(
+            db.due_account_checks(account, 2000, 10).await.expect("due"),
+            []
+        );
         f.exec("UPDATE torrent_files SET next_check_at = NULL WHERE handoff_state = 3")
             .await;
 
@@ -721,7 +729,10 @@ async fn a_listing_that_stopped_while_it_ended_goes_on_when_run_again() {
             (account.listing_started_at, account.listed_at)
         };
         assert_eq!(stored().await, (Some(1000), None), "still under way");
-        let due = db.due_torrent_checks(1100, 1000).await.expect("due");
+        let due = db
+            .due_account_checks(account, 1100, 1000)
+            .await
+            .expect("due");
         let due: Vec<ItemId> = due.into_iter().map(|f| f.item).collect();
         assert_eq!(due, ids[..500], "the first batch stands");
 

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use infinidysk_arr::Arr;
 use infinidysk_core::ItemId;
 use infinidysk_db::now_ms;
 use serde::{Deserialize, Serialize};
@@ -246,26 +247,37 @@ impl Maintenance {
     ) -> Result<Vec<String>, Stop> {
         let mut problems = Vec::new();
         for arr in crate::app::arr_instances(&settings.arr_instances) {
-            let roots = infinidysk_arr::library::root_folders(self.parts.discovery.http(), &arr)
-                .await
-                .map_err(|e| Stop::Reason(format!("{} did not answer: {e}", arr.name)))?;
-            for root in roots {
-                let dirs = &settings.imports.library_dirs;
-                if !dirs
-                    .iter()
-                    .any(|d| Path::new(&root).starts_with(d.arr_path()))
-                {
-                    problems.push(format!(
-                        "{}'s root folder {root} is not inside a library folder",
-                        arr.name
-                    ));
-                    if first {
-                        return Ok(problems);
-                    }
-                }
+            problems.extend(self.uncovered_by(settings, &arr).await?);
+            if first && !problems.is_empty() {
+                problems.truncate(1);
+                break;
             }
         }
         Ok(problems)
+    }
+
+    /// The root folders of `arr` that are not inside a library folder, as sentences.
+    pub(super) async fn uncovered_by(
+        &self,
+        settings: &Settings,
+        arr: &Arr,
+    ) -> Result<Vec<String>, Stop> {
+        let roots = infinidysk_arr::library::root_folders(self.parts.discovery.http(), arr)
+            .await
+            .map_err(|e| Stop::Reason(format!("{} did not answer: {e}", arr.name)))?;
+        let dirs = &settings.imports.library_dirs;
+        let covered = |root: &str| {
+            dirs.iter()
+                .any(|d| Path::new(root).starts_with(d.arr_path()))
+        };
+        let outside = roots.into_iter().filter(|root| !covered(root));
+        let sentence = |root: String| {
+            format!(
+                "{}'s root folder {root} is not inside a library folder",
+                arr.name
+            )
+        };
+        Ok(outside.map(sentence).collect())
     }
 
     /// The last finished remove unlinked files run's baseline. A database error stops the
@@ -306,7 +318,12 @@ fn removed_dir(last: &UnlinkedBaseline, dirs: &[crate::config::LibraryDir]) -> O
 /// waits for review, if it does. `last_kept` is how many files the last finished run found
 /// linked; `changed` says why the last run's sightings no longer count. Files earlier runs
 /// or a review accepted do not count, so a run with nothing new never holds.
-fn hold(new: u64, checked: u64, last_kept: Option<u64>, changed: Option<&str>) -> Option<String> {
+pub(super) fn hold(
+    new: u64,
+    checked: u64,
+    last_kept: Option<u64>,
+    changed: Option<&str>,
+) -> Option<String> {
     if new == 0 {
         return None;
     }

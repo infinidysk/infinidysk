@@ -324,8 +324,10 @@ macro_rules! follow_owner {
 pub(crate) use follow_owner;
 
 /// See [`follow_owner`]. States 1 and 2 are [`HandoffState::Imported`] and
-/// [`HandoffState::Released`].
-pub(crate) const FOLLOW_OWNER: &str = "UPDATE torrent_files SET handoff_state = \
+/// [`HandoffState::Released`]. What cleanup found before says nothing about a file that an
+/// Arr had since.
+pub(crate) const FOLLOW_OWNER: &str = "UPDATE torrent_files SET unused_at = NULL, \
+     unused_seen_at = NULL, handoff_state = \
      CASE WHEN EXISTS (SELECT 1 FROM arr_owners o WHERE o.item_id = $1) THEN 1 ELSE 2 END \
      WHERE item_id = $1 AND (handoff_state = 1 \
          OR EXISTS (SELECT 1 FROM arr_owners o WHERE o.item_id = $1))";
@@ -465,12 +467,11 @@ mod tests {
             ),
             (jobs::DUE, "torrent_jobs_active"),
             (accounts::RESUME, "torrent_jobs_active"),
-            (accounts::ACCOUNT_FILES, "INDEX torrent_files_trouble"),
+            (accounts::ACCOUNT_FILES, "INDEX torrent_files_attention"),
             (
                 accounts::ACCOUNT_FILES,
                 "COVERING INDEX torrent_files_remote",
             ),
-            (files::DUE, "torrent_files_due (next_check_at"),
             (
                 files::OF_ACCOUNT,
                 "torrent_files_remote (account_id=? AND (remote_id,item_id)>(?,?))",

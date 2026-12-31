@@ -10,13 +10,15 @@
 //! [`infinidysk_db::torrents::Access`]. No check asks for a delivery link or reads bytes: the
 //! service could count that as use, and nothing here may keep content alive.
 //!
-//! **The budget.** One request every [`REQUEST_GAP`] on average and account, so 8,640 a day.
-//! That is 6 a minute of the 250 that Real-Debrid allows, and of the 100 for one path at
-//! `TorBox`. A live Real-Debrid file costs two, so a library of 5,000 files needs 10,000 in
-//! seven days, or 1,430 a day: one file every two minutes, a sixth of the budget. The rest is for lookups of files in doubt, where one dead
-//! link in a pack costs a request for each of its files. While something plays or imports
-//! there is one piece of work a minute at most. What was missed while infinidysk was off is
-//! not made up for: the next list is one list, and the links keep their pace.
+//! **The budget.** Two to ten seconds between two requests to one account on average, so at
+//! most 30 a minute of the 250 that Real-Debrid allows, and 6 of the 100 for one path at
+//! `TorBox`. A live Real-Debrid file costs two requests. So 5,000 files need 10,000 in seven
+//! days, or 1,430 a day: one file every two minutes, a sixth of what ten seconds allow. The
+//! gap shrinks only from 20,000 files on, so that a cycle still fits into its seven days. The
+//! rest is for lookups of files in doubt, where one dead link in a pack costs a request for
+//! each of its files. While something plays or imports there is one piece of work a minute,
+//! or one for each file of the cycle when that is more. What was missed while infinidysk was
+//! off is not made up for: the next list is one list, and the links keep their pace.
 //!
 //! Everything a restart needs is in the database: the place in the list, and per file when
 //! it was looked up and when it is due.
@@ -32,12 +34,14 @@ use infinidysk_db::torrents::{
     HostedState, ListedMember, Presence, TorrentFile,
 };
 use infinidysk_debrid::{
-    Account, Error, FileRef, FileState, Lookup, Page, Remote, RemoteState, Service, Suspension,
+    Account, Error, FileState, Lookup, Page, Remote, RemoteState, Service, Suspension,
 };
 use infinidysk_health::Settings as HealthSettings;
+use infinidysk_vfs::file_ref;
 use tokio::sync::watch;
 use tokio::time::timeout;
 use tracing::{info, warn};
+use unicode_normalization::UnicodeNormalization as _;
 use uuid::Uuid;
 
 use super::{Debrid, sentence};
@@ -51,13 +55,16 @@ const DAY: i64 = 24 * HOUR;
 /// How long after one look at an account's list the next begins.
 pub(super) const LIST_EVERY: i64 = DAY;
 /// A list that was not read to its end in this time is started over: its first pages say
-/// little by now.
-const LIST_LIFE: i64 = 6 * HOUR;
+/// little by now. 50,000 items take 500 pages, which is a third of it while something plays.
+const LIST_LIFE: i64 = DAY;
 /// How often a Real-Debrid file's own link is checked. Its links die after about three
 /// months, so a week finds one while it is news, and leaves the services alone.
 pub(super) const LINK_EVERY: i64 = 7 * DAY;
-/// Between two requests to one account, on average.
+/// Between two requests to one account, on average: the longest and the shortest.
 const REQUEST_GAP: i64 = 10 * 1000;
+const SHORTEST_GAP: i64 = 2 * 1000;
+/// Requests a file gets in one cycle: two for its link, and one for lists and doubts.
+const REQUESTS: i64 = 3;
 /// Between two pieces of work while something plays or imports.
 const BUSY_GAP: i64 = MINUTE;
 /// The longest wait between looks at an account that gives no answer.
@@ -73,7 +80,7 @@ const PATIENCE: Duration = Duration::from_mins(1);
 const TICK: Duration = Duration::from_mins(1);
 /// Lets the mount and the first streams settle.
 const STARTUP_DELAY: Duration = Duration::from_secs(20);
-/// One line in the log tells of every file an account lost in this time.
+/// One line in the log and one notification tell of every file an account lost in this time.
 const TELL_EVERY: i64 = HOUR;
 /// An account that was refused and works again is well after this time. A plan can look fine
 /// and be refused at the next request.
@@ -108,6 +115,8 @@ pub struct Checks {
 struct Pace {
     /// No request before this time.
     ready_at: i64,
+    /// Files in the cycle of routine lookups, which sets the pace.
+    files: i64,
     /// No page of the list, and no routine check of a link, before these.
     list_at: i64,
     link_at: i64,
@@ -116,9 +125,40 @@ struct Pace {
     failed: Option<String>,
     /// Items the list names although files of theirs count as missing.
     revived: VecDeque<String>,
-    /// When the log last told of lost files, and how many it has not told of since.
+    /// When somebody was last told of lost files, and what nobody was told of since.
     told_at: Option<i64>,
-    untold: u64,
+    untold: Option<Loss>,
+}
+
+/// Lost files, by the first one of them.
+struct Loss {
+    item: ItemId,
+    name: String,
+    files: u64,
+}
+
+impl Pace {
+    /// Between two requests, so that every file of the cycle has its turn in time.
+    fn request_gap(&self) -> i64 {
+        (LINK_EVERY / self.files.saturating_mul(REQUESTS).max(1)).clamp(SHORTEST_GAP, REQUEST_GAP)
+    }
+
+    /// Between two pieces of work while something plays or imports.
+    fn busy_gap(&self) -> i64 {
+        (LINK_EVERY / self.files.max(1)).clamp(REQUEST_GAP, BUSY_GAP)
+    }
+
+    /// Between two routine checks of a link. A tenth of the cycle is left for delays.
+    fn link_gap(&self) -> i64 {
+        LINK_EVERY / 10 * 9 / self.files.max(1)
+    }
+}
+
+/// How a look for work ended.
+enum Work {
+    Done,
+    /// Nothing is due before this time.
+    Idle(i64),
 }
 
 #[derive(Default)]
@@ -153,36 +193,39 @@ impl From<infinidysk_db::Error> for Stop {
     }
 }
 
-/// The remote file a record names. One service lists the torrent's top folder and the other
-/// does not, so it stays out.
-// ponytail: the same rule as `vfs::hosted::file_ref`, which is private. Share that one.
-pub(super) fn file_ref(file: &TorrentFile) -> FileRef {
-    let parts: Vec<&str> = file.path.split('/').collect();
-    let below = parts.get(1..).filter(|below| !below.is_empty());
-    FileRef {
-        path: below
-            .unwrap_or(&parts)
-            .iter()
-            .map(|&part| part.to_owned())
-            .collect(),
-        hash: file.info_hash,
-        remote: file.remote_id.clone().into(),
-        file: file.remote_file_id.clone().into(),
-        size: file.size,
-    }
+/// A path as services may write it: in any letter case and Unicode form.
+fn folded(path: &[String]) -> Vec<String> {
+    let part = |part: &String| infinidysk_core::name::fold(&part.nfc().collect::<String>());
+    path.iter().map(part).collect()
 }
 
-/// Whether the list entry `remote` shows `file` ready, by id, path and size. Anything else
-/// is no answer: the file then gets a lookup of its own.
-fn lists(remote: &Remote, file: &TorrentFile) -> bool {
+/// What the item `remote`, which `TorBox` lists with all of its files, says about `file`. The
+/// client answers the same way when it is asked about one file.
+fn says(remote: &Remote, file: &TorrentFile) -> Found {
     let wanted = file_ref(file);
-    remote.state == RemoteState::Complete
-        && remote.id == wanted.remote
-        && remote.is(wanted.hash)
-        && remote
-            .files
-            .iter()
-            .any(|f| f.id == wanted.file && f.size == wanted.size && f.path.ends_with(&wanted.path))
+    let other = || Found::Unclear(sentence(&Error::Changed.to_string()));
+    if remote.id != wanted.remote || !remote.is(wanted.hash) {
+        return other();
+    }
+    match &remote.state {
+        RemoteState::Expired => Found::Absent,
+        RemoteState::Complete if remote.files.is_empty() => {
+            Found::Unclear("The item is finished but shows no files".to_owned())
+        }
+        RemoteState::Complete => match remote.files.iter().find(|f| f.id == wanted.file) {
+            None => Found::Absent,
+            Some(f)
+                if f.size == wanted.size && folded(&f.path).ends_with(&folded(&wanted.path)) =>
+            {
+                Found::Present
+            }
+            Some(_) => other(),
+        },
+        RemoteState::Failed(why) => Found::Unclear(sentence(why)),
+        RemoteState::Resolving | RemoteState::NeedsSelection | RemoteState::Downloading { .. } => {
+            Found::Unclear("The service is still fetching this item".to_owned())
+        }
+    }
 }
 
 /// When to look again at a file whose lookups settle nothing: later each time, up to
@@ -325,29 +368,25 @@ impl Checks {
         let before = account.usage().api_requests;
         let done = self.work(id, &account, now).await;
         let used = account.usage().api_requests.saturating_sub(before).max(1);
-        let gap = i64::try_from(used)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(REQUEST_GAP);
-        let gap = if (self.busy)() {
-            gap.max(BUSY_GAP)
-        } else {
-            gap
-        };
+        let used = i64::try_from(used).unwrap_or(i64::MAX);
+        let busy = (self.busy)();
         let now = self.now();
         match done {
-            Ok(false) => now + millis(TICK),
-            Ok(true) => {
-                let worked_again = self.pace(id, |pace| {
+            Ok(Work::Idle(until)) => until.min(now + millis(TICK)),
+            Ok(Work::Done) => {
+                let (ready_at, worked_again) = self.pace(id, |pace| {
+                    let gap = used.saturating_mul(pace.request_gap());
+                    let gap = if busy { gap.max(pace.busy_gap()) } else { gap };
                     pace.ready_at = now + gap;
                     pace.failures = 0;
-                    pace.failed.take().is_some()
+                    (pace.ready_at, pace.failed.take().is_some())
                 });
                 if worked_again {
                     let (name, service) = self.debrid.called(id).await;
                     info!(account = %name, service,
                         "the files of a debrid account can be checked again");
                 }
-                now + gap
+                ready_at
             }
             Err(Stop::Db(error)) => {
                 warn!(reason = %error, "could not check the files of a debrid account");
@@ -384,23 +423,32 @@ impl Checks {
         ready_at
     }
 
-    /// `false` when nothing is due.
-    async fn work(&self, id: Uuid, account: &Account, now: i64) -> Result<bool, Stop> {
-        let files = self.db.watched_torrent_files(id).await?;
+    /// Does the next piece of work that is due.
+    async fn work(&self, id: Uuid, account: &Account, now: i64) -> Result<Work, Stop> {
+        let links = account.service() == Service::RealDebrid;
+        // Only links have a cycle of their own. A list answers for all files at once.
+        let files = if links {
+            i64::try_from(self.db.watched_torrent_files(id).await?).unwrap_or(i64::MAX)
+        } else {
+            i64::from(self.db.has_files_at(id).await?)
+        };
         let row = if files == 0 {
             None
         } else {
             self.db.debrid_account(id).await?
         };
         let Some(row) = row else {
-            return Ok(false);
+            return Ok(Work::Idle(now + millis(TICK)));
         };
         let (list_at, link_at, revived) = self.pace(id, |pace| {
+            pace.files = files;
             (pace.list_at, pace.link_at, pace.revived.pop_front())
         });
-        let list_due = row.listing_started_at.is_some()
-            || row.listed_at.is_none_or(|at| at <= now - LIST_EVERY);
-        if list_due && list_at <= now {
+        let list_at = row
+            .listed_at
+            .filter(|_| row.listing_started_at.is_none())
+            .map_or(list_at, |at| list_at.max(at + LIST_EVERY));
+        if list_at <= now {
             if let Some(remote) = revived {
                 self.pace(id, |pace| pace.revived.push_front(remote));
             }
@@ -409,7 +457,7 @@ impl Checks {
                 // A list that cannot be read must not keep files from their own lookups.
                 self.pace(id, |pace| pace.list_at = now + 2 * HOSTED_RETRY_MS);
             }
-            return read.map(|()| true);
+            return read.map(|()| Work::Done);
         }
         if let Some(remote) = revived {
             let files = self.db.remote_torrent_files(id, &[&remote]).await?;
@@ -418,22 +466,28 @@ impl Checks {
                 .find(|f| f.access.presence == Presence::Missing)
             {
                 self.look_up(account, file).await?;
-                return Ok(true);
+                return Ok(Work::Done);
             }
         }
-        if let Some(file) = self.db.due_account_checks(id, now, 1).await?.pop() {
+        // The first one, due or not.
+        let next = self.db.due_account_checks(id, i64::MAX, 1).await?.pop();
+        let due_at = next.as_ref().and_then(|f| f.access.next_check_at);
+        if let Some(file) = next.filter(|_| due_at.is_some_and(|at| at <= now)) {
             self.look_up(account, &file).await?;
-            return Ok(true);
+            return Ok(Work::Done);
         }
-        if account.service() == Service::RealDebrid && link_at <= now {
-            let slot = LINK_EVERY / i64::try_from(files).unwrap_or(i64::MAX).max(1);
-            self.pace(id, |pace| pace.link_at = now + slot);
-            if let Some(file) = self.db.stalest_torrent_file(id, now - LINK_EVERY).await? {
+        let mut until = due_at.map_or(list_at, |at| at.min(list_at));
+        if links && let Some(file) = self.db.stalest_torrent_file(id, i64::MAX).await? {
+            let looked = file.access.checked_at.or(file.access.presence_at);
+            let link_at = link_at.max(looked.map_or(0, |at| at + LINK_EVERY));
+            if link_at <= now {
+                self.pace(id, |pace| pace.link_at = now + pace.link_gap());
                 self.look_up(account, &file).await?;
-                return Ok(true);
+                return Ok(Work::Done);
             }
+            until = until.min(link_at);
         }
-        Ok(false)
+        Ok(Work::Idle(until))
     }
 
     /// Reads the next page of the account's list and notes what it names.
@@ -453,6 +507,7 @@ impl Checks {
             let cursor = row.listing_cursor.as_deref();
             (started, cursor.and_then(|c| c.parse().ok()))
         } else {
+            let _writing = self.db.write_permit().await;
             self.db.begin_account_listing(id, now).await?;
             (now, None)
         };
@@ -460,20 +515,24 @@ impl Checks {
         // the gap is left out, and that is no evidence either way.
         let Page { items, next, .. } = answer(account.page(cursor)).await.map_err(Stop::Service)?;
         let ended = self.now();
-        let remotes: Vec<&str> = items.iter().map(|r| r.id.as_str()).collect();
-        let files = self.db.remote_torrent_files(id, &remotes).await?;
-        let _writing = self.db.write_permit().await;
         if account.service() == Service::RealDebrid {
+            let _writing = self.db.write_permit().await;
             let finished = items.iter().filter(|r| r.state == RemoteState::Complete);
             let finished: Vec<&str> = finished.map(|r| r.id.as_str()).collect();
             self.db
                 .note_remotes_listed(id, started, &finished, ended)
                 .await?;
         } else {
+            let remotes: Vec<&str> = items.iter().map(|r| r.id.as_str()).collect();
+            let files = self.db.remote_torrent_files(id, &remotes).await?;
             let by_id: HashMap<&str, &Remote> = items.iter().map(|r| (r.id.as_str(), r)).collect();
             let named: Vec<&TorrentFile> = files
                 .iter()
-                .filter(|f| by_id.get(f.remote_id.as_str()).is_some_and(|r| lists(r, f)))
+                .filter(|f| {
+                    by_id
+                        .get(f.remote_id.as_str())
+                        .is_some_and(|r| says(r, f) == Found::Present)
+                })
                 .collect();
             let members: Vec<ListedMember<'_>> = named
                 .iter()
@@ -482,6 +541,7 @@ impl Checks {
                     remote_file_id: Some(&f.remote_file_id),
                 })
                 .collect();
+            let _writing = self.db.write_permit().await;
             self.db
                 .note_torrents_listed(id, started, &members, ended)
                 .await?;
@@ -496,6 +556,7 @@ impl Checks {
                 }
             });
         }
+        let _writing = self.db.write_permit().await;
         if let Some(next) = next {
             self.db
                 .save_account_listing(id, started, &next.to_string())
@@ -506,39 +567,56 @@ impl Checks {
         Ok(())
     }
 
-    /// Asks about `file`. When the whole item is gone, that answers for every file of it.
+    /// Asks about `file`, and learns about the other files of its item what the answers say
+    /// about them too.
     async fn look_up(&self, account: &Account, file: &TorrentFile) -> Result<(), Stop> {
         let mut group = self
             .db
             .remote_torrent_files(account.id(), &[&file.remote_id])
             .await?;
         group.retain(|f| f.handoff != HandoffState::Unowned || f.item == file.item);
-        let started = self.now();
-        let found = if group.len() > 1 {
-            match answer(account.remote(&file.remote_id.clone().into())).await {
-                Ok(Lookup::Gone) => Ok(Some(Found::Absent)),
-                Ok(Lookup::Found(remote)) if remote.state == RemoteState::Expired => {
-                    Ok(Some(Found::Absent))
-                }
-                Ok(Lookup::Found(_)) => Ok(None),
-                Err(error) => Err(error),
-            }
+        let item = file.remote_id.clone().into();
+        let mut started = self.now();
+        let found = if account.service() == Service::TorBox {
+            // The item's own page names every file.
+            answer(account.remote(&item))
+                .await
+                .map(|answer| match answer {
+                    Lookup::Gone => group.into_iter().map(|f| (f, Found::Absent)).collect(),
+                    Lookup::Found(remote) => group
+                        .into_iter()
+                        .map(|f| {
+                            let found = says(&remote, &f);
+                            (f, found)
+                        })
+                        .collect(),
+                })
         } else {
-            Ok(None)
-        };
-        let (files, started, found) = match found {
-            Ok(Some(found)) => (group, started, Ok(found)),
-            Ok(None) => {
-                let started = self.now();
-                (vec![file.clone()], started, ask(account, file).await)
+            match ask(account, file).await {
+                // Either the link is dead or the whole item is gone.
+                Ok(Found::Absent) if group.len() > 1 => {
+                    let asked = self.now();
+                    let gone = match answer(account.remote(&item)).await {
+                        Ok(Lookup::Gone) => true,
+                        Ok(Lookup::Found(remote)) => remote.state == RemoteState::Expired,
+                        Err(error) => {
+                            let found = [(file.clone(), Found::Absent)];
+                            self.settle(&found, started).await?;
+                            return Err(Stop::Service(error));
+                        }
+                    };
+                    if gone {
+                        started = asked;
+                    } else {
+                        group.retain(|f| f.item == file.item);
+                    }
+                    Ok(group.into_iter().map(|f| (f, Found::Absent)).collect())
+                }
+                found => found.map(|found| vec![(file.clone(), found)]),
             }
-            Err(error) => (vec![file.clone()], started, Err(error)),
         };
-        match found {
-            Ok(found) => {
-                self.settle(&files, &found, started).await?;
-                Ok(())
-            }
+        let found: Vec<(TorrentFile, Found)> = match found {
+            Ok(found) => found,
             Err(error) => {
                 // A refused account says nothing about the file, and it stays due.
                 if !matches!(
@@ -546,25 +624,25 @@ impl Checks {
                     Error::Suspended(_) | Error::Unauthorized | Error::Plan(_)
                 ) {
                     let found = Found::Unclear(sentence(&error.to_string()));
-                    self.settle(&files, &found, started).await?;
+                    self.settle(&[(file.clone(), found)], started).await?;
                 }
-                Err(Stop::Service(error))
+                return Err(Stop::Service(error));
             }
-        }
+        };
+        self.settle(&found, started).await?;
+        Ok(())
     }
 
-    /// Records what a lookup that began at `started` found about `files`, and tells of what
-    /// is lost now.
+    /// Records what a lookup that began at `started` found, and tells of what is lost now.
     pub(super) async fn settle(
         &self,
-        files: &[TorrentFile],
-        found: &Found,
+        found: &[(TorrentFile, Found)],
         started: i64,
     ) -> Result<(), infinidysk_db::Error> {
         let ended = self.now();
         let mut lost = Vec::new();
         let writing = self.db.write_permit().await;
-        for file in files {
+        for (file, found) in found {
             let result = match found {
                 Found::Present => CheckResult::Present,
                 Found::Absent => CheckResult::Absent,
@@ -601,36 +679,43 @@ impl Checks {
         Ok(())
     }
 
-    /// Tells once of `files` files of one item that are lost, of which `first` is one.
+    /// Tells of `files` lost files of one account, of which `first` is one.
     async fn lost(&self, first: &TorrentFile, files: u64, now: i64) {
-        self.pace(first.account, |pace| pace.untold += files);
-        let (_, service) = self.debrid.called(first.account).await;
-        let name = first.path.rsplit('/').next().unwrap_or(&first.path);
-        self.notifications.emit_hosted_file(
-            NotificationEvent::ActionNeeded,
-            first.item.0,
-            name,
-            files,
-            service,
-        );
+        self.pace(first.account, |pace| {
+            let name = first.path.rsplit('/').next().unwrap_or(&first.path);
+            let untold = pace.untold.get_or_insert_with(|| Loss {
+                item: first.item,
+                name: name.to_owned(),
+                files: 0,
+            });
+            untold.files += files;
+        });
         self.tell_lost(first.account, now).await;
     }
 
-    /// One line for everything an account lost since the last one.
+    /// One line and one notification for everything an account lost since the last ones.
     async fn tell_lost(&self, id: Uuid, now: i64) {
-        let files = self.pace(id, |pace| {
-            if pace.untold == 0 || pace.told_at.is_some_and(|at| now < at + TELL_EVERY) {
-                return 0;
+        let loss = self.pace(id, |pace| {
+            if pace.told_at.is_some_and(|at| now < at + TELL_EVERY) {
+                return None;
             }
+            let loss = pace.untold.take()?;
             pace.told_at = Some(now);
-            std::mem::take(&mut pace.untold)
+            Some(loss)
         });
-        if files == 0 {
+        let Some(Loss { item, name, files }) = loss else {
             return;
-        }
-        let (name, service) = self.debrid.called(id).await;
-        warn!(account = %name, service, files,
+        };
+        let (account, service) = self.debrid.called(id).await;
+        warn!(account = %account, service, files,
             "a debrid service no longer has files of the library; see Health for what to do");
+        self.notifications.emit_hosted_file(
+            NotificationEvent::ActionNeeded,
+            item.0,
+            &name,
+            files,
+            service,
+        );
     }
 
     fn returned(&self) -> MutexGuard<'_, Option<HashSet<ItemId>>> {

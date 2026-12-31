@@ -13,12 +13,13 @@ use std::time::Duration;
 use infinidysk_core::{ByteRange, ItemId, format_decimal_bytes};
 use infinidysk_db::torrents::{FailedRead, FaultKind, Presence, TorrentFile, VerifiedRead};
 use infinidysk_debrid::{Account, Error, Proof, RangeReader, ReadEvent, ReadMode};
+use infinidysk_vfs::file_ref;
 use serde::Serialize;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio::time::{Instant, timeout_at};
 use utoipa::ToSchema;
 
-use super::checks::{Checks, Found, ask, file_ref};
+use super::checks::{Checks, Found, ask};
 use super::sentence;
 use super::verdict::{Context, HostedFileHealth, bytes};
 
@@ -151,8 +152,8 @@ fn places(size: u64) -> Vec<ByteRange> {
 }
 
 /// How a failed read counts against the file; `None` when it says nothing about it.
-/// `served`: the account delivered something else meanwhile. When it did not, a silent host
-/// can be the service's trouble as well as the file's.
+/// `served`: another open file of the account got bytes meanwhile. When none did, a silent
+/// host can be the service's trouble as well as the file's.
 const fn fault_kind(error: &Error, served: bool) -> Option<FaultKind> {
     match error {
         Error::Changed => Some(FaultKind::Changed),
@@ -228,8 +229,9 @@ impl Checks {
             }
             Err(error) => (Found::Unclear(sentence(&error.to_string())), false),
         };
-        self.settle(std::slice::from_ref(&file), &found, started)
-            .await?;
+        let found = [(file, found)];
+        self.settle(&found, started).await?;
+        let [(file, found)] = found;
         // Bound anew or deleted in the meantime: what was found is about another file.
         let now = self
             .db
@@ -332,7 +334,7 @@ impl Checks {
             let error = Error::of(&error)
                 .cloned()
                 .unwrap_or(Error::Malformed("a file that ends too early"));
-            let served = reads.done > 0 || told.lock().unwrap_or_else(PoisonError::into_inner).1;
+            let served = told.lock().unwrap_or_else(PoisonError::into_inner).1;
             reads.failure = Some(if let Some(kind) = fault_kind(&error, served) {
                 let failed = FailedRead {
                     generation: file.generation,
@@ -396,13 +398,13 @@ impl Checks {
             ),
             (AccessResult::Unknown, Some(Failure::Elsewhere(error))) => {
                 format!(
-                    "The service has this file, but it could not be read now: {error}. Nothing shows \
-                 that this is about the file. Try again later."
+                    "This file could not be read now: {error}. Nothing shows that this is about the \
+                 file. Try again later."
                 )
             }
             (AccessResult::Unknown, Some(Failure::Time)) => {
-                "The service has this file, but no byte came in time. Nothing shows that this \
-                 is about the file. Try again later."
+                "No byte arrived in time. Nothing shows that this is about the file. Try again \
+                 later."
                     .to_owned()
             }
             _ => health.summary.clone(),
@@ -434,6 +436,15 @@ async fn read_piece(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_host_counts_against_the_file_only_when_others_are_served() {
+        for error in [Error::Timeout, Error::Unavailable("busy".to_owned())] {
+            assert_eq!(fault_kind(&error, false), None);
+            assert_eq!(fault_kind(&error, true), Some(FaultKind::Unavailable));
+        }
+        assert_eq!(fault_kind(&Error::Changed, false), Some(FaultKind::Changed));
+    }
 
     #[test]
     fn a_file_without_bad_bytes_is_read_at_three_places() {

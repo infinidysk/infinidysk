@@ -3905,7 +3905,7 @@ export interface components {
             summary: string;
             /**
              * Format: int64
-             * @description Since when every lookup says that the service cannot serve it.
+             * @description Since when every lookup with an answer says that the service cannot serve it.
              */
             unavailable_at?: number | null;
         };
@@ -3926,6 +3926,10 @@ export interface components {
              */
             added: number;
             category?: string | null;
+            /**
+             * @description Its own state, also while its account serves nothing: `GET /health/hosted` tells that
+             *     once for the account.
+             */
             health: components["schemas"]["HostedFileHealth"];
             /** Format: uuid */
             item_id: string;

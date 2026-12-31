@@ -2,8 +2,9 @@
 //! sentence and one next action. The API, the log and notifications all use it, so they
 //! cannot disagree. It reads what is stored and asks nobody.
 //!
-//! The account comes first: while it serves nothing, no file of it can be read, whatever is
-//! known about the file. That evidence stays visible beside it.
+//! For one file the account comes first: while it serves nothing, no file of it can be read,
+//! whatever is known about the file. In a list of files each row keeps its own state, and the
+//! trouble of the account is told once, at the account.
 
 use infinidysk_core::ByteRange;
 use infinidysk_db::torrents::{
@@ -38,7 +39,8 @@ pub enum HostedFileState {
     Suspected,
     /// The service does not have the file any more.
     Missing,
-    /// The account serves nothing now, so this file cannot be read either.
+    /// The account serves nothing now, so this file cannot be read either. Only the answer
+    /// about one file says so; rows of a list keep their own state.
     AccountDown,
 }
 
@@ -182,7 +184,7 @@ pub struct HostedFileHealth {
     next_check_at: Option<i64>,
     /// Since when lookups find it absent.
     missed_at: Option<i64>,
-    /// Since when every lookup says that the service cannot serve it.
+    /// Since when every lookup with an answer says that the service cannot serve it.
     unavailable_at: Option<i64>,
     /// When bytes of it were last read and verified, to the hour.
     read_ok_at: Option<i64>,
@@ -208,13 +210,14 @@ impl Context<'_> {
     pub(super) fn down(&self) -> Option<(String, HostedAction)> {
         let Some(account) = self.account else {
             return Some((
-                "The debrid account of this file is not known here.".to_owned(),
+                "The debrid account is not known here. Add it in settings to play again."
+                    .to_owned(),
                 HostedAction::AddAccount,
             ));
         };
         let name = &account.name;
         let why = account.reason.as_deref().unwrap_or_default();
-        let why = why.trim_end_matches('.');
+        let why = why.trim().trim_end_matches('.');
         Some(match account.state {
             DebridState::Ready | DebridState::Quota => return None,
             DebridState::Checking => (
@@ -224,17 +227,21 @@ impl Context<'_> {
                 ),
                 HostedAction::Wait,
             ),
+            DebridState::Unauthorized | DebridState::Plan if why.is_empty() => (
+                format!("The account {name} cannot be used."),
+                HostedAction::Reconnect,
+            ),
             DebridState::Unauthorized | DebridState::Plan => (
                 format!("The account {name} cannot be used: {why}."),
                 HostedAction::Reconnect,
             ),
             DebridState::Disabled => (
-                format!("The account {name} is switched off."),
+                format!("The account {name} is switched off. Switch it on to play again."),
                 HostedAction::EnableAccount,
             ),
             DebridState::Removed => (
                 format!(
-                    "The {} account of this file is no longer in the settings.",
+                    "This {} account is no longer in settings. Add it again to restore access.",
                     self.service()
                 ),
                 HostedAction::AddAccount,
@@ -244,21 +251,33 @@ impl Context<'_> {
 }
 
 impl HostedFileHealth {
+    /// The answer about one file, where an account that serves nothing comes first.
     pub(super) fn of(file: &TorrentFile, context: Context<'_>) -> Self {
+        let mut health = Self::row(file, context);
+        if let Some((why, action)) = context.down() {
+            health.state = HostedFileState::AccountDown;
+            health.summary = why;
+            health.action = action;
+        }
+        health
+    }
+
+    /// The answer for a list of files: always the file's own state. While the account serves
+    /// nothing, a check has to wait for it.
+    pub(super) fn row(file: &TorrentFile, context: Context<'_>) -> Self {
         let access = &file.access;
-        let (state, summary, action) = if let Some((why, action)) = context.down() {
-            let summary = format!("{why} The file cannot be played until then.");
-            (HostedFileState::AccountDown, summary, action)
+        let state = file.state();
+        let (summary, action) = explain(file, state, context);
+        let action = if action == HostedAction::CheckAccess && context.down().is_some() {
+            HostedAction::Wait
         } else {
-            let state = file.state();
-            let (summary, action) = explain(file, state, context);
-            (state.into(), summary, action)
+            action
         };
         Self {
             account: file.account,
             account_name: context.account.map_or_default(|a| a.name.clone()),
             service: context.account.map(|a| a.service),
-            state,
+            state: state.into(),
             summary,
             action,
             listed_at: access.listed_at,
@@ -300,7 +319,7 @@ fn explain(file: &TorrentFile, state: HostedState, context: Context<'_>) -> (Str
                 .read_ok_at
                 .is_some_and(|read| asked.is_none_or(|at| read >= at))
             {
-                "This file could be read.".to_owned()
+                "Last read succeeded.".to_owned()
             } else {
                 format!("{service} says that it has this file.")
             };
@@ -423,7 +442,7 @@ impl HostedAccountHealth {
         let (summary, action) = match down {
             Some((why, action)) if files.total == 0 => (why, action),
             Some((why, action)) => (
-                format!("{why} {} cannot be played until then.", count(files.total)),
+                format!("{why} {} cannot be played.", count(files.total)),
                 action,
             ),
             None => overall(context.service(), &files, &looks, routine, account),
@@ -477,8 +496,9 @@ fn overall(
         return (text, HostedAction::CheckAccess);
     }
     if files.returned > 0 {
+        let they = if files.returned == 1 { "it" } else { "they" };
         let text = format!(
-            "{service} has {} again. Check access to prove that they can be read.",
+            "{service} has {} again. Check access to prove that {they} can be read.",
             count(files.returned)
         );
         return (text, HostedAction::CheckAccess);
