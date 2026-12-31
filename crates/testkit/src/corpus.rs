@@ -1,5 +1,16 @@
 use simd_yenc::{crc32, encode};
 
+/// How far the `SplitMix64` state moves for each 8-byte word.
+pub(crate) const STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// The word `SplitMix64` gives for `state`.
+pub(crate) const fn mix(state: u64) -> u64 {
+    let mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// One logical file split into yEnc articles, as a provider would serve it.
 #[derive(Debug, Clone)]
 pub struct Corpus {
@@ -29,12 +40,8 @@ impl Corpus {
         let mut data = vec![0u8; article_count * article_size];
         let mut state = seed;
         for chunk in data.chunks_mut(8) {
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+            state = state.wrapping_add(STEP);
+            chunk.copy_from_slice(&mix(state).to_le_bytes()[..chunk.len()]);
         }
 
         let articles = data

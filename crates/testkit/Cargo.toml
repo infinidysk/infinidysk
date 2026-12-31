@@ -1,6 +1,6 @@
 [package]
 name = "infinidysk-testkit"
-description = "Loopback NNTP, SOCKS5 and PostgreSQL login servers and a deterministic yEnc corpus for tests and benchmarks"
+description = "Loopback NNTP, SOCKS5, PostgreSQL login and debrid servers and deterministic content for tests and benchmarks"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,14 +9,29 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+axum = { workspace = true, features = ["http1", "multipart", "tokio"] }
+bytes.workspace = true
+futures-util.workspace = true
+httpdate.workspace = true
+jiff.workspace = true
 simd-yenc.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
+tokio-util.workspace = true
+url.workspace = true
 
 [target.'cfg(turmoil)'.dependencies]
 turmoil.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true
