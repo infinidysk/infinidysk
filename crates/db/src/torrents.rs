@@ -21,7 +21,8 @@ mod publish;
 pub use accounts::{AccountBinding, AccountFiles, AccountState, DebridAccount};
 pub use files::{
     Access, AccessCheck, CheckResult, FailedRead, Fault, FaultKind, HOSTED_MISS_GAP_MS,
-    HOSTED_RETRY_MS, HandoffState, ListedMember, Presence, TorrentFile, VerifiedRead,
+    HOSTED_RETRY_MS, HOSTED_UNAVAILABLE_MS, HandoffState, ListedMember, Presence, TorrentFile,
+    VerifiedRead,
 };
 pub use jobs::{
     NewTorrentJob, TorrentChange, TorrentClaim, TorrentList, TorrentQuery, TorrentStep,
@@ -117,6 +118,7 @@ pub struct TorrentStamp {
 
 /// A torrent job, without what was submitted ([`crate::Db::torrent_source`]) and what it
 /// reserved ([`crate::Db::torrent_reservation`]).
+#[allow(clippy::struct_excessive_bools)] // Independent facts of one row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TorrentJob {
     pub id: JobId,
@@ -263,6 +265,7 @@ pub(crate) const FOLLOW_OWNER: &str = "UPDATE torrent_files SET handoff_state = 
      WHERE item_id = $1 AND (handoff_state = 1 \
          OR EXISTS (SELECT 1 FROM arr_owners o WHERE o.item_id = $1))";
 
+#[allow(clippy::struct_excessive_bools)] // As `TorrentJob`.
 #[derive(sqlx::FromRow)]
 struct JobRow {
     id: Uuid,
@@ -425,7 +428,7 @@ mod tests {
     fn a_selection_is_stored_in_one_form() {
         assert_eq!(stored_selection(&[9, 1, 9, 10]), "1,9,10");
         assert_eq!(selection("1,9,10").expect("valid"), [1, 9, 10]);
-        assert!(selection("").expect("valid").is_empty());
+        assert_eq!(selection("").expect("valid"), [] as [u32; 0]);
         assert!(selection("1,x").is_err());
     }
 }

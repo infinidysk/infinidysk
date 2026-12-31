@@ -22,6 +22,9 @@ use crate::{
 pub const HOSTED_MISS_GAP_MS: i64 = 15 * 60 * 1000;
 /// How long a lookup that proved nothing waits before the next one, at least.
 pub const HOSTED_RETRY_MS: i64 = 30 * 60 * 1000;
+/// How long every lookup must say that the service cannot serve a file before it counts as
+/// missing: an outage says the same.
+pub const HOSTED_UNAVAILABLE_MS: i64 = 24 * 60 * 60 * 1000;
 /// A verified read is not written again within this time while it changes nothing else.
 const READ_NOTE_MS: i64 = 60 * 60 * 1000;
 /// Ranges a fault keeps apart; more are joined to the nearest one.
@@ -50,7 +53,7 @@ stored! {
         Present = 1,
         /// One lookup found it absent.
         Suspected = 2,
-        /// Two lookups, far enough apart, found it absent.
+        /// Two lookups, far enough apart, found it absent, or none could serve it for a day.
         Missing = 3,
         /// Found again after it was missing; a read has to prove it.
         Returned = 4,
@@ -79,6 +82,8 @@ pub struct Access {
     pub listed_at: Option<i64>,
     /// When the first lookup of the current absence ended.
     pub missed_at: Option<i64>,
+    /// Since when every lookup has said that the service cannot serve the file now.
+    pub unavailable_at: Option<i64>,
     /// When a lookup last ended, whatever it proved.
     pub checked_at: Option<i64>,
     /// Why the last lookup proved nothing.
@@ -87,7 +92,7 @@ pub struct Access {
     pub next_check_at: Option<i64>,
     /// When verified bytes were last read, to the hour.
     pub read_ok_at: Option<i64>,
-    /// The validator that read carried.
+    /// What that read was proved by.
     pub proof: Option<String>,
 }
 
@@ -143,6 +148,8 @@ pub struct AccessCheck<'a> {
 pub enum CheckResult<'a> {
     /// The account has this item with this file.
     Present,
+    /// The account has it, but the service says that it cannot serve it now.
+    Unavailable { reason: &'a str },
     /// The service answered that the account does not have it.
     Absent,
     /// Anything else, such as a timeout or a partial answer.
@@ -194,6 +201,7 @@ impl Access {
             checked_at: Some(check.ended_at),
             check_reason: None,
             next_check_at: None,
+            unavailable_at: None,
             ..self.clone()
         };
         match check.result {
@@ -225,6 +233,18 @@ impl Access {
                         next.next_check_at =
                             Some(check.ended_at.saturating_add(HOSTED_MISS_GAP_MS));
                     }
+                }
+            }
+            CheckResult::Unavailable { reason } => {
+                let since = self.unavailable_at.unwrap_or(check.ended_at);
+                next.unavailable_at = Some(since);
+                next.check_reason = Some(reason.to_owned());
+                if check.started_at >= since.saturating_add(HOSTED_UNAVAILABLE_MS) {
+                    next.presence = Presence::Missing;
+                    next.presence_at = Some(check.ended_at);
+                    next.missed_at = next.missed_at.or(Some(since));
+                } else if self.presence != Presence::Missing {
+                    next.next_check_at = Some(check.ended_at.saturating_add(HOSTED_RETRY_MS));
                 }
             }
             CheckResult::Unclear { reason, retry_at } => {
@@ -353,6 +373,7 @@ struct FileRow {
     presence_at: Option<i64>,
     listed_at: Option<i64>,
     missed_at: Option<i64>,
+    unavailable_at: Option<i64>,
     checked_at: Option<i64>,
     check_reason: Option<String>,
     next_check_at: Option<i64>,
@@ -401,6 +422,7 @@ impl TryFrom<FileRow> for TorrentFile {
                 presence_at: r.presence_at,
                 listed_at: r.listed_at,
                 missed_at: r.missed_at,
+                unavailable_at: r.unavailable_at,
                 checked_at: r.checked_at,
                 check_reason: r.check_reason,
                 next_check_at: r.next_check_at,
@@ -417,7 +439,7 @@ macro_rules! select_files {
         concat!(
             "SELECT f.item_id, f.job_id, f.manifest_id, f.account_id, f.info_hash, f.file_index, \
              f.path AS torrent_path, f.size AS torrent_size, f.remote_id, f.remote_file_id, \
-             f.generation, f.handoff_state, f.presence, f.presence_at, f.listed_at, f.missed_at, \
+             f.generation, f.handoff_state, f.presence, f.presence_at, f.listed_at, f.missed_at, f.unavailable_at, \
              f.checked_at, f.check_reason, f.next_check_at, f.read_ok_at, f.proof, f.fault, \
              f.fault_reason, f.fault_at, f.fault_seen_at, f.fault_found, f.fault_ranges, \
              f.fault_proof FROM torrent_files f ",
@@ -439,7 +461,8 @@ pub(super) const DUE: &str = select_files!(
 );
 
 const SET_ACCESS: &str = "UPDATE torrent_files SET presence = $2, presence_at = $3, \
-     missed_at = $4, checked_at = $5, check_reason = $6, next_check_at = $7 WHERE item_id = $1";
+     missed_at = $4, checked_at = $5, check_reason = $6, next_check_at = $7, unavailable_at = $8 \
+     WHERE item_id = $1";
 
 const SET_READ: &str = "UPDATE torrent_files SET presence = $2, read_ok_at = $3, proof = $4 \
      WHERE item_id = $1";
@@ -659,6 +682,7 @@ impl Db {
                 .bind(next.checked_at)
                 .bind(&next.check_reason)
                 .bind(next.next_check_at)
+                .bind(next.unavailable_at)
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;

@@ -421,7 +421,7 @@ async fn a_held_usenet_file_stays_until_its_replacement_is_proved() {
         assert!(db.hold_for_replacement(&hold).await.expect("hold"));
         assert_eq!(
             db.replacement_holds(Some(held[1].id)).await.expect("query"),
-            [hold.clone()]
+            std::slice::from_ref(&hold)
         );
         assert!(db.is_held(held[1].id).await.expect("query"));
         db.delete_history(&[held_job.id, free_job.id])
@@ -672,7 +672,10 @@ async fn an_ambiguous_handoff_is_kept() {
         db.record_handoffs(&[unknown, of_torrent, gone.clone()])
             .await
             .expect("record");
-        assert_eq!(db.stale_handoffs().await.expect("query"), [gone.clone()]);
+        assert_eq!(
+            db.stale_handoffs().await.expect("query"),
+            std::slice::from_ref(&gone)
+        );
         // Also once a person deleted the file: its job decides about its outputs.
         db.delete_item(id).await.expect("delete");
         assert_eq!(db.stale_handoffs().await.expect("query"), [gone]);

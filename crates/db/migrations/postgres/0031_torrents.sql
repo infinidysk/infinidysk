@@ -108,7 +108,8 @@ CREATE TABLE torrent_sources (
     data BYTEA NOT NULL
 );
 
--- Which bytes a hosted item serves, and what is known about access to them.
+-- Which bytes a hosted item serves, and what is known about access to them. `info_hash` is
+-- the one the account shows for its item; a service can file a torrent under another.
 CREATE TABLE torrent_files (
     item_id UUID PRIMARY KEY REFERENCES items (id) ON DELETE CASCADE,
     job_id UUID NOT NULL REFERENCES torrent_jobs (id),
@@ -130,6 +131,8 @@ CREATE TABLE torrent_files (
     presence_at BIGINT,
     listed_at BIGINT,
     missed_at BIGINT,
+    -- Since when every lookup has said that the service cannot serve the file now.
+    unavailable_at BIGINT,
     checked_at BIGINT,
     check_reason TEXT,
     next_check_at BIGINT,
