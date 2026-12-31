@@ -164,6 +164,7 @@ export function Field({
   group,
   label,
   aside,
+  value,
   hint,
   error,
   layout,
@@ -175,6 +176,8 @@ export function Field({
   label: ReactNode;
   /** Shown after the label but outside it, so an `InfoTip` button does not become part of the control's name. */
   aside?: ReactNode;
+  /** What a slider is set to, at the end of the label row. Its thumb says the same in `aria-valuetext`. */
+  value?: ReactNode;
   hint?: ReactNode;
   error?: ReactNode;
   layout?: "horizontal" | "row";
@@ -199,7 +202,7 @@ export function Field({
       {hint}
     </p>
   );
-  const labelText = <FieldLabel id={id} group={group} label={label} aside={aside} />;
+  const labelText = <FieldLabel id={id} group={group} label={label} aside={aside} value={value} />;
   if (group && id)
     return (
       <SettingGroup id={id} aria-describedby={describedBy} className={cn("space-y-1.5", className)}>
@@ -213,12 +216,12 @@ export function Field({
     return (
       <div
         className={cn(
-          "grid gap-1.5",
+          "grid grid-cols-1 gap-1.5",
           layout === "row" ? "md:grid-cols-[minmax(0,1fr)_40%] md:gap-x-6" : "sm:grid-cols-[1fr_2fr] sm:gap-x-4",
           className,
         )}
       >
-        <div className={cn("space-y-1", layout === "row" ? "md:pt-1.5" : "sm:pt-1.5")}>
+        <div className={cn("min-w-0 space-y-1", layout === "row" ? "md:pt-1.5" : "sm:pt-1.5")}>
           {labelText}
           {hintText}
         </div>
@@ -238,44 +241,59 @@ export function Field({
   );
 }
 
-function FieldLabel({ id, group, label, aside }: { id?: string; group?: boolean; label: ReactNode; aside?: ReactNode }) {
+function FieldLabel({
+  id,
+  group,
+  label,
+  aside,
+  value,
+}: {
+  id?: string;
+  group?: boolean;
+  label: ReactNode;
+  aside?: ReactNode;
+  value?: ReactNode;
+}) {
   const { t } = useTranslation();
   const fields = useContext(AdvancedFields);
   const field = id ? fields[id] : undefined;
   const reset = field?.changed && field.reset;
   // A group is named by its label. A label belongs to one control, so there it points at none.
   const labelId = id && (reset || group) ? `${id}-label` : undefined;
-  const htmlFor = group ? undefined : id;
-  if (!aside && !field)
-    return (
-      <Label id={labelId} htmlFor={htmlFor}>
-        {label}
-      </Label>
-    );
+  const text = (
+    <Label
+      id={labelId}
+      htmlFor={group ? undefined : id}
+      // On a phone the "Set by environment" badge goes below a label that leaves no room for it.
+      className="min-w-0 flex-wrap gap-y-1 wrap-anywhere *:data-[slot=badge]:ml-0"
+    >
+      {label}
+    </Label>
+  );
+  if (!aside && !field?.reset && value == null) return text;
   return (
-    <div className={cn("flex items-center gap-2", field && "min-h-6")}>
-      <Label
-        id={labelId}
-        htmlFor={htmlFor}
-        // Keep a full-width slider's value in place when its reset appears.
-        className={cn(field && "min-w-0 has-[>.w-full]:flex-1", field?.reset && !reset && "has-[>.w-full]:pr-8")}
-      >
-        {label}
-      </Label>
+    <div className="flex items-center gap-2">
+      {text}
       {aside}
-      {id && reset && (
+      {id && field?.reset && (
         <IconButton
           id={`${id}-reset`}
-          label={t("common.reset_default")}
+          label={field.resetLabel ?? t("common.reset_default")}
           aria-labelledby={`${id}-reset ${id}-label`}
           size="icon-xs"
+          // It keeps its place while there is nothing to reset, and its margin keeps the row as low as the text. So
+          // nothing moves when it appears.
+          className={cn("-my-1.5", !reset && "invisible")}
           onClick={() => {
-            reset();
+            field.reset?.();
             requestAnimationFrame(() => focusSetting(id));
           }}
         >
           <RotateCcw />
         </IconButton>
+      )}
+      {value != null && (
+        <span className="ml-auto shrink-0 font-mono text-sm leading-none font-medium whitespace-nowrap tabular-nums">{value}</span>
       )}
     </div>
   );
@@ -285,7 +303,8 @@ function FieldLabel({ id, group, label, aside }: { id?: string; group?: boolean;
 export function Locked({ locked }: { locked: boolean }) {
   const { t } = useTranslation();
   return locked ? (
-    <Badge variant="outline" className="text-muted-foreground ml-1">
+    // The only badge with a sentence in it, so its text wraps before it covers what is beside the label.
+    <Badge variant="outline" className="text-muted-foreground ml-1 h-auto min-h-5 shrink whitespace-normal">
       {t("common.set_by_environment")}
     </Badge>
   ) : null;
@@ -476,8 +495,8 @@ export function SettingsPanel({ title, children }: { title?: string; children: R
   );
 }
 
-/** Keyed by control ID. A locked override counts, but has no reset. */
-type AdvancedFieldMap = Record<string, { changed: boolean; reset?: () => void; error?: ReactNode }>;
+/** Keyed by control ID. A locked override counts, but has no reset. `resetLabel`: when it goes back to something else than the default. */
+type AdvancedFieldMap = Record<string, { changed: boolean; reset?: () => void; resetLabel?: string; error?: ReactNode }>;
 const AdvancedFields = createContext<AdvancedFieldMap>({});
 
 /**
@@ -545,10 +564,14 @@ export function AdvancedSettings({
   const error = ids.find((id) => fields[id]?.error);
   const [open, setOpen] = useState(!!(changed.length || error || target));
   const content = useRef<HTMLDivElement>(null);
-  // A refresh can bring in an override from another browser. Respect a manual collapse until then.
+  // A refresh can bring in an override from another browser. Respect a manual collapse until then, also when one of the
+  // overrides goes away.
   const overrides = changed.join(" ");
+  const known = useRef<string[]>([]);
   useEffect(() => {
-    if (overrides) setOpen(true);
+    const now = overrides.split(" ").filter(Boolean);
+    if (now.some((id) => !known.current.includes(id))) setOpen(true);
+    known.current = now;
   }, [overrides]);
   // A link only opens the group: `useSettingLink` moves the focus. `key` changes when the same link is used again.
   useEffect(() => {
@@ -582,7 +605,7 @@ export function AdvancedSettings({
           <CollapsibleTrigger
             ref={trigger}
             aria-describedby={open ? undefined : summaryId}
-            className="text-muted-foreground hover:text-foreground relative flex flex-wrap items-center gap-1.5 rounded-sm text-xs font-medium tracking-wide uppercase after:absolute after:-inset-x-2 after:-inset-y-3"
+            className="text-muted-foreground hover:text-foreground relative flex min-h-5 flex-wrap items-center gap-1.5 rounded-sm text-xs font-medium tracking-wide uppercase after:absolute after:-inset-x-2 after:-inset-y-3"
           >
             <ChevronRight className="size-3.5 transition-transform group-data-[state=open]/advanced:rotate-90" />
             <Glasses className="text-primary size-4" />
@@ -652,11 +675,11 @@ export function Toggle({
   const error = useContext(AdvancedFields)[id]?.error;
   return (
     <div className="flex items-start justify-between gap-4">
-      <div>
+      <div className="min-w-0">
         <FieldLabel id={id} label={label} aside={aside} />
         {error && <p id={`${id}-error`} className="text-destructive mt-1 text-xs">{error}</p>}
         {hint && (
-          <p id={`${id}-hint`} className="text-muted-foreground mt-1 text-xs">
+          <p id={`${id}-hint`} className="text-muted-foreground mt-1 text-xs wrap-anywhere">
             {hint}
           </p>
         )}

@@ -819,7 +819,7 @@ export function JobCard({
             </div>
             <div className="bg-muted h-1.5 overflow-hidden rounded-full">
               <div
-                className={mine.total ? "bg-primary h-full transition-[width]" : "bg-primary/40 h-full w-1/3 animate-pulse"}
+                className={mine.total ? "bg-primary h-full transition-[width]" : "bg-primary/40 h-full w-1/3 motion-safe:animate-pulse"}
                 style={mine.total ? { width: `${(mine.done / mine.total) * 100}%` } : undefined}
               />
             </div>

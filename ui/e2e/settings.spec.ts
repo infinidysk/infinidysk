@@ -763,13 +763,14 @@ test("the storage experiment reveals bucket settings even with PAR2 repair off",
   await page.goto("/settings/health");
   const advanced = page.getByRole("button", { name: msg("common.advanced_settings") });
   await expect(advanced).toHaveAttribute("aria-expanded", "false");
-  // Until restart, the experiment reminder is the first focusable item in PAR2 storage.
-  const reminder = page.getByText(msgText("par2.bucket.detail.experiment_required")).getByRole("link");
-  await expect(reminder).toBeVisible();
+  // The experiment is on, so only the restart is missing.
+  await expect(page.getByText(msg("par2.bucket.detail.experiment_restart"))).toBeVisible();
   await advanced.press("Tab");
-  await expect(reminder).toBeFocused();
-  await expect(store).toBeEnabled();
+  await expect(store).toBeFocused();
   await expect(store).not.toBeChecked();
+  await store.click();
+  await expect(page.getByText(msgText("settings.par2_bucket.store_needs_par2"))).toBeVisible();
+  await store.click();
   await expect(page.getByLabel(msg("settings.par2_bucket.endpoint"), { exact: true })).toBeVisible();
   await advanced.click();
   await expect(page.getByRole("switch", { name: msg("settings.health.par2"), exact: true })).toBeVisible();
@@ -796,4 +797,23 @@ test("the keyboard removes a category, except when the environment sets them", a
   locked = ["sab.categories"];
   await page.reload();
   await expect(remove).toBeDisabled();
+});
+
+test("on a narrow phone, the environment badge stays off the value beside it", async ({ signedIn: page }) => {
+  // German has the longest text for the badge, and "every article" is the longest value.
+  await page.addInitScript(() => localStorage.setItem("language", "de"));
+  await page.route("/api/v1/settings", async (route) => {
+    const view = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+    view.settings.health.check_percent = 100;
+    return route.fulfill({ json: { ...view, locked: ["health.check_percent"] } });
+  });
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto("/settings/health");
+  await expect(page.locator("html")).toHaveAttribute("lang", "de");
+  // The group is open, since the value is not the default.
+  const label = page.locator('label[for="health-percent"]');
+  await expect(label).toBeVisible();
+  const badge = (await label.locator("[data-slot=badge]").boundingBox())!;
+  const value = (await label.locator("xpath=following-sibling::span").boundingBox())!;
+  expect(badge.x + badge.width).toBeLessThanOrEqual(value.x);
 });

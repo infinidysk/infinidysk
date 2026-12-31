@@ -339,8 +339,8 @@
   },
   "common": {
     "actions": "Actions",
-    "advanced_changed_one": "{{count, number}} changed",
-    "advanced_changed_other": "{{count, number}} changed",
+    "advanced_changed_one": "{{count, number}} customized",
+    "advanced_changed_other": "{{count, number}} customized",
     "advanced_settings": "Advanced settings",
     "cancel": "Cancel",
     "clear_filters": "Clear filters",
@@ -1906,6 +1906,7 @@
       "detail": {
         "detaching": "A detach is bringing repairs back to disk. Uploads stay paused until it ends.",
         "experiment_required": "Bucket access needs the S3-compatible storage experiment in <settings_link>Settings → Experiments</settings_link> and a restart.",
+        "experiment_restart": "The S3-compatible storage experiment is on. Restart infinidysk to finish turning it on.",
         "mismatch": "The saved settings point to another bucket than the one this server is bound to. Nothing is read or written until they point back.",
         "needs_write_test": "Reads work. Test the connection and save the bucket settings to resume uploads.",
         "off": "Bucket access is off in the settings. The saved references stay for when it is turned on again.",
@@ -2890,7 +2891,7 @@
       "prompt": "Copy text"
     },
     "description": "Saved changes apply right away unless noted",
-    "every_segment": "Every segment",
+    "every_segment": "Every article",
     "experiments": {
       "unfinished_warning": "Experiments are unfinished. Each applies after a restart; turn it off again if anything gets worse."
     },
@@ -2939,17 +2940,17 @@
       "blocklist_remove": "Remove blocked pattern {{index, number}}",
       "clear_stuck": "Clear stuck imports",
       "clear_stuck_about": "About clear stuck imports",
-      "clear_stuck_hint": "Removes finished downloads the Arr will not import for a known reason.",
+      "clear_stuck_effect": "When the Arr names a known reason for not importing a finished download, clears it from the Arr’s queue and from infinidysk’s history. The files stay.",
       "clear_stuck_tip": "Such as samples or files the Arr already has. Bad releases are blocklisted so the Arr searches again; anything else stays for you to settle.",
       "concurrency": "Imports at once",
       "concurrency_about": "About imports at once",
-      "concurrency_hint": "More clear a long queue sooner but share your provider connections.",
+      "concurrency_hint": "Raise it to finish a long queue sooner. Imports then use more of your provider connections.",
       "concurrency_tip": "Playback always goes first. Lowering it lets running imports finish.",
       "history": "Completed download history (days)",
       "history_hint": "Keep entries for 1 to {{max, number}} days or until removed. Expiring entries leaves downloads in place. Failed downloads and health checks stay in history for 30 days.",
       "history_never": "Never expire",
       "history_unlimited": "History and its NZBs can grow indefinitely, increasing backup size. The <settings_link>Remove unlinked files</settings_link> job skips downloads still in history. The Remove unread downloads job can still delete them.",
-      "nzb_lifetime": "Starts when the last job, history entry or file stops using the NZB. Set to 0 to delete it immediately.",
+      "nzb_lifetime": "Counted from when no job, history entry or file needs the NZB any more. 0 deletes it at once.",
       "nzb_reuse": "Sending the same NZB again reuses the stored copy.",
       "panel": "Imports",
       "retention": "Keep unused NZBs (days)",
@@ -3157,6 +3158,7 @@
       "storage_experimental": "PAR2 storage · Experimental",
       "store": "Store repairs in my bucket",
       "store_hint": "Copies verified repairs to your S3-compatible bucket, so they outlive the PAR2 volumes. Imports never wait for an upload.",
+      "store_needs_par2": "Without PAR2 repair, only the repairs you already have are copied. Turn on <settings_link>PAR2 repair</settings_link> and restart to add new ones.",
       "test": {
         "conditional": "The service supports create-only writes, so an upload never replaces an object.",
         "failed": "Connection failed · {{time}}",
@@ -3241,14 +3243,20 @@
     "search": {
       "button": "Search settings",
       "description": "Choosing a result opens the setting. It changes nothing.",
+      "elsewhere": "Theme and language are at the bottom of the main menu. Logs are on the System page.",
       "none": "No settings match",
       "results_one": "{{count, number}} result",
       "results_other": "{{count, number}} results",
       "results_label": "Settings found",
       "shortcut_ctrl": "Ctrl K",
+      "within": {
+        "arr": "In each instance",
+        "notification": "In each service",
+        "provider": "In each provider"
+      },
       "words": {
         "access": "login, authentication, security, users, Swagger",
-        "arr": "Sonarr, Radarr, Lidarr, Chaptarr, Sportarr, Whisparr, HolyArrs",
+        "arr": "Sonarr, Radarr, Lidarr, Chaptarr, Sportarr, Whisparr",
         "auto_repair": "search again, redownload, missing articles",
         "backup_database": "schedule, restore, export, dump",
         "backup_keep": "retention, how many",
