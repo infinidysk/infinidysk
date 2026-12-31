@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,11 +16,16 @@ const VERSION: u16 = 1;
 /// Room for [`MAX_LAYOUT_BYTES`] of paths and the numbers around them.
 const MAX_PAYLOAD: usize = 16_000_000;
 
-/// The files of a torrent. Their paths are safe to join and no two of them fold to the
-/// same name, in every manifest this module returns.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Longest cleaned name. A folder name may have 255 bytes, and a publisher may add to it.
+const MAX_NAME_BYTES: usize = 230;
+
+/// The files of a torrent. In every manifest this module returns, their paths are safe to
+/// join and no two of them fold to the same path.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub hash: InfoHash,
+    /// The torrent's name, cleaned so that it is safe to show and to use as one folder
+    /// name. The info hash if the torrent has no usable name.
     pub name: String,
     /// In torrent order, without padding files.
     pub files: Vec<ManifestFile>,
@@ -27,24 +33,75 @@ pub struct Manifest {
     pub indexed: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Leaves out the names, which must not reach a log.
+impl fmt::Debug for Manifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Manifest")
+            .field("hash", &self.hash)
+            .field("files", &self.files.len())
+            .field("indexed", &self.indexed)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestFile {
     /// Place among all files, padding included: the torrent's own order when the manifest
     /// is [`indexed`](Manifest::indexed), else the order of the provider's listing.
     pub index: u32,
-    /// Folder names, then the file name, as the torrent spells them. The first is the
-    /// torrent's name, also for a single file.
+    /// Folder names, then the file name, as the source spells them. In a torrent the first
+    /// is its name, also for a single file, with `_` for `/`. Two spellings of one folder
+    /// can differ in case.
     pub path: Vec<String>,
-    /// Where the file starts when all files, padding included, are laid end to end.
+    /// Where the file starts when all files, padding included, are laid end to end. That
+    /// is a place in the torrent's data only when the manifest is
+    /// [`indexed`](Manifest::indexed): a listing can have another order or miss files.
     pub offset: u64,
     pub size: u64,
 }
 
-/// Whether a provider's listing names a padding file. BEP 47 puts them in a `.pad` folder,
-/// and a listing has no other mark for them.
+/// Leaves out the path, which must not reach a log.
+impl fmt::Debug for ManifestFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManifestFile")
+            .field("index", &self.index)
+            .field("offset", &self.offset)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether a provider's listing names a padding file. BEP 47 calls them `.pad/<number>`,
+/// directly below the torrent's folder, which some listings leave out. A listing has no
+/// other mark for them.
 #[must_use]
 pub fn is_padding_path(path: &[String]) -> bool {
-    path.iter().rev().nth(1).is_some_and(|dir| dir == ".pad")
+    matches!(path, [dir, name] | [_, dir, name]
+        if dir == ".pad" && !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `name` with everything replaced that a folder name cannot hold on Linux or Windows, or
+/// that changes how the text around it is shown.
+pub(super) fn clean_name(name: &str, hash: InfoHash) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            // Marks that turn the direction of the text.
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let name = name.trim_start();
+    let name = &name[..name.floor_char_boundary(MAX_NAME_BYTES)];
+    // Windows drops dots and spaces at the end. That also leaves nothing of `..`.
+    let name = name.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if name.is_empty() {
+        hash.to_string()
+    } else {
+        name.to_owned()
+    }
 }
 
 impl Manifest {
@@ -52,7 +109,7 @@ impl Manifest {
     /// its place in `files`.
     pub fn from_listing(
         hash: InfoHash,
-        name: String,
+        name: &str,
         files: impl IntoIterator<Item = (Vec<String>, u64)>,
     ) -> Result<Self, Error> {
         let mut layout = Layout::default();
@@ -66,7 +123,7 @@ impl Manifest {
         }
         let manifest = Self {
             hash,
-            name,
+            name: clean_name(name, hash),
             files: layout.files,
             indexed: false,
         };
@@ -78,14 +135,15 @@ impl Manifest {
     /// indexed, files).
     pub fn encode(&self) -> Result<Vec<u8>, blob::Error> {
         self.check()?;
-        let v1 = (self.hash.0, &self.name, self.indexed, &self.files);
+        let name = clean_name(&self.name, self.hash);
+        let v1 = (self.hash.0, name, self.indexed, &self.files);
         blob::encode(Kind::TorrentManifest, VERSION, &postcard::to_stdvec(&v1)?)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, blob::Error> {
         let blob = Blob::parse(bytes)?;
         let payload = blob.expect(Kind::TorrentManifest, MAX_PAYLOAD)?;
-        let (hash, name, indexed, files) = match blob.version {
+        let (hash, name, indexed, files): (_, &str, _, _) = match blob.version {
             1 => postcard::from_bytes(&payload)?,
             version => {
                 return Err(blob::Error::UnsupportedVersion {
@@ -94,9 +152,10 @@ impl Manifest {
                 });
             }
         };
+        let hash = InfoHash(hash);
         let manifest = Self {
-            hash: InfoHash(hash),
-            name,
+            hash,
+            name: clean_name(name, hash),
             files,
             indexed,
         };
@@ -105,9 +164,6 @@ impl Manifest {
     }
 
     fn check(&self) -> Result<(), Error> {
-        if self.name.len() > MAX_PATH_BYTES {
-            return Err(Error::PathTooLong);
-        }
         if self.files.is_empty() {
             return Err(Error::NoFiles);
         }
@@ -237,7 +293,7 @@ mod tests {
     fn listing(files: &[(&str, u64)]) -> Result<Manifest, Error> {
         let split = |path: &str| path.split('/').map(str::to_owned).collect();
         let files = files.iter().map(|&(path, size)| (split(path), size));
-        Manifest::from_listing(HASH, "pack".into(), files)
+        Manifest::from_listing(HASH, "pack", files)
     }
 
     #[test]
@@ -246,6 +302,8 @@ mod tests {
             ("pack/a.bin", 5),
             (".pad/3", 3),
             ("pack/.pad/3", 3),
+            ("pack/sub/.pad/3", 3),
+            ("pack/.pad/a.bin", 3),
             ("pack/sub/a.bin", 7),
         ])
         .unwrap();
@@ -259,11 +317,46 @@ mod tests {
             places,
             [
                 (0, 0, 5, "pack/a.bin".into()),
-                (3, 11, 7, "pack/sub/a.bin".into())
+                (3, 11, 3, "pack/sub/.pad/3".into()),
+                (4, 14, 3, "pack/.pad/a.bin".into()),
+                (5, 17, 7, "pack/sub/a.bin".into())
             ]
         );
         assert_eq!(listing(&[(".pad/3", 3)]), Err(Error::NoFiles));
         assert_eq!(listing(&[]), Err(Error::NoFiles));
+    }
+
+    #[test]
+    fn a_name_is_cleaned_and_never_refused() {
+        let long = format!("{}é", "a".repeat(MAX_NAME_BYTES - 1));
+        let hash = HASH.to_string();
+        for (name, clean) in [
+            ("pack [1] é", "pack [1] é"),
+            ("a/b\\c:d", "a_b_c_d"),
+            ("a\0b\nc\u{202E}d", "a_b_c_d"),
+            (" a. . ", "a"),
+            (&long, &long[..MAX_NAME_BYTES - 1]),
+            ("", &hash),
+            ("..", &hash),
+            (" . ", &hash),
+        ] {
+            let mut manifest = Manifest::from_listing(HASH, name, [(vec!["a".into()], 1)]).unwrap();
+            assert_eq!(manifest.name, clean, "{name:?}");
+            assert_eq!(clean_name(clean, HASH), clean, "{name:?}");
+            name.clone_into(&mut manifest.name);
+            let stored = Manifest::decode(&manifest.encode().unwrap()).unwrap();
+            assert_eq!(stored.name, clean, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn debug_output_names_nothing() {
+        let manifest = listing(&[("pack/a.bin", 1)]).unwrap();
+        let shown = format!("{manifest:?} {:?}", manifest.files);
+        assert!(
+            !shown.contains("pack") && !shown.contains("a.bin"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -278,13 +371,13 @@ mod tests {
                 vec!["a", bad, "b"],
             ] {
                 let path: Vec<String> = path.into_iter().map(str::to_owned).collect();
-                let refused = Manifest::from_listing(HASH, "pack".into(), [(path.clone(), 1)]);
+                let refused = Manifest::from_listing(HASH, "pack", [(path.clone(), 1)]);
                 assert_eq!(refused, Err(Error::UnsafePath), "{path:?}");
             }
         }
         // A separator inside one name, which joining the path would hide.
         for bad in ["/etc", "a/b", "a/../b"] {
-            let refused = Manifest::from_listing(HASH, "pack".into(), [(vec![bad.into()], 1)]);
+            let refused = Manifest::from_listing(HASH, "pack", [(vec![bad.into()], 1)]);
             assert_eq!(refused, Err(Error::UnsafePath), "{bad}");
         }
         for nothing in ["", ".", "/.//"] {
@@ -327,7 +420,7 @@ mod tests {
     fn counts_and_lengths_are_bounded() {
         let many = |n: u32| {
             let files = (0..n).map(|i| (vec!["p".into(), i.to_string()], 1));
-            Manifest::from_listing(HASH, "p".into(), files)
+            Manifest::from_listing(HASH, "p", files)
         };
         assert_eq!(many(MAX_FILES).unwrap().files.len(), 20_000);
         assert_eq!(many(MAX_FILES + 1), Err(Error::TooManyFiles));
@@ -348,7 +441,7 @@ mod tests {
         // 20,000 files that all repeat one long folder name.
         let folder = "f".repeat(4_000);
         let files = (0..MAX_FILES).map(|i| (vec![folder.clone(), i.to_string()], 1));
-        let refused = Manifest::from_listing(HASH, "p".into(), files);
+        let refused = Manifest::from_listing(HASH, "p", files);
         assert_eq!(refused, Err(Error::PathTooLong));
     }
 
@@ -377,7 +470,7 @@ mod tests {
     fn the_largest_layout_survives_storage() {
         let folder = "f".repeat(490);
         let files = (0..MAX_FILES).map(|i| (vec![folder.clone(), format!("{i:05}")], 1 << 32));
-        let manifest = Manifest::from_listing(HASH, "p".into(), files).unwrap();
+        let manifest = Manifest::from_listing(HASH, "p", files).unwrap();
         assert_eq!(
             Manifest::decode(&manifest.encode().unwrap()).unwrap(),
             manifest

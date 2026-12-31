@@ -7,7 +7,7 @@ use sha1::{Digest as _, Sha1};
 
 use super::bencode::Raw;
 use super::magnet::{plain_name, public_trackers};
-use super::manifest::{Layout, is_blank};
+use super::manifest::{Layout, clean_name, is_blank};
 use super::{Error, InfoHash, MAX_PATH_BYTES, MAX_PATH_DEPTH, MAX_TORRENT_BYTES};
 use super::{Magnet, Manifest, ManifestFile};
 
@@ -19,6 +19,7 @@ const V2_HASH_LEN: usize = 32;
 #[derive(Clone, PartialEq, Eq)]
 pub struct Metainfo {
     pub hash: InfoHash,
+    /// See [`Manifest::name`].
     pub name: String,
     /// Without padding files. See [`ManifestFile::index`].
     pub files: Vec<ManifestFile>,
@@ -55,20 +56,21 @@ impl Metainfo {
         ])?;
         let info = info.ok_or(Error::Malformed("it has no info dictionary"))?;
         let encoded = info.encoded();
+        let hash = InfoHash(Sha1::digest(encoded).into());
         let info = Info::read(info)?;
         // The flag belongs in the info dictionary. Beside it, it still states the intent.
         if info.private || is_private(private) {
             return Err(Error::Private);
         }
-        let (name, files) = info.layout()?;
+        let (name, files) = info.layout(hash)?;
 
         let tiers = tiers.and_then(Raw::list).into_iter().flatten();
         let tiers = tiers.filter_map(Raw::list).flatten();
         let trackers = announce.into_iter().chain(tiers);
         let (trackers, lost_trackers) = public_trackers(trackers.filter_map(Raw::bytes));
         Ok(Self {
-            hash: InfoHash(Sha1::digest(encoded).into()),
-            name,
+            hash,
+            name: clean_name(&name, hash),
             files,
             lost_trackers,
             info: encoded.to_vec(),
@@ -183,18 +185,19 @@ impl<'a> Info<'a> {
         })
     }
 
-    /// The torrent's name and its files, without padding.
-    fn layout(&self) -> Result<(String, Vec<ManifestFile>), Error> {
+    /// The torrent's folder, or the name of its only file, and its files without padding.
+    fn layout(&self, hash: InfoHash) -> Result<(String, Vec<ManifestFile>), Error> {
         let pieces = self.pieces.and_then(Raw::bytes).ok_or(if self.v2 {
             Error::V2Only
         } else {
             Error::Malformed("it has no piece hashes")
         })?;
-        let name = [self.name_utf8.and_then(utf8), self.name.and_then(any_text)]
-            .into_iter()
-            .flatten()
-            .find(|name| !name.is_empty())
-            .ok_or(Error::Malformed("it has no name"))?;
+        let given = [self.name_utf8.and_then(utf8), self.name.and_then(any_text)];
+        if given == [None, None] {
+            return Err(Error::Malformed("it has no name"));
+        }
+        let name = given.into_iter().flatten().find(|name| !is_blank(name));
+        let name = name.map_or_else(|| hash.to_string(), |name| name.replace('/', "_"));
         // Every path repeats the name, so bound it before that.
         if name.len() > MAX_PATH_BYTES {
             return Err(Error::PathTooLong);
@@ -529,6 +532,26 @@ mod tests {
         assert_eq!(refusal(&torrent(fields)), Error::UnsafePath);
         let two = [file("a.bin", 1), file("A.bin", 1)];
         assert_eq!(refusal(&pack(2, two)), Error::NameCollision);
+    }
+
+    #[test]
+    fn a_name_is_never_a_path_and_falls_back_to_the_hash() {
+        let read = |name: &str| {
+            let mut fields = info(1);
+            fields[0].1 = text(name);
+            fields.push(("length", int(1)));
+            Metainfo::parse(&torrent(fields)).unwrap()
+        };
+        let slash = read("a/../b: c");
+        assert_eq!(slash.name, "a_.._b_ c");
+        // The path keeps the torrent's spelling, so that a listing can match it.
+        assert_eq!(slash.files[0].path, ["a_.._b: c"]);
+        assert_eq!(slash.manifest().name, slash.name);
+        for nothing in ["", "."] {
+            let unnamed = read(nothing);
+            assert_eq!(unnamed.name, unnamed.hash.to_string());
+            assert_eq!(unnamed.files[0].path, [unnamed.hash.to_string()]);
+        }
     }
 
     #[test]
