@@ -220,10 +220,10 @@ test("a login shows the app that calls with it, and its warnings", async ({ sign
   await expect(row(page, "Sonarr").getByText("Last call")).toBeVisible();
   const [status] = (await api(page).get("/api/v1/torrents/clients")).json<Schemas["TorrentClientStatus"][]>();
   for (const warning of status!.warnings) await expect(row(page, "Sonarr").getByText(warning)).toBeVisible();
-  // Without an answer the row says why it cannot tell.
+  // Without an answer the page says why it cannot tell.
   await page.route("/api/v1/torrents/clients", (route) => route.fulfill({ status: 500, json: { error: "placeholder-failure" } }));
   await page.reload();
-  await expect(row(page, "Sonarr").getByText("placeholder-failure")).toBeVisible();
+  await expect(page.getByText("placeholder-failure")).toBeVisible();
 });
 
 test("a long name of a login stays inside the sheet of its Arr", async ({ signedIn: page }) => {

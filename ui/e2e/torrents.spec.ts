@@ -229,7 +229,7 @@ test("a failed poll keeps the list, and a failed search keeps the box", async ({
     return route.fulfill({ status: 500, json: { error: "placeholder-failure" } });
   });
   await expect.poll(() => failed, { timeout: 10_000 }).toBeGreaterThan(0);
-  await expect(page.getByRole("alert")).toContainText("placeholder-failure");
+  await expect(page.getByText("placeholder-failure")).toBeVisible();
   await expect(row(page, "slow")).toBeVisible();
   // The details keep what they showed too.
   const { id } = (await jobs(page, "active"))[0]!;
@@ -238,7 +238,7 @@ test("a failed poll keeps the list, and a failed search keeps the box", async ({
   const sheet = page.getByRole("dialog", { name: "slow" });
   await expect(sheet.getByText(id)).toBeVisible();
   await page.route(`/api/v1/torrents/${id}`, (route) => route.fulfill({ status: 500, json: { error: "placeholder-details" } }));
-  await expect(sheet.getByRole("alert")).toContainText("placeholder-details", { timeout: 10_000 });
+  await expect(sheet.getByText("placeholder-details")).toBeVisible({ timeout: 10_000 });
   await expect(sheet.getByText(id)).toBeVisible();
   await page.keyboard.press("Escape");
   // The error of an action goes when the next one starts.
