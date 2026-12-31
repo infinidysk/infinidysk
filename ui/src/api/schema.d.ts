@@ -5377,7 +5377,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2cade-100b-725d-97dc-761a5d90abea
+             * @default 01a2caee-beb0-7065-a2ed-a448e5e6b192
              */
             id: string;
             /**
@@ -6844,8 +6844,8 @@ export interface components {
             /** @description How many files the torrent has. */
             file_count: number;
             /**
-             * @description The files of the torrent, in its order, at most 1000. Empty while the service has not
-             *     told them.
+             * @description The files of the torrent, at most 1000, in its order, or by path when only the service
+             *     told them. Empty while it has not.
              */
             files: components["schemas"]["TorrentFileView"][];
             /** @description What is worth knowing about it that is no failure. */
