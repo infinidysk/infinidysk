@@ -13,6 +13,7 @@ mod bencode;
 mod magnet;
 mod manifest;
 mod metainfo;
+mod reservation;
 mod source;
 #[cfg(test)]
 mod testing;
@@ -23,6 +24,7 @@ use std::str::FromStr;
 pub use magnet::Magnet;
 pub use manifest::{Manifest, ManifestFile, is_padding_path};
 pub use metainfo::Metainfo;
+pub use reservation::{Reservation, ReservedFile, ReservedOutput};
 pub use source::Source;
 
 /// Largest torrent file we read.
