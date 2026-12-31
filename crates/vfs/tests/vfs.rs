@@ -1115,7 +1115,6 @@ async fn fuse_reads_wait_for_whole_articles_while_webdav_streams_partial_bytes()
 }
 
 #[tokio::test]
-#[allow(clippy::significant_drop_tightening)] // The reader ends with the function.
 async fn fuse_repair_reload_preserves_whole_article_reads() {
     use infinidysk_core::trace::Event;
     use std::time::Instant;

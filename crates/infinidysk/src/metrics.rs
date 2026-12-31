@@ -4369,7 +4369,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::significant_drop_tightening)] // The reader ends with the function.
     async fn prometheus_counts_a_read_as_waiting_only_until_its_bytes_arrive() {
         use infinidysk_core::{BlobId, FileMeta, ItemKind, NzbFile, Segment, Segments, blob};
         use infinidysk_db::{Db, Item};

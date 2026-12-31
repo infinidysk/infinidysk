@@ -800,6 +800,14 @@ impl Handle {
         self.reader.set_end(end);
     }
 
+    /// From now on a read of a hosted file that waits fails at `until`. The reader of a
+    /// Usenet file has no such limit.
+    pub fn set_deadline(&mut self, until: tokio::time::Instant) {
+        if let Reader::Hosted(reader) = &mut self.reader {
+            reader.set_deadline(Some(until));
+        }
+    }
+
     /// Reads up to `max` bytes as a [`bytes::Bytes`] chunk (zero-copy for segment and
     /// archive reads), updating session accounting identically to [`AsyncRead::poll_read`].
     pub fn poll_chunk(
@@ -901,14 +909,7 @@ impl AsyncRead for Handle {
 #[allow(clippy::significant_drop_tightening)] // False positive: `this` borrows, it drops nothing.
 impl AsyncSeek for Handle {
     fn start_seek(self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
-        let this = self.get_mut();
-        // The caller gave up a read that still waited.
-        if this.waiting.take().is_some()
-            && let Some(guard) = &this.session
-        {
-            guard.session.waiting_since.store(0, Ordering::Relaxed);
-        }
-        Pin::new(&mut this.reader).start_seek(position)
+        Pin::new(&mut self.get_mut().reader).start_seek(position)
     }
 
     fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
@@ -932,7 +933,6 @@ impl AsyncSeek for Handle {
 }
 
 #[cfg(test)]
-#[allow(clippy::significant_drop_tightening)] // Readers stay open to the end of a test.
 mod tests {
     use std::io::Cursor;
 

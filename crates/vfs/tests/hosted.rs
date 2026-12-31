@@ -7,7 +7,6 @@ mod common;
 
 use std::io::{self, SeekFrom};
 use std::ops::Range;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
@@ -17,7 +16,7 @@ use infinidysk_core::{ItemId, ItemKind};
 use infinidysk_db::torrents::{FaultKind, Presence, TorrentFile};
 use infinidysk_db::{Item, now_ms};
 use infinidysk_debrid::{Error as Debrid, ReadLimits, Suspension};
-use infinidysk_testkit::debrid::{ApiFault, Call, HostFault, Options, Pack, Target, When};
+use infinidysk_testkit::debrid::{ApiFault, Call, HostFault, Options, Pack, Speed, Target, When};
 use infinidysk_vfs::{Delivery, Error, Handle, Hosted, Node, Origin, Reader, Vfs};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 
@@ -167,26 +166,23 @@ async fn a_bounded_read_and_a_media_analysis_ask_for_nothing_more() {
 }
 
 #[tokio::test]
-async fn a_read_that_is_given_up_asks_for_nothing_more() {
+async fn a_read_ends_at_its_deadline_and_asks_for_nothing_more() {
     let library = Library::torbox(&[12 * MB]).await;
     let vfs = library.vfs("/mnt");
     let host = library.fake.host();
     host.fault(Target::default(), When::Always, HostFault::Drop);
     let mut file = open(&library, &vfs, 0).await.unwrap();
-    let session = Arc::clone(file.session().unwrap());
-    let mut bytes = [0; 10];
-    let waits = tokio::time::timeout(Duration::from_millis(400), file.read(&mut bytes));
-    assert!(waits.await.is_err());
-    assert!(session.waiting().is_some());
-
-    // As the mount does when nobody waits for the bytes any more.
-    Pin::new(&mut file).start_seek(SeekFrom::End(0)).unwrap();
-    assert!(session.waiting().is_none());
+    let begun = Instant::now();
+    file.set_deadline(tokio::time::Instant::now() + Duration::from_millis(400));
+    assert!(file.read(&mut [0; 10]).await.is_err());
+    assert!(begun.elapsed() < Duration::from_secs(1));
+    assert!(file.session().unwrap().waiting().is_none());
     let asked = host.requests().len();
     assert!(asked > 1, "it tried again");
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(host.requests().len(), asked);
     host.clear_faults();
+    file.set_deadline(tokio::time::Instant::now() + Duration::from_secs(5));
     assert_eq!(read(&mut file, &library, 0, 0..10).await.unwrap(), 10);
 }
 
@@ -304,44 +300,44 @@ async fn reads_are_written_in_batches_and_not_one_by_one() {
     assert_eq!(saved(&library, &vfs, 0).await, before);
 }
 
-/// Lets the file host deliver the first megabyte of file 0 and nothing after it.
+/// Lets the file host deliver the first megabyte of file 0 and nothing after it. Then it
+/// sends the client to an address that this refuses before it connects. That says nothing
+/// about the link, which stays in use, so reads work as soon as the faults are gone.
 fn cut(library: &Library) {
     let requests = |starts| Target::file(&library.pack, 0).starting(starts);
     let host = library.fake.host();
+    let elsewhere = HostFault::Redirect("https://169.254.1.1/a".into());
     host.fault(requests(0..1), When::Always, HostFault::Truncate(MB));
-    host.fault(requests(1..u64::MAX), When::Always, HostFault::Page);
-}
-
-/// Waits until the requests of `readers` have failed ahead of them.
-async fn until_read_ahead_failed(library: &Library, readers: usize) {
-    let host = library.fake.host();
-    let begun = Instant::now();
-    while host.requests().len() < readers || host.open_transfers() > 0 {
-        assert!(begun.elapsed() < Duration::from_secs(5), "still running");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    host.fault(requests(1..u64::MAX), When::Always, elsewhere);
 }
 
 /// What `file` still misses.
-fn left(file: &TorrentFile) -> Vec<Range<u64>> {
+fn left(file: &TorrentFile) -> Vec<(u64, u64)> {
     let fault = file.fault.iter();
     fault
-        .flat_map(|f| f.left.iter().map(|r| r.start..r.end))
+        .flat_map(|f| f.left.iter().map(|r| (r.start, r.end)))
         .collect()
 }
 
+async fn until(what: &str, check: impl Fn() -> bool) {
+    let begun = Instant::now();
+    while !check() {
+        assert!(begun.elapsed() < Duration::from_secs(5), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
-async fn only_what_a_player_missed_is_a_fault_until_a_newer_read_covers_it() {
+async fn only_what_a_player_missed_is_a_fault_until_it_is_read() {
     let library = Library::torbox(&[12 * MB]).await;
     let vfs = library.vfs("/mnt");
     cut(&library);
-    // Opened first, and still reading when the fault is long known.
-    let mut slow = open(&library, &vfs, 0).await.unwrap();
     let mut player = open(&library, &vfs, 0).await.unwrap();
-    read(&mut slow, &library, 0, 0..10).await.unwrap();
     read(&mut player, &library, 0, 0..500_000).await.unwrap();
-    until_read_ahead_failed(&library, 2).await;
+    until("the request ended", || {
+        library.fake.host().open_transfers() == 0
+    })
+    .await;
     let ahead = saved(&library, &vfs, 0).await;
     assert_eq!(ahead.fault, None, "a range that failed ahead of the player");
 
@@ -353,31 +349,81 @@ async fn only_what_a_player_missed_is_a_fault_until_a_newer_read_covers_it() {
     let fault = faulty.fault.clone().unwrap();
     assert_eq!(fault.kind, FaultKind::Invalid);
     assert_eq!(fault.reason, hosted(&error).to_string());
-    let missed = left(&faulty);
-    let [range] = missed.as_slice() else {
-        panic!("{missed:?}")
-    };
     // Not the rest of the file, which nobody asked for.
-    assert_eq!(*range, MB..2 * MB);
+    assert_eq!(left(&faulty), [(MB, 2 * MB)]);
     assert_eq!(faulty.access.presence, Presence::Present);
-
-    // The older reader may hold bytes from before the fault.
-    library.fake.host().clear_faults();
-    tokio::time::sleep(Duration::from_millis(2)).await;
-    read(&mut slow, &library, 0, 0..12 * MB).await.unwrap();
-    let after = saved(&library, &vfs, 0).await;
-    assert_eq!(after.fault, faulty.fault, "a late success ends nothing");
 
     // The player tries the same place again, first a part of it and then all. A read is
     // told once the reader goes on elsewhere.
+    library.fake.host().clear_faults();
     read(&mut player, &library, 0, MB..MB + 1000).await.unwrap();
     read(&mut player, &library, 0, 0..10).await.unwrap();
     let part = left(&saved(&library, &vfs, 0).await);
-    assert_eq!(part, std::slice::from_ref(&(MB + 1000..range.end)));
+    assert_eq!(part, [(MB + 1000, 2 * MB)]);
     read(&mut player, &library, 0, MB + 1000..12 * MB)
         .await
         .unwrap();
     assert_eq!(saved(&library, &vfs, 0).await.fault, None);
+}
+
+#[tokio::test]
+async fn only_bytes_requested_after_a_fault_end_it() {
+    let library = Library::torbox(&[40 * MB]).await;
+    let vfs = library.vfs("/mnt");
+    // It has the second megabyte before anything is wrong with it.
+    let mut early = open(&library, &vfs, 0).await.unwrap();
+    read(&mut early, &library, 0, 0..MB).await.unwrap();
+    until("the next one is read ahead", || {
+        library.account().usage().fetched_bytes >= 3 * MB
+    })
+    .await;
+    cut(&library);
+    let mut player = open(&library, &vfs, 0).await.unwrap();
+    assert!(read(&mut player, &library, 0, 0..3 * MB).await.is_err());
+    let faulty = saved(&library, &vfs, 0).await;
+    assert_eq!(left(&faulty), [(MB, 2 * MB)]);
+
+    read(&mut early, &library, 0, MB..2 * MB).await.unwrap();
+    let after = saved(&library, &vfs, 0).await;
+    assert_eq!(after.fault, faulty.fault, "a late success ends nothing");
+
+    // The same reader asks anew once it was elsewhere.
+    library.fake.host().clear_faults();
+    read(&mut early, &library, 0, 39 * MB..40 * MB)
+        .await
+        .unwrap();
+    read(&mut early, &library, 0, MB..3 * MB).await.unwrap();
+    assert_eq!(saved(&library, &vfs, 0).await.fault, None);
+}
+
+#[tokio::test]
+async fn an_outage_marks_a_file_only_while_others_are_served() {
+    let library = Library::torbox(&[12 * MB, 100 * MB]).await;
+    let vfs = library.vfs("/mnt");
+    let host = library.fake.host();
+    host.fault(
+        Target::file(&library.pack, 0),
+        When::Always,
+        HostFault::Hang,
+    );
+    let mut file = open(&library, &vfs, 0).await.unwrap();
+    let mut try_it = async || {
+        file.set_deadline(tokio::time::Instant::now() + Duration::from_millis(300));
+        let error = file.read(&mut [0; 10]).await.unwrap_err();
+        assert_eq!(*hosted(&error), Debrid::Timeout);
+        saved(&library, &vfs, 0).await.fault
+    };
+    assert_eq!(try_it().await, None, "nobody was served");
+
+    host.set_speed(Speed {
+        per_connection: Some(20 * MB),
+        ..Speed::default()
+    });
+    let mut other = open(&library, &vfs, 1).await.unwrap();
+    let served = read(&mut other, &library, 1, 0..12 * MB);
+    let (fault, served) = tokio::join!(try_it(), served);
+    assert_eq!(served.unwrap(), 12 * MB);
+    assert_eq!(fault.unwrap().kind, FaultKind::Unavailable);
 }
 
 #[tokio::test]
