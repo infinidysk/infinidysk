@@ -86,9 +86,9 @@ pub(super) fn clean_name(name: &str, hash: InfoHash) -> String {
     let name: String = name
         .chars()
         .map(|c| match c {
-            '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
             // Marks that turn the direction of the text.
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => '_',
+            | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => '_',
             c if c.is_control() => '_',
             c => c,
         })

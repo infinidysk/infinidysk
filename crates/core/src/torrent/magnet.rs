@@ -154,10 +154,10 @@ fn public_tracker(url: &str) -> Option<String> {
     let (scheme, rest) = url.trim().split_once("://")?;
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let (scheme, authority) = (scheme.to_ascii_lowercase(), authority.to_ascii_lowercase());
-    let plain = match (scheme.as_str(), path) {
-        ("udp" | "http" | "https", "/announce") | ("udp", "" | "/") => true,
-        _ => false,
-    };
+    let plain = matches!(
+        (scheme.as_str(), path),
+        ("udp" | "http" | "https", "/announce") | ("udp", "" | "/")
+    );
     (plain && is_public_host(&authority)).then(|| format!("{scheme}://{authority}{path}"))
 }
 
