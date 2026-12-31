@@ -16,6 +16,7 @@ const named = <K extends string>(load: () => Promise<Record<K, ComponentType>>, 
 const Layout = named(() => import("./layout"), "Layout");
 const Overview = named(() => import("./pages/overview"), "Overview");
 const Queue = named(() => import("./pages/queue"), "Queue");
+const Torrents = named(() => import("./pages/torrents"), "Torrents");
 const Explorer = named(() => import("./pages/explorer"), "Explorer");
 const Health = named(() => import("./pages/health"), "Health");
 const Stats = named(() => import("./pages/stats"), "Stats");
@@ -53,6 +54,7 @@ const router = createBrowserRouter(
         <Route index element={<Navigate to="/overview" replace />} />
         <Route path="overview" element={<Overview />} />
         <Route path="queue" element={<Queue />} />
+        <Route path="queue/torrents" element={<Torrents />} />
         <Route path="explorer" element={<Explorer />} />
         <Route path="health" element={<Health />} />
         <Route path="stats" element={<Stats />} />

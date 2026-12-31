@@ -466,7 +466,7 @@ function TokenTest({ account, existing }: { account: Account; existing: boolean 
           <Limits plan={result.plan} />
         </>
       )}
-      {result?.known && <p className="text-muted-foreground">{t("debrid.sheet.known")}</p>}
+      {result?.known && <p className="text-muted-foreground">{t("debrid.sheet.known", { count: result.files })}</p>}
     </div>
   );
 }

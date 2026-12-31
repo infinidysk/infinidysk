@@ -15,9 +15,9 @@ const browserTimer: Timer = {
   clearTimeout: (id) => window.clearTimeout(id),
 };
 
-type Target = "queue" | "history" | "health" | "summary" | "needs" | "par2" | "file" | "other";
+type Target = "queue" | "history" | "health" | "summary" | "needs" | "par2" | "file" | "torrents" | "debrid" | "other";
 
-const lists = new Set(["queue", "history", "health", "par2", "par2-jobs", "file"]);
+const lists = new Set(["queue", "history", "health", "par2", "par2-jobs", "file", "torrents", "debrid"]);
 
 const targets: Record<Target, InvalidateQueryFilters> = {
   queue: { queryKey: ["queue"] },
@@ -33,6 +33,9 @@ const targets: Record<Target, InvalidateQueryFilters> = {
   // A published repair changes one file's segments and health. File lists can be large,
   // so they still refresh only on resync.
   file: { queryKey: ["file"] },
+  torrents: { queryKey: ["torrents"] },
+  // The state of an account and what is known about its files.
+  debrid: { queryKey: ["debrid"] },
   // Everything else, refreshed only on resync.
   other: { predicate: (query) => !lists.has(String(query.queryKey[0])) },
 };
@@ -42,9 +45,11 @@ const marks: Record<string, Target[]> = {
   // Deleting a file reports a history change only.
   history: ["history", "summary", "needs"],
   health: ["health", "summary", "needs", "par2", "file"],
-  resync: ["queue", "history", "health", "summary", "needs", "par2", "file", "other"],
+  // An account that stops or serves again reports a change of its jobs.
+  torrents: ["torrents", "debrid", "file"],
+  resync: ["queue", "history", "health", "summary", "needs", "par2", "file", "torrents", "debrid", "other"],
   // Only list changes are sent as events, so only lists can have been missed.
-  reconnect: ["queue", "history", "health", "summary", "needs", "par2", "file"],
+  reconnect: ["queue", "history", "health", "summary", "needs", "par2", "file", "torrents", "debrid"],
 };
 
 /** Refreshes one target at most once per gap, and once more for changes that arrive while it runs. */
@@ -98,7 +103,7 @@ export function liveRefresh(client: QueryClient, timer: Timer = browserTimer, ga
   const mark = (event: string) => marks[event]?.forEach((target) => limiters[target].mark());
   let opened = false;
   return {
-    /** Handles a `queue`, `history`, `health` or `resync` event. */
+    /** Handles a `queue`, `history`, `health`, `torrents` or `resync` event. */
     change: mark,
     /** Handles the stream opening; changes made while it was down were never sent. */
     opened() {

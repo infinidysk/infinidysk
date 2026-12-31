@@ -43,6 +43,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, body } from "./api/client";
 import { authKey, useAuth, Wordmark } from "./auth";
+import { useActiveTorrents } from "./debrid-accounts";
 import { buildChannel, num, rate } from "./format";
 import { browserLanguage, languages, type MessageKey, setLanguage, storedLanguage } from "./i18n";
 import { LibraryBanner } from "./library";
@@ -74,7 +75,7 @@ function useLiveUpdates() {
     const refresh = liveRefresh(client);
     const connect = () => {
       source = new EventSource("/api/v1/events");
-      for (const name of ["queue", "history", "health", "resync"]) {
+      for (const name of ["queue", "history", "health", "torrents", "resync"]) {
         source.addEventListener(name, () => refresh.change(name));
       }
       source.addEventListener("live", (e) => client.setQueryData(["live"], JSON.parse((e as MessageEvent<string>).data)));
@@ -376,6 +377,7 @@ type NavCount = { count: number; label: string; warning?: boolean };
 function useNavCounts(): Record<string, NavCount[]> {
   const { t } = useTranslation();
   const queue = useQuery({ queryKey: ["queue"], queryFn: () => body(api.GET("/api/v1/queue")) }).data;
+  const torrents = useActiveTorrents();
   const summary = useQuery({
     queryKey: ["health", "summary"],
     queryFn: () => body(api.GET("/api/v1/health/summary")),
@@ -388,7 +390,8 @@ function useNavCounts(): Record<string, NavCount[]> {
   const actionNeeded = summary?.find((s) => s.state === "action_needed")?.files ?? 0;
   const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.filter((issue) => issue.kind === "download").length, 0) ?? 0;
   const queueCounts: NavCount[] = [];
-  if (queue?.length) queueCounts.push({ count: queue.length, label: t("layout.count.in_queue", { count: queue.length }) });
+  const jobs = (queue?.length ?? 0) + torrents;
+  if (jobs > 0) queueCounts.push({ count: jobs, label: t("layout.count.in_queue", { count: jobs }) });
   if (arrIssues) queueCounts.push({ count: arrIssues, label: t("layout.count.arr_issues", { count: arrIssues }), warning: true });
   const healthCounts: NavCount[] = [];
   if (actionNeeded) healthCounts.push({ count: actionNeeded, label: t("layout.count.action_needed", { count: actionNeeded }), warning: true });

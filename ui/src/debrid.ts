@@ -70,6 +70,14 @@ export const policyBlurbs: Record<`${Service}_${Policy}`, MessageKey> = {
   real_debrid_downloads: "torrent_clients.policy.real_debrid.downloads_blurb",
 };
 
+/** The same choice for a torrent added by hand, where no Arr goes on to another release. */
+export const addBlurbs: Record<`${Service}_${Policy}`, MessageKey> = {
+  torbox_strict: "torrents.add.policy.torbox_strict",
+  torbox_downloads: "torrents.add.policy.torbox_downloads",
+  real_debrid_strict: "torrents.add.policy.real_debrid_strict",
+  real_debrid_downloads: "torrents.add.policy.real_debrid_downloads",
+};
+
 /**
  * The choice to suggest. An Arr takes the next release seconds after a refusal, but an accepted download that fails
  * later waits for a person, so refusing is better wherever it still lets something through. Real-Debrid does not say
@@ -77,6 +85,10 @@ export const policyBlurbs: Record<`${Service}_${Policy}`, MessageKey> = {
  */
 export const suggestedPolicy = (service: Service, usenet: boolean): Policy =>
   service === "torbox" || usenet ? "strict" : "downloads";
+
+/** Whether this install has anything to do with torrents, so their pages show. */
+export const usesTorrents = (settings: Pick<Schemas["Settings"], "debrid" | "torrents">) =>
+  settings.debrid.accounts.length > 0 || settings.torrents.clients.length > 0;
 
 /** Why an app's torrents are all refused, or `null` when they are not. */
 export function refusesAll(client: Pick<TorrentClient, "account" | "downloads">): "no_account" | "no_choice" | null {

@@ -492,7 +492,8 @@
       "enabled_files_one": "Off: its {{count, number}} file stops playing at once and its torrents wait. Nothing is removed.",
       "enabled_files_other": "Off: its {{count, number}} files stop playing at once and its torrents wait. Nothing is removed.",
       "enabled_hint": "Off: its files cannot be played and its torrents wait. Nothing is removed.",
-      "known": "infinidysk knows this account from before. Its files work again once you save.",
+      "known_one": "infinidysk knows this account from before. Its {{count, number}} file works again once you save.",
+      "known_other": "infinidysk knows this account from before. Its {{count, number}} files work again once you save.",
       "name": "Name",
       "removed": "This account was removed while this editor was open. Close the editor; to use the account again, add it as a new one.",
       "service": "Service",
@@ -579,6 +580,7 @@
       "segments_parts_one": "{{segments, number}} in {{count, number}} part",
       "segments_parts_other": "{{segments, number}} in {{count, number}} parts",
       "size": "Size",
+      "source": "Source",
       "title": "File details"
     },
     "empty": {
@@ -601,6 +603,7 @@
       "kind_file": "Plain file",
       "kind_folder": "Folder",
       "kind_multipart": "Archive or multipart",
+      "kind_torrent": "Torrent file",
       "last_24h": "Last 24 hours",
       "last_30d": "Last 30 days",
       "last_7d": "Last 7 days",
@@ -608,6 +611,16 @@
       "not_encrypted": "Not encrypted",
       "repair": "Repair",
       "repair_none": "None"
+    },
+    "hosted": {
+      "account": "Account",
+      "account_removed": "Removed account",
+      "down": "This file cannot be played because {{name}} serves nothing right now.",
+      "down_disabled": "This file cannot be played because {{name}} is disabled. Enable the account to play it again.",
+      "down_removed": "This file cannot be played because its {{service}} account was removed. Add the same account again to play it.",
+      "source": "Torrent at {{service}}",
+      "source_unknown": "Torrent at a debrid service",
+      "unavailable": "Unavailable"
     },
     "list": {
       "matching_one": "{{count, number}} match",
@@ -2815,6 +2828,13 @@
       "retrying": "Retrying {{time}}",
       "waiting": "Waiting"
     },
+    "tabs": {
+      "label": "Queue by source",
+      "running_one": "{{count, number}} running",
+      "running_other": "{{count, number}} running",
+      "torrents": "Torrents",
+      "usenet": "Usenet"
+    },
     "title": "Queue",
     "toast": {
       "finished_seen_not_saved": "Finished imports are hidden until you leave Queue. Allow this site to store data or free up browser storage to keep them hidden.",
@@ -3840,6 +3860,104 @@
     "title": "Torrents from Sonarr and Radarr",
     "username": "Username",
     "view": "View the login of {{name}}"
+  },
+  "torrents": {
+    "account_removed": "removed account",
+    "action": {
+      "details": "Details"
+    },
+    "add": {
+      "asking": "Asking {{service}}…",
+      "back": "Add more",
+      "button": "Add torrents",
+      "choose_files": "Choose files",
+      "description": "Paste magnet links, choose torrent files, or both.",
+      "done_one": "Added {{count, number}} torrent",
+      "done_other": "Added {{count, number}} torrents",
+      "files": "Torrent files",
+      "link": "Magnet link {{index, number}}",
+      "links": "Magnet links",
+      "links_hint": "One on each line.",
+      "outcome": {
+        "added": "Added",
+        "existing": "Already in the list",
+        "invalid": "Not added",
+        "refused": "Refused"
+      },
+      "policy": {
+        "real_debrid_downloads": "Adds the torrent to your account, and Real-Debrid downloads what it does not have yet. That uses a download slot and can take hours.",
+        "real_debrid_strict": "Adds a torrent only when a finished copy is in your account already. Real-Debrid does not say what else it has ready.",
+        "torbox_downloads": "TorBox also downloads what it does not have yet. That uses a download slot of your plan and can take hours.",
+        "torbox_strict": "Adds a torrent only when TorBox has it ready. Uses no download slot."
+      },
+      "remove_file": "Remove {{name}}",
+      "results": "Some of them need a look.",
+      "title": "Add torrents",
+      "too_many_one": "Add at most {{count, number}} torrent at once.",
+      "too_many_other": "Add at most {{count, number}} torrents at once."
+    },
+    "checking_one": "Checking file {{done, number}} of {{count, number}}",
+    "checking_other": "Checking files, {{done, number}} of {{count, number}} done",
+    "description": "Torrents on their way into the library, then finished and refused ones, newest first",
+    "details": {
+      "added": "Added",
+      "files": "Files",
+      "files_left_out": "Files without a link were left out or are no longer in the library.",
+      "files_more_one": "And {{count, number}} more file.",
+      "files_more_other": "And {{count, number}} more files.",
+      "files_none": "Its files never became known.",
+      "files_unknown": "The service has not told which files are in it yet.",
+      "finished": "Finished",
+      "folder": "Folder",
+      "policy": "Downloads",
+      "refused_client": "Nothing was started. Sonarr and Radarr try another release after a refusal, and do not show this reason.",
+      "refused_policy": "This login may not start downloads. You can change that on the <settings_link>Download client</settings_link> page.",
+      "seeds": "Seeds",
+      "title": "Torrent"
+    },
+    "empty": {
+      "description": "Torrents from Sonarr and Radarr show up here, also refused ones with the reason. You can add torrents yourself too.",
+      "title": "No torrents yet"
+    },
+    "filter": {
+      "active": "In progress"
+    },
+    "from": {
+      "hand": "Added by hand",
+      "library": "From an earlier library",
+      "removed_login": "Removed login"
+    },
+    "no_account": "Torrents need a debrid account, and none is set up. Add one under <settings_link>Debrid</settings_link>.",
+    "no_results": "No torrent has this status.",
+    "no_speed": "no data right now",
+    "pause_all": "Pause torrents",
+    "paused": {
+      "description": "New torrents wait here and none is added to the library. Downloads that run at a debrid service go on there. Usenet imports are not affected.",
+      "title": "Torrents are paused"
+    },
+    "progress": "Download progress",
+    "remove": {
+      "finished": "It leaves this list, and the Arr no longer sees it. Files in your library stay.",
+      "running": "infinidysk stops working on it, and the Arr no longer sees it. A download that already runs at {{service}} goes on there until you remove it there.",
+      "title": "Remove this torrent?"
+    },
+    "resume_all": "Resume torrents",
+    "service": "the service",
+    "state": {
+      "adding": "Adding to the account",
+      "cancelled": "Cancelled",
+      "completed": "Completed",
+      "downloading": "Downloading",
+      "failed": "Failed",
+      "publishing": "Adding to the library",
+      "refused": "Refused",
+      "resolving": "Waiting for the service",
+      "submitted": "Waiting to start",
+      "verifying": "Checking files"
+    },
+    "toast": {
+      "retried": "Trying the torrent again"
+    }
   },
   "traces": {
     "attribution": {
