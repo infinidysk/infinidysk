@@ -26,7 +26,7 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::os::unix::fs::MetadataExt;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -97,9 +97,6 @@ const ORDER_WAIT: Duration = Duration::from_millis(20);
 /// The longest a read of a hosted file takes from its arrival. Reads of one handle queue
 /// behind each other, and each would else start its own wait with the debrid service.
 const HOSTED_READ: Duration = Duration::from_mins(1);
-/// What the read that holds the reader gets on top. When it waited all along, the reader
-/// itself then says why it failed, which also reports the bytes that did not come.
-const LAST_WORD: Duration = Duration::from_millis(250);
 /// How long an interrupt waits for its request to show up, and the pace at which the
 /// kernel resends one we cannot act on yet.
 const INTERRUPT_RECHECK: Duration = Duration::from_millis(20);
@@ -889,22 +886,27 @@ impl<R> OpenFile<R> {
     }
 }
 
-/// Runs `work` to its end, or until `limit`.
-async fn until<T>(limit: Option<Instant>, work: impl Future<Output = T>) -> std::io::Result<T> {
-    let Some(limit) = limit else {
-        return Ok(work.await);
-    };
-    tokio::time::timeout_at(limit.into(), work)
-        .await
-        .map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "the debrid service did not send the data in time",
-            )
-        })
+/// What an [`OpenFile`] reads.
+trait Source: AsyncRead + AsyncSeek + Unpin {
+    /// A read that waits fails at `until`. Only a hosted file is read with a limit.
+    fn set_deadline(&mut self, _until: tokio::time::Instant) {}
 }
 
-impl<R: AsyncRead + AsyncSeek + Unpin> OpenFile<R> {
+impl Source for File {
+    fn set_deadline(&mut self, until: tokio::time::Instant) {
+        Self::set_deadline(self, until);
+    }
+}
+
+/// The failure of a read that had no time left before the reader was free.
+fn too_late() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "the reads before it took all of its time",
+    )
+}
+
+impl<R: Source> OpenFile<R> {
     /// Reads `size` bytes at `offset` for FUSE request `id`, which reached the daemon at
     /// `arrived`; a traced session records each stage and the reply.
     async fn read(
@@ -924,7 +926,9 @@ impl<R: AsyncRead + AsyncSeek + Unpin> OpenFile<R> {
             .session
             .as_ref()
             .map(|s| s.request(id, offset, size, arrived));
-        let limit = self.account.map(|_| arrived + HOSTED_READ);
+        let limit = self
+            .account
+            .map(|_| tokio::time::Instant::from_std(arrived) + HOSTED_READ);
         let result = self.read_listed(listed.as_ref(), offset, size, limit).await;
         if let Some(listed) = listed {
             listed.end(result.as_ref().ok().map(BytesMut::len));
@@ -937,7 +941,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> OpenFile<R> {
         listed: Option<&infinidysk_vfs::Request>,
         offset: u64,
         size: u32,
-        limit: Option<Instant>,
+        limit: Option<tokio::time::Instant>,
     ) -> std::io::Result<BytesMut> {
         let stage = |stage| {
             if let Some(listed) = listed {
@@ -957,18 +961,29 @@ impl<R: AsyncRead + AsyncSeek + Unpin> OpenFile<R> {
             stage(ReadStage::Lock);
             self.reader.lock().await
         };
-        let mut slot = until(limit, its_turn).await?;
+        let mut slot = match limit {
+            Some(limit) => tokio::time::timeout_at(limit, its_turn)
+                .await
+                .ok()
+                // A read without time left would only fail, and count against the file.
+                .filter(|_| tokio::time::Instant::now() < limit)
+                .ok_or_else(too_late)?,
+            None => its_turn.await,
+        };
         stage(ReadStage::Read);
         let mut reader = slot
             .take()
             .ok_or_else(|| std::io::Error::other("an earlier read on this handle was cut short"))?;
+        if let Some(limit) = limit {
+            reader.set_deadline(limit);
+        }
         let at = self
             .pos
             .swap(offset.saturating_add(u64::from(size)), Ordering::AcqRel);
         drop(turn);
         let size = size as usize;
         let mut buf = BytesMut::with_capacity(size);
-        let read = async {
+        let result = async {
             if at != offset {
                 reader.seek(SeekFrom::Start(offset)).await?;
             }
@@ -979,14 +994,8 @@ impl<R: AsyncRead + AsyncSeek + Unpin> OpenFile<R> {
                 }
             }
             std::io::Result::Ok(())
-        };
-        let ended = until(limit.map(|at| at + LAST_WORD), read).await;
-        if ended.is_err() {
-            // Nobody waits for these bytes any more. Moving away ends the reader's requests
-            // for them and keeps it usable, as the next read seeks to its own place.
-            Pin::new(&mut reader).start_seek(SeekFrom::End(0))?;
         }
-        let result = ended.flatten();
+        .await;
         // Before the unlock, so the next read sees where this one ended.
         let end = if result.is_ok() {
             offset + buf.len() as u64
@@ -1755,7 +1764,6 @@ impl Filesystem for Fs {
         Err(libc::EROFS.into())
     }
 
-    #[allow(clippy::significant_drop_tightening)] // The file moves into the handle table.
     async fn open(&self, req: Request, inode: Inode, flags: u32) -> Result<ReplyOpen> {
         let started = Instant::now();
         let _pending = self
@@ -1991,7 +1999,6 @@ fn modified(node: &Node, epoch: bool) -> i64 {
 }
 
 #[cfg(test)]
-#[allow(clippy::significant_drop_tightening)] // Readers stay open to the end of a test.
 mod tests {
     #[tokio::test]
     async fn a_cloned_read_reply_keeps_publication_waiting_until_its_bytes_are_released() {
@@ -2062,6 +2069,8 @@ mod tests {
         db.close().await;
     }
     use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
 
     pub(crate) async fn test_fs() -> Fs {
         Fs::new(
@@ -2768,45 +2777,52 @@ mod tests {
         })
     }
 
-    /// Delivers nothing while it is stuck.
+    impl Source for std::io::Cursor<Vec<u8>> {}
+
+    /// Delivers nothing while it is stuck. A read then fails at its deadline.
     struct Sticky {
         stuck: bool,
-        /// A read waits. Only moving away ends that.
-        asking: bool,
+        deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+        failed: usize,
+    }
+
+    impl Source for Sticky {
+        fn set_deadline(&mut self, until: tokio::time::Instant) {
+            self.deadline = Some(Box::pin(tokio::time::sleep_until(until)));
+        }
     }
 
     impl AsyncRead for Sticky {
         fn poll_read(
             mut self: Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
+            cx: &mut Context<'_>,
             buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            self.asking = self.stuck;
+        ) -> Poll<std::io::Result<()>> {
             if self.stuck {
-                return std::task::Poll::Pending;
+                let Some(deadline) = &mut self.deadline else {
+                    return Poll::Pending;
+                };
+                std::task::ready!(deadline.as_mut().poll(cx));
+                self.failed += 1;
+                return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
             }
             buf.put_slice(&vec![7; buf.remaining()]);
-            std::task::Poll::Ready(Ok(()))
+            Poll::Ready(Ok(()))
         }
     }
 
     impl AsyncSeek for Sticky {
-        fn start_seek(mut self: Pin<&mut Self>, _: SeekFrom) -> std::io::Result<()> {
-            self.asking = false;
+        fn start_seek(self: Pin<&mut Self>, _: SeekFrom) -> std::io::Result<()> {
             Ok(())
         }
 
-        fn poll_complete(
-            self: Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<u64>> {
-            std::task::Poll::Ready(Ok(0))
+        fn poll_complete(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<u64>> {
+            Poll::Ready(Ok(0))
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_hosted_read_ends_a_minute_after_it_arrived_also_in_a_queue() {
-        let begun = tokio::time::Instant::now();
         // Reads that arrive at these seconds for these offsets, and how long each took.
         let ended = async |file: &Arc<OpenFile<Sticky>>, arrivals: &[(u64, u64)]| {
             let reads = arrivals.iter().map(|&(at, offset)| {
@@ -2828,19 +2844,19 @@ mod tests {
         };
         let sticky = |stuck| Sticky {
             stuck,
-            asking: false,
+            deadline: None,
+            failed: 0,
         };
         let file = open_file(sticky(true), true);
         // The second one waits for the reads before it, so the reader goes to the last one.
         let arrivals = [(0, 0), (1, 8192), (2, 0), (2, 0), (30, 0)];
         for took in ended(&file, &arrivals).await {
-            let limit = HOSTED_READ..HOSTED_READ + 2 * LAST_WORD;
+            let limit = HOSTED_READ..HOSTED_READ + Duration::from_millis(5);
             assert!(limit.contains(&took), "{took:?}");
         }
-        assert!(begun.elapsed() < Duration::from_secs(92), "not in turn");
-        // Nobody asks any more, and the handle still works.
         let mut slot = file.reader.lock().await;
-        assert!(!slot.as_ref().unwrap().asking);
+        let failed = slot.as_ref().unwrap().failed;
+        assert_eq!(failed, 3, "a read without time left does not start");
         *slot = Some(sticky(false));
         drop(slot);
         let now = tokio::time::Instant::now().into_std();
