@@ -10,10 +10,10 @@
 //! [`infinidysk_db::torrents::Access`]. No check asks for a delivery link or reads bytes: the
 //! service could count that as use, and nothing here may keep content alive.
 //!
-//! **The budget.** One request every [`REQUEST_GAP`] on average and account, which is 8,640 a
-//! day and about 2 % of what either service allows. A live Real-Debrid file costs two, so a
-//! library of 5,000 files needs 10,000 in seven days, or 1,430 a day: one file every two
-//! minutes, a sixth of the budget. The rest is for lookups of files in doubt, where one dead
+//! **The budget.** One request every [`REQUEST_GAP`] on average and account, so 8,640 a day.
+//! That is 6 a minute of the 250 that Real-Debrid allows, and of the 100 for one path at
+//! `TorBox`. A live Real-Debrid file costs two, so a library of 5,000 files needs 10,000 in
+//! seven days, or 1,430 a day: one file every two minutes, a sixth of the budget. The rest is for lookups of files in doubt, where one dead
 //! link in a pack costs a request for each of its files. While something plays or imports
 //! there is one piece of work a minute at most. What was missed while infinidysk was off is
 //! not made up for: the next list is one list, and the links keep their pace.
@@ -557,7 +557,7 @@ impl Checks {
     ) -> Result<(), infinidysk_db::Error> {
         let ended = self.now();
         let mut lost = Vec::new();
-        let _writing = self.db.write_permit().await;
+        let writing = self.db.write_permit().await;
         for file in files {
             let result = match found {
                 Found::Present => CheckResult::Present,
@@ -585,6 +585,7 @@ impl Checks {
                 returned.get_or_insert_default().insert(file.item);
             }
         }
+        drop(writing);
         if let Some(first) = lost.first() {
             self.lost(first, lost.len() as u64, ended).await;
         }

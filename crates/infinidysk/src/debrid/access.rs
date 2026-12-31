@@ -1,7 +1,7 @@
 //! Check access: a person asks whether one hosted file can be read now.
 //!
-//! It first asks the service about the file, and only a file the service has is read. The
-//! reads are those bytes that failed before, or the head, the middle and the end when none
+//! It first asks the service about the file. A file that may be lost is read only after a
+//! clear yes: an old link can outlive its file. The reads are those bytes that failed before, or the head, the middle and the end when none
 //! did. At most [`MAX_READS`] requests of at most [`MAX_READ`] bytes each go to the file
 //! host, within [`TIME`]. What was read is recorded piece by piece, so a check that ends
 //! early has still made progress and the next one goes on from there.
@@ -215,12 +215,12 @@ impl Checks {
         };
         let started = self.now();
         let answer = timeout_at(until, ask(&account, &file)).await;
-        let found = match answer.unwrap_or(Err(Error::Timeout)) {
-            Ok(found) => found,
+        let (found, answered) = match answer.unwrap_or(Err(Error::Timeout)) {
+            Ok(found) => (found, true),
             Err(Error::Suspended(_) | Error::Unauthorized | Error::Plan(_)) => {
                 return self.report(file, AccessResult::AccountDown, None).await;
             }
-            Err(error) => Found::Unclear(sentence(&error.to_string())),
+            Err(error) => (Found::Unclear(sentence(&error.to_string())), false),
         };
         self.settle(std::slice::from_ref(&file), &found, started)
             .await?;
@@ -230,10 +230,14 @@ impl Checks {
             .torrent_file(item)
             .await?
             .ok_or(Refused::NotHosted)?;
+        let bound = now.generation == file.generation;
+        let present = now.access.presence == Presence::Present;
         let result = match found {
-            Found::Present if now.generation == file.generation => None,
-            // Only a clear yes takes a file back that was not there before.
             Found::Absent | Found::Unavailable(_) => Some(AccessResult::NotThere),
+            Found::Present if bound => None,
+            // Some files cannot be told apart by asking, and reading them still says whether
+            // their bytes come.
+            Found::Unclear(_) if bound && answered && present => None,
             Found::Present | Found::Unclear(_) => Some(AccessResult::Unknown),
         };
         if let Some(result) = result {
@@ -364,6 +368,10 @@ impl Checks {
                 } else {
                     format!("This file can be read: {what} worked.")
                 }
+            }
+            (AccessResult::Partial, _) if left == 0 => {
+                "The time was up before the check was done. Nothing failed so far. Check again."
+                    .to_owned()
             }
             (AccessResult::Partial, _) => format!(
                 "{} worked so far. {} that failed before are left. Check again to go on.",

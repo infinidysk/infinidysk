@@ -822,6 +822,80 @@ async fn without_routine_checks_files_or_accounts_no_service_is_asked() {
     }
 }
 
+/// The loop itself: it sleeps without an account, and a save wakes it.
+#[tokio::test]
+async fn the_loop_wakes_for_a_new_account_and_not_before() {
+    for mut rig in Rig::all(Fake::TorBox).await {
+        rig.publish(&season(1)).await;
+        let with = rig.settings.clone();
+        rig.settings.debrid.accounts.clear();
+        rig.checks.debrid.apply(&rig.settings, Vec::new()).await;
+        let debrid = Arc::clone(&rig.checks.debrid);
+        let looks = Arc::new(checks(
+            &debrid,
+            &rig.db,
+            &rig.routine,
+            &rig.busy,
+            &rig.skew,
+            &rig.notifications,
+        ));
+        let calls = rig.fake.log().len();
+        let task = tokio::spawn(Arc::clone(&looks).run());
+        tokio::task::yield_now().await;
+        // Our clock jumps; sockets and the database work in real time.
+        let skip = async |by| {
+            tokio::time::pause();
+            tokio::time::advance(by).await;
+            tokio::time::resume();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        skip(STARTUP_DELAY).await;
+        skip(Duration::from_hours(1)).await;
+        assert_eq!(rig.fake.log().len(), calls, "there is nothing to do");
+        assert!(looks.paces().is_empty());
+
+        debrid.apply(&with, Vec::new()).await;
+        assert_eq!(debrid.look(MAIN, true).await, Look::Serves);
+        rig.routine.send_modify(|_| ());
+        for _ in 0..100 {
+            if rig.fake.calls(Call::List) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(rig.fake.calls(Call::List), 1);
+        task.abort();
+        rig.close().await;
+    }
+}
+
+/// Two files of one name and size cannot be told apart by asking. Reading one still works.
+#[tokio::test]
+async fn a_file_nobody_can_ask_about_is_read_all_the_same() {
+    for rig in Rig::all(Fake::RealDebrid).await {
+        let ids = rig.publish(&season(1)).await;
+        rig.settle().await;
+        rig.failed(ids[0], Some(ByteRange { start: 0, end: 10 }))
+            .await;
+        rig.fake
+            .fault(Call::Check, When::Always, ApiFault::error("17"));
+        let report = rig.checks.check_access(ids[0]).await.unwrap();
+        assert_eq!(report.result, AccessResult::Works, "{report:?}");
+        assert!(rig.file(ids[0]).await.fault.is_none());
+        // Not one that may be lost: an old link can outlive the file.
+        let file = rig.file(ids[0]).await;
+        rig.advance(SECOND);
+        let settled = rig.checks.settle(&[file], &Found::Absent, rig.now()).await;
+        settled.unwrap();
+        rig.advance(SECOND);
+        let reads = rig.fake.host().requests().len();
+        let report = rig.checks.check_access(ids[0]).await.unwrap();
+        assert_eq!(report.result, AccessResult::Unknown, "{report:?}");
+        assert_eq!(rig.fake.host().requests().len(), reads);
+        rig.close().await;
+    }
+}
+
 impl Rig {
     /// A player waited for these bytes in vain.
     async fn failed(&self, id: ItemId, range: Option<ByteRange>) {
