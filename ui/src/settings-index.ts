@@ -79,79 +79,93 @@ export const categoryDescriptions: Record<Slug, MessageKey> = {
   experiments: "settings.category.experiments.overview",
 };
 
-/**
- * What a category holds without a row of its own: the fields of its sheets, and addresses that are only copied. No check
- * covers this list, so a new field in a sheet has to be added by hand.
- */
-const categoryMatches: Partial<Record<Slug, MessageKey[]>> = {
-  providers: [
-    "providers.add",
-    "providers.backbones.tip",
-    "providers.sheet.profile",
-    "providers.sheet.server",
-    "providers.sheet.custom",
-    "providers.sheet.hostname",
-    "providers.sheet.port",
-    "providers.sheet.tls",
-    "providers.sheet.backbone",
-    "providers.sheet.name",
-    "providers.sheet.username",
-    "providers.sheet.password",
-    "providers.sheet.connections",
-    "providers.sheet.connections_hint",
-    "providers.sheet.quota",
-    "providers.sheet.quota_gb",
-    "providers.sheet.quota_period",
-    "providers.sheet.period_monthly",
-    "providers.sheet.period_block",
-    "providers.sheet.reset_day",
-    "providers.sheet.pipeline",
-    "providers.sheet.pipeline_effect",
-    "providers.row.speed_test",
-  ],
-  webdav: ["settings.webdav.address"],
-  arr: ["arr.sheet.type", "arr.sheet.name", "arr.sheet.url", "arr.sheet.api_key", "arr.sheet.discovered", "arr.sheet.description"],
-  library: ["settings.library.strm.address", "settings.library.strm.address_hint"],
-  "download-client": ["settings.sab.host", "settings.sab.port", "settings.sab.ssl", "settings.sab.url_base"],
-  notifications: [
-    "notifications.sheet.name",
-    "notifications.sheet.service",
-    "notifications.sheet.events",
-    "notifications.service.discord.name",
-    "notifications.service.gotify.name",
-    "notifications.service.ntfy.name",
-    "notifications.service.pushover.name",
-    "notifications.service.slack.name",
-    "notifications.service.telegram.name",
-    "notifications.service.webhook.name",
-    "notifications.event.health_action_needed.label",
-    "notifications.event.health_recovered.label",
-    "notifications.event.provider_recovered.label",
-    "notifications.event.provider_unavailable.label",
-    "notifications.event.queue_import_completed.label",
-    "notifications.event.queue_import_failed.label",
-    "notifications.field.discord_url.label",
-    "notifications.field.gotify_token.label",
-    "notifications.field.gotify_url.label",
-    "notifications.field.ntfy_token.label",
-    "notifications.field.ntfy_topic.label",
-    "notifications.field.pushover_token.label",
-    "notifications.field.pushover_user_key.label",
-    "notifications.field.telegram_chat_id.label",
-    "notifications.field.telegram_token.label",
-    "notifications.field.telegram_topic_id.label",
-    "notifications.field.webhook_secret.label",
-    "notifications.sheet.private.label",
-  ],
-  access: [
-    "settings.access.api.label",
-    "settings.access.api.docs",
-    "settings.access.api.spec",
-    "settings.access.api.browser",
-    "settings.access.api.hint",
-    "settings.access.api.hint_no_browser",
-  ],
-  backups: ["backups.upload.button", "backups.postgres.title", "backups.postgres.intro"],
+/** Things without a row of their own. A name counts like a search word, and a hint like any other hint. */
+interface Holds {
+  names: MessageKey[];
+  hints?: MessageKey[];
+}
+
+/** What a page shows without a row: buttons, and addresses that are only copied. */
+const pageMatches: Partial<Record<Slug, Holds>> = {
+  providers: { names: ["providers.add", "providers.test.title_speed"], hints: ["providers.backbones.tip"] },
+  webdav: { names: ["settings.webdav.address"] },
+  library: { names: ["settings.library.strm.address"], hints: ["settings.library.strm.address_hint"] },
+  "download-client": { names: ["settings.sab.host", "settings.sab.port", "settings.sab.ssl", "settings.sab.url_base"] },
+  access: {
+    names: ["settings.access.api.label", "settings.access.api.docs", "settings.access.api.spec", "settings.access.api.browser"],
+    hints: ["settings.access.api.hint", "settings.access.api.hint_no_browser"],
+  },
+  backups: { names: ["backups.upload.button", "backups.postgres.title"], hints: ["backups.postgres.intro"] },
+};
+
+/** Where the fields of a sheet are, for a result that is found by one. */
+const sheetPlaces: Record<string, MessageKey> = {
+  providers: "settings.search.within.provider",
+  arr: "settings.search.within.arr",
+  notifications: "settings.search.within.notification",
+} satisfies Partial<Record<Slug, MessageKey>>;
+
+/** The fields of the sheets, which have no place to link to. No check covers this list, so add a new field by hand. */
+const sheetMatches: Partial<Record<Slug, Holds>> = {
+  providers: {
+    names: [
+      "providers.sheet.profile",
+      "providers.sheet.server",
+      "providers.sheet.custom",
+      "providers.sheet.hostname",
+      "providers.sheet.port",
+      "providers.sheet.tls",
+      "providers.sheet.backbone",
+      "providers.sheet.name",
+      "providers.sheet.username",
+      "providers.sheet.password",
+      "providers.sheet.connections",
+      "providers.sheet.quota",
+      "providers.sheet.quota_gb",
+      "providers.sheet.quota_period",
+      "providers.sheet.period_monthly",
+      "providers.sheet.period_block",
+      "providers.sheet.reset_day",
+      "providers.sheet.pipeline",
+    ],
+    hints: ["providers.sheet.connections_hint", "providers.sheet.pipeline_effect"],
+  },
+  arr: {
+    names: ["arr.sheet.type", "arr.sheet.name", "arr.sheet.url", "arr.sheet.api_key", "arr.sheet.discovered"],
+    hints: ["arr.sheet.description"],
+  },
+  notifications: {
+    names: [
+      "notifications.sheet.name",
+      "notifications.sheet.service",
+      "notifications.sheet.events",
+      "notifications.service.discord.name",
+      "notifications.service.gotify.name",
+      "notifications.service.ntfy.name",
+      "notifications.service.pushover.name",
+      "notifications.service.slack.name",
+      "notifications.service.telegram.name",
+      "notifications.service.webhook.name",
+      "notifications.event.health_action_needed.label",
+      "notifications.event.health_recovered.label",
+      "notifications.event.provider_recovered.label",
+      "notifications.event.provider_unavailable.label",
+      "notifications.event.queue_import_completed.label",
+      "notifications.event.queue_import_failed.label",
+      "notifications.field.discord_url.label",
+      "notifications.field.gotify_token.label",
+      "notifications.field.gotify_url.label",
+      "notifications.field.ntfy_token.label",
+      "notifications.field.ntfy_topic.label",
+      "notifications.field.pushover_token.label",
+      "notifications.field.pushover_user_key.label",
+      "notifications.field.telegram_chat_id.label",
+      "notifications.field.telegram_token.label",
+      "notifications.field.telegram_topic_id.label",
+      "notifications.field.webhook_secret.label",
+      "notifications.sheet.private.label",
+    ],
+  },
 };
 
 type Paths<T, Prefix extends string = ""> = {
@@ -445,7 +459,7 @@ export const rows: Record<RowKey, Row | Slug | RowKey | null> = {
     id: "queue-management",
     label: "settings.imports.clear_stuck",
     panel: "settings.imports.arr_queue",
-    match: ["settings.imports.clear_stuck_hint", "settings.imports.clear_stuck_tip"],
+    match: ["settings.imports.clear_stuck_effect", "settings.imports.clear_stuck_tip"],
   },
   "health.import_check_percent": {
     category: "imports",
@@ -714,15 +728,15 @@ export const rows: Record<RowKey, Row | Slug | RowKey | null> = {
     category: "access",
     id: "oidc-scopes",
     label: "settings.access.sso.scopes",
-    panel: ADVANCED,
-    match: ["settings.access.sso.panel", "settings.access.sso.scopes_hint"],
+    panel: "settings.access.sso.panel",
+    match: [ADVANCED, "settings.access.sso.scopes_hint"],
   },
   "auth.oidc.username_claim": {
     category: "access",
     id: "oidc-username-claim",
     label: "settings.access.sso.username_claim",
-    panel: ADVANCED,
-    match: ["settings.access.sso.panel", "settings.access.sso.username_claim_effect"],
+    panel: "settings.access.sso.panel",
+    match: [ADVANCED, "settings.access.sso.username_claim_effect"],
   },
   "auth.api_key": {
     category: "access",
@@ -948,6 +962,14 @@ export interface Entry {
   labels: string[];
   words: string[];
   rest: string[];
+  /** The same text sentence by sentence, for `reason`. Not the search words, which no page shows. */
+  sentences: Sentence[];
+}
+
+export interface Sentence extends Shown {
+  folded: string;
+  /** The sheet it is in. */
+  within?: Shown;
 }
 
 /** The text of a message as the catalog has it, with its tags and placeholders. */
@@ -959,6 +981,13 @@ const fold = (text: string) =>
 
 /** A message in that form, without its tags and placeholders. */
 const plain = (message: string) => fold(message.replace(/<[^>]*>|\{\{[^}]*\}\}/g, " "));
+
+/** The sentences of a message that read well alone: a placeholder has no value here. */
+const sentencesOf = (message: string) =>
+  message
+    .replace(/<[^>]*>/g, "")
+    .split(/(?<=[.!?])\s+/)
+    .filter((sentence) => sentence && !sentence.includes("{{"));
 
 /**
  * Whether the server lists the job that needs the experiment. The settings tell that too, except while a restart is due:
@@ -974,10 +1003,15 @@ const recoveryJobShows = (view: View, jobs?: Job[]) =>
  * restart is due.
  */
 export function entries(view: View, languages: [shown: ReadMessage, english: ReadMessage], jobs?: Job[]): Entry[] {
-  const [shown] = languages;
+  const [shown, english] = languages;
+  const say = (language: ReadMessage, keys: MessageKey[], rest?: Omit<Sentence, "text" | "folded">): Sentence[] =>
+    keys.flatMap((key) => sentencesOf(language(key)).map((text) => ({ text, folded: fold(text), ...rest })));
+  // The language shown first, so an English sentence is only the reason for a word no other text has.
+  const sentences = (keys: MessageKey[], within?: Shown) => [...say(shown, keys, { within }), ...say(english, keys, { within, lang: "en" })];
   const read = (keys: MessageKey[]) => [...new Set(keys.flatMap((key) => languages.map((language) => plain(language(key)))))];
   // Read as `t(table[id])` with a plain string, the form in which `npm run i18n` sees that a message is in use.
   const wordsOf = (id: string) => languages.flatMap((t) => (searchWords[id] ? [plain(t(searchWords[id]))] : []));
+  const placeOf = (slug: string, t = shown): Shown | undefined => (sheetPlaces[slug] ? { text: t(sheetPlaces[slug]) } : undefined);
   const experiments = view.experiments.map(
     (e): Entry => ({
       key: experimentId(e.name),
@@ -988,6 +1022,10 @@ export function entries(view: View, languages: [shown: ReadMessage, english: Rea
       labels: [fold(e.title)],
       words: [fold(e.name)],
       rest: [fold(e.description), ...read([categoryTitles.experiments])],
+      sentences: [
+        ...sentencesOf(e.description).map((text): Sentence => ({ text, folded: fold(text), lang: "en" })),
+        ...sentences([categoryTitles.experiments]),
+      ],
     }),
   );
   const experiment = experiments.find((e) => e.id === experimentId(BUCKET_EXPERIMENT));
@@ -998,6 +1036,8 @@ export function entries(view: View, languages: [shown: ReadMessage, english: Rea
   const toEntry = (key: RowKey, row: Row): Entry[] => {
     // The first panel of a category may have its name.
     const place = [...new Set([shown(categoryTitles[row.category]), ...(row.panel ? [shown(row.panel)] : [])])];
+    // The place shows these in one language, or not at all when it leads to an experiment.
+    const around = [categoryTitles[row.category], ...(row.panel ? [row.panel] : [])];
     const entry: Entry = {
       key,
       category: row.category,
@@ -1007,7 +1047,8 @@ export function entries(view: View, languages: [shown: ReadMessage, english: Rea
       labels: read([row.label]),
       // Only a setting has a path. Jobs and other controls have no dot in their key.
       words: [...wordsOf(key), ...(key.includes(".") ? [key] : []), ...foundAs(key)],
-      rest: read([categoryTitles[row.category], ...(row.panel ? [row.panel] : []), ...(row.match ?? [])]),
+      rest: read([...around, ...(row.match ?? [])]),
+      sentences: sentences([row.label, ...(row.match ?? []), ...around]),
     };
     if (row.bucket && !experiment) return [];
     const shows = row.bucket === "settings" ? bucketVisibility(view) === "settings" : recoveryJobShows(view, jobs);
@@ -1015,23 +1056,33 @@ export function entries(view: View, languages: [shown: ReadMessage, english: Rea
     // Its control does not exist until the experiment runs, so the link goes to the switch of the experiment.
     const { id, label, labels } = experiment;
     const rest = [...entry.rest, ...read([categoryTitles.experiments]), ...labels];
-    return [{ ...entry, category: "experiments", id, place: [...experiment.place, label], rest }];
+    const said = [...entry.sentences, ...sentences([categoryTitles.experiments])];
+    return [{ ...entry, category: "experiments", id, place: [...experiment.place, label], rest, sentences: said }];
   };
   const settings = all.flatMap(([key, row]) => (isRow(row) ? toEntry(key, row) : []));
 
-  return categories.flatMap(({ slug, group }): Entry[] => [
-    {
-      key: slug,
-      category: slug,
-      label: { text: shown(categoryTitles[slug]) },
-      place: [{ text: shown(groupLabels[group]) }],
-      labels: read([categoryTitles[slug]]),
-      words: [...wordsOf(slug), ...foundAs(slug)],
-      rest: read([groupLabels[group], categoryDescriptions[slug], ...(categoryMatches[slug] ?? [])]),
-    },
-    ...(slug === "experiments" ? experiments : []),
-    ...settings.filter((entry) => entry.category === slug),
-  ]);
+  return categories.flatMap(({ slug, group }): Entry[] => {
+    const { names, hints = [] }: Holds = pageMatches[slug] ?? { names: [] };
+    const sheet: Holds = sheetMatches[slug] ?? { names: [] };
+    return [
+      {
+        key: slug,
+        category: slug,
+        label: { text: shown(categoryTitles[slug]) },
+        place: [{ text: shown(groupLabels[group]) }],
+        labels: read([categoryTitles[slug]]),
+        words: [...wordsOf(slug), ...foundAs(slug), ...read([...names, ...sheet.names])],
+        rest: read([groupLabels[group], categoryDescriptions[slug], ...hints, ...(sheet.hints ?? [])]),
+        sentences: [
+          ...sentences([categoryTitles[slug], ...names]),
+          ...sentences([...sheet.names, ...(sheet.hints ?? [])], placeOf(slug)),
+          ...sentences([categoryDescriptions[slug], ...hints, groupLabels[group]]),
+        ],
+      },
+      ...(slug === "experiments" ? experiments : []),
+      ...settings.filter((entry) => entry.category === slug),
+    ];
+  });
 }
 
 /** Whether a word of `text` starts with `word`. */
@@ -1042,25 +1093,54 @@ function startsWord(text: string, word: string): boolean {
   return false;
 }
 
-const NO_MATCH = 5;
+const NO_MATCH = 6;
 
-/** How well a typed word fits; lower is better. */
+/**
+ * How well a typed word fits; lower is better. A match inside a word comes late, or "port" would find every import
+ * first, but it counts: it is how a part of a German compound finds the whole. In a label it comes before a hint, or
+ * "Speicher" would find what mentions storage before the "Arbeitsspeicher-Cache".
+ */
 function rank({ labels, words, rest }: Entry, word: string): number {
   if (labels.some((label) => label.startsWith(word))) return 0;
   if (labels.some((label) => startsWord(label, word))) return 1;
-  if (labels.some((label) => label.includes(word))) return 2;
-  if (words.some((text) => text.includes(word))) return 3;
-  if (rest.some((text) => text.includes(word))) return 4;
+  if (words.some((text) => startsWord(text, word))) return 2;
+  if (labels.some((label) => label.includes(word))) return 3;
+  if (rest.some((text) => startsWord(text, word))) return 4;
+  if ([...words, ...rest].some((text) => text.includes(word))) return 5;
   return NO_MATCH;
 }
 
-/** The entries that have every typed word, best first. The worst word decides, and the order of the pages breaks ties. */
+const wordsIn = (typed: string) => fold(typed).split(/\s+/).filter(Boolean);
+
+/**
+ * The entries that have every typed word, best first. The worst word decides. A category comes before the settings that
+ * fit as well, and after that the order of the pages breaks ties.
+ */
 export function search(all: Entry[], typed: string): Entry[] {
-  const words = fold(typed).split(/\s+/).filter(Boolean);
+  const words = wordsIn(typed);
   if (words.length === 0) return all;
   return all
     .map((entry) => ({ entry, rank: words.reduce((worst, word) => (worst === NO_MATCH ? worst : Math.max(worst, rank(entry, word))), 0) }))
     .filter((found) => found.rank < NO_MATCH)
-    .sort((a, b) => a.rank - b.rank)
+    .sort((a, b) => a.rank - b.rank || Number(!!a.entry.id) - Number(!!b.entry.id))
     .map((found) => found.entry);
+}
+
+/**
+ * The sentence that says why `entry` was found, for the typed words that its label and place do not show. None when
+ * they show all of them, or when only a search word or the path of the setting has the rest.
+ */
+export function reason({ label, labels, place, sentences }: Entry, typed: string): Sentence | undefined {
+  const shown = [label, ...place].map(({ text }) => fold(text));
+  const absent = [...new Set(wordsIn(typed))].filter((word) => !shown.some((text) => text.includes(word)));
+  // "provider port" on a translated page is about the port: the English label has the other word.
+  const others = absent.filter((word) => !labels.some((text) => text.includes(word)));
+  const lacking = others.length > 0 ? others : absent;
+  let best: Sentence | undefined;
+  let most = 0;
+  for (const sentence of sentences) {
+    const fit = lacking.reduce((sum, word) => sum + (startsWord(sentence.folded, word) ? 2 : sentence.folded.includes(word) ? 1 : 0), 0);
+    if (fit > most) [best, most] = [sentence, fit];
+  }
+  return best;
 }

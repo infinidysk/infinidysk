@@ -7,6 +7,8 @@ import { toast } from "sonner";
 import { api, body, type Schemas } from "./api/client";
 import { ago, bytes, duration, num, stamp } from "./format";
 import type { MessageKey } from "./i18n";
+import { BUCKET_EXPERIMENT } from "./par2-bucket";
+import { useSettings } from "./settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { ConfirmButton, Failure, InfoTip, inlineLink, Loading, Status, type Tone } from "./ui";
@@ -469,7 +471,11 @@ const problems = {
 const cachedPendingUploads = (client: QueryClient) =>
   client.getQueryData<Schemas["Par2Jobs"]>(["par2-jobs"])?.bucket?.pending_uploads ?? 0;
 
+/** What is missing while the bucket experiment does not run: the experiment, or only the restart after turning it on. */
 export function BucketExperimentHint() {
+  const { t } = useTranslation();
+  const view = useSettings().data;
+  if (view?.settings.experiments.includes(BUCKET_EXPERIMENT)) return <p>{t("par2.bucket.detail.experiment_restart")}</p>;
   return (
     <p>
       <Trans
@@ -840,13 +846,14 @@ export function Par2Jobs() {
     },
     onError: (error) => toast.error(error.message),
   });
-  if (query.isPending) return <Loading />;
+  // A bucket shows its state, which comes after the jobs. Health hides what follows this until then.
+  if (!query.isFetched || (query.data?.bucket && !bucketStatus.isFetched)) return <Loading />;
   // Under its own heading, so the error says which part of the page failed.
-  if (query.isError)
+  if (query.isPending || query.isError)
     return (
       <section className="mb-6 space-y-3" aria-label={t("par2.jobs.label")}>
         <h2 className="font-medium">{t("par2.jobs.title")}</h2>
-        <Failure error={query.error} />
+        {query.isError ? <Failure error={query.error} /> : <Loading />}
       </section>
     );
   const { bucket, cleanup_pause, enabled, jobs, pending_jobs, storage_used_bytes } = query.data;

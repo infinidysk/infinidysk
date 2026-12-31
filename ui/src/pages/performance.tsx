@@ -115,6 +115,7 @@ export function PerformanceSettings({
   const advanced = (k: Key) => ({
     changed: value[k] != null,
     reset: off(k) ? undefined : () => set(k, base[k]),
+    resetLabel: t(presetResets[value.preset]),
     error: serverError(`performance.${k}`),
   });
 
@@ -394,14 +395,12 @@ function DownloadLimit({ value, disabled, onChange }: { value: number; disabled:
       id="download-limit-speed"
       layout="row"
       label={
-        <span className="flex w-full flex-wrap items-center justify-between gap-2">
-          <span className="flex items-center gap-1.5">
-            {t("performance.download.speed")}
-            <Locked locked={disabled} />
-          </span>
-          <span className="font-mono tabular-nums">{mbps(value, 3, true)}</span>
-        </span>
+        <>
+          {t("performance.download.speed")}
+          <Locked locked={disabled} />
+        </>
       }
+      value={mbps(value, 3, true)}
       hint={t("performance.download.speed_hint", { share: pct(Math.round(value * 0.8)) })}
     >
       <Slider
@@ -464,15 +463,13 @@ function PowerSlider({
       id={id}
       layout="row"
       label={
-        <span className="flex w-full flex-wrap items-center justify-between gap-2">
-          <span className="flex items-center gap-1.5">
-            {label}
-            {tip && <InfoTip label={tip.label}>{tip.text}</InfoTip>}
-            <Locked locked={disabled} />
-          </span>
-          <span className="font-mono tabular-nums">{setting(value, unit)}</span>
-        </span>
+        <>
+          {label}
+          <Locked locked={disabled} />
+        </>
       }
+      aside={tip && <InfoTip label={tip.label}>{tip.text}</InfoTip>}
+      value={setting(value, unit)}
       hint={hint}
     >
       <Slider

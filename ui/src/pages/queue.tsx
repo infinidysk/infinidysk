@@ -331,7 +331,7 @@ function AddNzbs() {
   return (
     <div className="flex max-w-full min-w-0 items-center gap-2">
       <Select value={chosen ?? ""} onValueChange={setCategory} disabled={!sab}>
-        <SelectTrigger size="sm" className="max-w-56 min-w-0" aria-label={t("queue.add.category_label")}>
+        <SelectTrigger size="sm" className={cn("max-w-56 min-w-0", !chosen && "w-44")} aria-label={t("queue.add.category_label")}>
           <SelectValue placeholder={t("queue.add.category")}>
             {chosen && (
               <span className="truncate">
@@ -581,15 +581,16 @@ export function Queue() {
             })}
           </span>
         )}
-        {paused.data && (
+        {/* It is there from the start, so the header does not wrap and push the list down once the answer comes. */}
+        {(paused.data || paused.isPending) && (
           <Button
             size="sm"
             variant="outline"
-            disabled={setPaused.isPending}
-            onClick={() => setPaused.mutate(!paused.data.paused)}
+            disabled={!paused.data || setPaused.isPending}
+            onClick={() => paused.data && setPaused.mutate(!paused.data.paused)}
           >
-            {paused.data.paused ? <Play /> : <Pause />}
-            {paused.data.paused ? t("queue.resume_queue") : t("queue.pause_queue")}
+            {paused.data?.paused ? <Play /> : <Pause />}
+            {paused.data?.paused ? t("queue.resume_queue") : t("queue.pause_queue")}
           </Button>
         )}
         <AddNzbs />

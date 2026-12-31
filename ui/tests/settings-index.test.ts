@@ -71,7 +71,7 @@ test("a setting path finds its setting, or what holds it when it has no place of
   assert.deepEqual(paths.filter(([path]) => find(path, { on: true }).length === 0), [], "every path finds something");
 });
 
-test("the start of a label comes first, then its later words, a part of a word, search words and hints", () => {
+test("the start of a label comes first, then its later words, search words and hints, and a part of a word late", () => {
   const found = find("read");
   const ranked = [
     "performance.read_ahead_mb", // Read-ahead per file
@@ -83,6 +83,40 @@ test("the start of a label comes first, then its later words, a part of a word, 
   const part = find("load");
   assert.ok(part.includes("remove-unread-downloads") && part.includes("webdav.client_delete"), part.join(", "));
   assert.ok(part.indexOf("remove-unread-downloads") < part.indexOf("webdav.client_delete"), "downLOADs in a label, then in a hint");
+  // Part of a word in a label comes before a whole word in a hint: "Arbeitsspeicher-Cache", then what mentions "Speicher".
+  const german = find("speicher", {}, "de");
+  includes(german, "performance.memory_cache_enabled", "providers", "database");
+  assert.ok(german.indexOf("performance.memory_cache_enabled") < german.indexOf("providers"), german.join(", "));
+  // Not the many "imPORT"s first, but what has a port. Of equal matches the category comes first.
+  assert.deepEqual(find("port").slice(0, 3), ["providers", "webdav", "download-client"]);
+  assert.equal(find("sabnzbd")[0], "download-client");
+  // The hint of a category is a hint, not a name.
+  assert.equal(find("repair")[0], "health.par2_repair");
+  assert.equal(find("miss")[0], "health.auto_repair");
+});
+
+test("a result says why it was found, unless its label and place show it", () => {
+  const why = (key: string, typed: string, language?: string) => {
+    const found = index.reason(all({}, language).find((entry) => entry.key === key)!, typed);
+    return found && [found.within?.text, found.text];
+  };
+  assert.deepEqual(why("providers", "max connections"), ["In each provider", "Connections"]);
+  assert.deepEqual(why("download-client", "port"), [undefined, "Port"]);
+  assert.match(why("performance.fuse_max_readahead_kb", "docker")![1]!, /Docker/);
+  assert.equal(why("webdav.password", "webdav password"), undefined);
+  // Only a search word has it, and no page shows those.
+  assert.equal(why("performance.disk_cache_enabled", "ssd"), undefined);
+  // A sentence with a placeholder does not read well without its value.
+  assert.ok(!all().some((entry) => entry.sentences.some((sentence) => /[{}<>]/.test(sentence.text))));
+  // An English word on a translated page.
+  const english = index.reason(all({}, "de").find((entry) => entry.key === "webdav.password")!, "password");
+  assert.deepEqual([english?.text, english?.lang], ["Password", "en"]);
+  const port = index.reason(all({}, "de").find((entry) => entry.key === "providers")!, "provider port");
+  assert.equal(port?.text, "Port");
+  assert.equal(why("experiment-par2-bucket", "experiments", "de")?.[1], "Experiments");
+  assert.equal(why("par2_bucket.endpoint", "experiments", "de")?.[1], "Experiments");
+  // The page it belongs to, when the result leads to an experiment instead.
+  assert.deepEqual(why("par2_bucket.endpoint", "health"), [undefined, "Health monitoring"]);
 });
 
 test("a very long text does not fail", () => {

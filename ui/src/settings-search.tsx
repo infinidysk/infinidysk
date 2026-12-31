@@ -5,7 +5,7 @@ import { useLocation, useNavigate } from "react-router";
 import type { Schemas } from "./api/client";
 import type { MessageKey } from "./i18n";
 import { useMaintenance } from "./maintenance";
-import { entries, type Entry, search, type Shown, type Slug } from "./settings-index";
+import { categories, entries, type Entry, reason, search, type Shown, type Slug } from "./settings-index";
 import { dropRepeats, TO_TITLE } from "./settings-link";
 import { Button } from "@/components/ui/button";
 import { Command, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
@@ -80,6 +80,25 @@ export function SettingsSearch({ view, current }: { view: Schemas["SettingsView"
     return () => removeEventListener("keydown", onKey);
   }, [open]);
 
+  const item = (entry: Entry) => {
+    const why = reason(entry, typed);
+    return (
+      <CommandItem
+        key={entry.key}
+        value={entry.key}
+        onSelect={() => {
+          chosen.current = entry;
+          setOpen(false);
+        }}
+      >
+        {/* A category leads to its page, not to a setting on it. */}
+        <Text shown={entry.label} className={cn("block", !entry.id && "font-medium")} />
+        <Place parts={entry.place} />
+        {why && <Place parts={why.within ? [why.within, why] : [why]} />}
+      </CommandItem>
+    );
+  };
+
   return (
     <>
       <Button
@@ -124,28 +143,16 @@ export function SettingsSearch({ view, current }: { view: Schemas["SettingsView"
           <Command label={t("settings.search.button")} shouldFilter={false} vimBindings={false}>
             <CommandInput value={typed} onValueChange={setTyped} placeholder={t("settings.search.button")} />
             <CommandList ref={list} label={t("settings.search.results_label")} className="max-h-96">
-              <div className={cn(found.length > 0 && "p-1")}>
-                {found.map((entry) => (
-                  <CommandItem
-                    key={entry.key}
-                    value={entry.key}
-                    onSelect={() => {
-                      chosen.current = entry;
-                      setOpen(false);
-                    }}
-                  >
-                    <Text shown={entry.label} className="block" />
-                    <span className="text-muted-foreground block text-xs">
-                      {entry.place.map((part, i) => (
-                        <span key={i}>
-                          {i > 0 && " · "}
-                          <Text shown={part} />
-                        </span>
-                      ))}
-                    </span>
-                  </CommandItem>
-                ))}
-              </div>
+              {typed.trim() ? (
+                <div className={cn(found.length > 0 && "p-1")}>{found.map(item)}</div>
+              ) : (
+                // The whole list, one block for each category.
+                categories.map(({ slug }) => (
+                  <div key={slug} role="presentation" className="p-1 not-first:border-t">
+                    {found.filter((entry) => entry.category === slug).map(item)}
+                  </div>
+                ))
+              )}
             </CommandList>
           </Command>
           <p
@@ -154,13 +161,33 @@ export function SettingsSearch({ view, current }: { view: Schemas["SettingsView"
             onMouseDown={(event) => event.preventDefault()}
             className={cn("text-muted-foreground shrink-0 px-3 py-2 text-xs tabular-nums", found.length > 0 && "border-t")}
           >
-            {found.length > 0 ? t("settings.search.results", { count: found.length }) : t("settings.search.none")}
+            {found.length > 0 ? (
+              t("settings.search.results", { count: found.length })
+            ) : (
+              <>
+                {t("settings.search.none")}
+                {/* What people look for here, and no settings page has. */}
+                <span className="mt-1 block">{t("settings.search.elsewhere")}</span>
+              </>
+            )}
           </p>
         </DialogContent>
       </Dialog>
     </>
   );
 }
+
+/** Where a result is, or the text that matched: one muted line, from the outside in. */
+const Place = ({ parts }: { parts: Shown[] }) => (
+  <span className="text-muted-foreground line-clamp-2 text-xs">
+    {parts.map((part, i) => (
+      <span key={i}>
+        {i > 0 && " · "}
+        <Text shown={part} />
+      </span>
+    ))}
+  </span>
+);
 
 const Text = ({ shown, className }: { shown: Shown; className?: string }) => (
   <span lang={shown.lang} className={className}>
