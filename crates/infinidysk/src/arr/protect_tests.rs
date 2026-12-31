@@ -1673,6 +1673,7 @@ async fn two_stored_upgrades_to_one_path_keep_the_newest() {
         "moved, path taken",
         "moved, new id",
         "moved, path taken, new id",
+        "moved, path taken, id cleared",
         "moved, old folder not set, new id",
     ];
     for (torrents, now) in [false, true]
@@ -1709,6 +1710,9 @@ async fn two_stored_upgrades_to_one_path_keep_the_newest() {
                 if now.ends_with("new id") {
                     let held = arr.lib().files.remove(&3).unwrap();
                     arr.lib().files.insert(4, held);
+                }
+                if now.ends_with("cleared") {
+                    assert!(rig.db.clear_owner_file(arr.arr.id, 3).await.unwrap());
                 }
             }
             for (job, id) in [(&mid, 2), (&new, 3)] {

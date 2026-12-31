@@ -608,7 +608,7 @@ impl Discovery {
             }
             let lost = match links.at(&owner.path).await? {
                 Pointer::Leads(item) if item == owner.item => false,
-                Pointer::Leads(_) if file.id.is_some() || owner.file_id.is_none() => true,
+                Pointer::Leads(_) if file.id.is_some() => true,
                 // Radarr names what it replaced by the path alone. That can be a newer file
                 // which moved on before we got to this event, and it can have a new id by now.
                 // So its Arr is asked only where no library folder can show the link.
