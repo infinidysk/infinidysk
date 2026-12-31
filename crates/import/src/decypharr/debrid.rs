@@ -395,7 +395,13 @@ pub(super) struct Plan {
 /// What the import makes of `entry`, whose files `shown` old links can name. `folder` is
 /// where the mount shows it today. Every name of the job is valid, so that none of them can
 /// stop the import once it writes.
-pub(super) fn plan(entry: &EntryProto, folder: String, shown: Vec<Shown>, logins: &Logins) -> Plan {
+pub(super) fn plan(
+    entry: &EntryProto,
+    folder: String,
+    mut shown: Vec<Shown>,
+    logins: &Logins,
+    config: &Config,
+) -> Plan {
     let placed = placement(entry);
     let name = placed
         .as_ref()
@@ -409,10 +415,12 @@ pub(super) fn plan(entry: &EntryProto, folder: String, shown: Vec<Shown>, logins
         job: None,
         skipped: Vec::new(),
     };
+    if entry.action.eq_ignore_ascii_case("download") {
+        // The library has copies of these files, so only the export still streams any.
+        let copied = shown.extract_if(.., |file| !config.exports(&file.name, &file.file_id));
+        plan.skipped = copied.map(|file| (file, Skip::LocalDownload)).collect();
+    }
     let checked = placed.and_then(|(_, placed)| {
-        if entry.action.eq_ignore_ascii_case("download") {
-            return Err(Skip::LocalDownload);
-        }
         let hash = info_hash(&entry.info_hash)?;
         let account = account?;
         if !is_remote_id(&placed.id) {
@@ -426,7 +434,8 @@ pub(super) fn plan(entry: &EntryProto, folder: String, shown: Vec<Shown>, logins
     let (placed, hash, account) = match checked {
         Ok(checked) => checked,
         Err(skip) => {
-            plan.skipped = shown.into_iter().map(|file| (file, skip)).collect();
+            plan.skipped
+                .extend(shown.into_iter().map(|file| (file, skip)));
             return plan;
         }
     };
@@ -799,7 +808,7 @@ mod tests {
                 ranged: false,
                 legacy: Vec::new(),
             };
-            let plan = plan(entry, "1".to_owned(), vec![shown], &logins);
+            let plan = plan(entry, "1".to_owned(), vec![shown], &logins, &cfg);
             match plan.job {
                 Some(job) => Ok(job.remote_id),
                 None => Err(plan.skipped[0].1),

@@ -70,10 +70,11 @@ async fn the_survey_counts_debrid_files_by_service_and_reason() {
         ];
         assert_eq!(debrid.accounts, BTreeMap::from(accounts), "{version}");
         let torbox = Counts {
-            jobs: 4 + signed,
-            files: 6 + 2 * signed,
-            // One is behind a newer torrent, one was deleted in the mount only.
-            bytes: 1_024_209 + signed * (213_001 + 202_003),
+            jobs: 4 + 2 * signed,
+            files: 6 + 3 * signed,
+            // One is behind a newer torrent, one was deleted in the mount only, and one was
+            // downloaded to the local disk.
+            bytes: 1_024_209 + signed * (213_001 + 202_003 + 215_000),
         };
         let real_debrid = Counts {
             jobs: 3,
@@ -83,7 +84,7 @@ async fn the_survey_counts_debrid_files_by_service_and_reason() {
         assert_eq!(debrid.imported[&Home::TorBox], torbox, "{version}");
         assert_eq!(debrid.imported[&Home::RealDebrid], real_debrid, "{version}");
         assert_eq!(debrid.stream_only, 2 * signed, "{version}");
-        let skipped = [
+        let mut skipped = BTreeMap::from([
             (Skip::LocalDownload, 1),
             (Skip::OtherService, 1),
             (Skip::NoAccount, 1),
@@ -91,8 +92,12 @@ async fn the_survey_counts_debrid_files_by_service_and_reason() {
             (Skip::NotFinished, 1),
             (Skip::InsideArchive, 2),
             (Skip::Version2, 1),
-        ];
-        assert_eq!(debrid.skipped, BTreeMap::from(skipped), "{version}");
+        ]);
+        if signed > 0 {
+            // The export streams it.
+            skipped.remove(&Skip::LocalDownload);
+        }
+        assert_eq!(debrid.skipped, skipped, "{version}");
         assert_eq!(
             (
                 debrid.several_accounts,
@@ -106,7 +111,7 @@ async fn the_survey_counts_debrid_files_by_service_and_reason() {
             "{version}"
         );
         // One Usenet file comes along.
-        assert_eq!(report.importable_files(), 10 + 2 * signed, "{version}");
+        assert_eq!(report.importable_files(), 10 + 3 * signed, "{version}");
         assert!(report.needs_source_mount(), "{version}");
 
         let text = report.to_string();
@@ -188,8 +193,8 @@ async fn check_import(version: &str, db: &Db) {
     );
 
     let result = apply(&install, db).await;
-    assert_eq!(result.files, 10 + 2 * signed);
-    assert_eq!(result.skipped_count, 8);
+    assert_eq!(result.files, 10 + 3 * signed);
+    assert_eq!(result.skipped_count, 8 - signed);
     assert_eq!(result.fetched, 0);
 
     // A grabbed file has only its name, one found in the account its full path.
@@ -293,7 +298,7 @@ async fn check_import(version: &str, db: &Db) {
         assert_eq!((streams, identities.len()), (0, 0));
     } else {
         // Every file but the second name of one.
-        assert_eq!((streams, identities.len()), (12, 12));
+        assert_eq!((streams, identities.len()), (13, 13));
         let behind = db.torrent_job_files(hidden[0].id).await.unwrap();
         let identity = identities.iter().find(|(_, _, id)| *id == behind[0].item);
         let (identity, verifier, _) = identity.unwrap();
@@ -313,7 +318,7 @@ async fn check_import(version: &str, db: &Db) {
     let again = prepare(&dir, |_| {}).await.unwrap();
     assert_eq!(again.source_id, install.source_id);
     let result = apply(&again, db).await;
-    assert_eq!((result.files, result.directories), (10 + 2 * signed, 0));
+    assert_eq!((result.files, result.directories), (10 + 3 * signed, 0));
     assert_eq!(sorted(db).await, entries);
     assert_eq!(before, snapshot(&dir));
 }
@@ -583,6 +588,35 @@ async fn only_what_decypharr_still_serves_keeps_its_mount() {
         config["strm"]["enabled"] = false.into();
     });
     assert!(survey.await.survey.needs_source_mount());
+}
+
+#[tokio::test]
+async fn a_local_download_comes_along_where_the_export_streams_it() {
+    let mut store = Store::new(Version::V272);
+    for (n, file) in [(1, "1.rmvb"), (2, "2.rar")] {
+        let hash = add(&mut store, n, "a", file);
+        store.entry(&hash).action = "download".to_owned();
+    }
+    let no_export = |config: &mut serde_json::Value| config["strm"]["enabled"] = false.into();
+    let install = installed(&store, |_| {}).await;
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    assert_eq!(apply(&install, &db).await.files, 1);
+    assert_eq!(install.install_streams(&db).await.unwrap(), 1);
+    let debrid = &install.survey.debrid;
+    assert_eq!(debrid.skipped, BTreeMap::from([(Skip::LocalDownload, 1)]));
+    assert!(!install.survey.needs_source());
+    let survey = installed(&store, no_export).await.survey;
+    assert_eq!(survey.debrid.skipped[&Skip::LocalDownload], 2);
+
+    // The export of a file that stays behind needs Decypharr. A copy does not.
+    let other = add(&mut store, 3, "b", "3.mkv");
+    let entry = store.entry(&other);
+    entry.action = "download".to_owned();
+    entry.active_provider = "other".to_owned();
+    let held = entry.providers.remove("torbox").unwrap();
+    entry.providers.insert("other".to_owned(), held);
+    assert!(installed(&store, |_| {}).await.survey.needs_source());
+    assert!(!installed(&store, no_export).await.survey.needs_source());
 }
 
 #[tokio::test]

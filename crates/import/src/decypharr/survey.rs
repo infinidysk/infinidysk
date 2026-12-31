@@ -716,7 +716,8 @@ impl DebridEntries<'_> {
             let files: Vec<Shown> = files.into_values().collect();
             let total = files.iter().map(|f| u64::try_from(f.size).unwrap_or(0));
             let (count, total) = (files.len() as u64, total.sum::<u64>());
-            let plan = debrid::plan(&rec.entry, rec.folder(self.naming), files, self.logins);
+            let folder = rec.folder(self.naming);
+            let plan = debrid::plan(&rec.entry, folder, files, self.logins, self.config);
             let known = s.shown.entry(plan.home).or_default();
             known.jobs += 1;
             known.files += count;

@@ -520,7 +520,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_debrid_library_starts_once_and_leaves_what_it_cannot_take_on_the_old_mount() {
-        for (version, files) in [("debrid-v25", 10), ("debrid-v272", 12)] {
+        for (version, files) in [("debrid-v25", 10), ("debrid-v272", 13)] {
             let db = Db::connect("sqlite::memory:").await.unwrap();
             let config = std::env::temp_dir().join(Uuid::new_v4().to_string());
             std::fs::create_dir_all(&config).unwrap();
@@ -550,7 +550,7 @@ mod tests {
             assert_eq!(cfg[DECYPHARR_STATE_KEY], "\"done\"");
             assert_eq!(
                 cfg.contains_key(super::super::DECYPHARR_STRM_KEY),
-                files == 12
+                files == 13
             );
             let paths: AltmountPaths = serde_json::from_str(&cfg[DECYPHARR_PATHS_KEY]).unwrap();
             assert_eq!(paths.mount_dir, "/mnt/decypharr");
