@@ -767,3 +767,55 @@ async fn unread_delete_is_atomic() {
     db.close().await;
     remove_set(&path);
 }
+
+#[tokio::test]
+async fn unread_members_counts_arr_link_holds_as_owned() {
+    let db = Db::connect("sqlite::memory:").await.expect("connect");
+    let content = db
+        .item_by_path("/content")
+        .await
+        .expect("query")
+        .expect("seeded");
+    let cat = Item::child(&content, "tv", ItemKind::Directory).expect("valid");
+    db.insert(std::slice::from_ref(&cat), &[])
+        .await
+        .expect("insert");
+    let items = unread_tree(&cat, "job", 10, false);
+    let job = JobId::new();
+    db.add_history(
+        &unread_entry(job, items[0].id, JobStatus::Completed, 20),
+        &items,
+        &[],
+    )
+    .await
+    .expect("history");
+
+    let primary = uuid::Uuid::now_v7();
+    let secondary = uuid::Uuid::now_v7();
+    db.record_owner(primary, items[1].id, Some(1), "/tv/a.mkv", Some(job))
+        .await
+        .expect("record primary owner");
+    assert!(
+        !db.record_link_owner(secondary, &items[1], Some(2), "/data/a.mkv", None)
+            .await
+            .expect("record hold"),
+        "a link from a second instance creates a hold while the primary owns the download"
+    );
+    db.forget_owners(primary, &infinidysk_db::OwnedFile::Path("/tv/a.mkv".into()))
+        .await
+        .expect("forget primary owner");
+
+    let root = db
+        .unread_roots(1_000)
+        .await
+        .expect("query")
+        .into_iter()
+        .find(|r| r.dir == items[0].id)
+        .expect("listed");
+    let members = db.unread_members(&root).await.expect("query");
+    let file = members
+        .iter()
+        .find(|m| m.id == items[1].id)
+        .expect("file member");
+    assert!(file.owned, "arr_link_holds must protect unread downloads");
+}

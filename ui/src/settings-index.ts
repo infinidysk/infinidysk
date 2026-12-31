@@ -131,7 +131,7 @@ const sheetMatches: Partial<Record<Slug, Holds>> = {
     hints: ["providers.sheet.connections_hint", "providers.sheet.pipeline_effect"],
   },
   arr: {
-    names: ["arr.sheet.type", "arr.sheet.name", "arr.sheet.url", "arr.sheet.api_key", "arr.sheet.discovered"],
+    names: ["arr.sheet.type", "arr.sheet.library", "arr.sheet.name", "arr.sheet.url", "arr.sheet.api_key", "arr.sheet.discovered"],
     hints: ["arr.sheet.description"],
   },
   notifications: {
