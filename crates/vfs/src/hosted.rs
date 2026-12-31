@@ -264,7 +264,8 @@ impl Outcome {
 /// How `error` counts against a file. `None` for what is wrong with the account or its
 /// limits: that says nothing about any one file. Neither does a service that did not answer,
 /// unless others were served meanwhile: an outage must not mark a whole library.
-const fn fault_kind(error: &debrid::Error, others_served: bool) -> Option<FaultKind> {
+#[must_use]
+pub const fn fault_kind(error: &debrid::Error, others_served: bool) -> Option<FaultKind> {
     use debrid::Error as E;
     match error {
         E::Changed => Some(FaultKind::Changed),

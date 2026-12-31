@@ -281,6 +281,8 @@ pub struct Torrents {
     probes: Semaphore,
     /// When each Real-Debrid account takes the next add, Unix milliseconds.
     turns: Mutex<HashMap<Uuid, i64>>,
+    /// Unix milliseconds. The last process may have added something right before it ended.
+    started: i64,
     /// Accounts whose last listing failed.
     listings: Mutex<HashMap<Uuid, Listing>>,
     timing: Timing,
@@ -311,6 +313,7 @@ impl Torrents {
             owners: Mutex::default(),
             probes: Semaphore::new(verify::AT_ONCE),
             turns: Mutex::default(),
+            started: now_ms(),
             listings: Mutex::default(),
             timing: Timing::default(),
             stopping: CancellationToken::new(),

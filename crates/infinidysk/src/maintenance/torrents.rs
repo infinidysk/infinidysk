@@ -77,24 +77,33 @@ impl Walk {
     }
 }
 
-/// Whether a folder with `before` links is probably out of view, now that it has `now`.
-fn is_out_of_view(before: u64, now: Option<&u64>) -> bool {
-    now.is_none_or(|now| before >= MIN_POINTERS as u64 && now * 2 < before)
+/// A library folder that is probably out of view.
+struct Missing {
+    folder: String,
+    /// How many links it had.
+    before: u64,
+    /// What happened to it, as a sentence without its end.
+    why: String,
 }
 
-/// Why part of the library `last` saw is probably out of view now.
-fn out_of_view(last: &Baseline, now: &BTreeMap<String, u64>) -> Option<String> {
-    let mut missing = last.links.iter();
-    let (folder, before) = missing.find(|(f, n)| is_out_of_view(**n, now.get(*f)))?;
-    Some(now.get(folder).map_or_else(
-        || format!("library folder {folder} was removed since the last run"),
-        |now| {
-            format!(
+/// The folders `last` saw that are gone or lost most of their links.
+fn out_of_view(last: &Baseline, now: &BTreeMap<String, u64>) -> Vec<Missing> {
+    let missing = last.links.iter().filter_map(|(folder, &before)| {
+        let why = match now.get(folder) {
+            None => format!("library folder {folder} was removed since the last run"),
+            Some(&now) if before >= MIN_POINTERS as u64 && now * 2 < before => format!(
                 "library folder {folder} has {now} of the {before} links and STRM files the \
                  last run found"
-            )
-        },
-    ))
+            ),
+            Some(_) => return None,
+        };
+        Some(Missing {
+            folder: folder.clone(),
+            before,
+            why,
+        })
+    });
+    missing.collect()
 }
 
 /// What an Arr still has to do with torrents.
@@ -448,25 +457,25 @@ impl Maintenance {
                 .count() as u64,
             links: pointers.links(),
         };
-        let last = self.torrent_baseline().await?;
+        let (last_kept, missing, unreadable) = match self.torrent_baseline().await? {
+            Ok(Some(last)) => (Some(last.kept), out_of_view(&last, &baseline.links), None),
+            Ok(None) => (None, Vec::new(), None),
+            Err(why) => (None, Vec::new(), Some(why)),
+        };
+        // A folder out of view keeps its number, whatever this run does, until a person has
+        // confirmed a report that names it. Else the next run would not miss anything.
+        let known = |why: &str| run.reviewed.as_ref().is_some_and(|r| r.contains(why));
+        for m in missing.iter().filter(|m| !known(&m.why)) {
+            baseline.links.insert(m.folder.clone(), m.before);
+        }
         if settled.is_empty() {
-            // Nothing asks for a review now. A later run still has to notice what went out of
-            // view, so the numbers of those folders stay.
-            if let Ok(Some(last)) = last {
-                for (folder, before) in last.links {
-                    if is_out_of_view(before, baseline.links.get(&folder)) {
-                        baseline.links.insert(folder, before);
-                    }
-                }
-            }
             return self.save_baseline(&baseline).await;
         }
         settled.retain(|f| !pointers.keep(f.item.id, &f.item.path));
-        let (last_kept, changed) = match last {
-            Ok(None) => (None, None),
-            Ok(Some(last)) => (Some(last.kept), out_of_view(&last, &baseline.links)),
-            Err(why) => (None, Some(why)),
-        };
+        let changed = unreadable.or_else(|| {
+            let whys: Vec<&str> = missing.iter().map(|m| m.why.as_str()).collect();
+            (!whys.is_empty()).then(|| whys.join("; "))
+        });
 
         // Findings made with a library that is out of view now, or that cannot be compared,
         // prove nothing: every file starts over.
@@ -521,17 +530,17 @@ impl Maintenance {
             .map(|f| f.item.id.0)
             .collect();
         let due_at = run.due_by.map_or(at, |by| by.min(at));
-        let due = |f: &MaintenanceFile| {
-            f.removable_ms.is_some_and(|ms| ms <= due_at) && (confirmed || !unowned.contains(&f.id))
-        };
+        let waited = |f: &MaintenanceFile| f.removable_ms.is_some_and(|ms| ms <= due_at);
+        // A file no Arr ever had also waits for a person, which is no matter of time.
+        let due = |f: &MaintenanceFile| waited(f) && (confirmed || !unowned.contains(&f.id));
         let count = |report: &mut MaintenanceReport| {
             report.unlinked = report.files.len() as u64;
             report.unlinked_bytes = report.files.iter().map(|f| f.size_bytes).sum();
-            report.deferred = report.files.iter().filter(|f| !due(f)).count() as u64;
+            report.deferred = report.files.iter().filter(|f| !waited(f)).count() as u64;
         };
         count(report);
         let unowned_files = report.files.iter().filter(|f| unowned.contains(&f.id));
-        let (ready, waiting): (Vec<_>, Vec<_>) = unowned_files.partition(|f| due(f));
+        let (ready, waiting): (Vec<_>, Vec<_>) = unowned_files.partition(|f| waited(f));
         let notes = unowned_notes(reader, ready.len(), waiting.len());
         report.warnings.extend(notes);
         if let Some(why) = held {
@@ -576,7 +585,8 @@ impl Maintenance {
         self.save_baseline(&baseline).await?;
         let generations: HashMap<ItemId, i64> = unused.into_iter().collect();
 
-        live.step("Removing files", Some(report.unlinked - report.deferred));
+        let going = report.files.iter().filter(|f| due(f)).count() as u64;
+        live.step("Removing files", Some(going));
         let mut n = 0;
         for file in report.files.iter_mut().filter(|f| due(f)) {
             if cancel.is_cancelled() {
@@ -649,7 +659,8 @@ fn unowned_notes(reader: Reader, ready: usize, waiting: usize) -> Vec<String> {
 
 /// Without a complete walk none of `files` goes, and the report says what it takes.
 fn keep_all(report: &mut MaintenanceReport, files: u64, why: &str) {
-    report.deferred = files;
+    // They do not wait for a time, so none counts as deferred.
+    report.deferred = 0;
     let stay = match files {
         0 => return,
         1 => "1 torrent file that no Arr has stays".to_owned(),
@@ -695,7 +706,10 @@ mod tests {
             kept: 100,
             links: links(&[("/tv", 1000), ("/movies", 10), ("/new", 4)]),
         };
-        let why = |now: &[(&str, u64)]| out_of_view(&last, &links(now)).unwrap_or_default();
+        let why = |now: &[(&str, u64)]| -> String {
+            let missing = out_of_view(&last, &links(now));
+            missing.iter().map(|m| m.why.as_str()).collect()
+        };
         assert_eq!(
             why(&[("/tv", 500), ("/movies", 5), ("/new", 0), ("/more", 1)]),
             ""

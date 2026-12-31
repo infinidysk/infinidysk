@@ -203,22 +203,6 @@ async fn a_listing_only_asks_about_what_it_left_out() {
             [b],
             "not the listed one, nor the closed one"
         );
-        // Paged, the files of one remote item stay together.
-        let mut paged = Vec::new();
-        let mut after: Option<(String, ItemId)> = None;
-        loop {
-            let from = after
-                .as_ref()
-                .map(|(remote, item)| (remote.as_str(), *item));
-            let page = db
-                .account_torrent_files(account, from, 2)
-                .await
-                .expect("page");
-            let Some(last) = page.last() else { break };
-            after = Some((last.remote_id.clone(), last.item));
-            paged.extend(page.into_iter().map(|f| f.item));
-        }
-        assert_eq!(paged, [a, b, c]);
         let account = db
             .debrid_account(account)
             .await

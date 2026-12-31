@@ -535,6 +535,11 @@ impl Torrents {
         submitted.job
     }
 
+    /// As if the process started long ago: no earlier one can have used the turn.
+    fn running_for_long(&self) {
+        self.turns.lock().unwrap().insert(ACCOUNT, 0);
+    }
+
     /// Works on a job until it ended, without waiting for the times it is due.
     async fn finish_job(self: &Arc<Self>, id: JobId) -> TorrentJob {
         let started = Instant::now();

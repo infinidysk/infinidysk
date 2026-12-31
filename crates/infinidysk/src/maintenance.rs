@@ -336,6 +336,8 @@ struct Order {
     /// Review runs remove only files that were due at the reviewed report's time, so the
     /// count the review showed is what goes; the rest keep waiting.
     due_by: Option<i64>,
+    /// Why the reviewed report waited for a person, who knows of that now.
+    reviewed: Option<String>,
 }
 
 pub enum Stop {
@@ -432,6 +434,7 @@ impl Maintenance {
             trigger: RunTrigger::Window,
             only: None,
             due_by: None,
+            reviewed: None,
         };
         // A manual run holds the slot; try again on the next tick.
         let Ok((slot, cancel)) = self.begin(&run) else {
@@ -491,6 +494,7 @@ impl Maintenance {
             trigger: RunTrigger::Manual,
             only: None,
             due_by: None,
+            reviewed: None,
         })?;
         self.parts.live.step(step, None);
         Ok(claimed)
@@ -936,6 +940,7 @@ pub async fn post_run(
         trigger: RunTrigger::Manual,
         only: None,
         due_by: None,
+        reviewed: None,
     })?;
     Ok(Json(admin.maintenance.view().await))
 }
@@ -1012,6 +1017,7 @@ pub async fn post_confirm(
         trigger: RunTrigger::Review,
         only: Some(only),
         due_by: Some(report.at_ms),
+        reviewed: report.reason,
     })?;
     Ok(Json(admin.maintenance.view().await))
 }
@@ -1043,6 +1049,7 @@ mod tests {
             trigger: super::RunTrigger::Manual,
             only: None,
             due_by: None,
+            reviewed: None,
         };
         assert_eq!(sample(&mut generation), (false, false));
         tracker.start(&dry_run);
