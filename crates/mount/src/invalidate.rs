@@ -1,4 +1,5 @@
-//! A mount's checked inode invalidation, before and after a repair publication.
+//! A mount's checked inode invalidation: before and after a repair publication, and when a
+//! debrid account stops serving.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -7,7 +8,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use infinidysk_core::ItemId;
-use infinidysk_vfs::{ArmedWrites, Publication, WriteLease};
+use infinidysk_vfs::{ArmedWrites, Publication, Revocations, Revoked, WriteLease};
 use tokio_util::sync::CancellationToken;
 
 use super::{Handle, Inode, Inodes, lock};
@@ -15,7 +16,7 @@ use super::{Handle, Inode, Inodes, lock};
 type Invalidate = Box<dyn Fn(Inode) -> BoxFuture<'static, io::Result<()>> + Send + Sync>;
 type Handles = Arc<Mutex<std::collections::HashMap<u64, Handle>>>;
 
-struct Mounted {
+pub(super) struct Mounted {
     send: Invalidate,
     inodes: Arc<Mutex<Inodes>>,
     handles: Handles,
@@ -74,8 +75,8 @@ impl Invalidator {
         inodes: Arc<Mutex<Inodes>>,
         handles: Handles,
         stopping: CancellationToken,
-    ) {
-        *lock(&self.mounted) = Session::Ready(Arc::new(Mounted {
+    ) -> Arc<Mounted> {
+        let mounted = Arc::new(Mounted {
             send: Box::new(move |inode| {
                 let notify = notify.clone();
                 Box::pin(async move { notify.invalid_inode(inode, 0, 0).await })
@@ -83,7 +84,9 @@ impl Invalidator {
             inodes,
             handles,
             stopping,
-        }));
+        });
+        *lock(&self.mounted) = Session::Ready(Arc::clone(&mounted));
+        mounted
     }
 
     pub(super) fn stopped(&self, inodes: &Arc<Mutex<Inodes>>) {
@@ -295,6 +298,74 @@ fn current(registry: &Invalidator, mounted: &Arc<Mounted>) -> io::Result<()> {
 }
 
 impl Mounted {
+    /// Drops the kernel's pages of hosted files whose account stops serving, until the
+    /// mount ends. Direct reads leave no pages, but a memory map and `sendfile` do.
+    ///
+    /// The readers have ended before a revocation arrives, so a read that is in progress
+    /// fails, and none can bring new pages. The kernel answers a notification only after it
+    /// waited for those reads and dropped every page, also mapped ones.
+    pub(super) async fn follow(self: Arc<Self>, mut revocations: Revocations) {
+        let follow = async {
+            while let Some(revoked) = revocations.next().await {
+                self.drop_hosted_pages(revoked).await;
+            }
+        };
+        tokio::select! {
+            () = self.stopping.cancelled() => {}
+            () = follow => {}
+        }
+    }
+
+    async fn drop_hosted_pages(&self, revoked: Revoked) {
+        // Only an open file can still be read: opening one anew is refused, and would drop
+        // the pages of the one before.
+        let mut inodes = self.hosted_inodes(revoked);
+        let mut delay = Duration::from_millis(250);
+        while !inodes.is_empty() {
+            let mut failed = None;
+            let mut left = BTreeSet::new();
+            for inode in inodes {
+                // An evicted inode has no kernel pages left to invalidate.
+                if let Err(error) = (self.send)(inode).await
+                    && error.raw_os_error() != Some(nix::libc::ENOENT)
+                {
+                    left.insert(inode);
+                    failed = Some(error);
+                }
+            }
+            let Some(error) = failed else {
+                return;
+            };
+            if delay == Duration::from_millis(250) {
+                tracing::warn!(
+                    reason = %error,
+                    files = left.len(),
+                    "could not drop cached bytes of torrent files whose account stopped \
+                     serving; trying again"
+                );
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(5));
+            inodes = left;
+        }
+    }
+
+    /// The inodes of open files that `revoked` served. Each name of a file has its own.
+    fn hosted_inodes(&self, revoked: Revoked) -> BTreeSet<Inode> {
+        let handles = lock(&self.handles);
+        let hosted = handles.values().filter_map(|handle| match handle {
+            Handle::File(file, attr) => Some((file.account()?, attr.ino)),
+            Handle::Dir(_) => None,
+        });
+        hosted
+            .filter(|(account, _)| match revoked {
+                Revoked::Account(id) => id == *account,
+                Revoked::Any => true,
+            })
+            .map(|(_, inode)| inode)
+            .collect()
+    }
+
     fn aliases(&self, items: &BTreeSet<ItemId>) -> BTreeSet<Inode> {
         let mut aliases: BTreeSet<_> = lock(&self.inodes)
             .owners
@@ -327,6 +398,7 @@ fn unavailable() -> io::Error {
 }
 
 #[cfg(test)]
+#[allow(clippy::significant_drop_tightening)] // Guards stay to the end of a test.
 mod tests {
     use super::*;
     use infinidysk_db::Db;

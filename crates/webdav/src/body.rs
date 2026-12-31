@@ -54,6 +54,7 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
+    #[allow(clippy::significant_drop_tightening)] // The reader ends with the function.
     async fn chunk_slices_hold_admission_but_the_http_stream_does_not() {
         let db = Db::connect("sqlite::memory:").await.unwrap();
         let item = db.item(ItemId::CONTENT).await.unwrap().unwrap();

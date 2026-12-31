@@ -1897,15 +1897,18 @@ dependencies = [
  "futures-util",
  "infinidysk-core",
  "infinidysk-db",
+ "infinidysk-debrid",
  "infinidysk-fuse",
  "infinidysk-nntp",
  "infinidysk-stream",
  "infinidysk-testkit",
  "infinidysk-vfs",
  "nix",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2026,10 +2029,13 @@ dependencies = [
  "bytes",
  "infinidysk-core",
  "infinidysk-db",
+ "infinidysk-debrid",
  "infinidysk-nntp",
  "infinidysk-stream",
  "infinidysk-testkit",
  "quick_cache",
+ "sqlx",
+ "tempfile",
  "thiserror 2.0.27",
  "tokio",
  "tracing",
@@ -2049,6 +2055,7 @@ dependencies = [
  "httpdate",
  "infinidysk-core",
  "infinidysk-db",
+ "infinidysk-debrid",
  "infinidysk-nntp",
  "infinidysk-queue",
  "infinidysk-stream",
@@ -2060,10 +2067,12 @@ dependencies = [
  "quick-xml 0.43.0",
  "serde",
  "sha2 0.11.3",
+ "tempfile",
  "tokio",
  "tower",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
