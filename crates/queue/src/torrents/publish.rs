@@ -357,7 +357,7 @@ impl Torrents {
                 Err(ReadBackError::Hosted(
                     error @ (infinidysk_debrid::Error::Gone | infinidysk_debrid::Error::Refused(_)),
                 )) => return Err(Stop::Backoff(sentence(&error.to_string()))),
-                Err(ReadBackError::Hosted(error)) => return Err(self.stop(&error)),
+                Err(ReadBackError::Hosted(error)) => return Err(self.on_error(&error)),
                 Err(ReadBackError::Path(why)) => {
                     return Err(Stop::Backoff(format!(
                         "The published files cannot be read yet: {why}"
