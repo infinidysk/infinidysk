@@ -34,6 +34,7 @@ mod compact;
 mod dead_links;
 mod pointers;
 mod recovery;
+mod torrents;
 mod unlinked;
 mod unread;
 
@@ -399,6 +400,7 @@ impl Maintenance {
             .map_or_default(|w| w.done);
         // Compacting blocks writes, so it never starts under an import.
         let importing = !self.parts.queue.active().is_empty();
+        let torrents = self.has_torrent_files().await;
         let job = MaintenanceJob::ALL.into_iter().find(|j| {
             (j.always_scheduled() || settings.maintenance.scheduled.contains(j))
                 && !done.contains(j)
@@ -411,6 +413,7 @@ impl Maintenance {
                         )
                         .is_err()))
                 && !(importing && *j == MaintenanceJob::CompactDatabase)
+                && (torrents || *j != MaintenanceJob::RemoveUnusedTorrentFiles)
                 && !(*j == MaintenanceJob::BackupDatabase
                     && self.parts.backups.unavailable().is_some())
         })?;
@@ -567,6 +570,9 @@ impl Maintenance {
                 self.fetch_recovery(&run, cancel, &mut report).await
             }
             MaintenanceJob::RemoveUnlinked => self.remove_unlinked(&run, cancel, &mut report).await,
+            MaintenanceJob::RemoveUnusedTorrentFiles => {
+                self.remove_unused_torrents(&run, cancel, &mut report).await
+            }
             MaintenanceJob::RemoveUnreadDownloads => {
                 self.remove_unread_downloads(&run, cancel, &mut report)
                     .await
@@ -662,6 +668,18 @@ impl Maintenance {
         outcome
     }
 
+    /// Whether there is anything for [`MaintenanceJob::RemoveUnusedTorrentFiles`]. Without
+    /// a torrent file that job does not exist for anybody.
+    async fn has_torrent_files(&self) -> bool {
+        match self.parts.db.has_hosted_files().await {
+            Ok(found) => found,
+            Err(error) => {
+                warn!(reason = %error, "could not look for torrent files");
+                false
+            }
+        }
+    }
+
     async fn library_settled(&self) -> Result<(), Stop> {
         match self.parts.library.moving().await? {
             Some(why) => Err(Stop::Reason(format!("{why}; run it again once it ends"))),
@@ -716,12 +734,16 @@ impl Maintenance {
             });
         let session = self.parts.repairs.bucket_session();
         let recovery_blocked = recovery::ready(&settings, session.as_deref()).err();
+        let torrents = self.has_torrent_files().await;
         let state = self.lock();
         let jobs = MaintenanceJob::ALL
             .into_iter()
-            .filter(|job| {
-                *job != MaintenanceJob::FetchRecoveryData
-                    || infinidysk_core::experiment(crate::repair::bucket::EXPERIMENT)
+            .filter(|job| match job {
+                MaintenanceJob::FetchRecoveryData => {
+                    infinidysk_core::experiment(crate::repair::bucket::EXPERIMENT)
+                }
+                MaintenanceJob::RemoveUnusedTorrentFiles => torrents,
+                _ => true,
             })
             .map(|job| {
                 let unavailable_reason = match job {
@@ -729,7 +751,8 @@ impl Maintenance {
                         self.parts.backups.unavailable().map(str::to_owned)
                     }
                     MaintenanceJob::FetchRecoveryData => recovery_blocked.map(str::to_owned),
-                    MaintenanceJob::RemoveUnreadDownloads => None,
+                    MaintenanceJob::RemoveUnreadDownloads
+                    | MaintenanceJob::RemoveUnusedTorrentFiles => None,
                     MaintenanceJob::RemoveUnlinked | MaintenanceJob::RemoveDeadLinks => settings
                         .imports
                         .library_dirs
