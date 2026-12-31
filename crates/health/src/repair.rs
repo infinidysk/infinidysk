@@ -1230,6 +1230,7 @@ impl Health {
         // Instances whose webhook told us they own it go first.
         instances.sort_by_key(|a| !recorded.contains(&a.id));
         let (mut failures, mut transient) = (Vec::new(), true);
+        let mut replacement = None;
         for instance in instances {
             let job = stamped.clone().or_else(|| {
                 let own = recorded_jobs.iter().find(|(i, _)| *i == instance.id);
@@ -1252,12 +1253,19 @@ impl Health {
             match found {
                 Ok(Some(owner)) => {
                     let (job, job_name) = job.unzip();
-                    return Ok(Lookup::Found {
+                    let replaced = owner.replaced();
+                    let found = Lookup::Found {
                         arr: instance,
                         owner: Box::new(owner),
                         job,
                         job_name: job_name.unwrap_or_else(|| dir_name.to_owned()),
-                    });
+                    };
+                    // Another Arr may still need the original even without a
+                    // recorded claim. Only a complete lookup can retire it.
+                    if !replaced {
+                        return Ok(found);
+                    }
+                    replacement.get_or_insert(found);
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -1269,15 +1277,12 @@ impl Health {
         // A peer skipped during discovery may still have import history,
         // even if a link-only Arr owns the file or shares its category.
         // Keep permanent discovery failures on the normal repair budget.
-        let mut failed_identity = None;
         for arr in skipped.iter().filter(|a| a.profile.repairs()) {
             if let crate::CategoryMatch::Failed(reason) = (self.category_owner)(arr, folder)
                 && !(self.eligible)(arr)
             {
-                failed_identity = Some(Lookup::Failed {
-                    message: format!("{} discovery failed: {reason}", arr.name),
-                    transient: false,
-                });
+                failures.push(format!("{} discovery failed: {reason}", arr.name));
+                transient = false;
                 continue;
             }
             return Ok(Lookup::Failed {
@@ -1291,13 +1296,16 @@ impl Health {
                 transient,
             });
         }
+        if let Some(found) = replacement {
+            return Ok(found);
+        }
         if let Some(arr) = skipped.iter().find(|a| recorded.contains(&a.id)) {
             return Ok(Lookup::Unrepairable(format!(
                 "{} owns it but cannot be asked for a replacement",
                 arr.name
             )));
         }
-        if let Some(result) = self.category_fallback(item).or(failed_identity) {
+        if let Some(result) = self.category_fallback(item) {
             return Ok(result);
         }
         if configured.is_empty() {

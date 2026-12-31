@@ -5651,8 +5651,7 @@ async fn check_skipped_history(
     assert!(db.item(item.id).await.unwrap().is_some());
 }
 
-#[tokio::test]
-async fn a_holyarrs_claim_or_category_cannot_hide_a_repairable_peer() {
+async fn sonarr_with_original() -> (Log, watch::Receiver<Vec<Arr>>) {
     // Keep the original file at its imported path so Sonarr must replace it.
     async fn original(log: State<Log>, request: Request) -> Json<Value> {
         let file = request.uri().path() == "/api/v3/episodefile/7";
@@ -5664,14 +5663,143 @@ async fn a_holyarrs_claim_or_category_cannot_hide_a_repairable_peer() {
         }
         result
     }
+    let log: Log = Arc::default();
+    let arr = serve_arr(
+        axum::Router::new()
+            .fallback(original)
+            .with_state(Arc::clone(&log)),
+    )
+    .await;
+    (log, arr)
+}
+
+#[tokio::test]
+async fn a_holyarrs_claim_or_category_cannot_hide_a_repairable_peer() {
     for recorded in [false, true] {
-        let log: Log = Arc::default();
-        let sonarr = serve_arr(
-            axum::Router::new()
-                .fallback(original)
-                .with_state(Arc::clone(&log)),
-        )
-        .await;
+        let (log, sonarr) = sonarr_with_original().await;
         check_skipped_history(log, sonarr, Some(recorded)).await;
+    }
+}
+
+/// No webhook claims the download. Only history shows that another
+/// instance still needs it. Check both orders and a skipped first lookup.
+#[tokio::test]
+async fn a_hidden_download_survives_a_replacement_on_another_instance() {
+    for (verified, replacement_first) in [(true, false), (true, true), (false, true)] {
+        check_hidden_peer(verified, replacement_first).await;
+    }
+}
+
+async fn check_hidden_peer(initial: bool, replacement_first: bool) {
+    let (articles, len) = mkv("identity");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Hidden;
+    status.hidden_until = Some(infinidysk_db::now_ms() + 3_600_000);
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    assert_eq!(db.item_claims(item.id).await.unwrap(), []);
+
+    let (first_log, first) = sonarr_with_original().await;
+    let (ready, verified) = watch::channel(initial);
+    let log: Log = Arc::default();
+    let second = serve_arr(axum::Router::new().fallback(move |req: Request| {
+        let log = Arc::clone(&log);
+        ready.send_replace(true);
+        async move { sonarr(State(log), req).await }
+    }))
+    .await;
+    let mut other = second.borrow()[0].clone();
+    other.id = uuid::Uuid::now_v7();
+    other.name = "second".into();
+    let mut instances = vec![first.borrow()[0].clone(), other];
+    if replacement_first {
+        instances.reverse();
+    }
+    let (_tx, arr) = watch::channel(instances);
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let identified = verified.clone();
+    let categories = verified.clone();
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_identity(
+            move |a| !a.id.is_nil() || *identified.borrow(),
+            |_| Some(Box::new(())),
+        )
+        .with_category_owner(move |a, _| {
+            if a.id.is_nil() && !*categories.borrow() {
+                CategoryMatch::Pending
+            } else {
+                CategoryMatch::Owned
+            }
+        })
+        .with_arr_wait(Duration::ZERO);
+    assert!(health.step().await.unwrap());
+    assert!(*verified.borrow());
+    if !initial {
+        assert!(first_log.0.lock().unwrap().is_empty());
+        let (_, held) = db
+            .health(item.id)
+            .await
+            .unwrap()
+            .expect("keep the skipped owner's file");
+        assert_eq!((held.state, held.repair_attempts), (HealthState::Hidden, 0));
+        assert!(held.next_check.unwrap() > infinidysk_db::now_ms());
+        due(&db, &item).await;
+        assert!(health.step().await.unwrap());
+    }
+    assert!(db.item(item.id).await.unwrap().is_some());
+    assert!(
+        db.item_checks(item.id, 2)
+            .await
+            .unwrap()
+            .iter()
+            .all(|c| c.repair != Repair::Replaced)
+    );
+    assert!(
+        first_log
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("GET /api/v3/history"))
+    );
+}
+
+#[tokio::test]
+async fn a_permanent_discovery_failure_uses_the_same_budget_with_or_without_a_claim() {
+    let (articles, len) = mkv("identity");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    for recorded in [false, true] {
+        let (db, item, job) = import(&server, &articles, len).await;
+        let (_, arr) = fake_sonarr().await;
+        if recorded {
+            db.record_owner(uuid::Uuid::nil(), item.id, Some(7), "/tv/a.mkv", Some(job))
+                .await
+                .unwrap();
+        }
+        let (_tx, settings) = watch::channel(Settings::default());
+        let health = Health::new(db.clone(), client(&server), arr, settings)
+            .unwrap()
+            .with_arr_identity(|_| false, |_| Some(Box::new(())))
+            .with_category_owner(|_, _| CategoryMatch::Failed("wrong app".into()));
+        assert!(health.request_repair(item.id).await.unwrap());
+        for (attempts, expected) in [
+            (1, HealthState::Repairing),
+            (2, HealthState::Repairing),
+            (3, HealthState::ActionNeeded),
+        ] {
+            due(&db, &item).await;
+            assert!(health.step().await.unwrap());
+            let (_, status) = db.health(item.id).await.unwrap().expect("keep the file");
+            assert_eq!(
+                (status.state, status.repair_attempts),
+                (expected, attempts),
+                "recorded={recorded}"
+            );
+        }
     }
 }
