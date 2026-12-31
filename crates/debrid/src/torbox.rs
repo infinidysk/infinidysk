@@ -68,7 +68,7 @@ async fn call<T: DeserializeOwned>(
             if e.success
                 && answer.status == StatusCode::NOT_FOUND
                 && e.error.as_deref() == Some("ITEM_NOT_FOUND")
-                && e.data.is_null() =>
+                && is_empty(&e.data) =>
         {
             api.line.verified();
             Ok(None)
@@ -76,6 +76,16 @@ async fn call<T: DeserializeOwned>(
         Some(e) => Err(refusal(api, &answer, &e)),
         None if answer.status == StatusCode::TOO_MANY_REQUESTS => Err(api.throttled(&answer)),
         None => Err(answer.unexplained()),
+    }
+}
+
+/// Whether an answer holds no data. A real one was seen with an empty object.
+fn is_empty(data: &Value) -> bool {
+    match data {
+        Value::Null => true,
+        Value::Object(fields) => fields.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        _ => false,
     }
 }
 
@@ -584,6 +594,16 @@ mod tests {
             panic!("not failed");
         };
         assert!(!why.contains("placeholder"), "{why}");
+    }
+
+    #[test]
+    fn nothing_comes_in_three_shapes() {
+        assert!([json!(null), json!({}), json!([])].iter().all(is_empty));
+        assert!(
+            ![json!({ "id": 7 }), json!([7]), json!(0)]
+                .iter()
+                .any(is_empty)
+        );
     }
 
     #[test]
