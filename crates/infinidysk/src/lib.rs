@@ -31,6 +31,7 @@ mod rclone_rc;
 mod release_notes;
 pub mod repair;
 pub mod sab;
+pub mod torrents;
 mod ui;
 pub mod update;
 pub mod upgrade;

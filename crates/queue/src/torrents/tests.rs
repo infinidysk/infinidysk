@@ -295,7 +295,10 @@ impl CommittedReader for Reads {
                 assert!(Path::new(path).exists(), "{path}");
             }
             let hosted = self.db.torrent_file(file.item).await.unwrap().unwrap();
-            let path = hosted.path.split('/').map(str::to_owned).collect();
+            // One service lists the top folder and the other does not.
+            let parts: Vec<&str> = hosted.path.split('/').collect();
+            let below = parts.iter().skip(usize::from(parts.len() > 1));
+            let path = below.map(|&part| part.to_owned()).collect();
             let account = self.accounts.get(hosted.account).unwrap();
             let bound = FileRef {
                 hash: hosted.info_hash,
@@ -581,9 +584,16 @@ impl Torrents {
     /// Settles what ended jobs left open, as the worker does in its rounds.
     async fn settle_all(&self) {
         let started = Instant::now();
-        while !self.db.unsettled_torrents().await.unwrap().is_empty() {
+        while !self
+            .db
+            .unsettled_torrents(i64::MAX)
+            .await
+            .unwrap()
+            .is_empty()
+        {
             assert!(started.elapsed() < Duration::from_secs(10), "unsettled");
-            self.settle_ended().await;
+            // A change that was just sent has a minute to be answered.
+            self.settle_ended(i64::MAX).await;
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }

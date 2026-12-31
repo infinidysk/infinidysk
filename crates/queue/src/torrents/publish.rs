@@ -38,7 +38,7 @@ pub struct Committed<'a> {
     /// Whether `/completed-symlinks` lists it too. It does not once the client removed the
     /// job, and then only `path` works.
     pub offered: bool,
-    /// The file an Arr imports instead of a link, such as a STRM.
+    /// The STRM an Arr imports instead of a link.
     pub handoff: Option<&'a str>,
     pub size: u64,
     /// The bytes to read, all of them.
@@ -329,13 +329,13 @@ impl Torrents {
         #[cfg(test)]
         self.crash.at(super::tests::Point::Committed).await;
         self.account(job)?;
-        let files = self.db.torrent_job_files(job.id).await?;
+        let mut files = self.db.torrent_job_files(job.id).await?;
+        let count = files.len();
         let reservation = self.reservation(job.id).await?;
-        let written: HashMap<ItemId, &str> = reservation
-            .outputs
-            .iter()
-            .map(|o| (o.item, o.path.as_str()))
-            .collect();
+        let written: HashMap<ItemId, &ReservedOutput> =
+            reservation.outputs.iter().map(|o| (o.item, o)).collect();
+        // A copy holds the bytes itself.
+        files.retain(|f| written.get(&f.item).is_none_or(|o| o.size.is_none()));
         for at in media::spread(files.len(), 1, 1, READ_BACK) {
             let file = &files[at];
             // Deleted since the commit: nobody will read it.
@@ -348,7 +348,7 @@ impl Torrents {
                 item: file.item,
                 path: &item.path,
                 offered: job.client_visible,
-                handoff: written.get(&file.item).copied(),
+                handoff: written.get(&file.item).map(|o| o.path.as_str()),
                 size: file.size,
                 range: start..file.size.min(start + READ_BACK_BYTES),
             };
@@ -370,7 +370,7 @@ impl Torrents {
         if !self.db.finish_torrent(&job.stamp(), now_ms()).await? {
             return Err(Stop::Stale);
         }
-        tracing::info!(job = %job.id, files = files.len(), "torrent completed");
+        tracing::info!(job = %job.id, files = count, "torrent completed");
         Ok(())
     }
 
@@ -424,9 +424,7 @@ fn published(draft: &Reservation, file: &ReservedFile) -> PublishedFile {
         item: file.item,
         info_hash: draft.hash,
         index: file.index,
-        // As the service spells it, which is what opening the file compares. The torrent's
-        // own path is in the manifest under `index`.
-        path: file.remote_path.join("/"),
+        path: file.source.join("/"),
         remote_id: draft.remote_id.clone(),
         remote_file_id: file.remote_file_id.clone(),
         proof: file.proof.clone(),

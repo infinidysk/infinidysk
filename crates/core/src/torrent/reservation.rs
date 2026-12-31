@@ -52,8 +52,8 @@ pub struct ReservedFile {
     /// Its index in the torrent, when known.
     pub index: Option<u32>,
     pub remote_file_id: String,
-    /// Its path in the remote item.
-    pub remote_path: Vec<String>,
+    /// Its full path in the torrent.
+    pub source: Vec<String>,
     /// What its verification was proved by; empty when it was not read.
     pub proof: String,
 }
@@ -139,7 +139,7 @@ mod tests {
                 size: 200,
                 index: Some(4),
                 remote_file_id: "5".into(),
-                remote_path: vec!["c".into()],
+                source: vec!["c".into()],
                 proof: String::new(),
             }],
             outputs: vec![ReservedOutput {

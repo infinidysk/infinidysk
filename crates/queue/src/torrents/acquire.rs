@@ -295,21 +295,22 @@ impl Torrents {
         };
         let id = RemoteId::from(id);
         self.watched().entry(job.id).or_default().direct = now_ms();
+        // A generation starts with the time of its add. A new item can be unknown for a
+        // moment to the service that just made it.
+        let new = now_ms() - job.generation < ms(self.timing.settle);
+        let service = account.service().title();
         let remote = match account.remote(&id).await {
             Ok(Lookup::Found(remote)) => remote,
+            Err(Error::Unavailable(why)) if new => {
+                return Err(Stop::Wait(self.glance(job), sentence(&why)));
+            }
+            Ok(Lookup::Gone) | Err(Error::Gone) if new => {
+                let why = format!("{service} does not show the new torrent yet.");
+                return Err(Stop::Wait(self.glance(job), why));
+            }
             Ok(Lookup::Gone) | Err(Error::Gone) => {
-                // A generation starts with the time of its add. A new item can be unknown for
-                // a moment to the service that just made it.
-                if now_ms() - job.generation < ms(self.timing.settle) {
-                    let service = account.service().title();
-                    return Err(Stop::Wait(
-                        self.glance(job),
-                        format!("{service} does not show the new torrent yet."),
-                    ));
-                }
                 return Err(Stop::Lost(format!(
-                    "The torrent is no longer in the {} account.",
-                    account.service().title()
+                    "The torrent is no longer in the {service} account."
                 )));
             }
             Err(error) => return Err(self.stop(&error)),
@@ -397,10 +398,12 @@ impl Torrents {
         let encoded = layout.encode();
         let encoded = encoded.map_err(|e| Stop::End(sentence(&e.to_string())))?;
         let ready = matches!(phase(&remote.state), Phase::Ready);
+        let total = choice.fetch.iter().map(|&at| layout.files[at].size).sum();
         let step = TorrentStep {
             manifest: Some(&encoded),
             name: is_unnamed(job).then_some(layout.name.as_str()),
-            total_bytes: Some(choice.fetch.iter().map(|&at| layout.files[at].size).sum()),
+            total_bytes: Some(total),
+            done_bytes: ready.then_some(total),
             ..TorrentStep::to(if ready {
                 TorrentWork::Verifying
             } else {
@@ -480,7 +483,11 @@ impl Torrents {
             }
         };
         self.show(job.id, |live| (live.speed, live.seeds) = (0, 0));
-        self.advance(job, &TorrentStep::to(to), None).await
+        let step = TorrentStep {
+            done_bytes: matches!(to, TorrentWork::Verifying).then_some(job.total_bytes),
+            ..TorrentStep::to(to)
+        };
+        self.advance(job, &step, None).await
     }
 
     /// Rests, unless the download stood still for a day.

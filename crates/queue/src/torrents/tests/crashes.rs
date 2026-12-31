@@ -68,8 +68,13 @@ async fn assert_published_once(rig: &Rig, job: &TorrentJob, strm: bool, case: &s
         "{case}"
     );
     assert_eq!((job.reserved, job.intent), (false, None), "{case}");
+    assert_eq!(job.done_bytes, job.total_bytes, "{case}");
     assert!(
-        rig.db().unsettled_torrents().await.unwrap().is_empty(),
+        rig.db()
+            .unsettled_torrents(i64::MAX)
+            .await
+            .unwrap()
+            .is_empty(),
         "{case}"
     );
 }

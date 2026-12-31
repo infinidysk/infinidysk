@@ -90,7 +90,7 @@ impl Torrents {
                 size: pick.size,
                 index: layout.indexed.then_some(layout.files[pick.at].index),
                 remote_file_id: file.id.as_str().to_owned(),
-                remote_path: file.path.clone(),
+                source: layout.files[pick.at].path.clone(),
                 proof: String::new(),
             });
         }
@@ -148,7 +148,7 @@ impl Torrents {
                 hash,
                 remote: remote.clone().into(),
                 file: file.remote_file_id.clone().into(),
-                path: file.remote_path.clone(),
+                path: below_top(&file.source).to_vec(),
                 size: file.size,
             };
             async move {
@@ -201,6 +201,14 @@ impl Torrents {
             }
         }
     }
+}
+
+/// A file's path without the torrent's top folder, which only one of the services lists. The
+/// account compares the end of the path, and the id and the size.
+fn below_top(path: &[String]) -> &[String] {
+    path.get(1..)
+        .filter(|below| !below.is_empty())
+        .unwrap_or(path)
 }
 
 /// Whether a handoff by `writer` needs the bytes of `file`.

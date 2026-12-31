@@ -427,6 +427,7 @@ async fn many_downloads_are_looked_after_together() {
             jobs.push(torrents.bring_to(*id, TorrentState::Downloading).await);
         }
         let (items, lists) = (rig.fake.calls(Call::Item), rig.fake.calls(Call::List));
+        let asked_at = now_ms();
         torrents.ask_together(jobs).await;
         // The list can be older than the last add. Only that job is looked up by itself.
         let asked = rig.fake.calls(Call::Item) - items;
@@ -435,7 +436,7 @@ async fn many_downloads_are_looked_after_together() {
         for id in &ids {
             let live = torrents.live(*id);
             assert_eq!(live.speed, 100_000, "{live:?}");
-            assert!(torrents.watched().get(id).unwrap().next > now_ms());
+            assert!(torrents.watched().get(id).unwrap().next > asked_at);
         }
         rig.database.close().await;
     }

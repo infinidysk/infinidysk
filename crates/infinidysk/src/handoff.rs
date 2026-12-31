@@ -267,6 +267,29 @@ impl Writer {
         placed.map_err(HandoffError::Failed)?
     }
 
+    /// Whether the STRM at `path` still plays `item`, with a key this server accepts.
+    pub async fn plays(&self, path: &str, item: ItemId) -> Result<(), String> {
+        let c = self.config();
+        let (root, path) = (strm_root(&c), PathBuf::from(path));
+        bounded(
+            &self.busy,
+            FS_TIMEOUT,
+            move |_| {
+                let text = Root::open(&root)
+                    .and_then(|root| root.read_to_string(&path, MAX_STRM_BYTES))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let ids = item.ids_path();
+                let key = infinidysk_webdav::strm_key(&c.strm_key, &ids);
+                let signed = text.contains(&format!("/view/{ids}?downloadKey={key}&"));
+                signed
+                    .then_some(())
+                    .ok_or_else(|| format!("{} does not play the published file", path.display()))
+            },
+            |()| {},
+        )
+        .await
+    }
+
     pub const fn owner(&self) -> (u32, u32) {
         self.owner
     }

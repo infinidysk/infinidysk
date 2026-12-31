@@ -371,7 +371,7 @@ impl Torrents {
     pub async fn run(self: &Arc<Self>) {
         let mut running = JoinSet::new();
         loop {
-            self.settle_ended().await;
+            self.settle_ended(now_ms()).await;
             let idle = self.start_due(&mut running).await;
             tokio::select! {
                 Some(_) = running.join_next() => {}
@@ -381,12 +381,23 @@ impl Torrents {
         }
     }
 
+    /// How long to sleep when no job is due. While every job ended and is settled, only a
+    /// submission or a retry gives work, and both wake the worker.
+    async fn idle(&self) -> Duration {
+        const NOTHING: Duration = Duration::from_hours(1);
+        let unsettled = self.db.unsettled_torrents(i64::MAX).await;
+        let settled = unsettled.is_ok_and(|jobs| jobs.is_empty());
+        let held = self.is_paused() || {
+            let any = infinidysk_db::torrents::TorrentQuery::default();
+            matches!(self.db.torrent_page(&any).await, Ok((_, 0)))
+        };
+        if settled && held { NOTHING } else { POLL }
+    }
+
     /// Starts tasks for due jobs as far as there is room. Returns how long nothing is due.
     async fn start_due(self: &Arc<Self>, running: &mut JoinSet<()>) -> Duration {
-        /// While no job is unfinished, only a submission or a retry gives work.
-        const NOTHING: Duration = Duration::from_hours(1);
         if self.is_paused() {
-            return NOTHING;
+            return self.idle().await;
         }
         let now = now_ms();
         let due = match self.db.due_torrents(now, SCAN).await {
@@ -396,15 +407,10 @@ impl Torrents {
                 return POLL;
             }
         };
-        let mut idle = POLL;
         if due.is_empty() {
-            let any = infinidysk_db::torrents::TorrentQuery::default();
-            if matches!(self.db.torrent_page(&any).await, Ok((_, 0)))
-                && matches!(self.db.unsettled_torrents().await.as_deref(), Ok([]))
-            {
-                return NOTHING;
-            }
+            return self.idle().await;
         }
+        let mut idle = POLL;
         let mut polls: HashMap<Uuid, Vec<TorrentJob>> = HashMap::new();
         for job in due {
             let watched = self.watched().get(&job.id).copied().unwrap_or_default();
@@ -594,24 +600,20 @@ impl Torrents {
     /// Asks about the job again later: often at first, seldom once it is old.
     fn rest(&self, job: &TorrentJob) {
         let now = now_ms();
-        let after = if job.state == TorrentState::Verifying {
-            self.timing.glance
-        } else {
-            match (now - job.generation) / 1000 {
-                ..20 => self.timing.glance,
-                20..120 => POLL,
-                120..600 => Duration::from_secs(15),
-                600..21_600 => Duration::from_mins(1),
-                _ => Duration::from_mins(5),
-            }
+        let after = match (now - job.generation) / 1000 {
+            ..20 => self.timing.glance,
+            20..120 => POLL,
+            120..600 => Duration::from_secs(15),
+            600..21_600 => Duration::from_mins(1),
+            _ => Duration::from_mins(5),
         };
         self.watched().entry(job.id).or_default().next = now.saturating_add(ms(after));
     }
 
     /// Finishes what jobs that ended left open: outputs of a cancelled publication, and
-    /// changes at a service whose outcome is unknown.
-    async fn settle_ended(&self) {
-        let jobs = match self.db.unsettled_torrents().await {
+    /// changes at a service whose outcome is unknown. `due` is the time to go by.
+    async fn settle_ended(&self, due: i64) {
+        let jobs = match self.db.unsettled_torrents(due).await {
             Ok(jobs) => jobs,
             Err(error) => {
                 tracing::warn!(reason = %error, "could not read the ended torrent jobs");
