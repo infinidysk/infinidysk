@@ -139,6 +139,94 @@ async fn a_hold_follows_what_the_arr_did() {
     }
 }
 
+/// A link puts the records right: one owner has the id of a library file, at its path.
+#[tokio::test]
+async fn a_link_decides_whose_a_library_file_is() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let tv = category(db, "tv").await;
+        let (entry, items) = nzb_download(db, &tv, "One").await;
+        let (_, others) = nzb_download(db, &tv, "Two").await;
+        let (arr, one, two) = (Uuid::now_v7(), items[1].id, others[1].id);
+        db.record_owner(arr, one, Some(2), "/tv/a.mkv", Some(entry.id))
+            .await
+            .expect("own");
+        db.record_owner(arr, two, Some(77), "/tv/a.mkv", None)
+            .await
+            .expect("own");
+        let link = async |item, file| {
+            db.link_owner(arr, item, file, "/tv/b.mkv", None)
+                .await
+                .expect("link")
+        };
+        assert!(link(one, 77).await);
+        let first = owner(db, arr, one).await;
+        assert_eq!((first.file_id, &*first.path), (Some(77), "/tv/b.mkv"));
+        let kept = db.owner_jobs(one).await.expect("query");
+        assert_eq!(kept, [(arr, entry.id)], "what is known of it stays");
+        let second = owner(db, arr, two).await;
+        assert_eq!((second.file_id, &*second.path), (None, "/tv/a.mkv"));
+        // Another Arr has ids of its own.
+        let other = Uuid::now_v7();
+        db.record_owner(other, two, Some(77), "/tv/c.mkv", None)
+            .await
+            .expect("own");
+        assert!(link(one, 78).await);
+        assert_eq!(owner(db, other, two).await.file_id, Some(77));
+        // While a conversion waits for the new id of a file, only that may give it one.
+        db.move_owner(arr, two, None, "/tv/a.mkv", "/tv/b.mkv", true)
+            .await
+            .expect("move");
+        assert!(!link(one, 79).await);
+        assert_eq!(owner(db, arr, one).await.file_id, Some(78));
+        f.close().await;
+    }
+}
+
+/// Owners that left the settings go from the torrent files another Arr has, and from no other
+/// file.
+#[tokio::test]
+async fn an_arr_that_is_gone_loses_the_torrent_files_of_another() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let tv = category(db, "tv").await;
+        let (_, items) = nzb_download(db, &tv, "Usenet").await;
+        let new = torrent(Some(Uuid::now_v7()), Uuid::now_v7(), 1, 1000);
+        let (_, out) = completed(db, &new, "New", &["a.mkv", "b.mkv"]).await;
+        let (shared, lone) = (out.hosted()[0], out.hosted()[1]);
+        let (arr, off, gone) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        for (instance, item) in [
+            (arr, shared),
+            (off, shared),
+            (gone, shared),
+            (gone, lone),
+            (arr, items[1].id),
+            (gone, items[1].id),
+        ] {
+            db.record_owner(instance, item, Some(1), "/tv/a.mkv", None)
+                .await
+                .expect("own");
+        }
+        let known = [arr, off].into();
+        for forgotten in [1, 0] {
+            let done = db.forget_gone_owners(arr, &known).await;
+            assert_eq!(done.expect("forget"), forgotten);
+        }
+        let owners = async |item| {
+            let owners = db.owner_instances(item).await.expect("query");
+            owners
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(owners(shared).await, [arr, off].into());
+        assert_eq!(owners(lone).await, [gone].into(), "nobody else has it");
+        assert_eq!(owners(items[1].id).await, [arr, gone].into());
+        let state = db.torrent_file(shared).await.expect("query").expect("file");
+        assert_eq!(state.handoff, HandoffState::Imported);
+        f.close().await;
+    }
+}
+
 /// An event names a file by its id, and by its path where the owner has none.
 #[tokio::test]
 async fn owners_are_found_by_file_and_path() {

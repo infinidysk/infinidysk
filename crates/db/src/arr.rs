@@ -261,9 +261,7 @@ impl Db {
     }
 
     /// Backfill an owner from inventory. Unlike an import notification, an
-    /// earlier listing cannot replace an owner or take a pending rescan's id. What the Arr
-    /// instances `gone`, which are no longer in the settings, still own of the item goes with
-    /// it: nothing else would ever end that.
+    /// earlier listing cannot replace an owner or take a pending rescan's id.
     pub async fn adopt_owner(
         &self,
         instance: Uuid,
@@ -271,7 +269,6 @@ impl Db {
         file_id: i64,
         path: &str,
         job: Option<JobId>,
-        gone: &[Uuid],
     ) -> Result<bool, Error> {
         let sql = "INSERT INTO arr_owners (instance_id, item_id, file_id, path, job_id) \
                    SELECT $1, $2, $3, $4, $5 \
@@ -292,20 +289,110 @@ impl Db {
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-            if inserted > 0 {
-                for instance in gone {
-                    sqlx::query("DELETE FROM arr_owners WHERE instance_id = $1 AND item_id = $2")
-                        .bind(instance)
-                        .bind(item.0)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-            }
             follow_owner!(tx, item.0);
             tx.commit().await?;
             inserted
         });
         Ok(inserted > 0)
+    }
+
+    /// Records that library file `file_id` of Arr `instance` at `path` is `item`, as its link
+    /// leads there, whatever was recorded before. Another owner that had the id stays without
+    /// one. `false`, changing nothing, while a conversion waits to restore one of them.
+    pub async fn link_owner(
+        &self,
+        instance: Uuid,
+        item: ItemId,
+        file_id: i64,
+        path: &str,
+        job: Option<JobId>,
+    ) -> Result<bool, Error> {
+        const HOLDERS: &str =
+            "SELECT item_id FROM arr_owners WHERE instance_id = $1 AND file_id = $2";
+        const PENDING: &str = "SELECT 1 FROM arr_owners WHERE instance_id = $1 AND remap_pending \
+             AND (file_id = $2 OR item_id = $3 OR path = $4) LIMIT 1";
+        const CLEAR: &str = "UPDATE arr_owners SET file_id = NULL \
+             WHERE instance_id = $1 AND file_id = $2 AND item_id <> $3";
+        const LINK: &str = "INSERT INTO arr_owners (instance_id, item_id, file_id, path, job_id) \
+             VALUES ($1, $3, $2, $4, $5) ON CONFLICT (instance_id, item_id) DO UPDATE \
+             SET file_id = excluded.file_id, path = excluded.path, \
+             job_id = COALESCE(excluded.job_id, arr_owners.job_id)";
+        Ok(on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let holders: Vec<Uuid> = sqlx::query_scalar(HOLDERS)
+                .bind(instance)
+                .bind(file_id)
+                .fetch_all(&mut *tx)
+                .await?;
+            let mut items: std::collections::BTreeSet<Uuid> = holders.into_iter().collect();
+            items.insert(item.0);
+            lock_owned!(self, tx, &items);
+            let pending: Option<i32> = sqlx::query_scalar(PENDING)
+                .bind(instance)
+                .bind(file_id)
+                .bind(item.0)
+                .bind(path)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if pending.is_some() {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            sqlx::query(CLEAR)
+                .bind(instance)
+                .bind(file_id)
+                .bind(item.0)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(LINK)
+                .bind(instance)
+                .bind(file_id)
+                .bind(item.0)
+                .bind(path)
+                .bind(job.map(|j| j.0))
+                .execute(&mut *tx)
+                .await?;
+            follow_owner!(tx, item.0);
+            tx.commit().await?;
+            true
+        }))
+    }
+
+    /// Forgets what Arr instances that are none of `known` still own of the torrent files
+    /// Arr `instance` owns: nothing else would ever end that, and the cleanup of such a file
+    /// waits for every owner. Returns how many it forgot.
+    pub async fn forget_gone_owners(
+        &self,
+        instance: Uuid,
+        known: &std::collections::HashSet<Uuid>,
+    ) -> Result<usize, Error> {
+        const OTHERS: &str = "SELECT o.item_id, o.instance_id FROM arr_owners o \
+             JOIN torrent_files f ON f.item_id = o.item_id \
+             JOIN arr_owners m ON m.item_id = o.item_id AND m.instance_id = $1 \
+             WHERE o.instance_id <> $1 ORDER BY o.item_id";
+        const FORGET: &str = "DELETE FROM arr_owners WHERE item_id = $1 AND instance_id = $2 \
+             AND EXISTS (SELECT 1 FROM arr_owners m WHERE m.item_id = $1 AND m.instance_id = $3)";
+        let mut gone: Vec<(Uuid, Uuid)> =
+            on!(self, pool => sqlx::query_as(OTHERS).bind(instance).fetch_all(pool).await?);
+        gone.retain(|(_, other)| !known.contains(other));
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let items: std::collections::BTreeSet<Uuid> = gone.iter().map(|(item, _)| *item).collect();
+            lock_owned!(self, tx, &items);
+            for (item, other) in &gone {
+                sqlx::query(FORGET)
+                    .bind(item)
+                    .bind(other)
+                    .bind(instance)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+        });
+        Ok(gone.len())
     }
 
     /// Record a library pointer and retire only the previous claim at that path.

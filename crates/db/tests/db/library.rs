@@ -227,7 +227,7 @@ pub(super) async fn conversion_rollback(db: &Db, url: &str) {
     let (old, candidate) = (stale.id, earlier.id);
     db.insert(&[stale, earlier], &[]).await.expect("insert");
     assert!(
-        db.adopt_owner(arr, old, 10, &row.target, None, &[])
+        db.adopt_owner(arr, old, 10, &row.target, None)
             .await
             .expect("adopt")
     );
@@ -258,7 +258,7 @@ pub(super) async fn conversion_rollback(db: &Db, url: &str) {
         }
         assert!(!db.refile_owner(arr, stale, 11).await.expect("refile"));
         assert!(
-            !db.adopt_owner(arr, candidate, 11, &row.target, None, &[])
+            !db.adopt_owner(arr, candidate, 11, &row.target, None)
                 .await
                 .expect("backfill")
         );

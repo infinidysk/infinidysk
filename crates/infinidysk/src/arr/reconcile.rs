@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::protect::Pointer;
 use super::webhook::{Proof, Unproved};
 use super::{ArrBinding, Discovery, downloads, item_at};
 use crate::library;
@@ -68,6 +69,9 @@ impl From<&HeldFile> for ArrOwner {
     }
 }
 
+/// The items library links lead to, each with its file.
+pub(super) type Linked = HashMap<ItemId, LibraryFile>;
+
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Delete(Vec<ArrOwner>),
@@ -75,8 +79,8 @@ enum Verdict {
 }
 
 /// Owned files absent from the library: neither their file id nor their path is in it. A path
-/// whose file is one of `taken` is another owner's now, so it stands for none whose own file
-/// went.
+/// whose file is one of `taken`, see [`Discovery::taken`], is another owner's, so it stands for
+/// no other.
 fn missing(owners: &[ArrOwner], files: &[LibraryFile], taken: &HashSet<i64>) -> Vec<ArrOwner> {
     let ids: HashSet<i64> = files.iter().map(|f| f.id).collect();
     let paths: HashMap<&str, i64> = files.iter().map(|f| (f.path.as_str(), f.id)).collect();
@@ -86,7 +90,7 @@ fn missing(owners: &[ArrOwner], files: &[LibraryFile], taken: &HashSet<i64>) -> 
             !o.file_id.is_some_and(|id| ids.contains(&id))
                 && paths
                     .get(o.path.as_str())
-                    .is_none_or(|now| o.file_id.is_some() && taken.contains(now))
+                    .is_none_or(|now| taken.contains(now))
         })
         .cloned()
         .collect()
@@ -411,21 +415,34 @@ impl Discovery {
             // The unreadable pointer might lead to an item whose file moved.
             return Ok(false);
         }
+        self.forget_gone(db, arr).await.map_err(|e| e.to_string())?;
         // A pending owner still reserves its file and item during adoption.
         // Only the conversion can settle it, even if the rescan lists no file.
         owners.retain(|o| !o.remap_pending);
         let protects = self.protects(db, arr).await.map_err(|e| e.to_string())?;
         if owners.is_empty() {
-            self.settle_reconciled(db, arr, protects).await?;
+            // An empty list proves nothing about what is held.
+            if protects && !files.is_empty() {
+                let linked = self.linked(db, arr, &files, &[]).await?;
+                self.settle_reconciled(db, arr, linked).await?;
+            }
             return Ok(true);
         }
         if files.is_empty() {
             return Err("it listed no files".to_owned());
         }
-        let taken = self
-            .taken(db, arr, protects)
-            .await
-            .map_err(|e| e.to_string())?;
+        let taken = self.taken(db, arr, &files, protects).await?;
+        let mut linked = None;
+        if protects {
+            let gone = missing(&owners, &files, &taken);
+            linked = self.linked(db, arr, &files, &gone).await?;
+            let Some(linked) = &linked else {
+                return Ok(false);
+            };
+            self.put_right(db, arr, &mut owners, &gone, linked)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         // Each kind by itself: many hosted files must not make a loss of Usenet files small.
         let hosted = db.hosted_owned(arr.id).await.map_err(|e| e.to_string())?;
         let (hosted, usenet): (Vec<ArrOwner>, Vec<ArrOwner>) =
@@ -449,7 +466,7 @@ impl Discovery {
                 }
             }
         }
-        self.settle_reconciled(db, arr, protects).await?;
+        self.settle_reconciled(db, arr, linked).await?;
         if held.is_empty() {
             self.set_held(arr.id, None).await?;
             return Ok(true);
@@ -477,30 +494,129 @@ impl Discovery {
         Ok(true)
     }
 
-    /// Ends the holds of `arr` that this look at its library settles.
-    async fn settle_reconciled(&self, db: &Db, arr: &Arr, protects: bool) -> Result<(), String> {
-        if !protects {
-            return Ok(());
+    /// Forgets the owners that left the settings, of the torrent files `arr` has. One that was
+    /// only switched off keeps its own.
+    async fn forget_gone(&self, db: &Db, arr: &Arr) -> Result<(), infinidysk_db::Error> {
+        let store = self.config.read().await;
+        let arrs = &store.settings().arr_instances;
+        let known: HashSet<Uuid> = arrs.iter().map(|a| a.id).collect();
+        drop(store);
+        let _writing = db.write_permit().await;
+        let forgotten = db.forget_gone_owners(arr.id, &known).await?;
+        if forgotten > 0 {
+            tracing::info!(arr = %arr.name, files = forgotten, "took over torrent files of an Arr that is no longer in the settings");
         }
-        self.settle_every(db, arr)
+        Ok(())
+    }
+
+    /// Ends the holds of `arr` that this look at its library settles. `None` when it lets go of
+    /// nothing in two steps.
+    async fn settle_reconciled(
+        &self,
+        db: &Db,
+        arr: &Arr,
+        linked: Option<Linked>,
+    ) -> Result<(), String> {
+        let Some(linked) = linked else {
+            return Ok(());
+        };
+        self.settle_every(db, arr, Some(linked))
             .await
             .map(drop)
             .map_err(|failure| failure.to_string())
     }
 
-    /// The ids of the library files of `arr` that are ours now, also of those just adopted.
-    /// None for an Arr that can get no torrents: its rules stay as they were released.
+    /// The items the library links of `arr` lead to, each with its file. Empty, and nothing is
+    /// read, while nothing is `gone` and no hold needs to know. `None` when a link or a library
+    /// folder cannot be read now: that is no reason to let go of anything.
+    async fn linked(
+        &self,
+        db: &Db,
+        arr: &Arr,
+        files: &[LibraryFile],
+        gone: &[ArrOwner],
+    ) -> Result<Option<Linked>, String> {
+        let holds = db.replacement_holds(None, Some(arr.id)).await;
+        let holds = holds.map_err(|e| e.to_string())?;
+        if gone.is_empty() && holds.iter().all(|hold| !hold.media.is_empty()) {
+            return Ok(Some(Linked::new()));
+        }
+        let settings = self.config.read().await.settings().clone();
+        let dirs = &settings.imports.library_dirs;
+        let candidates = files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| Some((i, library::local(dirs, &f.path)?)))
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return Ok(Some(Linked::new()));
+        }
+        let (linked, unreadable) = self.read_links(&settings, candidates, true).await?;
+        let linked = linked.into_iter().map(|(i, item)| (item, files[i].clone()));
+        Ok((unreadable == 0).then(|| linked.collect()))
+    }
+
+    /// Records the library files that lead to `gone` owners, whose own file id and path the
+    /// Arr no longer lists: the Arr found the file again under another name, or our record
+    /// was wrong.
+    async fn put_right(
+        &self,
+        db: &Db,
+        arr: &Arr,
+        owners: &mut [ArrOwner],
+        gone: &[ArrOwner],
+        linked: &Linked,
+    ) -> Result<(), infinidysk_db::Error> {
+        for owner in owners.iter_mut().filter(|owner| gone.contains(owner)) {
+            let Some(file) = linked.get(&owner.item) else {
+                continue;
+            };
+            // An import of this file that waits to be confirmed says whose it is.
+            let _writing = db.write_permit().await;
+            if !self.is_disputed(arr.id, file.id)
+                && db
+                    .link_owner(arr.id, owner.item, file.id, &file.path, None)
+                    .await?
+            {
+                tracing::info!(arr = %arr.name, item = %owner.item, "found a file of the Arr again by its library link");
+            }
+            (owner.file_id, owner.path) = (Some(file.id), file.path.clone());
+        }
+        Ok(())
+    }
+
+    /// The ids of those of `files` whose path several owners name, and whose link leads to the
+    /// one that has the id. Without the link nobody knows which of them it is: a record can
+    /// have taken the id of a file that is another's. None for an Arr that can get no torrents:
+    /// its rules stay as they were released.
     async fn taken(
         &self,
         db: &Db,
         arr: &Arr,
+        files: &[LibraryFile],
         protects: bool,
-    ) -> Result<HashSet<i64>, infinidysk_db::Error> {
+    ) -> Result<HashSet<i64>, String> {
+        let mut taken = HashSet::new();
         if !protects {
-            return Ok(HashSet::new());
+            return Ok(taken);
         }
-        let owners = db.owners(arr.id).await?;
-        Ok(owners.into_iter().filter_map(|o| o.file_id).collect())
+        let mut at: HashMap<String, Vec<ArrOwner>> = HashMap::new();
+        for owner in db.owners(arr.id).await.map_err(|e| e.to_string())? {
+            at.entry(owner.path.clone()).or_default().push(owner);
+        }
+        let links = self.links(db).await;
+        for file in files {
+            let Some(owners) = at.get(&file.path).filter(|owners| owners.len() > 1) else {
+                continue;
+            };
+            if let Some(owner) = owners.iter().find(|o| o.file_id == Some(file.id))
+                && links.at(&file.path).await.map_err(|e| e.to_string())?
+                    == Pointer::Leads(owner.item)
+            {
+                taken.insert(file.id);
+            }
+        }
+        Ok(taken)
     }
 
     /// Records `arr` as the owner of library files it imported from us before owners were
@@ -559,7 +675,7 @@ impl Discovery {
                 }
                 let _writing = db.write_permit().await;
                 if db
-                    .adopt_owner(arr.id, item.id, file_id, &import.imported, job, &[])
+                    .adopt_owner(arr.id, item.id, file_id, &import.imported, job)
                     .await
                     .map_err(|e| e.to_string())?
                 {
@@ -772,7 +888,10 @@ impl Discovery {
             {
                 continue;
             }
-            if adopt_link(db, arr, &item, made, &files[i], &arrs)
+            let file = &files[i];
+            let _writing = db.write_permit().await;
+            if db
+                .adopt_owner(arr.id, id, file.id, &file.path, made)
                 .await
                 .map_err(|e| e.to_string())?
             {
@@ -847,13 +966,13 @@ impl Discovery {
         let reviewed: Vec<ArrOwner> = held.files.iter().map(ArrOwner::from).collect();
         let db = self.queue.db();
         let protects = self.protects(db, &arr).await.map_err(|e| e.to_string())?;
-        let taken = self
-            .taken(db, &arr, protects)
-            .await
-            .map_err(|e| e.to_string())?;
-        let gone = missing(&reviewed, &files, &taken);
+        let taken = self.taken(db, &arr, &files, protects).await?;
+        let mut gone = missing(&reviewed, &files, &taken);
         let deleted = if protects {
-            self.let_go(db, &arr, &gone).await?
+            let linked = self.linked(db, &arr, &files, &gone).await?;
+            let linked = linked.ok_or("a library link cannot be read now")?;
+            gone.retain(|owner| !linked.contains_key(&owner.item));
+            self.let_go(db, &arr, &gone, linked).await?
         } else {
             forget(db, &arr, &gone).await.map_err(|e| e.to_string())?
         };
@@ -866,13 +985,19 @@ impl Discovery {
     /// replacement is proved.
     // ponytail: asks the Arr's history once for each file; read it once for all if somebody
     // ever confirms thousands.
-    async fn let_go(&self, db: &Db, arr: &Arr, gone: &[ArrOwner]) -> Result<usize, String> {
+    async fn let_go(
+        &self,
+        db: &Db,
+        arr: &Arr,
+        gone: &[ArrOwner],
+        linked: Linked,
+    ) -> Result<usize, String> {
         for owner in gone {
             self.hold_missing(db, arr, owner)
                 .await
                 .map_err(|failure| failure.to_string())?;
         }
-        if let Err(reason) = self.settle_reconciled(db, arr, true).await {
+        if let Err(reason) = self.settle_reconciled(db, arr, Some(linked)).await {
             tracing::warn!(arr = %arr.name, reason, "could not check what replaces the files the Arr no longer has; looking again later");
         }
         let items: BTreeSet<ItemId> = gone.iter().map(|owner| owner.item).collect();
@@ -934,27 +1059,6 @@ async fn carried_over(
         job.origin == TorrentOrigin::Library
             || job.arr_instance.is_some_and(|arr| !arrs.contains(&arr))
     }))
-}
-
-/// Records `arr` as the owner of `item`, made by `job`, because its library file `file` leads
-/// there. A torrent file loses its owners that are none of `arrs`: they never let it go, and
-/// its cleanup waits for every owner.
-pub(super) async fn adopt_link(
-    db: &Db,
-    arr: &Arr,
-    item: &Item,
-    job: Option<JobId>,
-    file: &LibraryFile,
-    arrs: &HashSet<Uuid>,
-) -> Result<bool, infinidysk_db::Error> {
-    let mut gone = Vec::new();
-    if item.kind == ItemKind::TorrentFile {
-        gone = db.owner_instances(item.id).await?;
-        gone.retain(|owner| !arrs.contains(owner));
-    }
-    let _writing = db.write_permit().await;
-    db.adopt_owner(arr.id, item.id, file.id, &file.path, job, &gone)
-        .await
 }
 
 /// Where `dropped`, a file under the Arr's completed-downloads folder wherever it

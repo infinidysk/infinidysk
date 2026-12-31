@@ -12,7 +12,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, PoisonError};
 
-use infinidysk_arr::inventory::LibraryFile;
 use infinidysk_arr::library::Holder;
 use infinidysk_arr::webhook::{File, Media};
 use infinidysk_arr::{self as arr, Arr, Profile, library as arr_library, queue as arr_queue};
@@ -21,7 +20,7 @@ use infinidysk_db::{ArrOwner, Db, HELD_BY_REPAIR, OwnedFile, ReplacementHold, Su
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use super::reconcile::{adopt_link, made_by};
+use super::reconcile::{Linked, made_by};
 use super::webhook::Failure;
 use super::{Discovery, MISSING, UPGRADE, downloads};
 use crate::config::Settings;
@@ -67,11 +66,6 @@ impl Links<'_> {
         });
         read.await.map_err(|e| Failure::Retry(e.to_string()))
     }
-
-    /// The Arrs of the settings.
-    fn arrs(&self) -> HashSet<Uuid> {
-        self.settings.arr_instances.iter().map(|a| a.id).collect()
-    }
 }
 
 /// How one episode or movie is covered now.
@@ -93,6 +87,7 @@ enum Cover {
 struct InFlight {
     media: HashSet<(&'static str, i64)>,
     any: bool,
+    linked: Option<Linked>,
 }
 
 /// The kind of media one file of `arr` covers. Albums and books have several files, which
@@ -272,13 +267,19 @@ impl Discovery {
         }
     }
 
-    /// Looks at every hold of `arr`; returns how many are left.
-    pub(super) async fn settle_every(&self, db: &Db, arr: &Arr) -> Result<usize, Failure> {
+    /// Looks at every hold of `arr`; returns how many are left. `linked` is what its library
+    /// links lead to, where the caller read them.
+    pub(super) async fn settle_every(
+        &self,
+        db: &Db,
+        arr: &Arr,
+        linked: Option<Linked>,
+    ) -> Result<usize, Failure> {
         let holds = db.replacement_holds(None, Some(arr.id)).await?;
         if holds.is_empty() {
             return Ok(0);
         }
-        let flight = self.in_flight(arr).await?;
+        let flight = self.in_flight(arr, linked).await?;
         self.settle_holds(arr, &holds, flight.as_ref(), &self.links(db).await)
             .await
     }
@@ -329,9 +330,20 @@ impl Discovery {
         let db = links.db;
         let unseen = || self.unseen.lock().unwrap_or_else(PoisonError::into_inner);
         unseen().remove(&hold.id);
+        // Without an episode or movie to ask for, only the links tell that the Arr has the file
+        // after all.
+        if hold.media.is_empty()
+            && let Some(file) = flight.and_then(|flight| flight.linked.as_ref()?.get(&hold.item))
+        {
+            let _writing = db.write_permit().await;
+            let (id, path) = (file.id, &file.path);
+            return Ok(!self.is_disputed(arr.id, id)
+                && db.link_owner(arr.id, hold.item, id, path, None).await?
+                && db.end_idle_hold(hold).await?);
+        }
         // Without a word why the file went, it was removed unless something may replace it.
-        let removed = hold.reason == MISSING
-            && flight.is_some_and(|flight| flight.nothing_for(&hold.kind, &hold.media));
+        let removed =
+            hold.reason == MISSING && flight.is_some_and(|flight| flight.nothing_for(hold));
         if hold.media.is_empty() && !removed {
             return Ok(false);
         }
@@ -396,48 +408,54 @@ impl Discovery {
             Some(Holder::NoMedia) => return Ok(Cover::Gone),
             None => return Ok(Cover::Unproved("the Arr was not asked")),
         };
-        if hold.file_id == Some(file) {
-            return Ok(Cover::Old);
-        }
         let which = OwnedFile::File {
             id: file,
             path: path.clone(),
         };
         let owners = db.owners_named(arr.id, &which).await?;
-        if let Some((owner, _)) = owners.iter().find(|(o, _)| o.file_id == Some(file)) {
-            return Ok(if owner.item == hold.item {
+        let recorded = owners.iter().find(|(o, _)| o.file_id == Some(file));
+        let recorded = recorded.map(|(owner, _)| owner.item);
+        let ours = |item| {
+            if item == hold.item {
                 Cover::Old
             } else {
-                Cover::Ours(owner.item, file)
-            });
-        }
-        // A file of another client, or one somebody added by hand. Only a path that can be
-        // read here proves it is there and does not lead to us.
-        match links.at(path).await? {
-            Pointer::Leads(_) if self.is_disputed(arr.id, file) => {
+                Cover::Ours(item, file)
+            }
+        };
+        // Where the link can be seen it comes first. An event can be lost, the Arr can lose its
+        // record of a file and find it again, and our record can name another file: none of
+        // that may cost the file the library entry leads to.
+        match (links.at(path).await?, recorded) {
+            (Pointer::Leads(item), Some(recorded)) if item == recorded => return Ok(ours(item)),
+            (Pointer::Leads(_), _) if self.is_disputed(arr.id, file) => {
                 return Ok(Cover::Unproved("its import is not confirmed yet"));
             }
-            // The event was lost, or the Arr lost its record of the file and found it again.
-            // The link proves more than both.
-            Pointer::Leads(item) => {
+            (Pointer::Leads(item), _) => {
                 let Some(item) = db.item(item).await? else {
                     return Ok(Cover::Unproved("the new file leads to nothing"));
                 };
-                let file = LibraryFile {
-                    id: file,
-                    path: path.clone(),
-                };
                 let made = made_by(db, &item).await?;
-                adopt_link(db, arr, &item, made, &file, &links.arrs()).await?;
-                return Ok(if item.id == hold.item {
-                    Cover::Old
+                let _writing = db.write_permit().await;
+                let linked = db.link_owner(arr.id, item.id, file, path, made).await?;
+                return Ok(if linked {
+                    ours(item.id)
                 } else {
-                    Cover::Ours(item.id, file.id)
+                    Cover::Unproved("the library is being converted")
                 });
             }
-            Pointer::Unmapped => return Ok(Cover::Unproved(UNSEEN)),
-            Pointer::Unreadable => return Ok(Cover::Unproved("the new file cannot be read")),
-            Pointer::Foreign => {}
+            // It may lead to the held file as well.
+            (Pointer::Unreadable, _) => {
+                return Ok(Cover::Unproved("the new file cannot be read"));
+            }
+            // No link shows more than the records: there is no library folder here, or the Arr
+            // copied the file.
+            (Pointer::Unmapped | Pointer::Foreign, _) if hold.file_id == Some(file) => {
+                return Ok(Cover::Old);
+            }
+            (Pointer::Unmapped | Pointer::Foreign, Some(recorded)) => return Ok(ours(recorded)),
+            (Pointer::Unmapped, None) => return Ok(Cover::Unproved(UNSEEN)),
+            // A file of another client, or one somebody added by hand.
+            (Pointer::Foreign, None) => {}
         }
         let import = arr::import_of(&self.http, arr, &hold.kind, media, file, path).await?;
         let ours = match import {
@@ -484,7 +502,7 @@ impl Discovery {
     pub(super) async fn settle_all(&self, arrs: &[&Arr]) {
         let db = self.queue.db();
         for arr in arrs {
-            match self.settle_every(db, arr).await {
+            match self.settle_every(db, arr, None).await {
                 Ok(0) => {}
                 Ok(left) => {
                     tracing::debug!(arr = %arr.name, files = left, "files wait for the proof of their replacement");
@@ -497,24 +515,30 @@ impl Discovery {
     }
 
     /// What `arr` still works on; `None` when its queue is too long to read in full.
-    async fn in_flight(&self, arr: &Arr) -> Result<Option<InFlight>, arr::Error> {
+    async fn in_flight(
+        &self,
+        arr: &Arr,
+        linked: Option<Linked>,
+    ) -> Result<Option<InFlight>, arr::Error> {
         let queue = arr_queue::queue(&self.http, arr).await?;
         Ok(queue.completeness.is_complete().then(|| InFlight {
             any: !queue.entries.is_empty(),
             media: queue.entries.into_iter().flat_map(|e| e.media).collect(),
+            linked,
         }))
     }
 }
 
 impl InFlight {
-    /// Whether nothing on its way can be for `media`.
-    fn nothing_for(&self, kind: &str, media: &[i64]) -> bool {
-        if media.is_empty() {
-            return !self.any;
+    /// Whether nothing on its way can be for what `hold` keeps. Without an episode or movie
+    /// that takes a look at the library links as well, see `settle_hold`.
+    fn nothing_for(&self, hold: &ReplacementHold) -> bool {
+        if hold.media.is_empty() {
+            return !self.any && self.linked.is_some();
         }
         !self
             .media
             .iter()
-            .any(|(k, id)| *k == kind && media.contains(id))
+            .any(|(kind, id)| *kind == hold.kind && hold.media.contains(id))
     }
 }
