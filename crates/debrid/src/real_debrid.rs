@@ -10,7 +10,7 @@ use reqwest::header::HeaderName;
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::Number;
+use serde_json::{Map, Number, Value};
 
 use crate::api::{Answer, Api, Rates, count, unix};
 use crate::error::Error;
@@ -62,6 +62,8 @@ const DENIED: &str =
 const BLOCKED: &str = "Real-Debrid refused this torrent. It blocks some torrents for good, and it \
                        pauses an account for some minutes after many adds.";
 
+const FIREWALL: &str = "Real-Debrid's firewall refused the request";
+
 /// An error answer. `error` is a slug for programs, so it is never shown to anyone.
 #[derive(Deserialize)]
 struct Problem {
@@ -88,9 +90,14 @@ fn settled(api: Api<'_>, answer: Answer) -> Result<Answer, Error> {
 
 /// The error behind a status that means the same with or without an explanation.
 fn by_status(api: Api<'_>, answer: &Answer) -> Error {
+    // Any other call can get a 451 only from the firewall.
+    let torrent = ["torrents/add", "torrents/selectFiles", "unrestrict/"];
     match answer.status.as_u16() {
         429 => api.throttled(answer),
-        451 => Error::Refused(BLOCKED.to_owned()),
+        451 if torrent.iter().any(|path| answer.path.starts_with(path)) => {
+            Error::Refused(BLOCKED.to_owned())
+        }
+        451 => Error::unavailable(FIREWALL),
         509 => Error::Busy,
         _ => answer.unexplained(),
     }
@@ -103,6 +110,7 @@ fn refusal(api: Api<'_>, answer: &Answer, problem: &Problem) -> Error {
     let failing = |why: &str| Error::unavailable(why);
     match problem.error_code {
         Some(8 | 10..=13) => Error::Unauthorized,
+        Some(9) if answer.status == StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS => failing(FIREWALL),
         Some(9) => plan(DENIED),
         Some(20) => plan("Real-Debrid allows this only with a premium account."),
         Some(14) => plan("Real-Debrid has locked this account."),
@@ -273,6 +281,15 @@ pub(crate) async fn lookup(api: Api<'_>, id: &RemoteId) -> Result<Lookup, Error>
     Ok(item.map_or(Lookup::Gone, |(remote, _)| Lookup::Found(remote)))
 }
 
+/// An empty page has no content, whatever the total says. One client also saw an empty object.
+fn items(answer: &Answer) -> Result<Vec<Item>, Error> {
+    let nothing = answer.json::<Map<String, Value>>();
+    if answer.status == StatusCode::NO_CONTENT || nothing.is_some_and(|fields| fields.is_empty()) {
+        return Ok(Vec::new());
+    }
+    read(answer)
+}
+
 /// Items `offset..` of the list, at most `limit`, and the length of the whole list. The
 /// list never names files.
 pub(crate) async fn list(api: Api<'_>, offset: u64, limit: u64) -> Result<Entries, Error> {
@@ -281,13 +298,7 @@ pub(crate) async fn list(api: Api<'_>, offset: u64, limit: u64) -> Result<Entrie
         .query(&[("offset", offset), ("limit", limit)]);
     let answer = call(api, "torrents", request).await?;
     let total = header(&answer.headers, &TOTAL).and_then(|t| t.parse().ok());
-    // An empty page has no content, whatever the total says.
-    let items: Vec<Item> = if answer.status == StatusCode::NO_CONTENT {
-        Vec::new()
-    } else {
-        read(&answer)?
-    };
-    let listed = items.into_iter().map(|item| Listed {
+    let listed = items(&answer)?.into_iter().map(|item| Listed {
         id: item.id.clone(),
         remote: remote(item),
     });
@@ -639,6 +650,45 @@ pub(crate) async fn link(api: Api<'_>, file: &FileRef) -> Result<Url, Fault> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::tests::line;
+    use crate::gate::{Class, Urgency};
+
+    /// Shapes others recorded, with invented values.
+    #[test]
+    fn recorded_answers_are_understood() {
+        let (line, urgency) = (line(), Urgency::call(Class::Health));
+        let api = Api {
+            line: &line,
+            urgency: &urgency,
+            always: false,
+        };
+        let denied = r#"{"error":"permission_denied","error_code":9}"#;
+        let error = |status, path, body| {
+            let answer = Answer::recorded(status, path, body);
+            settled(api, answer).err().unwrap()
+        };
+        assert!(matches!(error(403, "user", denied), Error::Plan(_)));
+        // The firewall, which knows nothing about the account or the torrent.
+        for (path, body) in [("user", denied), ("user", ""), ("torrents", "<html>")] {
+            let error = error(451, path, body);
+            assert!(matches!(error, Error::Unavailable(_)), "{path}: {error:?}");
+        }
+        for path in [
+            "torrents/addMagnet",
+            "torrents/selectFiles",
+            "unrestrict/link",
+        ] {
+            assert!(matches!(error(451, path, ""), Error::Refused(_)), "{path}");
+            assert!(matches!(error(451, path, denied), Error::Unavailable(_)));
+        }
+
+        // The list of an empty account.
+        let list = |status, body| items(&Answer::recorded(status, "torrents", body));
+        for (status, body) in [(204, ""), (200, "{}"), (200, "[]")] {
+            assert!(list(status, body).unwrap().is_empty(), "{body}");
+        }
+        assert!(list(200, r#"{"torrents":[]}"#).is_err());
+    }
 
     #[test]
     fn only_video_and_audio_get_links_of_their_own() {

@@ -752,7 +752,10 @@ async fn an_empty_account_is_empty_and_a_broken_list_is_not() {
         assert_eq!(rig.account.page(None).await.unwrap().items, []);
         for fault in [ApiFault::Status(404), ApiFault::Empty, ApiFault::NoWork] {
             rig.fake.fault(Call::List, When::Once, fault.clone());
-            assert!(rig.account.find(hash(&pack())).await.is_err(), "{fault:?}");
+            // An empty object is what one client saw for an empty list at Real-Debrid.
+            let empty = matches!(fault, ApiFault::Empty) && !rig.is_torbox();
+            let found = rig.account.find(hash(&pack())).await;
+            assert_eq!(found.is_ok(), empty, "{fault:?}");
         }
     }
 }

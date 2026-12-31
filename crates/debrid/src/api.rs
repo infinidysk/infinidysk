@@ -87,7 +87,7 @@ pub(crate) struct Answer {
     pub(crate) status: StatusCode,
     pub(crate) headers: HeaderMap,
     body: Vec<u8>,
-    path: &'static str,
+    pub(crate) path: &'static str,
 }
 
 impl Answer {
@@ -303,22 +303,28 @@ pub(crate) fn unix(date: Option<&str>) -> Option<i64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn line() -> Line {
+    impl Answer {
+        pub(crate) fn recorded(status: u16, path: &'static str, body: &str) -> Self {
+            Self {
+                status: StatusCode::from_u16(status).unwrap(),
+                headers: HeaderMap::new(),
+                body: body.into(),
+                path,
+            }
+        }
+    }
+
+    pub(crate) fn line() -> Line {
         let base = "http://127.0.0.1:1/".parse().unwrap();
-        let rates = Rates {
-            total: Limits::rate(Duration::ZERO, 1),
-            path: Limits::rate(Duration::ZERO, 1),
-            links: ("links", Limits::rate(Duration::ZERO, 1)),
-        };
         let http = crate::net::api_client().unwrap();
         Line::new(
             http,
             base,
             "placeholder-token".into(),
-            rates,
+            crate::torbox::RATES,
             Arc::default(),
         )
     }
