@@ -52,6 +52,11 @@ async fn a_strict_add_starts_nothing() {
     let service = FakeDebrid::start(options).await.unwrap();
     let answer = Client::new(&service).create(&strict).await.unwrap();
     assert_eq!(answer.0, 404);
+    // Neither does an item of the user that is not complete.
+    let service = FakeDebrid::torbox().await.unwrap();
+    service.users_item(&pack, Stage::Downloading);
+    let answer = Client::new(&service).create(&strict).await.unwrap();
+    assert_eq!(answer.0, 404);
 }
 
 #[tokio::test]
@@ -120,7 +125,9 @@ async fn an_add_waits_or_is_refused_while_all_slots_are_taken() {
 
 #[tokio::test]
 async fn a_download_goes_back_and_forth_before_its_files_are_there() {
-    let service = FakeDebrid::torbox().await.unwrap();
+    let mut options = Options::torbox();
+    options.timings.keep = Duration::MAX;
+    let service = FakeDebrid::start(options).await.unwrap();
     let client = Client::new(&service);
     let pack = Pack::single("placeholder-file.mkv", 1_000_000);
     service.hold(&pack, Supply::Download { rate: 10_000 });
@@ -170,6 +177,7 @@ async fn a_download_goes_back_and_forth_before_its_files_are_there() {
         (word.as_str(), &item["cached"]),
         ("uploading", &json!(true))
     );
+    assert_eq!(item["expires_at"], Value::Null, "nothing expires");
     let file = &item["files"][0];
     assert_eq!(file["name"], "placeholder-file.mkv/placeholder-file.mkv");
     assert_eq!(file["hash"], pack.hash(), "it says nothing about the file");
@@ -356,7 +364,16 @@ async fn names_can_have_no_top_folder_and_padding_can_be_listed() {
     assert_eq!(all.len(), pack.files().len());
     assert_eq!(all[0]["name"], "Season 01/episode-01.mkv");
     assert_eq!(all[1]["name"], pack.files()[1].joined());
-    assert_ne!(item["files"], json!(all), "a position is not an id");
+    // A position is never an id, not even in a small pack.
+    let small = Pack::builder("placeholder-pack")
+        .file("a.mkv", 5)
+        .file("b.mkv", 5);
+    let small = service.users_item(&small.build(), Stage::Ready);
+    for item in [item, client.item(&small).await] {
+        for (position, file) in item["files"].as_array().unwrap().iter().enumerate() {
+            assert_ne!(file["id"], position);
+        }
+    }
 }
 
 #[tokio::test]
@@ -464,7 +481,7 @@ async fn limits_say_when_to_come_back() {
         (429, &json!("RATE_LIMIT_EXCEEDED"))
     );
     assert_eq!(client.get("/v1/api/user/me").await.0, 200);
-    service.advance(Duration::from_secs(wait + 1));
+    service.advance(Duration::from_secs(wait));
     assert_eq!(client.link(&id, 0).await.0, 200);
 
     // 60 uncached adds an hour, and a refused strict one counts. Cached ones do not.
@@ -476,9 +493,21 @@ async fn limits_say_when_to_come_back() {
         client.create(&[("file", pack.torrent())]).await.unwrap();
     }
     let new = Pack::single("placeholder-60.mkv", 5);
-    let (status, body) = client.create(&[("file", new.torrent())]).await.unwrap();
+    let refused = client.send(&[("file", new.torrent())]).await.unwrap();
+    let headers = refused.headers().clone();
+    assert_eq!(headers["x-ratelimit-limit"], "60");
+    let wait: u64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((3_500..=3_600).contains(&wait), "{wait}");
+    let (status, body) = reply(refused).await;
     assert_eq!((status, &body["detail"]), (429, &json!("60 per 1 hour")));
-    assert_eq!(service.downloads_started(), NONE);
+    // Waiting that long is enough, because it is rounded up.
+    service.advance(Duration::from_secs(wait));
+    assert_eq!(
+        client.create(&[("file", new.torrent())]).await.unwrap().0,
+        200
+    );
+    service.remove_item(&service.items()[0].id);
+    assert_eq!(service.downloads_started(), [new.hash()]);
 }
 
 #[tokio::test]

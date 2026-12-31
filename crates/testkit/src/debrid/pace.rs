@@ -37,7 +37,9 @@ pub struct Speed {
 }
 
 impl Speed {
-    /// What others measured in December 2026 with ranged requests.
+    /// What others measured in December 2026 with ranged requests. Do not compare range
+    /// sizes at `TorBox` with it: four connections with ranges of 8 MiB reach about 65 MB/s
+    /// here and 105 MB/s in the published figures.
     // MODEL: a new connection costs about three round trips.
     #[must_use]
     pub fn measured(service: Service) -> Self {

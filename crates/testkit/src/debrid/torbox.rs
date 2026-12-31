@@ -10,7 +10,6 @@ use super::bencode::sha1_hex;
 use super::content::{Pack, media_type, parse_hash, parse_magnet};
 use super::faults::Call;
 use super::{RepeatAdd, WhenFull};
-use crate::corpus::mix;
 
 /// Every documented endpoint under `/v1/api/` this simulation answers.
 const ROUTES: &[(&str, &[&str], Call)] = &[
@@ -218,20 +217,36 @@ pub(super) fn answer(api: &Api, ask: &Ask) -> Reply {
     let mut account = api.account();
     // MODEL: requests with a bad token count against the same limit.
     let (free, left, wait) = account.user.request(path, now);
-    let reply = if free {
-        authorize(&account, ask, path)
-            .and_then(|()| handle(api, &mut account, ask, path, now))
-            .unwrap_or_else(|refusal| refusal)
-    } else {
-        named_error("RATE_LIMIT_EXCEEDED").with("retry-after", &wait.as_secs().max(1))
-    };
-    // Documented: these headers. Measured: the reset is the end of the window, with a
-    // fraction. MODEL: they come with every reply.
-    let reset = api.clock.unix(now + wait);
+    let limit = account.user.request_limit;
+    if !free {
+        return too_many(api, now, limit, "1 minute", wait);
+    }
+    let reply = authorize(&account, ask, path)
+        .and_then(|()| handle(api, &mut account, ask, path, now))
+        .unwrap_or_else(|refusal| refusal);
+    drop(account);
+    // Another limit may have refused the call. Then the headers speak of that one.
+    if reply.headers.iter().any(|(name, _)| *name == "retry-after") {
+        return reply;
+    }
+    with_limit(reply, api, limit, left, now + wait)
+}
+
+/// Adds the headers about a limit. Documented: the names. Measured: the reset is the end of
+/// the window, with a fraction. MODEL: they come with every reply.
+fn with_limit(reply: Reply, api: &Api, limit: usize, left: usize, end: Duration) -> Reply {
+    let reset = format!("{}.{:03}", api.clock.unix(end), end.subsec_millis());
     reply
-        .with("x-ratelimit-limit", &account.user.request_limit)
+        .with("x-ratelimit-limit", &limit)
         .with("x-ratelimit-remaining", &left)
-        .with("x-ratelimit-reset", &format!("{reset}.5"))
+        .with("x-ratelimit-reset", &reset)
+}
+
+/// The refusal by a limit that has a place again after `wait`.
+fn too_many(api: &Api, now: Duration, limit: usize, period: &str, wait: Duration) -> Reply {
+    let seconds = wait.as_millis().div_ceil(1000).max(1);
+    let reply = error("RATE_LIMIT_EXCEEDED", &format!("{limit} per {period}"));
+    with_limit(reply, api, limit, 0, now + wait).with("retry-after", &seconds)
 }
 
 fn authorize(account: &Account, ask: &Ask, path: &str) -> Result<(), Reply> {
@@ -405,9 +420,8 @@ fn create(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<
     // Documented: only uncached adds count here. Measured: refused strict adds count too,
     // which the document denies.
     if !cached && !account.user.adds.hit(now) {
-        let wait = account.user.adds.wait(now).as_secs().max(1);
-        let reply = error("RATE_LIMIT_EXCEEDED", "60 per 1 hour");
-        return Err(reply.with("retry-after", &wait));
+        let adds = &account.user.adds;
+        return Err(too_many(api, now, adds.limit, "1 hour", adds.wait(now)));
     }
     if only_if_cached && !cached {
         return Err(named_error("DOWNLOAD_NOT_CACHED"));
@@ -573,14 +587,15 @@ fn entry(api: &Api, account: &Account, item: &Item, now: Duration, with_files: b
             .filter(|_| api.options.top_folder)
             .map(Pack::name);
         // Documented: `files` is null until the download has finished.
-        // Measured: they do not come in the order of their ids.
+        // Measured: they do not come in the order of their ids. Here no position is an id.
         let mut files: Vec<&RemoteFile> = item.files.iter().collect();
-        files.sort_by_key(|file| mix(u64::from(file.id)));
+        files.rotate_left(1.min(item.files.len()));
         let files = files.into_iter().map(|f| file(&hash, f, top));
         entry["files"] = json!(ready.then(|| files.collect::<Vec<_>>()));
         // Measured: null for an item from the cache.
-        let ends = (ready && !item.cached()).then(|| api.clock.utc(since + timings.keep));
-        entry["expires_at"] = json!(ends);
+        let end = since.checked_add(timings.keep);
+        let end = end.filter(|_| ready && !item.cached());
+        entry["expires_at"] = json!(end.map(|end| api.clock.utc(end)));
     }
     entry
 }

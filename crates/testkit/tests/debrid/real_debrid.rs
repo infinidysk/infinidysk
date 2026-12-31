@@ -169,6 +169,17 @@ async fn the_selection_decides_what_comes_back() {
     assert_eq!(chosen("2").await.0["status"], "downloaded");
     assert_ne!(chosen("1").await.0["status"], "downloaded");
     assert_eq!(service.downloads_started().len(), 2);
+
+    // An item that was there before counts with exactly its files.
+    let service = FakeDebrid::real_debrid().await.unwrap();
+    let client = Client::new(&service);
+    service.users_item_with(&pack, Stage::Ready, &[0]);
+    for (ids, status) in [("1", true), ("all", false)] {
+        let id = add_magnet(&client, &pack).await;
+        service.advance(Duration::from_secs(1));
+        assert_eq!(select(&client, &id, ids).await.unwrap().0, 204);
+        assert_eq!(client.item(&id).await["status"] == "downloaded", status);
+    }
 }
 
 #[tokio::test]

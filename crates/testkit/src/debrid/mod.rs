@@ -11,15 +11,23 @@
 //!
 //! ```no_run
 //! # async fn example() -> std::io::Result<()> {
-//! use infinidysk_testkit::debrid::{ApiFault, Call, FakeDebrid, Pack, Supply, When};
+//! use infinidysk_testkit::debrid::{
+//!     ApiFault, Call, FakeDebrid, Options, Pack, RepeatAdd, Supply, When,
+//! };
 //!
-//! let service = FakeDebrid::torbox().await?;
+//! // A client that adds again without looking makes a second item.
+//! let mut options = Options::torbox();
+//! options.repeat_add = RepeatAdd::NewItem;
+//! options.timings.appear = std::time::Duration::from_secs(60);
+//! let service = FakeDebrid::start(options).await?;
 //! let pack = Pack::season("placeholder-pack", 3, 20_000_000_000);
 //! service.hold(&pack, Supply::Cached);
 //! service.fault(Call::Add, When::Once, ApiFault::LostReply);
-//! // Point a client at `service.url()` with `service.token()`, then:
+//! // Point a client at `service.url()` with `service.token()` and let it add the pack.
+//! service.advance(std::time::Duration::from_secs(60));
+//! // When it is done:
+//! assert_eq!(service.items().len(), 1);
 //! assert_eq!(service.downloads_started(), Vec::<String>::new());
-//! assert!(service.host().requests().iter().all(|request| !request.credentials));
 //! # Ok(())
 //! # }
 //! ```
@@ -29,14 +37,18 @@
 //!   misrepresents it.
 //! - [`FakeDebrid::fault`] breaks API calls, [`FileHost::fault`] breaks file responses.
 //! - [`FakeDebrid::advance`] skips time for downloads, links, caches and limits. File bytes
-//!   always take real time, at the [`Speed`] a test sets.
+//!   always take real time, at the [`Speed`] a test sets. Both follow Tokio's clock, so a
+//!   paused one moves the service along with it. Do not `advance` the same time again.
 //! - [`FakeDebrid::log`], [`FileHost::requests`] and the counters are the evidence. They
 //!   hold no token, link, tracker or magnet. A [`Submission`] keeps what a client sent, but
 //!   does not print it.
 //!
-//! A lost reply to an add only proves something when a second add would do harm and the
-//! first one is hard to see: set [`RepeatAdd::NewItem`] and [`Timings::appear`].
-//! Otherwise a client that adds again without looking passes too.
+//! A lost reply to an add only proves something as above: with [`RepeatAdd::NewItem`] and
+//! [`Timings::appear`]. Otherwise a client that adds again without looking passes too.
+//!
+//! By default the file host is as fast as it can be, sends no `ETag`, and a new item is known
+//! at once. The `fake-debrid` example differs in two ways: a new item is unknown for a second,
+//! and a torrent file nobody registered is cached.
 //!
 //! Known simplifications: one user logged in at a time, HTTP/1.1 only, and one server
 //! behind all host names. An endpoint, parameter or filter that is documented but not

@@ -377,11 +377,16 @@ async fn links_can_outlive_their_item_and_the_token() {
             );
             service.expire_item(&mine);
             assert_eq!(status_of(&kept).await, status);
-            let url = client
-                .url(&service.users_item(&pack, Stage::Ready), 0)
-                .await;
-            service.revoke_token();
-            assert_eq!(status_of(&url).await, status);
+            let revoke = |service: &FakeDebrid| service.revoke_token();
+            let renew = |service: &FakeDebrid| service.log_in("placeholder-new", 1);
+            for change in [revoke, renew] {
+                let url = client
+                    .url(&service.users_item(&pack, Stage::Ready), 0)
+                    .await;
+                change(service);
+                assert_eq!(status_of(&url).await, status);
+                service.log_in("placeholder-next-token", 1);
+            }
         }
     }
 }
@@ -403,6 +408,11 @@ async fn real_debrid_repeats_a_dead_link_for_a_while() {
     service.advance(Duration::from_secs(80));
     let renewed = client.url(&id, 0).await;
     assert_ne!(renewed, url);
+    // The next time it is the newer one that comes back.
+    service.host().expire_links();
+    assert_eq!(client.url(&id, 0).await, renewed);
+    service.advance(Duration::from_secs(80));
+    let renewed = client.url(&id, 0).await;
 
     service.set_quota_spent(true);
     let spent = client.read(&renewed, 0..5).await;
@@ -620,7 +630,18 @@ async fn each_host_name_has_its_own_limits() {
     assert!(running.bytes().await.is_err());
     wait_for("the first body ends", || host.open_transfers() == 0).await;
 
-    // Waiting for the first byte takes a place too.
+    // A request that hangs takes a place, and so does one that waits for its first byte.
+    host.fault(Target::default(), When::Once, HostFault::Hang);
+    let hanging = client.read_as(&other, "bytes=0-4");
+    let second = async {
+        wait_for("it hangs", || host.open_transfers() == 1).await;
+        client.read(&other, 0..5).await.status
+    };
+    tokio::select! {
+        _ = hanging => panic!("it answered"),
+        status = second => assert_eq!(status, 429),
+    }
+    wait_for("the client leaves", || host.open_transfers() == 0).await;
     speed(&service, |speed| speed.first_byte_ms = 200);
     host.configure(|options| options.requests_per_minute = Some(7));
     let (one, two) = tokio::join!(client.read(&url, 0..5), client.read(&url, 0..5));

@@ -57,6 +57,10 @@ impl<'a> Client<'a> {
 
     /// `TorBox` `createtorrent`. An error means that no reply arrived.
     pub async fn create(&self, fields: &[(&str, &[u8])]) -> reqwest::Result<(u16, Value)> {
+        Ok(reply(self.send(fields).await?).await)
+    }
+
+    pub async fn send(&self, fields: &[(&str, &[u8])]) -> reqwest::Result<Response> {
         let mut body = Vec::new();
         for (name, value) in fields {
             let file = if *name == "file" {
@@ -72,13 +76,11 @@ impl<'a> Client<'a> {
             body.extend_from_slice(b"\r\n");
         }
         body.extend_from_slice(b"--placeholder--\r\n");
-        let response = self
-            .request(Method::POST, "/v1/api/torrents/createtorrent")
+        self.request(Method::POST, "/v1/api/torrents/createtorrent")
             .header("content-type", "multipart/form-data; boundary=placeholder")
             .body(body)
             .send()
-            .await?;
-        Ok(reply(response).await)
+            .await
     }
 
     /// A Real-Debrid POST with a form.

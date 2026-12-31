@@ -217,12 +217,15 @@ impl Control {
                 from,
                 to,
             } => {
-                let target = match hash {
+                let mut target = match hash {
                     Some(hash) => Target::file(&self.file(&hash, index)?, index),
                     None => Target::default(),
                 };
-                let range = from.unwrap_or(0)..to.map_or(u64::MAX, |to| to.saturating_add(1));
-                service.host().fault(target.starting(range), when, fault);
+                if from.is_some() || to.is_some() {
+                    let end = to.map_or(u64::MAX, |to| to.saturating_add(1));
+                    target = target.starting(from.unwrap_or(0)..end);
+                }
+                service.host().fault(target, when, fault);
             }
             Command::ClearFaults => {
                 service.clear_faults();

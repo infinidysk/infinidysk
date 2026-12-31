@@ -275,11 +275,14 @@ impl FileHost {
     /// [`HostOptions::cuts_expired`] is set. At Real-Debrid this is what deleting the list
     /// of downloads does. Measured: it hands out the same dead links for 80 seconds more.
     pub fn expire_links(&self) {
-        self.shared.end_links(|_| true);
-        if self.shared.service == Service::RealDebrid {
-            let until = self.shared.clock.now() + Duration::from_secs(80);
-            for link in lock(&self.shared.links).values_mut() {
-                link.repeats_until = until;
+        let (host, now) = (&self.shared, self.shared.clock.now());
+        let life = lock(&host.options).link_life;
+        let real_debrid = host.service == Service::RealDebrid;
+        let mut links = lock(&host.links);
+        for link in links.values_mut().filter(|link| link.works(now, life)) {
+            link.dead = true;
+            if real_debrid {
+                link.repeats_until = now + Duration::from_secs(80);
             }
         }
     }
@@ -449,8 +452,10 @@ impl Host {
     }
 
     fn end_links(&self, which: impl Fn(&Link) -> bool) {
-        for link in lock(&self.links).values_mut() {
-            link.dead |= which(link);
+        let mut links = lock(&self.links);
+        for link in links.values_mut().filter(|link| which(link)) {
+            link.dead = true;
+            link.repeats_until = Duration::ZERO;
         }
     }
 
@@ -526,7 +531,9 @@ impl Host {
             closed: None,
         });
         door.requests.limit = limit;
-        door.closed = door.closed.filter(|closed| now < *closed + options.lockout);
+        door.closed = door
+            .closed
+            .filter(|closed| now < closed.saturating_add(options.lockout));
         if door.closed.is_none() && !door.requests.hit(now) {
             door.closed = Some(now);
         }
@@ -746,6 +753,7 @@ async fn answer(
         Some(_) => None,
         None => respond(&host, &wire, &request, &record, &options, found),
     };
+    // A request that hangs keeps the place it has.
     if record.fault.get() == Some(&HostFault::Hang) {
         std::future::pending::<()>().await;
     }
@@ -860,7 +868,7 @@ fn respond(
             host.end_link(link_id(request));
             return Some(host.ended());
         }
-        Some(HostFault::Drop | HostFault::Hang) => return None,
+        Some(HostFault::Drop) => return None,
         _ => {}
     }
     let mut file = match file {

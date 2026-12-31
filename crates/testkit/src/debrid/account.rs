@@ -15,6 +15,9 @@ use super::host::{Host, Served};
 use super::pace::Window;
 use super::{Options, Service};
 
+/// How fast Real-Debrid fetches a part of a pack that it has only as a whole.
+const PART_RATE: u64 = 10_000_000;
+
 /// What the service can do with a torrent.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -647,6 +650,9 @@ impl Account {
 
     /// Makes `token` the only one that works, and `user_id` its owner.
     pub(super) fn log_in(&mut self, token: &str, user_id: u64) {
+        if token != self.token {
+            self.host.token_ended();
+        }
         token.clone_into(&mut self.token);
         self.token_works = true;
         if user_id != self.user.id {
@@ -729,7 +735,7 @@ impl Account {
             }
         }
         while self.active(now) < slots {
-            let due = |w: &Waiting| !w.users && w.since + self.timings.queue <= now;
+            let due = |w: &Waiting| !w.users && w.since.saturating_add(self.timings.queue) <= now;
             let Some(next) = self.user.queue.iter().position(due) else {
                 break;
             };
@@ -755,12 +761,12 @@ impl Account {
         if !cached && self.active(now) >= slots {
             return false;
         }
-        let start = now + self.timings.queue;
+        let start = now.saturating_add(self.timings.queue);
         if let Some(item) = self.change(id, Call::Select) {
             if cached {
                 item.supply = Supply::Cached;
             } else if item.cached() {
-                item.supply = Supply::Download { rate: 10_000_000 };
+                item.supply = Supply::Download { rate: PART_RATE };
             }
             item.noted = cached;
             item.select(ids, start);
@@ -818,7 +824,7 @@ impl Account {
         let resolved = if cached || !(real_debrid || source.magnet.is_some()) {
             Some(now)
         } else {
-            (source.supply != Supply::NoMetadata).then_some(now + self.timings.resolve)
+            (source.supply != Supply::NoMetadata).then(|| now.saturating_add(self.timings.resolve))
         };
         let shapes = self.known.get(&source.hash);
         let mut item = Item {
@@ -836,7 +842,7 @@ impl Account {
             seeds: source.seeds && !real_debrid && !cached,
             supply: source.supply,
             added: now,
-            appears: now + self.timings.appear,
+            appears: now.saturating_add(self.timings.appear),
             resolved,
             started: resolved.filter(|_| !real_debrid),
             users: false,
@@ -890,7 +896,13 @@ impl Account {
         now: Duration,
     ) -> String {
         if !self.knows(pack.hash()) {
-            self.hold(pack, Supply::Cached);
+            let supply = match (&stage, selected) {
+                (Stage::Ready, None) => Supply::Cached,
+                // The service has these files and has to fetch any others.
+                (Stage::Ready, Some(_)) => Supply::Download { rate: PART_RATE },
+                _ => self.unknown.clone(),
+            };
+            self.hold(pack, supply);
         }
         let mut source = self.source(pack.hash().to_owned(), None, None, None);
         source.allow_zip = false;
@@ -934,6 +946,8 @@ impl Account {
             item.resolved = Some(now);
         }
         item.users = true;
+        // A complete one counts as finished with exactly these files.
+        item.noted = false;
         item.appears = now;
         item.fixed = fixed;
         item.id.clone()
