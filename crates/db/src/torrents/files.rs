@@ -393,7 +393,7 @@ fn ranges(stored: Option<String>) -> Result<Vec<ByteRange>, Error> {
 }
 
 #[derive(sqlx::FromRow)]
-struct FileRow {
+pub(super) struct FileRow {
     item_id: Uuid,
     job_id: Uuid,
     manifest_id: Uuid,
@@ -484,6 +484,7 @@ macro_rules! select_files {
         )
     };
 }
+pub(super) use select_files;
 
 const FILE: &str = select_files!("WHERE f.item_id = $1");
 /// [`FILE`], keeping other writers of it out until the transaction ends (PostgreSQL).
@@ -529,7 +530,7 @@ macro_rules! bind_fault {
     }};
 }
 
-fn files(rows: Vec<FileRow>) -> Result<Vec<TorrentFile>, Error> {
+pub(super) fn files(rows: Vec<FileRow>) -> Result<Vec<TorrentFile>, Error> {
     rows.into_iter().map(TorrentFile::try_from).collect()
 }
 

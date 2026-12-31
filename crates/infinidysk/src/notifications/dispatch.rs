@@ -593,6 +593,31 @@ impl Notifications {
         });
     }
 
+    /// The same for files of one torrent that a debrid account serves: `name` is one of
+    /// `files`.
+    pub(crate) fn emit_hosted_file(
+        &self,
+        event: Event,
+        subject: Uuid,
+        name: &str,
+        files: u64,
+        service: &'static str,
+    ) {
+        self.enqueue(&Queued {
+            event,
+            subject,
+            detail: Detail::hosted(name, files, service),
+        });
+    }
+
+    pub(crate) fn emit_debrid_account(&self, event: Event, subject: Uuid, name: &str) {
+        self.enqueue(&Queued {
+            event,
+            subject,
+            detail: Detail::account(name),
+        });
+    }
+
     pub(super) fn emit_provider(&self, event: Event, subject: Uuid, name: &str) {
         self.enqueue(&Queued {
             event,

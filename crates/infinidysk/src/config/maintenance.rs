@@ -134,6 +134,9 @@ pub enum MaintenanceJob {
     BackupDatabase,
     /// Deletes downloads nothing in the library folders points to.
     RemoveUnlinked,
+    /// Forgets torrent files that no Arr has any more and nothing else uses; always
+    /// scheduled. Nothing at the debrid service is deleted.
+    RemoveUnusedTorrentFiles,
     /// Deletes eligible downloads whose files nobody read during the retention window.
     RemoveUnreadDownloads,
     /// Removes library links and STRM files whose download is gone, and has the Arr
@@ -146,9 +149,10 @@ pub enum MaintenanceJob {
 }
 
 impl MaintenanceJob {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::BackupDatabase,
         Self::RemoveUnlinked,
+        Self::RemoveUnusedTorrentFiles,
         Self::RemoveUnreadDownloads,
         Self::RemoveDeadLinks,
         Self::CompactDatabase,
@@ -160,6 +164,7 @@ impl MaintenanceJob {
         match self {
             Self::BackupDatabase => "backup-database",
             Self::RemoveUnlinked => "remove-unlinked",
+            Self::RemoveUnusedTorrentFiles => "remove-unused-torrent-files",
             Self::RemoveUnreadDownloads => "remove-unread-downloads",
             Self::RemoveDeadLinks => "remove-dead-links",
             Self::CompactDatabase => "compact-database",
@@ -170,7 +175,7 @@ impl MaintenanceJob {
     /// Runs in every window; not part of the `scheduled` setting.
     #[must_use]
     pub const fn always_scheduled(self) -> bool {
-        matches!(self, Self::CompactDatabase)
+        matches!(self, Self::CompactDatabase | Self::RemoveUnusedTorrentFiles)
     }
 
     #[must_use]
@@ -178,6 +183,7 @@ impl MaintenanceJob {
         matches!(
             self,
             Self::RemoveUnlinked
+                | Self::RemoveUnusedTorrentFiles
                 | Self::RemoveUnreadDownloads
                 | Self::RemoveDeadLinks
                 | Self::FetchRecoveryData

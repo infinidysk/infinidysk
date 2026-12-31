@@ -14,7 +14,8 @@ use infinidysk::app::{Boot, Exit, serve};
 use infinidysk::config::{
     ConfigStore, DebridAccount, DebridService, Error, MASK, Secret, Settings, TorrentClient,
 };
-use infinidysk_db::Db;
+use infinidysk_core::ItemKind;
+use infinidysk_db::{Db, Item};
 use infinidysk_testkit::debrid::{ApiFault, Call, FakeDebrid, Options, Pack, Speed, Supply, When};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -1162,6 +1163,110 @@ async fn a_torrent_is_held_resumed_retried_and_removed() {
     assert_eq!(status, 404);
     // Its files stay.
     assert_eq!(server.get("files?kind=torrent_file").await["total"], 1);
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test]
+async fn the_health_of_hosted_files_is_told_over_the_api() {
+    let library = hosted::Library::torbox(&[3 * hosted::MB]).await;
+    let torbox = &library.fake;
+    let (id, lost) = (library.files[0].id, library.files[1].id);
+    let content = library.db.item_by_path("/content").await.unwrap().unwrap();
+    let usenet = Item::child(&content, "usenet.mkv", ItemKind::NzbFile).unwrap();
+    library
+        .db
+        .insert(std::slice::from_ref(&usenet), &[])
+        .await
+        .unwrap();
+    library.db.close().await;
+    let home = home();
+    // Nothing listens on the discard port.
+    let dead = "http://127.0.0.1:9";
+    let server = Server::start_on(&home, library.url.clone(), &torbox.url(), dead).await;
+    let file = format!("files/{}", id.0);
+
+    // Without its account a file is not lost, but it cannot be read.
+    let health = server.get("health/hosted").await;
+    assert_eq!(health["accounts"], json!([]), "nobody added one yet");
+    let one = server.get(&format!("{file}/hosted")).await;
+    assert_eq!(
+        (&one["state"], &one["action"]),
+        (&json!("account_down"), &json!("add_account"))
+    );
+
+    let account = json!([{
+        "id": hosted::ACCOUNT, "name": "main", "service": "torbox", "token": torbox.token(),
+    }]);
+    let (status, saved) = server.patch(json!({"debrid": {"accounts": account}})).await;
+    assert_eq!(status, 200, "{saved}");
+    let health = server.get("health/hosted").await;
+    let main = &health["accounts"][0];
+    assert_eq!(
+        (&health["routine"], &main["serves"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(main["files"]["total"], 2, "{health}");
+    assert_eq!(
+        health["check_access"],
+        json!({"reads": 8, "bytes": 8_000_000})
+    );
+    let list = server.get("health/hosted/files").await;
+    assert_eq!(list, json!({"files": [], "total": 0}));
+
+    let check = format!("{file}/check-access");
+    let (status, report) = server.call("POST", &check, Value::Null).await;
+    assert_eq!(
+        (status, &report["result"]),
+        (200, &json!("works")),
+        "{report}"
+    );
+    assert_eq!(report["health"]["state"], "available");
+    let sent = torbox.host().requests().len();
+    assert!((1..=4).contains(&sent), "{sent} requests");
+
+    // The user deletes the torrent at the service.
+    let item = torbox.items()[0].id.clone();
+    torbox.remove_item(&item);
+    let check = format!("files/{}/check-access", lost.0);
+    let (status, report) = server.call("POST", &check, Value::Null).await;
+    assert_eq!((status, &report["result"]), (200, &json!("not_there")));
+    assert_eq!(torbox.host().requests().len(), sent, "no byte is asked for");
+    for query in [
+        "",
+        "?state=suspected",
+        &format!("?account={}", hosted::ACCOUNT),
+    ] {
+        let list = server.get(&format!("health/hosted/files{query}")).await;
+        assert_eq!(list["total"], 1, "{list}");
+        let row = &list["files"][0];
+        assert_eq!(row["item_id"], json!(lost.0));
+        assert_eq!(
+            (&row["category"], &row["owned"]),
+            (&json!("tv"), &json!(false))
+        );
+        assert_eq!(row["health"]["state"], "suspected");
+    }
+    let list = server.get("health/hosted/files?state=missing").await;
+    assert_eq!(list["total"], 0);
+    let main = server.get("health/hosted").await["accounts"][0].clone();
+    assert_eq!(main["files"]["suspected"], 1, "{main}");
+    assert_eq!(main["action"], "wait");
+
+    // Each kind of file has its own checks.
+    for (method, path) in [("GET", "hosted"), ("POST", "check-access")] {
+        let other = format!("files/{}/{path}", usenet.id.0);
+        assert_eq!(server.call(method, &other, Value::Null).await.0, 400);
+        let none = format!("files/{}/{path}", Uuid::now_v7());
+        assert_eq!(server.call(method, &none, Value::Null).await.0, 404);
+    }
+    for action in ["check", "repair", "analyze"] {
+        let (status, _) = server
+            .call("POST", &format!("{file}/{action}"), Value::Null)
+            .await;
+        assert_eq!(status, 400, "{action}");
+    }
+    assert_eq!(server.get("health/action-needed").await["total"], 0);
     server.stop().await;
     let _ = std::fs::remove_dir_all(home);
 }

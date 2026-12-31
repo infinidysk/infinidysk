@@ -2,7 +2,8 @@
 //!
 //! Submodules hold the queries: `jobs` from submission to pruning, `publish` the folder
 //! reservation and the two commits that publish a job, `files` the hosted items with what
-//! is known about access to them, and `accounts` the debrid logins.
+//! is known about access to them, `health` what its checks and the cleanup ask about those,
+//! and `accounts` the debrid logins.
 //!
 //! A worker holds a [`TorrentStamp`] of the job it read. Every write it makes names that
 //! stamp and changes nothing once the job moved on, so a late reply cannot undo a pause, a
@@ -15,6 +16,7 @@ use crate::Error;
 
 mod accounts;
 mod files;
+mod health;
 mod jobs;
 mod publish;
 
@@ -24,6 +26,7 @@ pub use files::{
     HOSTED_RETRY_MS, HOSTED_UNAVAILABLE_MS, HandoffState, ListedMember, Presence, TorrentFile,
     VerifiedRead,
 };
+pub use health::{Attention, HostedCount, HostedState, SettledFile};
 pub use jobs::{
     NewTorrentJob, TORRENT_LEASE_MS, TorrentChange, TorrentClaim, TorrentList, TorrentQuery,
     TorrentStep, TorrentSubmission, TorrentWork,
@@ -476,6 +479,16 @@ mod tests {
                 crate::items::COMPLETED_DIR,
                 "torrent_jobs_download_dir (download_dir=?)",
             ),
+            (
+                health::ACCOUNT_DUE,
+                "torrent_files_account_due (account_id=? AND next_check_at>? AND next_check_at<?)",
+            ),
+            (
+                health::STALEST,
+                "torrent_files_stalest (account_id=? AND <expr><?)",
+            ),
+            (health::OPEN, "torrent_files_open (item_id>?)"),
+            (health::SETTLED, "torrent_files_settled (item_id>?)"),
             // Reference checks when an item goes.
             (
                 "SELECT 1 FROM torrent_jobs WHERE reserved_parent = $1",
