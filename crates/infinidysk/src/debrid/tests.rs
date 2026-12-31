@@ -11,7 +11,7 @@ use tokio::io::AsyncReadExt as _;
 
 use super::api::{DebridAccountView, DebridState};
 use super::*;
-use crate::config::{DebridService, Secret, TorrentClient};
+use crate::config::{DebridService, Secret};
 
 const MAIN: Uuid = Uuid::from_u128(1);
 const OTHER: Uuid = Uuid::from_u128(2);
@@ -90,7 +90,8 @@ impl Rig {
     }
 
     /// Starts the accounts as the process does, with the loop that looks after them.
-    async fn start(&self, settings: &Settings, variables: bool) -> Running {
+    /// `variable`: an environment variable defines them.
+    async fn start(&self, settings: &Settings, variable: bool) -> Running {
         let vars = [(
             SIMULATOR.to_owned(),
             format!(
@@ -102,7 +103,7 @@ impl Rig {
         let debrid = Debrid::start(
             self.db.clone(),
             settings,
-            variables,
+            variable.then(|| "debrid.accounts".to_owned()),
             endpoints(&vars).unwrap(),
         )
         .await
@@ -158,12 +159,13 @@ impl Running {
 
     /// Waits until the account serves, or stops for `why`.
     async fn until(&self, id: Uuid, why: Option<Suspension>) {
-        let mut standing = self.debrid.standing();
-        let reached = standing.wait_for(|s| s.get(&id) == Some(&why));
-        timeout(Duration::from_secs(10), reached)
-            .await
-            .unwrap_or_else(|_| panic!("the account never reached {why:?}"))
-            .unwrap();
+        for _ in 0..500 {
+            if self.account(id).suspension() == why {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the account never reached {why:?}");
     }
 
     /// Waits until the last look at the account ended as `done` wants it.
@@ -247,11 +249,9 @@ async fn with_account(rig: &Rig) -> (Running, Settings) {
 async fn without_accounts_nothing_connects_or_wakes_up() {
     let rig = Rig::new().await;
     let running = rig.start(&Settings::default(), false).await;
-    let standing = running.debrid.standing();
     tokio::time::sleep(Duration::from_millis(50)).await;
     skip(Duration::from_hours(48)).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!standing.has_changed().unwrap());
     assert!(running.debrid.view().await.unwrap().is_empty());
     assert_eq!(running.debrid.due().await, (Vec::new(), None));
     assert!(rig.torbox.log().is_empty() && rig.real_debrid.log().is_empty());
@@ -422,50 +422,165 @@ async fn jobs_go_on_once_a_new_token_or_a_reconnect_brings_the_account_back() {
 }
 
 #[tokio::test]
-async fn an_ended_plan_suspends_until_it_is_renewed_or_someone_asks() {
+async fn an_ended_plan_suspends_until_it_is_renewed() {
     let rig = Rig::new().await;
     let (running, _) = with_account(&rig).await;
     rig.torbox.set_subscribed(false);
     // A look alone suspends nothing: reads may still work.
     assert_eq!(running.debrid.look(MAIN, false).await, Look::Serves);
-    let list = async || running.account(MAIN).page(None).await.map(drop);
-    assert!(matches!(list().await, Err(Error::Plan(_))));
-    running.viewed(MAIN, |v| v.state == DebridState::Plan).await;
+    let refused = running.account(MAIN).page(None).await;
+    assert!(matches!(refused, Err(Error::Plan(_))));
+    running
+        .viewed(MAIN, |v| {
+            v.state == DebridState::Plan
+                && v.reason
+                    .as_deref()
+                    .is_some_and(|r| r.ends_with("then reconnect."))
+        })
+        .await;
     assert_eq!(rig.row(MAIN).await.state, AccountState::Plan);
-    assert!(matches!(
-        running.debrid.look(MAIN, false).await,
-        Look::Suspended(_)
-    ));
+    // Nobody can reconnect it before the plan is renewed.
+    for asked in [false, true] {
+        let look = running.debrid.look(MAIN, asked).await;
+        assert_eq!(look, Look::Suspended(UNPAID.to_owned()));
+    }
+    let row = rig.row(MAIN).await;
+    assert_eq!(row.state_reason.as_deref(), Some(UNPAID));
     rig.torbox.set_subscribed(true);
     skip(SUSPENDED).await;
     running.until(MAIN, None).await;
+    assert_eq!(rig.log.count("a debrid account is suspended"), 1);
+}
 
-    // A paid plan that is refused all the same is one outage, however often it returns.
-    let suspended = rig.log.count("a debrid account is suspended");
-    for _ in 0..3 {
-        let refusal = ApiFault::error("PLAN_RESTRICTED_FEATURE");
-        rig.torbox.fault(Call::List, When::Once, refusal);
-        assert!(matches!(list().await, Err(Error::Plan(_))));
-        running.until(MAIN, Some(Suspension::Plan)).await;
-        running
-            .viewed(MAIN, |v| v.state == DebridState::Plan && v.reason.is_some())
-            .await;
-        skip(Duration::from_mins(59)).await;
-        assert_eq!(running.debrid.look(MAIN, false).await, Look::Serves);
-    }
+#[tokio::test]
+async fn a_refusal_keeps_the_words_of_the_service() {
+    let rig = Rig::new().await;
+    let token = rig.real_debrid.token();
+    let mut settings = settings(Vec::new());
+    let running = rig.start(&settings, false).await;
+    let add = |s: &mut Settings| {
+        let other = account(OTHER, DebridService::RealDebrid, &token);
+        s.debrid.accounts.push(other);
+    };
+    running.save(&mut settings, add).await.unwrap();
+    // The answer to an address the service does not accept.
+    rig.real_debrid
+        .fault(Call::User, When::Always, ApiFault::error("22"));
+    let words = "Real-Debrid does not allow this account from this IP address.";
     assert_eq!(
-        rig.log.count("a debrid account is suspended"),
-        suspended + 1
+        running.debrid.look(OTHER, true).await,
+        Look::Suspended(format!(
+            "{words} Solve this at Real-Debrid, then reconnect."
+        ))
     );
-    let again = rig.log.count("the debrid account works again");
-    skip(STEADY + Duration::from_secs(1)).await;
+    assert_eq!(
+        unusable(Service::RealDebrid, &Error::Plan(words.into())),
+        words
+    );
+    let paused = Error::Unavailable("The service is failing.".to_owned());
+    assert_eq!(
+        unusable(Service::RealDebrid, &paused),
+        "Real-Debrid did not confirm this token: The service is failing."
+    );
+}
+
+#[tokio::test]
+async fn an_answer_that_comes_late_changes_nothing() {
+    let rig = Rig::new().await;
+    let (running, mut settings) = with_account(&rig).await;
+    let slow = || {
+        rig.torbox
+            .fault(Call::User, When::Once, ApiFault::Slow(400));
+    };
+    let asked = async |calls| {
+        while rig.torbox.calls(Call::User) == calls {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+
+    // The plan is refused while the service still answers an earlier question.
+    let calls = rig.torbox.calls(Call::User);
+    slow();
+    let debrid = Arc::clone(&running.debrid);
+    let look = tokio::spawn(async move { debrid.look(MAIN, true).await });
+    asked(calls).await;
+    let refusal = ApiFault::error("PLAN_RESTRICTED_FEATURE");
+    rig.torbox.fault(Call::List, When::Once, refusal);
+    running.account(MAIN).page(None).await.unwrap_err();
+    assert_eq!(look.await.unwrap(), Look::Outdated);
+    assert_eq!(running.account(MAIN).suspension(), Some(Suspension::Plan));
+    assert_eq!(running.debrid.look(MAIN, true).await, Look::Serves);
+
+    // The account is removed and added again, which is another account to an old answer.
+    let calls = rig.torbox.calls(Call::User);
+    slow();
+    let debrid = Arc::clone(&running.debrid);
+    let look = tokio::spawn(async move { debrid.look(MAIN, true).await });
+    asked(calls).await;
+    let accounts = settings.debrid.accounts.clone();
+    let clear = |s: &mut Settings| s.debrid.accounts.clear();
+    running.save(&mut settings, clear).await.unwrap();
+    assert_eq!(rig.row(MAIN).await.state_reason.as_deref(), Some(REMOVED));
+    let again = |s: &mut Settings| s.debrid.accounts = accounts;
+    running.save(&mut settings, again).await.unwrap();
+    assert_eq!(look.await.unwrap(), Look::Outdated);
+}
+
+#[tokio::test]
+async fn a_state_the_database_refuses_is_stored_later() {
+    let rig = Rig::new().await;
+    let (running, mut settings) = with_account(&rig).await;
+    let job = waiting_job(&rig.db).await;
+    let raw = sqlx::SqlitePool::connect(&format!("sqlite:{}", rig.path.display()))
+        .await
+        .unwrap();
+    let refuse = async || {
+        sqlx::query(
+            "CREATE TRIGGER refuse BEFORE UPDATE OF state ON debrid_accounts \
+             BEGIN SELECT RAISE(ABORT, 'placeholder'); END",
+        )
+        .execute(&raw)
+        .await
+        .unwrap();
+    };
+    let accept = async || {
+        sqlx::query("DROP TRIGGER refuse")
+            .execute(&raw)
+            .await
+            .unwrap();
+    };
+    let switch = |on: bool| move |s: &mut Settings| s.debrid.accounts[0].enabled = on;
+    running.save(&mut settings, switch(false)).await.unwrap();
+    assert_eq!(
+        rig.row(MAIN).await.state_reason.as_deref(),
+        Some(SWITCHED_OFF)
+    );
+    refuse().await;
+    running.save(&mut settings, switch(true)).await.unwrap();
+    running.until(MAIN, None).await;
+    assert_eq!(running.debrid.look(MAIN, false).await, Look::Serves);
+    assert_eq!(rig.row(MAIN).await.state, AccountState::Disabled);
+    assert!(!is_due(&rig.db, job).await);
+    accept().await;
+    skip(HELD).await;
+    running
+        .viewed(MAIN, |v| v.state == DebridState::Ready && v.since.is_some())
+        .await;
     for _ in 0..500 {
-        if rig.log.count("the debrid account works again") > again {
-            return;
+        if is_due(&rig.db, job).await {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("nobody said that the account works again");
+    assert!(is_due(&rig.db, job).await);
+    drop(running);
+
+    // Such a failure does not stop the start either.
+    refuse().await;
+    let running = rig.start(&Settings::default(), false).await;
+    assert!(running.debrid.accounts().get(MAIN).is_none());
+    assert_eq!(rig.row(MAIN).await.state, AccountState::Ready);
+    raw.close().await;
 }
 
 #[tokio::test]
@@ -485,7 +600,8 @@ async fn a_token_is_taken_only_for_the_user_the_account_belongs_to() {
     let refused = running
         .save(&mut settings, retoken("placeholder-wrong"))
         .await;
-    assert_eq!(refused, Err("TorBox rejected this token.".to_owned()));
+    let why = "TorBox rejected this token. The settings were not saved.";
+    assert_eq!(refused, Err(why.to_owned()));
     rig.torbox
         .fault(Call::User, When::Once, ApiFault::Status(502));
     let refused = running
@@ -493,7 +609,9 @@ async fn a_token_is_taken_only_for_the_user_the_account_belongs_to() {
         .await
         .unwrap_err();
     assert!(
-        refused.starts_with("TorBox did not confirm this token, so it was not saved"),
+        refused.starts_with("TorBox did not confirm this token: ")
+            && refused.ends_with(". The settings were not saved.")
+            && !refused.contains(".."),
         "{refused}"
     );
     assert_eq!(settings.debrid.accounts[0].token.0, old);
@@ -521,43 +639,6 @@ async fn a_token_is_taken_only_for_the_user_the_account_belongs_to() {
         .unwrap();
     assert_eq!(ended(reader).await, Error::Suspended(Suspension::Replaced));
     assert_eq!(running.account(MAIN).suspension(), None);
-    running.open(&rig.torbox, MAIN).await;
-}
-
-#[tokio::test]
-async fn a_user_who_returns_gets_the_earlier_id_back() {
-    let rig = Rig::new().await;
-    let (running, mut settings) = with_account(&rig).await;
-    let reader = running.open(&rig.torbox, MAIN).await;
-    running
-        .save(&mut settings, |s| s.debrid.accounts.clear())
-        .await
-        .unwrap();
-    assert_eq!(ended(reader).await, Error::Suspended(Suspension::Removed));
-    assert!(running.debrid.accounts().get(MAIN).is_none());
-    assert!(running.debrid.standing().borrow().is_empty());
-    assert_eq!(rig.row(MAIN).await.state, AccountState::Disabled);
-
-    running
-        .save(&mut settings, |s| {
-            s.debrid
-                .accounts
-                .push(account(OTHER, DebridService::TorBox, &rig.token()));
-            s.torrents.clients.push(TorrentClient {
-                id: Uuid::from_u128(9),
-                name: "tv".to_owned(),
-                username: "tv".to_owned(),
-                password: Secret("placeholder-password".to_owned()),
-                account: Some(OTHER),
-                downloads: Some(true),
-            });
-        })
-        .await
-        .unwrap();
-    assert_eq!(settings.debrid.accounts[0].id, MAIN);
-    assert_eq!(settings.torrents.clients[0].account, Some(MAIN));
-    assert_eq!(settings.torrents.clients[0].downloads, Some(true));
-    assert_eq!(rig.row(MAIN).await.state, AccountState::Ready);
     running.open(&rig.torbox, MAIN).await;
 }
 
@@ -611,16 +692,32 @@ async fn switching_off_ends_readers_and_switching_on_asks_first() {
 #[tokio::test]
 async fn a_token_from_a_variable_is_held_until_its_user_is_known() {
     let rig = Rig::new().await;
-    let (running, settings) = with_account(&rig).await;
+    let (running, mut settings) = with_account(&rig).await;
     drop(running);
 
     rig.torbox
         .fault(Call::User, When::Once, ApiFault::Status(502));
     let running = rig.start(&settings, true).await;
     assert!(running.account(MAIN).suspension().is_some());
+    // Its jobs know that too.
+    let row = rig.row(MAIN).await;
+    assert_eq!(
+        (row.state, row.state_reason.as_deref()),
+        (AccountState::Disabled, Some(UNCONFIRMED))
+    );
     running.viewed(MAIN, |v| v.unanswered.is_some()).await;
     skip(HELD).await;
     running.until(MAIN, None).await;
+
+    // Nobody is asked about a change that cannot be saved.
+    let asked = rig.torbox.calls(Call::User);
+    let locked = running
+        .save(&mut settings, |s| {
+            s.debrid.accounts[0].token = Secret("placeholder-new".to_owned());
+        })
+        .await;
+    assert!(locked.unwrap_err().starts_with("debrid.accounts is set by"));
+    assert_eq!(rig.torbox.calls(Call::User), asked);
     drop(running);
 
     rig.torbox.log_in(&rig.token(), 2);
@@ -628,6 +725,20 @@ async fn a_token_from_a_variable_is_held_until_its_user_is_known() {
     running.until(MAIN, Some(Suspension::Unauthorized)).await;
     running
         .viewed(MAIN, |v| v.reason.as_deref() == Some(OTHER_USER))
+        .await;
+    drop(running);
+
+    // The user is known, but the variable gives the account another id.
+    rig.torbox.log_in(&rig.token(), 1);
+    settings.debrid.accounts[0].id = OTHER;
+    let running = rig.start(&settings, true).await;
+    running.until(OTHER, Some(Suspension::Unauthorized)).await;
+    let why = format!(
+        "infinidysk knows this debrid account under another id. Add \"id\": \"{MAIN}\" to its \
+         entry in INFINIDYSK__DEBRID__ACCOUNTS."
+    );
+    running
+        .viewed(OTHER, |v| v.reason.as_deref() == Some(&why))
         .await;
 }
 

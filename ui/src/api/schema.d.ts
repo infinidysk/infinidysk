@@ -489,8 +489,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Checks a suspended account again now. When the same user answers it serves again and
-         *     its torrents go on. Readers that ended stay ended.
+         * Checks a suspended account again now. When the same user answers with a plan that allows
+         *     access, it serves again and its torrents go on. Readers that ended stay ended.
          */
         post: operations["post_debrid_reconnect"];
         delete?: never;
@@ -508,10 +508,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Asks the service whose token this is and says whether a save would take it. Saves
-         *     nothing.
-         */
+        /** Asks the service whose token this is. Changes nothing. */
         post: operations["post_debrid_test"];
         delete?: never;
         options?: never;
@@ -3017,7 +3014,7 @@ export interface components {
             /** @description Its name in the settings; empty once removed. */
             name: string;
             plan?: components["schemas"]["DebridPlan"] | null;
-            /** @description Why it is not `ready`, for a person. */
+            /** @description Why it is not `ready`, and what to do about it, for a person. */
             reason?: string | null;
             /**
              * Format: int64
@@ -3073,11 +3070,16 @@ export interface components {
         /** @enum {string} */
         DebridState: "ready" | "checking" | "unauthorized" | "plan" | "quota" | "disabled" | "removed";
         DebridTest: {
-            /** @description Why this token cannot be saved; absent when it can. */
+            /** @description Why this token does not work for this account; absent when it does. */
             error?: string | null;
             /**
-             * @description infinidysk knew this user before. Saving the token brings that account and its files
-             *     back.
+             * Format: int64
+             * @description How many files that are. 0 unless `known`.
+             */
+            files: number;
+            /**
+             * @description This user's account was removed while files still belonged to it. Adding it again
+             *     brings them back.
              */
             known: boolean;
             plan?: components["schemas"]["DebridPlan"] | null;
@@ -6615,13 +6617,17 @@ export interface components {
             account?: string | null;
             /**
              * @description Whether the service may download what it does not hold ready. `null` until someone
-             *     chooses, and again once `account` changes: every torrent is refused until then.
+             *     chooses: every torrent is refused until then. The choice is about one account, so a
+             *     save that changes `account` has to send `null` here.
              */
             downloads?: boolean | null;
             /** Format: uuid */
             id?: string;
             name: string;
-            /** @description Saving an empty password makes a random one. */
+            /**
+             * @description Left out, a saved password stays. An empty one makes a new random password, and so
+             *     does a new client without one.
+             */
             password?: components["schemas"]["Secret"];
             username: string;
         };
