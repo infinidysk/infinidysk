@@ -2311,7 +2311,7 @@ async fn support_pack_holds_diagnostics_without_secrets() {
         serde_json::from_str(&text).unwrap()
     };
     let manifest = json(&mut zip, "manifest.json");
-    assert_eq!(manifest["pack_version"], 4);
+    assert_eq!(manifest["pack_version"], 5);
     assert!(manifest["generated_unix_ms"].as_u64().unwrap() > 0);
     let resources = json(&mut zip, "status/resources.json");
     assert_eq!(resources["sample_every_ms"], 2000);

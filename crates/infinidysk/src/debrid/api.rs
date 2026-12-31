@@ -1,0 +1,390 @@
+//! The admin routes of the debrid accounts: how each one is doing, a test of a token
+//! before it is saved, and the way back after a suspension. Tokens and anything that
+//! names the provider user stay out of every answer.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use infinidysk_db::now_ms;
+use infinidysk_db::torrents::{AccountState, DebridAccount};
+use infinidysk_debrid::{Account, Profile, Suspension};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::{Debrid, Entry, Look, ask, identity, unix_ms, unusable};
+use crate::admin::{Admin, ApiError, Fail};
+use crate::config::{self, DebridService, Secret};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DebridState {
+    /// It serves its files and takes torrents.
+    Ready,
+    /// The service has not confirmed yet whose token this is. It serves nothing until then.
+    Checking,
+    /// The service rejected the token, or the token belongs to another user.
+    Unauthorized,
+    /// The plan or the account's state does not allow access.
+    Plan,
+    /// Its allowance or its slots are used up. Files still play, new torrents wait.
+    Quota,
+    /// Switched off in the settings.
+    Disabled,
+    /// No longer in the settings, but files still belong to it. They work again once the
+    /// same user is added.
+    Removed,
+}
+
+/// What a plan allows, as the service says. Absent parts are unknown.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+pub struct DebridPlan {
+    /// The plan as the service calls it.
+    name: String,
+    /// Whether it is a paid plan that is still running.
+    paid: bool,
+    expires_at: Option<i64>,
+    /// The service starts no new downloads before this time.
+    cooldown_until: Option<i64>,
+    /// The largest torrent it takes.
+    max_torrent_bytes: Option<u64>,
+}
+
+impl From<&Profile> for DebridPlan {
+    fn from(profile: &Profile) -> Self {
+        let ms = |seconds: Option<i64>| seconds.map(|s| s.saturating_mul(1000));
+        Self {
+            name: profile.plan.clone(),
+            paid: profile.paid,
+            expires_at: ms(profile.expires_at),
+            cooldown_until: ms(profile.cooldown_until),
+            max_torrent_bytes: profile.max_torrent_bytes,
+        }
+    }
+}
+
+/// What the account did since infinidysk started or its token changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, ToSchema)]
+pub struct DebridUsage {
+    /// Received from the service's file hosts.
+    fetched_bytes: u64,
+    /// Given to players and checks.
+    served_bytes: u64,
+    /// Received and thrown away unread.
+    abandoned_bytes: u64,
+    api_requests: u64,
+    file_requests: u64,
+    open_reads: usize,
+    /// Reads that had to wait for bytes, and for how long in total.
+    waits: u64,
+    waited_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct DebridAccountView {
+    pub(super) id: Uuid,
+    /// Its name in the settings; empty once removed.
+    name: String,
+    service: DebridService,
+    pub(super) state: DebridState,
+    /// Why it is not `ready`, for a person.
+    pub(super) reason: Option<String>,
+    /// Since when it is in this state, when that is known.
+    since: Option<i64>,
+    /// When infinidysk tries again by itself: the next look at a suspended or unconfirmed
+    /// account, or the end of a quota.
+    retry_at: Option<i64>,
+    /// Why the last look at the account got no answer, until one does. That alone suspends
+    /// nothing.
+    pub(super) unanswered: Option<String>,
+    /// When the service last answered a look at the account.
+    checked_at: Option<i64>,
+    /// When the service last confirmed the user.
+    verified_at: Option<i64>,
+    plan: Option<DebridPlan>,
+    usage: DebridUsage,
+    /// Files this account serves. All of them are unavailable unless it is `ready` or
+    /// `quota`.
+    files: i64,
+    /// Files with an open fault, or that the service may no longer hold.
+    troubled_files: i64,
+    /// When the last complete listing of the account's content ended.
+    listed_at: Option<i64>,
+    /// When the listing under way began.
+    listing_since: Option<i64>,
+}
+
+impl Debrid {
+    pub(crate) async fn view(&self) -> Result<Vec<DebridAccountView>, infinidysk_db::Error> {
+        let mut rows: BTreeMap<Uuid, DebridAccount> = self
+            .db
+            .debrid_accounts()
+            .await?
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect();
+        let files: BTreeMap<Uuid, (i64, i64)> = if rows.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.db
+                .debrid_account_files()
+                .await?
+                .into_iter()
+                .map(|f| (f.account, (f.files, f.troubled)))
+                .collect()
+        };
+        let entries = self.entries.lock().await;
+        let mut views: Vec<DebridAccountView> = entries
+            .iter()
+            .map(|entry| self.view_of(entry, rows.remove(&entry.config.id).as_ref()))
+            .collect();
+        drop(entries);
+        // Without files there is nothing to bring back.
+        views.extend(
+            rows.values()
+                .filter(|row| files.contains_key(&row.id))
+                .filter_map(removed),
+        );
+        for view in &mut views {
+            (view.files, view.troubled_files) = files.get(&view.id).copied().unwrap_or_default();
+        }
+        Ok(views)
+    }
+
+    fn view_of(&self, entry: &Entry, row: Option<&DebridAccount>) -> DebridAccountView {
+        let account = self.accounts.get(entry.config.id);
+        let quota = row.filter(|r| {
+            r.state == AccountState::Quota && r.retry_at.is_none_or(|at| at > now_ms())
+        });
+        let state = if entry.config.enabled {
+            match account.as_ref().and_then(Account::suspension) {
+                None if quota.is_some() => DebridState::Quota,
+                None => DebridState::Ready,
+                Some(Suspension::Unauthorized) => DebridState::Unauthorized,
+                Some(Suspension::Plan) => DebridState::Plan,
+                Some(_) => DebridState::Checking,
+            }
+        } else {
+            DebridState::Disabled
+        };
+        let look = Some(unix_ms(entry.next_look));
+        let (reason, retry_at) = match state {
+            DebridState::Unauthorized | DebridState::Plan => {
+                (entry.lasting().map(|o| o.reason.clone()), look)
+            }
+            DebridState::Checking => (
+                Some("Waiting for the service to confirm this account".to_owned()),
+                look,
+            ),
+            DebridState::Quota => (
+                quota.and_then(|r| r.state_reason.clone()),
+                quota.and_then(|r| r.retry_at),
+            ),
+            DebridState::Ready | DebridState::Disabled | DebridState::Removed => (None, None),
+        };
+        let stored = match state {
+            DebridState::Ready => Some(AccountState::Ready),
+            DebridState::Unauthorized => Some(AccountState::Unauthorized),
+            DebridState::Plan => Some(AccountState::Plan),
+            DebridState::Quota => Some(AccountState::Quota),
+            DebridState::Disabled => Some(AccountState::Disabled),
+            DebridState::Checking | DebridState::Removed => None,
+        };
+        let usage = account.map_or_default(|a| a.usage());
+        DebridAccountView {
+            id: entry.config.id,
+            name: entry.name.clone(),
+            service: entry.config.service.into(),
+            state,
+            reason,
+            since: row.filter(|r| Some(r.state) == stored).map(|r| r.state_at),
+            retry_at,
+            unanswered: entry.silence.clone(),
+            checked_at: entry.profile.as_ref().map(|(_, at)| *at),
+            verified_at: row.map(|r| r.verified_at),
+            plan: entry.profile.as_ref().map(|(profile, _)| profile.into()),
+            usage: DebridUsage {
+                fetched_bytes: usage.fetched_bytes,
+                served_bytes: usage.served_bytes,
+                abandoned_bytes: usage.abandoned_bytes,
+                api_requests: usage.api_requests,
+                file_requests: usage.file_requests,
+                open_reads: usage.open_reads,
+                waits: usage.waits,
+                waited_ms: u64::try_from(usage.waited.as_millis()).unwrap_or(u64::MAX),
+            },
+            files: 0,
+            troubled_files: 0,
+            listed_at: row.and_then(|r| r.listed_at),
+            listing_since: row.and_then(|r| r.listing_started_at),
+        }
+    }
+}
+
+/// An account that left the settings while files still name it. `None` for a service this
+/// version does not know.
+fn removed(row: &DebridAccount) -> Option<DebridAccountView> {
+    let service: infinidysk_debrid::Service = row.service.parse().ok()?;
+    Some(DebridAccountView {
+        id: row.id,
+        name: String::new(),
+        service: service.into(),
+        state: DebridState::Removed,
+        reason: row.state_reason.clone(),
+        since: (row.state == AccountState::Disabled).then_some(row.state_at),
+        retry_at: None,
+        unanswered: None,
+        checked_at: None,
+        verified_at: Some(row.verified_at),
+        plan: None,
+        usage: DebridUsage::default(),
+        files: 0,
+        troubled_files: 0,
+        listed_at: row.listed_at,
+        listing_since: row.listing_started_at,
+    })
+}
+
+/// Every debrid account: its state, plan, use and files, and accounts that are gone from
+/// the settings while files still belong to them. Asks no service.
+#[utoipa::path(get, path = "/api/v1/debrid/accounts", tag = "debrid",
+    responses((status = 200, body = Vec<DebridAccountView>)))]
+pub async fn get_debrid_accounts(
+    State(admin): State<Arc<Admin>>,
+) -> Result<Json<Vec<DebridAccountView>>, Fail> {
+    Ok(Json(admin.debrid.view().await?))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct DebridTestRequest {
+    service: DebridService,
+    /// The token to test. The mask stands for the saved token of the account `id`.
+    token: Secret,
+    /// The saved account that is to get this token, if any.
+    id: Option<Uuid>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DebridTest {
+    /// Why this token cannot be saved; absent when it can.
+    error: Option<String>,
+    /// The plan of the user the token belongs to, when the service named one.
+    plan: Option<DebridPlan>,
+    /// infinidysk knew this user before. Saving the token brings that account and its files
+    /// back.
+    known: bool,
+}
+
+/// Asks the service whose token this is and says whether a save would take it. Saves
+/// nothing.
+#[utoipa::path(post, path = "/api/v1/debrid/test", tag = "debrid",
+    request_body = DebridTestRequest,
+    responses((status = 200, body = DebridTest), (status = 400, body = ApiError)))]
+pub async fn post_debrid_test(
+    State(admin): State<Arc<Admin>>,
+    Json(request): Json<DebridTestRequest>,
+) -> Result<Json<DebridTest>, Fail> {
+    let settings = admin.config.read().await.settings().debrid.clone();
+    let saved = settings
+        .accounts
+        .iter()
+        .find(|a| Some(a.id) == request.id && a.service == request.service);
+    let mut token = request.token;
+    if token.0 == config::MASK {
+        let saved = saved.ok_or_else(|| Fail::Bad("no saved token for this account".to_owned()))?;
+        token = saved.token.clone();
+    }
+    let token = token.0.trim().to_owned();
+    if token.is_empty() {
+        return Err(Fail::Bad("Enter the account's API token".to_owned()));
+    }
+    let service: infinidysk_debrid::Service = request.service.into();
+    let debrid = &admin.debrid;
+    let profile = match ask(&debrid.accounts.unsaved(service, token)).await {
+        Ok(profile) => profile,
+        Err(error) => {
+            tracing::warn!(
+                target: "infinidysk::admin",
+                service = service.title(),
+                reason = %error,
+                "debrid account test failed",
+            );
+            return Ok(Json(DebridTest {
+                error: Some(unusable(service, &error)),
+                plan: None,
+                known: false,
+            }));
+        }
+    };
+    let rows = debrid.db.debrid_accounts().await?;
+    let user = identity(service, &profile.user_id);
+    let earlier = rows.iter().find(|r| r.identity == user).map(|r| r.id);
+    let has_user = |id: Uuid| rows.iter().any(|r| r.id == id);
+    let error = match (earlier, request.id) {
+        (earlier, Some(id)) if earlier != Some(id) && has_user(id) => {
+            Some(super::OTHER_USER.to_owned())
+        }
+        (Some(earlier), id)
+            if id != Some(earlier) && settings.accounts.iter().any(|a| a.id == earlier) =>
+        {
+            Some(super::IN_LIST.to_owned())
+        }
+        _ => None,
+    };
+    Ok(Json(DebridTest {
+        known: error.is_none() && earlier.is_some_and(|id| request.id != Some(id)),
+        error,
+        plan: Some((&profile).into()),
+    }))
+}
+
+/// Checks a suspended account again now. When the same user answers it serves again and
+/// its torrents go on. Readers that ended stay ended.
+#[utoipa::path(post, path = "/api/v1/debrid/accounts/{id}/reconnect", tag = "debrid",
+    params(("id" = Uuid, Path)),
+    responses(
+        (status = 200, body = DebridAccountView),
+        (status = 404, body = ApiError),
+        (status = 409, body = ApiError, description = "Switched off, or the service refuses the account"),
+        (status = 503, body = ApiError, description = "The service did not answer"),
+    ))]
+pub async fn post_debrid_reconnect(
+    State(admin): State<Arc<Admin>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<DebridAccountView>, Fail> {
+    let debrid = &admin.debrid;
+    let find = |views: Vec<DebridAccountView>| {
+        views
+            .into_iter()
+            .find(|v| v.id == id && v.state != DebridState::Removed)
+            .ok_or(Fail::NotFound)
+    };
+    let before = find(debrid.view().await?)?;
+    if before.state == DebridState::Disabled {
+        return Err(Fail::Conflict(
+            "This account is switched off. Switch it on in the settings.".to_owned(),
+        ));
+    }
+    match debrid.look(id, true).await {
+        Look::Serves => Ok(Json(find(debrid.view().await?)?)),
+        Look::Suspended(why) => Err(Fail::Conflict(why)),
+        Look::Silent(why) => Err(Fail::Unavailable(why)),
+        Look::Outdated => Err(Fail::Conflict(
+            "The account changed in the meantime. Try again.".to_owned(),
+        )),
+    }
+}
+
+impl From<super::Refusal> for Fail {
+    fn from(refusal: super::Refusal) -> Self {
+        match refusal {
+            super::Refusal::Token(index, why) => {
+                Self::Setting(config::Debrid::path(index, "token"), why)
+            }
+            super::Refusal::Settings(error) => error.into(),
+            super::Refusal::Db(error) => error.into(),
+        }
+    }
+}
