@@ -16,7 +16,10 @@ use infinidysk::config::{
 };
 use infinidysk_core::{ItemKind, JobId};
 use infinidysk_db::torrents::{NewTorrentJob, TorrentOrigin, TorrentSubmission};
-use infinidysk_db::{Db, HealthState, HealthStatus, Item, Recheck, ReplacementHold};
+use infinidysk_db::{
+    ArrOwner, Db, HELD_AS_MISSING, HELD_FOR_UPGRADE, HealthState, HealthStatus, Item, Recheck,
+    Superseded,
+};
 use infinidysk_testkit::debrid::{ApiFault, Call, FakeDebrid, Options, Pack, Speed, Supply, When};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -831,24 +834,27 @@ async fn what_an_app_was_refused_is_not_retried_for_it() {
 }
 
 /// A file whose replacement never gets proved is listed with its Arr, and a person can end
-/// the wait. The file stays.
+/// the wait. The torrent file stays.
 #[tokio::test]
 async fn a_kept_file_waits_until_a_person_ends_it() {
     let library = hosted::Library::torbox(&[hosted::MB]).await;
-    let holds = [("upgrade", 2), ("missing", 0)].map(|(reason, days)| ReplacementHold {
-        id: Uuid::now_v7(),
-        instance: Uuid::now_v7(),
-        item: library.files[usize::from(reason == "missing")].id,
+    let owner = |n: usize| ArrOwner {
+        item: library.files[n].id,
         file_id: Some(7),
         path: "/library/tv/placeholder.mkv".to_owned(),
-        job: None,
-        kind: "episode".to_owned(),
-        media: vec![1],
-        reason: reason.to_owned(),
-        created_at: infinidysk_db::now_ms() - days * 25 * 60 * 60 * 1000,
-    });
-    for hold in &holds {
-        assert!(library.db.hold_for_replacement(hold).await.unwrap());
+        remap_pending: false,
+    };
+    let mut holds = Vec::new();
+    for (n, reason, days) in [(0, HELD_FOR_UPGRADE, 2), (1, HELD_AS_MISSING, 0)] {
+        let why = Superseded {
+            kind: "episode",
+            media: &[1],
+            reason,
+            at: infinidysk_db::now_ms() - days * 25 * 60 * 60 * 1000,
+        };
+        let owner = owner(n);
+        let hold = library.db.hold_before(Uuid::now_v7(), &owner, None, &why);
+        holds.push(hold.await.unwrap().unwrap());
     }
     // A repair of the second file hid it for the time it takes.
     let hidden = HealthStatus {

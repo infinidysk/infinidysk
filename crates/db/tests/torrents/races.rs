@@ -1,9 +1,11 @@
 //! Writers that meet: each pair may end either way, but never in between.
 
-use super::{Publication, category, created, exists, fixtures, job, published, reserved, torrent};
+use super::{
+    Publication, category, created, exists, fixtures, held, job, published, reserved, torrent,
+};
 use infinidysk_core::ItemId;
 use infinidysk_db::torrents::{TorrentChange, TorrentClaim, TorrentState};
-use infinidysk_db::{Db, Error, OwnedFile, ReplacementHold};
+use infinidysk_db::{Db, Error, OwnedFile};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
@@ -487,24 +489,12 @@ async fn owners_and_holds_wait_for_the_item_and_leave_newcomers_alone() {
         assert_eq!(owned().await, [first, linked]);
 
         // A hold waits for whoever changes the owners of its item or closes it.
-        let hold = ReplacementHold {
-            id: Uuid::now_v7(),
-            instance: arr,
-            item: newcomer,
-            file_id: None,
-            path: "/tv/x".to_owned(),
-            job: None,
-            kind: "episode".to_owned(),
-            media: vec![1],
-            reason: "upgrade".to_owned(),
-            created_at: 1,
-        };
         let tx = hold_item(newcomer, "FOR KEY SHARE").await;
-        let (held, ()) = tokio::join!(db.hold_for_replacement(&hold), async {
+        let (hold, ()) = tokio::join!(held(db, arr, newcomer, "/tv/x"), async {
             blocked(&raw).await;
             tx.commit().await.expect("commit");
         });
-        assert!(held.expect("hold"));
+        assert!(hold.is_some());
         raw.close().await;
         f.close().await;
     }

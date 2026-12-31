@@ -71,12 +71,13 @@ impl Rig {
             let mut store = store.await.unwrap();
             let mut settings = store.settings().clone();
             settings.mount.dir = "/mnt".into();
+            let arr = FakeArr::start("series", profile).await;
+            settings.arr_instances = vec![arr.instance()];
             store.save(settings).await.unwrap();
             let queue = Arc::new(Queue::new(db.clone(), Arc::new(Client::new([]))));
             queue.add_categories(&["tv"]).await.unwrap();
             let config = Arc::new(RwLock::new(store));
             let discovery = Discovery::new(config, Arc::default(), queue).unwrap();
-            let arr = FakeArr::start("series", profile).await;
             let rig = Self {
                 db,
                 discovery,
@@ -104,11 +105,11 @@ impl Rig {
         let login = DiscoveredTorrents {
             name,
             categories,
-            uncategorized: false,
             adds_stopped: false,
             login: Some(LOGIN),
         };
         let mut known = tests::known(&arr.arr, "key", &[]);
+        known.version = Some("4.0.0".to_owned());
         known.clients = usenet.then_some(sab).into_iter().collect();
         known.torrents = torrents.then_some(login).into_iter().collect();
         self.discovery.lock().insert(arr.arr.id, known);
@@ -352,7 +353,7 @@ impl Rig {
     }
 
     async fn holds(&self) -> Vec<(ItemId, String, Vec<i64>)> {
-        let holds = self.db.replacement_holds(None).await.unwrap();
+        let holds = self.db.replacement_holds(None, None).await.unwrap();
         holds
             .into_iter()
             .map(|h| (h.item, h.reason, h.media))
@@ -375,6 +376,16 @@ impl Rig {
             .reconcile(vec![arr.arr.clone()])
             .await
             .is_empty()
+    }
+
+    /// The next step of the webhook worker for `arr`, as if every look were due.
+    async fn step(&self, arr: &FakeArr) -> bool {
+        for look in self.discovery.unproved.lock().unwrap().values_mut() {
+            look.due_now();
+        }
+        self.discovery
+            .step(&self.db, arr.arr.id, Some(&arr.arr))
+            .await
     }
 
     /// Makes the Arr's `/tv` a folder here.
@@ -451,7 +462,7 @@ async fn an_upgrade_keeps_the_old_file_until_the_new_one_is_proved() {
                 assert!(rig.exists(&old, 1).await, "{profile:?} {from} {to}");
                 assert_eq!(
                     rig.holds().await,
-                    [(old.files[0], protect::UPGRADE.to_owned(), media.to_vec())]
+                    [(old.files[0], UPGRADE.to_owned(), media.to_vec())]
                 );
                 assert!(!rig.db.delete_unowned(old.files[0]).await.unwrap());
                 // Whatever asks in between finds nothing to end it with.
@@ -669,6 +680,198 @@ async fn a_hash_means_the_job_the_file_came_from_or_none() {
     }
 }
 
+/// The Arr knows a torrent by its hash alone. The id of our job, which it cannot have, proves
+/// nothing, neither in an event nor in its history.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_id_of_a_torrent_job_is_no_download_id() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        let mut job = rig.hosted("pack", 1, 1).await;
+        job.download = job.id.to_string();
+        rig.import(arr, &job, 1, 1, &[1], &[]).await;
+        assert!(rig.reconcile(arr).await);
+        assert_eq!(rig.owners(arr, &job).await, [None]);
+        assert_eq!(rig.handoff(&job, 1).await, HandoffState::Pending);
+        rig.close().await;
+    }
+}
+
+/// The history keeps the path a file was imported to. After a rename its id still tells which
+/// episodes it served.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_file_is_held_for_all_its_episodes() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        // Found by the daily look, so no event told what it serves.
+        let old = rig.usenet("old", 1).await;
+        Rig::import_events(arr, &old, 1, 1, &[1, 2], &[]);
+        assert!(rig.reconcile(arr).await);
+        arr.lib().files.get_mut(&1).unwrap().path = "/tv/new name.mkv".into();
+        let renamed = json!({
+            "eventType": "Rename",
+            "renamedEpisodeFiles": [
+                { "id": 1, "path": "/tv/new name.mkv", "previousPath": "/tv/1.mkv" },
+            ],
+        });
+        rig.deliver(arr, &renamed).await;
+        let new = rig.hosted("new", 1, 1).await;
+        let events = Rig::import_events(arr, &new, 1, 2, &[1], &[1]);
+        // Only the import tells of it, and it is about the first episode.
+        rig.deliver(arr, &events[1]).await;
+        assert_eq!(
+            rig.holds().await,
+            [(old.files[0], "upgrade".into(), vec![1, 2])]
+        );
+        assert!(rig.exists(&old, 1).await);
+        rig.close().await;
+    }
+}
+
+/// An episode the Arr no longer knows needs no replacement.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_ends_when_the_arr_forgets_the_episode() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        let old = rig.usenet("old", 1).await;
+        rig.import(arr, &old, 1, 1, &[1], &[]).await;
+        let held = arr.lib().files[&1].clone();
+        arr.remove(1);
+        rig.deliver(arr, &deleted(arr, 1, &held, "upgrade")).await;
+        rig.settle(arr).await;
+        assert!(rig.exists(&old, 1).await, "it has no file for it yet");
+        arr.lib().media.clear();
+        rig.settle(arr).await;
+        assert_eq!(rig.holds().await, []);
+        assert!(!rig.exists(&old, 1).await);
+        rig.close().await;
+    }
+}
+
+/// While an Arr does not answer, a change of the database waits for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_write_permit_is_held_while_an_arr_is_asked() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        let (old, new) = (rig.usenet("old", 1).await, rig.hosted("new", 1, 1).await);
+        rig.import(arr, &old, 1, 1, &[1], &[]).await;
+        let events = Rig::import_events(arr, &new, 1, 2, &[1], &[1]);
+        rig.deliver(arr, &events[0]).await;
+        for call in 0..3 {
+            let (release, stuck) = watch::channel(());
+            arr.lib().stuck = Some(stuck);
+            let asks = async {
+                match call {
+                    0 => rig.settle(arr).await,
+                    1 => rig.deliver(arr, &events[1]).await,
+                    _ => assert!(rig.reconcile(arr).await),
+                }
+            };
+            let paused = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let wait = Duration::from_secs(5);
+                let paused = tokio::time::timeout(wait, rig.db.pause_writes());
+                assert!(paused.await.is_ok(), "call {call}");
+                arr.lib().stuck = None;
+                drop(release);
+            };
+            tokio::join!(asks, paused);
+        }
+        assert_eq!(rig.owners(arr, &new).await, [Some(2)]);
+        assert_eq!(rig.holds().await, []);
+        rig.close().await;
+    }
+}
+
+/// Events wait for the first look at the Arrs, keep their order within one Arr, and one Arr
+/// that does not answer holds up no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_arr_that_is_down_holds_up_its_own_events_alone() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let down = &rig.arr;
+        let up = FakeArr::start("more series", Profile::Sonarr).await;
+        rig.know(&up, true, true);
+        let (first, second) = (
+            rig.hosted("first", 1, 1).await,
+            rig.hosted_for(Some(&up), "second", 2, 1).await,
+        );
+        for (arr, job) in [(down, &first), (&up, &second)] {
+            let mut events = Rig::import_events(arr, job, 1, 1, &[1], &[]);
+            events.push(json!({
+                "eventType": "Rename",
+                "renamedEpisodeFiles": [
+                    { "id": 1, "path": "/tv/b.mkv", "previousPath": "/tv/1.mkv" },
+                ],
+            }));
+            for event in events {
+                let body = event.to_string();
+                let pushed = rig.db.push_arr_event(arr.arr.id, body.as_bytes()).await;
+                pushed.unwrap();
+            }
+        }
+        down.lib().down = true;
+        let (_instances, arrs) = watch::channel(vec![down.arr.clone(), up.arr.clone()]);
+        let waiting = async || rig.db.arr_event_instances().await.unwrap();
+        let done = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(waiting().await.len(), 2, "nobody looked at them yet");
+            rig.discovery.discovered.send_replace(true);
+            while waiting().await.contains(&up.arr.id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            () = rig.discovery.apply_events(arrs) => unreachable!("it runs on"),
+            done = tokio::time::timeout(Duration::from_secs(20), done) => done.unwrap(),
+        }
+        let owners = rig.db.owners(up.arr.id).await.unwrap();
+        assert_eq!(
+            (owners[0].item, &*owners[0].path),
+            (second.files[0], "/tv/b.mkv")
+        );
+        assert_eq!(waiting().await, [down.arr.id]);
+        assert_eq!(rig.owners(down, &first).await, [None]);
+        down.lib().down = false;
+        while !waiting().await.is_empty() {
+            assert!(rig.step(down).await);
+        }
+        assert_eq!(rig.owners(down, &first).await, [Some(1)]);
+        rig.close().await;
+    }
+}
+
+/// An Arr that was removed and added again has another id. The links in its library tell whose
+/// the torrents are that it got before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_arr_added_again_finds_its_torrents_by_their_links() {
+    use std::os::unix::fs::symlink;
+    for rig in Rig::all(Profile::Sonarr).await {
+        let library = rig.map_library().await;
+        let job = rig.hosted("pack", 1, 1).await;
+        let to = format!("/mnt/{}", job.files[0].ids_path());
+        symlink(to, library.join("1.mkv")).unwrap();
+        rig.import(&rig.arr, &job, 1, 1, &[1], &[]).await;
+        assert_eq!(rig.owners(&rig.arr, &job).await, [Some(1)]);
+
+        let again = FakeArr::start("series", Profile::Sonarr).await;
+        rig.know(&again, false, true);
+        again.import(&job.download, "/mnt/x/1.mkv", 7, "/tv/1.mkv", &[1]);
+        assert!(rig.reconcile(&again).await);
+        assert_eq!(
+            rig.owners(&again, &job).await,
+            [None],
+            "the other one is still in the settings"
+        );
+        let mut store = rig.discovery.config.write().await;
+        let mut settings = store.settings().clone();
+        settings.arr_instances = vec![again.instance()];
+        store.save(settings).await.unwrap();
+        drop(store);
+        assert!(rig.reconcile(&again).await);
+        assert_eq!(rig.owners(&again, &job).await, [Some(7)]);
+        rig.close().await;
+    }
+}
+
 /// Webhooks that never arrived are made up for by the daily look, for both kinds.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_daily_look_finds_missed_imports_upgrades_and_removals() {
@@ -730,6 +933,18 @@ async fn the_daily_look_finds_missed_imports_upgrades_and_removals() {
         let held = rig.discovery.held().await;
         assert_eq!((held.len(), held[0].files.len(), held[0].owned), (1, 3, 41));
         assert!(rig.exists(&library, 1).await);
+        // Confirmed, all go but the one whose replacement is on its way.
+        arr.lib().queue = vec![json!({
+            "id": 2, "title": "next", "downloadId": "another", "downloadClient": "torrents",
+            "status": "downloading", "trackedDownloadState": "downloading", "episodeId": 101,
+        })];
+        let confirmed = rig.discovery.confirm_held(arr.arr.id, held[0].at_ms);
+        assert_eq!(confirmed.await, Ok(Some(2)));
+        assert_eq!(
+            rig.holds().await,
+            [(library.files[0], "missing".into(), vec![101])]
+        );
+        assert!(rig.exists(&library, 1).await && !rig.exists(&library, 2).await);
         rig.close().await;
     }
 }
@@ -828,13 +1043,22 @@ async fn the_library_entry_must_lead_to_the_hosted_file() {
         }
         assert_eq!(rig.owners(arr, &new).await, [None, None]);
         assert_eq!(rig.holds().await.len(), 1);
+        // It is looked at again by itself. The library as a whole is fine.
+        let asked = rig.discovery.requested_reconciles();
         assert!(
-            !rig.reconcile(arr).await,
-            "it is looked at again within the hour"
+            tokio::time::timeout(Duration::from_millis(20), asked)
+                .await
+                .is_err()
         );
+        assert!(rig.reconcile(arr).await);
+        assert_eq!(rig.discovery.unproved.lock().unwrap().len(), 1);
+        let calls = arr.lib().calls;
+        assert!(rig.step(arr).await);
+        assert_eq!(arr.lib().calls, calls + 1);
         assert_eq!(rig.owners(arr, &new).await, [None, None]);
         link(&new, 1, 2);
-        assert!(rig.reconcile(arr).await);
+        assert!(rig.step(arr).await);
+        assert_eq!(rig.discovery.unproved.lock().unwrap().len(), 0);
         assert_eq!(rig.owners(arr, &new).await, [Some(2), None]);
         assert_eq!(rig.holds().await, []);
         assert!(!rig.exists(&old, 1).await);

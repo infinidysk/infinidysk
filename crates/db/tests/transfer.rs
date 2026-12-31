@@ -11,8 +11,9 @@ use infinidysk_db::torrents::{
 };
 use infinidysk_db::transfer::{self, Capture, PgConnection};
 use infinidysk_db::{
-    Blocklisted, Conversion, Db, Handoff, HealthCheck, HealthResult, HealthState, HealthStatus,
-    HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair, ReplacementHold,
+    ArrOwner, Blocklisted, Conversion, Db, HELD_FOR_UPGRADE, Handoff, HealthCheck, HealthResult,
+    HealthState, HealthStatus, HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair,
+    Superseded,
     repair::Owner,
     repair_bucket::{Mode, Object, RecoverySaved},
 };
@@ -531,20 +532,21 @@ async fn seed(s: &Sqlite) -> Seeded {
     let new = torrent(JobId::new(), uuid::Uuid::now_v7(), account, 100);
     let (stamp, folder) = reserve_torrent(db, &new, &content, "Pack").await;
     publish_torrent(db, &stamp, folder).await;
-    db.hold_for_replacement(&ReplacementHold {
-        id: uuid::Uuid::now_v7(),
-        instance,
+    let owner = ArrOwner {
         item: file.id,
         file_id: Some(7),
-        path: "/tv/b.mkv".into(),
-        job: None,
-        kind: "episode".into(),
-        media: vec![1, 2],
-        reason: "upgrade".into(),
-        created_at: 9,
-    })
-    .await
-    .expect("hold");
+        path: "/tv/b.mkv".to_owned(),
+        remap_pending: false,
+    };
+    let why = Superseded {
+        kind: "episode",
+        media: &[1, 2],
+        reason: HELD_FOR_UPGRADE,
+        at: 9,
+    };
+    db.hold_before(instance, &owner, None, &why)
+        .await
+        .expect("hold");
     Seeded {
         dir,
         sub,

@@ -5,7 +5,10 @@ use std::sync::Arc;
 use super::*;
 use infinidysk_db::replacements::{Awaited, Download};
 use infinidysk_db::torrents::{FailedRead, FaultKind, HandoffState};
-use infinidysk_db::{ArrOwner, HealthState, HealthStatus, Recheck, Superseded, UnownedDelete};
+use infinidysk_db::{
+    ArrOwner, HELD_AS_MISSING, HELD_BY_REPAIR, HELD_FOR_UPGRADE, HealthState, HealthStatus,
+    OwnedFile, Recheck, Superseded, UnownedDelete,
+};
 
 const fn why(media: &[i64], at: i64) -> Superseded<'_> {
     Superseded {
@@ -55,7 +58,7 @@ async fn an_owner_becomes_one_hold() {
         assert_eq!(again.expect("hold"), None);
         let before = db.hold_before(arr, &read, None, &why(&[3], 6)).await;
         assert_eq!(before.expect("hold").expect("held").id, hold.id);
-        let kept = db.holds_of(arr).await.expect("holds");
+        let kept = db.replacement_holds(None, Some(arr)).await.expect("holds");
         assert_eq!(kept.len(), 1);
         assert_eq!(
             (kept[0].media.as_slice(), kept[0].created_at),
@@ -76,6 +79,103 @@ async fn an_owner_becomes_one_hold() {
         assert_eq!(db.owner_instances(old).await.expect("owners"), [other]);
         let deleted = db.delete_unowned_exact(old, true, None).await;
         assert_eq!(deleted.expect("delete"), UnownedDelete::Owned);
+        f.close().await;
+    }
+}
+
+/// A repair that asked for a file has nothing to wait for once the Arr replaced it. A file the
+/// Arr has after all needs no hold, unless a repair can still take it.
+#[tokio::test]
+async fn a_hold_follows_what_the_arr_did() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let tv = category(db, "tv").await;
+        let (entry, items) = nzb_download(db, &tv, "Old").await;
+        let (arr, old) = (Uuid::now_v7(), items[1].id);
+        db.record_owner(arr, old, Some(1), "/tv/old.mkv", Some(entry.id))
+            .await
+            .expect("own");
+        let read = owner(db, arr, old).await;
+        let hold = async |reason| {
+            let why = Superseded {
+                reason,
+                ..why(&[1], 5)
+            };
+            let hold = db.hold_before(arr, &read, None, &why).await;
+            hold.expect("hold").expect("held")
+        };
+        assert_eq!(hold(HELD_BY_REPAIR).await.reason, HELD_BY_REPAIR);
+        assert_eq!(hold(HELD_AS_MISSING).await.reason, HELD_BY_REPAIR);
+        assert_eq!(hold(HELD_FOR_UPGRADE).await.reason, HELD_FOR_UPGRADE);
+        let last = hold(HELD_BY_REPAIR).await;
+        assert_eq!(last.reason, HELD_FOR_UPGRADE);
+        let kept = db.replacement_holds(Some(old), None).await.expect("holds");
+        assert_eq!(kept, std::slice::from_ref(&last));
+
+        let end = async || db.end_idle_hold(&last).await.expect("end");
+        for (state, ends) in [
+            (HealthState::Repairing, false),
+            (HealthState::Hidden, false),
+            (HealthState::Healthy, true),
+        ] {
+            let status = HealthStatus {
+                state,
+                ..HealthStatus::default()
+            };
+            db.set_health(old, &status, Recheck::None)
+                .await
+                .expect("health");
+            if ends {
+                db.forget_owner(arr, &read).await.expect("forget");
+                assert!(!end().await, "the Arr does not have it");
+                db.record_owner(arr, old, Some(1), "/tv/old.mkv", None)
+                    .await
+                    .expect("own");
+            }
+            assert_eq!(end().await, ends, "{state:?}");
+        }
+        assert!(!db.is_held(old).await.expect("query"));
+        f.close().await;
+    }
+}
+
+/// An event names a file by its id, and by its path where the owner has none.
+#[tokio::test]
+async fn owners_are_found_by_file_and_path() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let tv = category(db, "tv").await;
+        let (entry, items) = nzb_download(db, &tv, "One").await;
+        let (_, others) = nzb_download(db, &tv, "Two").await;
+        let (arr, one, two) = (Uuid::now_v7(), items[1].id, others[1].id);
+        db.record_owner(arr, one, Some(1), "/tv/a/1.mkv", Some(entry.id))
+            .await
+            .expect("own");
+        db.record_owner(arr, two, None, "/tv/a b/2.mkv", None)
+            .await
+            .expect("own");
+        let named = async |which| {
+            let found = db.owners_named(arr, &which).await.expect("query");
+            let found = found.into_iter().map(|(owner, job)| (owner.item, job));
+            found.collect::<Vec<_>>()
+        };
+        let file = |id, path: &str| OwnedFile::File {
+            id,
+            path: path.to_owned(),
+        };
+        assert_eq!(named(file(1, "/moved.mkv")).await, [(one, Some(entry.id))]);
+        assert_eq!(named(file(9, "/tv/a/1.mkv")).await, [], "another file");
+        assert_eq!(named(file(9, "/tv/a b/2.mkv")).await, [(two, None)]);
+        let path = |path: &str| OwnedFile::Path(path.to_owned());
+        assert_eq!(named(path("/tv/a/1.mkv")).await, [(one, Some(entry.id))]);
+        let under = OwnedFile::Under("/tv/a".to_owned());
+        assert_eq!(named(under).await, [(one, Some(entry.id))]);
+        assert_eq!(
+            db.owners_named(Uuid::now_v7(), &path("/tv/a/1.mkv"))
+                .await
+                .expect("query"),
+            []
+        );
         f.close().await;
     }
 }
@@ -325,8 +425,9 @@ async fn a_queued_hash_means_the_offered_job() {
         assert_eq!(queued().await, None, "two clients of that Arr have it");
         let other = db.torrent_in_queue(Uuid::now_v7(), hash(1)).await;
         assert_eq!(other.expect("query"), None);
-        let hashes = db.torrent_hashes(arr).await.expect("query");
-        assert_eq!(hashes.into_iter().collect::<Vec<_>>(), [hash(1)]);
+        let jobs = db.arr_torrents(arr).await.expect("query");
+        assert_eq!(jobs.len(), 3);
+        assert!(jobs.contains(&(first.id, hash(1))));
         f.close().await;
     }
 }

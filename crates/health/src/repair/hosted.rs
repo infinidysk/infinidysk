@@ -11,13 +11,10 @@ use infinidysk_arr as arr;
 use infinidysk_core::{InfoHash, JobId};
 use infinidysk_db::replacements::{Awaited, Download};
 use infinidysk_db::torrents::{TorrentJob, TorrentState};
-use infinidysk_db::{ArrOwner, HealthStatus, Item, Superseded, now_ms};
+use infinidysk_db::{ArrOwner, HELD_BY_REPAIR, HealthStatus, Item, Superseded, now_ms};
 
 use super::HIDDEN_WAIT_MS;
 use crate::{Arr, Error, Health, Writing};
-
-/// Why a repair holds its file.
-const HELD: &str = "repair";
 
 /// How the torrent a hidden file waits for stands.
 pub(super) enum Wait {
@@ -79,23 +76,27 @@ impl Health {
         let why = Superseded {
             kind,
             media,
-            reason: HELD,
+            reason: HELD_BY_REPAIR,
             at: now_ms(),
         };
         self.db.hold_before(arr.id, &file, job, &why).await?;
         Ok(())
     }
 
-    /// Whether `item` is held because its Arr replaced it, not because of a repair: whatever
-    /// the Arr holds now is not this file, so a repair must not delete it.
-    pub(super) async fn is_superseded(&self, item: &Item) -> Result<bool, Error> {
-        let holds = self.db.replacement_holds(Some(item.id)).await?;
-        Ok(holds.iter().any(|hold| hold.reason != HELD))
+    /// Whether `item` is held because `arr` replaced it, not because of a repair: whatever
+    /// that Arr holds now is not this file, so a repair must not delete it. Another Arr can
+    /// still have the file and want a repair.
+    pub(super) async fn is_superseded(&self, item: &Item, arr: &Arr) -> Result<bool, Error> {
+        let holds = self
+            .db
+            .replacement_holds(Some(item.id), Some(arr.id))
+            .await?;
+        Ok(holds.iter().any(|hold| hold.reason != HELD_BY_REPAIR))
     }
 
     /// Whether a delete that went to an Arr which holds `item` still waits for its search.
     pub(super) async fn has_fallback(&self, item: &Item) -> Result<bool, Error> {
-        for hold in self.db.replacement_holds(Some(item.id)).await? {
+        for hold in self.db.replacement_holds(Some(item.id), None).await? {
             let pending = self.db.pending_fallback(item.id, hold.instance).await?;
             if pending.is_some() {
                 return Ok(true);

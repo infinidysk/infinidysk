@@ -7,7 +7,7 @@ use infinidysk_core::{ItemId, JobId};
 use uuid::Uuid;
 
 use crate::torrents::follow_owner;
-use crate::{ArrOwner, Change, Db, Error, Pool, on};
+use crate::{ArrOwner, Change, Db, Error, HealthState, Pool, on};
 
 /// SQL that is true while item `$id` is held for a replacement.
 macro_rules! held {
@@ -43,11 +43,18 @@ macro_rules! hold_item {
             Some(mut hold) => {
                 let media: BTreeSet<i64> = hold.media.iter().chain(why.media).copied().collect();
                 hold.media = media.into_iter().collect();
-                sqlx::query("UPDATE replacement_holds SET media_ids = $2 WHERE id = $1")
-                    .bind(hold.id)
-                    .bind(stored_media(hold.media.iter().copied()))
-                    .execute(&mut *$tx)
-                    .await?;
+                // The Arr has another file now, so a repair has nothing left to ask it for.
+                if hold.reason == HELD_BY_REPAIR && why.reason == HELD_FOR_UPGRADE {
+                    why.reason.clone_into(&mut hold.reason);
+                }
+                sqlx::query(
+                    "UPDATE replacement_holds SET media_ids = $2, reason = $3 WHERE id = $1",
+                )
+                .bind(hold.id)
+                .bind(stored_media(hold.media.iter().copied()))
+                .bind(&hold.reason)
+                .execute(&mut *$tx)
+                .await?;
                 hold
             }
             None => {
@@ -77,13 +84,28 @@ macro_rules! hold_item {
                     .bind(hold.created_at)
                     .execute(&mut *$tx)
                     .await?;
+                // Cleanup starts over once the hold ends.
+                sqlx::query(
+                    "UPDATE torrent_files SET unused_at = NULL, unused_seen_at = NULL \
+                     WHERE item_id = $1",
+                )
+                .bind(hold.item.0)
+                .execute(&mut *$tx)
+                .await?;
                 hold
             }
         }
     }};
 }
 
-/// Why an item stays although no Arr uses it. See [`Db::hold_for_replacement`].
+/// A repair is about to ask the Arr for another file.
+pub const HELD_BY_REPAIR: &str = "repair";
+/// The Arr replaced the file.
+pub const HELD_FOR_UPGRADE: &str = "upgrade";
+/// The Arr no longer lists the file, and nobody said why.
+pub const HELD_AS_MISSING: &str = "missing";
+
+/// Why an item stays although no Arr uses it. See [`Db::hold_owner`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplacementHold {
     pub id: Uuid,
@@ -107,6 +129,7 @@ pub struct Superseded<'a> {
     /// `episode` or `movie`, as in replacement attempts.
     pub kind: &'a str,
     pub media: &'a [i64],
+    /// [`HELD_BY_REPAIR`], [`HELD_FOR_UPGRADE`] or [`HELD_AS_MISSING`].
     pub reason: &'a str,
     /// Unix milliseconds.
     pub at: i64,
@@ -139,10 +162,6 @@ macro_rules! lock_items {
         }
     };
 }
-
-/// A hold of Arr `$1`.
-const OF_ARR: &str = "SELECT id, instance_id, item_id, file_id, path, job_id, kind, media_ids, \
-     reason, created_at FROM replacement_holds WHERE instance_id = $1";
 
 #[derive(sqlx::FromRow)]
 struct HoldRow {
@@ -185,54 +204,6 @@ impl TryFrom<HoldRow> for ReplacementHold {
 }
 
 impl Db {
-    /// Keeps `hold.item` from every automatic delete until [`Db::release_hold`]. `false`
-    /// when the item is gone; a hold with the same id is kept as it is.
-    pub async fn hold_for_replacement(&self, hold: &ReplacementHold) -> Result<bool, Error> {
-        const HOLD: &str = "INSERT INTO replacement_holds (id, instance_id, item_id, file_id, path, \
-             job_id, kind, media_ids, reason, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (id) DO NOTHING";
-        let media: Vec<String> = hold.media.iter().map(i64::to_string).collect();
-        on!(self, pool => {
-            let mut tx = pool.begin_with(self.begin_write()).await?;
-            let sql = if self.is_postgres() {
-                // Waits for a delete, an owner change or a close under way, and holds later
-                // ones back until the commit.
-                "SELECT 1 FROM items WHERE id = $1 FOR UPDATE"
-            } else {
-                "SELECT 1 FROM items WHERE id = $1"
-            };
-            let exists: Option<i32> =
-                sqlx::query_scalar(sql).bind(hold.item.0).fetch_optional(&mut *tx).await?;
-            if exists.is_none() {
-                tx.rollback().await?;
-                return Ok(false);
-            }
-            sqlx::query(HOLD)
-                .bind(hold.id)
-                .bind(hold.instance)
-                .bind(hold.item.0)
-                .bind(hold.file_id)
-                .bind(&hold.path)
-                .bind(hold.job.map(|j| j.0))
-                .bind(&hold.kind)
-                .bind(media.join(","))
-                .bind(&hold.reason)
-                .bind(hold.created_at)
-                .execute(&mut *tx)
-                .await?;
-            // Cleanup starts over once the hold ends.
-            sqlx::query(
-                "UPDATE torrent_files SET unused_at = NULL, unused_seen_at = NULL \
-                 WHERE item_id = $1",
-            )
-            .bind(hold.item.0)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-        });
-        Ok(true)
-    }
-
     /// Takes the file `owner` away from Arr `instance` and holds its item in the same
     /// transaction, so a crash can lose neither the item nor the reason it stays. An item has
     /// one hold for each Arr: another event about it adds its media to that one. `None`,
@@ -245,7 +216,7 @@ impl Db {
         why: &Superseded<'_>,
     ) -> Result<Option<ReplacementHold>, Error> {
         const FORGET: &str = "DELETE FROM arr_owners WHERE instance_id = $1 AND item_id = $2 \
-             AND file_id IS NOT DISTINCT FROM $3 AND path = $4";
+             AND file_id IS NOT DISTINCT FROM $3 AND path = $4 AND remap_pending = $5";
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             lock_items!(self, tx, &[owner.item.0]);
@@ -254,6 +225,7 @@ impl Db {
                 .bind(owner.item.0)
                 .bind(owner.file_id)
                 .bind(&owner.path)
+                .bind(owner.remap_pending)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
@@ -359,20 +331,6 @@ impl Db {
         Ok(released)
     }
 
-    /// The holds of Arr `instance`, oldest first.
-    pub async fn holds_of(&self, instance: Uuid) -> Result<Vec<ReplacementHold>, Error> {
-        let rows: Vec<HoldRow> = on!(self, pool => sqlx::query_as(OF_ARR)
-            .bind(instance)
-            .fetch_all(pool)
-            .await?);
-        let mut holds: Vec<ReplacementHold> = rows
-            .into_iter()
-            .map(ReplacementHold::try_from)
-            .collect::<Result<_, _>>()?;
-        holds.sort_by_key(|hold| (hold.created_at, hold.id));
-        Ok(holds)
-    }
-
     /// The media Arr `instance` covered with `item` when it imported it, as far as recent
     /// imports are kept.
     pub async fn imported_media(
@@ -392,10 +350,44 @@ impl Db {
         .await?))
     }
 
-    /// Ends hold `id`; `false` when there is none.
+    /// Ends `hold` because the Arr has the held file itself: it still owns the item, and no
+    /// repair is under way that could take it. `false`, changing nothing, otherwise.
+    pub async fn end_idle_hold(&self, hold: &ReplacementHold) -> Result<bool, Error> {
+        const END: &str = "DELETE FROM replacement_holds WHERE id = $1 AND media_ids = $2 \
+             AND EXISTS (SELECT 1 FROM arr_owners o \
+                 WHERE o.instance_id = $3 AND o.item_id = $4) \
+             AND NOT EXISTS (SELECT 1 FROM items i \
+                 WHERE i.id = $4 AND i.health_state IN ($5, $6))";
+        let ended = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            // A repair that is about to begin takes the item first as well, see `hold_before`.
+            lock_items!(self, tx, &[hold.item.0]);
+            let ended = sqlx::query(END)
+                .bind(hold.id)
+                .bind(stored_media(hold.media.iter().copied()))
+                .bind(hold.instance)
+                .bind(hold.item.0)
+                .bind(HealthState::Repairing as i16)
+                .bind(HealthState::Hidden as i16)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            tx.commit().await?;
+            ended > 0
+        });
+        if ended {
+            self.notify(Change::Torrents);
+        }
+        Ok(ended)
+    }
+
+    /// Ends hold `id`, also when nothing proves a replacement, as when its Arr deleted
+    /// everything. The rules for owners decide about the file then, as for any file an Arr let
+    /// go: a Usenet file that no Arr owns or holds any more is deleted, a hosted one is left to
+    /// its own cleanup. `false` when there is no such hold.
     pub async fn release_hold(&self, id: Uuid) -> Result<bool, Error> {
-        self.delete_hold("DELETE FROM replacement_holds WHERE id = $1", id)
-            .await
+        const END: &str = "DELETE FROM replacement_holds WHERE id = $1 RETURNING item_id";
+        self.delete_hold(END, id).await
     }
 
     /// As [`Db::release_hold`] for a person, but not while a repair of the item runs: only
@@ -403,32 +395,35 @@ impl Db {
     pub async fn end_hold(&self, id: Uuid) -> Result<bool, Error> {
         // 4 is `Repairing`, 5 is `Hidden`.
         const END: &str = "DELETE FROM replacement_holds WHERE id = $1 AND item_id NOT IN \
-             (SELECT id FROM items WHERE health_state IN (4, 5))";
+             (SELECT id FROM items WHERE health_state IN (4, 5)) RETURNING item_id";
         self.delete_hold(END, id).await
     }
 
     async fn delete_hold(&self, sql: &'static str, id: Uuid) -> Result<bool, Error> {
-        let gone = on!(self, pool => sqlx::query(sql)
+        let item: Option<Uuid> = on!(self, pool => sqlx::query_scalar(sql)
             .bind(id)
-            .execute(pool)
-            .await?
-            .rows_affected());
-        if gone > 0 {
-            self.notify(Change::Torrents);
-        }
-        Ok(gone > 0)
+            .fetch_optional(pool)
+            .await?);
+        let Some(item) = item else {
+            return Ok(false);
+        };
+        self.notify(Change::Torrents);
+        self.delete_unowned(ItemId(item)).await?;
+        Ok(true)
     }
 
-    /// The holds on `item`, or every hold, oldest first.
+    /// The holds on `item` and of Arr `instance`, oldest first; `None` matches any.
     pub async fn replacement_holds(
         &self,
         item: Option<ItemId>,
+        instance: Option<Uuid>,
     ) -> Result<Vec<ReplacementHold>, Error> {
         let sql = "SELECT id, instance_id, item_id, file_id, path, job_id, kind, media_ids, reason, \
                    created_at FROM replacement_holds WHERE ($1 IS NULL OR item_id = $1) \
-                   ORDER BY created_at, id";
+                   AND ($2 IS NULL OR instance_id = $2) ORDER BY created_at, id";
         let rows: Vec<HoldRow> = on!(self, pool => sqlx::query_as(sql)
             .bind(item.map(|i| i.0))
+            .bind(instance)
             .fetch_all(pool)
             .await?);
         rows.into_iter().map(ReplacementHold::try_from).collect()

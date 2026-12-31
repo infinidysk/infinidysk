@@ -19,14 +19,9 @@ use infinidysk_db::{ArrOwner, Db, OwnedFile, ReplacementHold, Superseded, now_ms
 use uuid::Uuid;
 
 use super::webhook::Failure;
-use super::{Discovery, downloads};
+use super::{Discovery, MISSING, UPGRADE, downloads};
 use crate::config::Settings;
 use crate::library::{self, PointerResolver};
-
-/// Why an item is held.
-pub(crate) const UPGRADE: &str = "upgrade";
-/// Its Arr no longer lists it, and nobody told us why.
-pub(crate) const MISSING: &str = "missing";
 
 /// What a library path of an Arr holds, seen from here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +46,8 @@ enum Cover {
     Old,
     /// The Arr has no file for it.
     Nothing,
+    /// The Arr does not know the episode or movie any more.
+    Gone,
     Unproved(&'static str),
 }
 
@@ -73,11 +70,14 @@ pub(super) const fn kind(arr: &Arr) -> Option<&'static str> {
 
 impl Discovery {
     /// Whether Arr `arr` signs in as one of our torrent clients, so a torrent can replace
-    /// what it has.
+    /// what it has. One that got a webhook secret counts as such until its clients were read
+    /// since this app started, and while the test of one with our address fails.
     pub(crate) fn has_torrent_client(&self, arr: Uuid) -> bool {
+        let had = self.hook_secrets.has(arr);
         self.lock()
             .get(&arr)
-            .is_some_and(|k| k.torrents.iter().any(|c| c.login.is_some()))
+            .filter(|k| k.version.is_some())
+            .map_or(had, |k| k.torrents.iter().any(|c| had || c.login.is_some()))
     }
 
     /// Whether files that `arr` replaces are held.
@@ -100,7 +100,7 @@ impl Discovery {
     ) -> Result<(), Failure> {
         for file in files {
             let which = super::webhook::which(file.id, &file.path);
-            for (owner, job) in owned(db, arr.id, &which).await? {
+            for (owner, job) in db.owners_named(arr.id, &which).await? {
                 if job.is_some() && job == new {
                     continue;
                 }
@@ -117,13 +117,16 @@ impl Discovery {
                 } else {
                     self.served(db, arr, &owner, job, media).await?
                 };
-                self.hold(db, arr, &owner, job, &served, UPGRADE).await?;
+                if !self.hold(db, arr, &owner, job, &served, UPGRADE).await? {
+                    return Err(Failure::Retry("the owner of a file changed".to_owned()));
+                }
             }
         }
         Ok(())
     }
 
-    /// Holds the item of `owner`, which `arr` no longer lists, and takes it from the Arr.
+    /// Holds the item of `owner`, which `arr` no longer lists, and takes it from the Arr,
+    /// unless the owner changed since.
     pub(super) async fn hold_missing(
         &self,
         db: &Db,
@@ -134,9 +137,12 @@ impl Discovery {
         let job = jobs.into_iter().find(|(id, _)| *id == arr.id);
         let job = job.map(|(_, job)| job);
         let served = self.served(db, arr, owner, job, None).await?;
-        self.hold(db, arr, owner, job, &served, MISSING).await
+        self.hold(db, arr, owner, job, &served, MISSING)
+            .await
+            .map(drop)
     }
 
+    /// `false`, changing nothing, when the owner changed since it was read.
     async fn hold(
         &self,
         db: &Db,
@@ -145,20 +151,23 @@ impl Discovery {
         job: Option<JobId>,
         media: &[i64],
         reason: &str,
-    ) -> Result<(), Failure> {
+    ) -> Result<bool, Failure> {
         let why = Superseded {
             kind: kind(arr).unwrap_or_default(),
             media,
             reason,
             at: now_ms(),
         };
-        if db.hold_owner(arr.id, owner, job, &why).await?.is_some() {
+        let writing = db.write_permit().await;
+        let held = db.hold_owner(arr.id, owner, job, &why).await?.is_some();
+        drop(writing);
+        if held {
             tracing::info!(
                 arr = %arr.name, item = %owner.item, reason,
                 "keeping a file its Arr let go until what replaces it is proved"
             );
         }
-        Ok(())
+        Ok(held)
     }
 
     /// Every episode or movie the file of `owner` covered: what the event names, what its
@@ -182,7 +191,8 @@ impl Discovery {
                 Some(torrent) => torrent.info_hash.to_string().to_uppercase(),
                 None => job.to_string(),
             };
-            let found = arr::media_of(&self.http, arr, kind, &download, &owner.path).await?;
+            let (file, path) = (owner.file_id, &owner.path);
+            let found = arr::media_of(&self.http, arr, kind, &download, file, path).await?;
             ids.extend(found);
         }
         Ok(ids.into_iter().collect())
@@ -199,7 +209,7 @@ impl Discovery {
         touched: Option<&Media>,
         flight: Option<&InFlight>,
     ) -> Result<usize, Failure> {
-        let mut holds = db.holds_of(arr.id).await?;
+        let mut holds = db.replacement_holds(None, Some(arr.id)).await?;
         if let Some(touched) = touched {
             holds.retain(|hold| {
                 hold.kind == touched.kind && hold.media.iter().any(|id| touched.ids.contains(id))
@@ -219,14 +229,10 @@ impl Discovery {
                 now.insert(kind, found);
             }
         }
-        let owners = db.owners(arr.id).await?;
         let mut left = 0;
         for hold in &holds {
             let holders = now.get(hold.kind.as_str());
-            if !self
-                .settle_hold(db, arr, hold, holders, &owners, flight)
-                .await?
-            {
+            if !self.settle_hold(db, arr, hold, holders, flight).await? {
                 left += 1;
             }
         }
@@ -240,7 +246,6 @@ impl Discovery {
         arr: &Arr,
         hold: &ReplacementHold,
         holders: Option<&BTreeMap<i64, Holder>>,
-        owners: &[ArrOwner],
         flight: Option<&InFlight>,
     ) -> Result<bool, Failure> {
         // Without a word why the file went, it was removed unless something may replace it.
@@ -249,47 +254,36 @@ impl Discovery {
         if hold.media.is_empty() && !removed {
             return Ok(false);
         }
-        let (mut covers, mut old) = (Vec::new(), 0);
+        let (mut covers, mut old, mut gone) = (Vec::new(), 0, 0);
         for id in &hold.media {
             let holder = holders.and_then(|holders| holders.get(id));
-            match self.cover(db, arr, hold, *id, holder, owners).await? {
+            match self.cover(db, arr, hold, *id, holder).await? {
                 Cover::Ours(item, file) => covers.push((item, file)),
                 Cover::Elsewhere => {}
                 Cover::Nothing if removed => {}
+                // Nothing can replace it any more, as far as its whole queue shows.
+                Cover::Gone if flight.is_some() => gone += 1,
                 Cover::Old => old += 1,
-                Cover::Nothing => return Ok(false),
+                Cover::Nothing | Cover::Gone => return Ok(false),
                 Cover::Unproved(why) => {
                     tracing::debug!(arr = %arr.name, item = %hold.item, reason = why, "a held file waits for its replacement");
                     return Ok(false);
                 }
             }
         }
+        let _writing = db.write_permit().await;
         if old > 0 {
-            return self.keep_old(db, hold, old, owners).await;
+            // The Arr has the file after all, as when a repair was stopped before its delete.
+            // A repair that still runs can send the delete any time, so its hold stays.
+            return Ok(old + gone == hold.media.len() && db.end_idle_hold(hold).await?);
         }
         if !db.release_covered(hold, &covers).await? {
             return Ok(false);
         }
-        self.dropped(db, arr, hold.item).await?;
+        if db.delete_unowned(hold.item).await? {
+            tracing::info!(arr = %arr.name, item = %hold.item, "deleted a file its Arr replaced");
+        }
         Ok(true)
-    }
-
-    /// Ends a hold whose file the Arr has after all, as when a repair was stopped before its
-    /// delete. A repair that still runs can send the delete any time, so its hold stays.
-    async fn keep_old(
-        &self,
-        db: &Db,
-        hold: &ReplacementHold,
-        old: usize,
-        owners: &[ArrOwner],
-    ) -> Result<bool, Failure> {
-        let owned = owners.iter().any(|owner| owner.item == hold.item);
-        let state = db.health(hold.item).await?.map(|(_, status)| status.state);
-        let repairing = matches!(
-            state,
-            Some(infinidysk_db::HealthState::Hidden | infinidysk_db::HealthState::Repairing)
-        );
-        Ok(old == hold.media.len() && owned && !repairing && db.release_hold(hold.id).await?)
     }
 
     async fn cover(
@@ -299,17 +293,22 @@ impl Discovery {
         hold: &ReplacementHold,
         media: i64,
         holder: Option<&Holder>,
-        owners: &[ArrOwner],
     ) -> Result<Cover, Failure> {
         let (file, path) = match holder {
             Some(Holder::File { id, path }) => (*id, path),
-            Some(Holder::NoFile | Holder::NoMedia) => return Ok(Cover::Nothing),
+            Some(Holder::NoFile) => return Ok(Cover::Nothing),
+            Some(Holder::NoMedia) => return Ok(Cover::Gone),
             None => return Ok(Cover::Unproved("the Arr was not asked")),
         };
         if hold.file_id == Some(file) {
             return Ok(Cover::Old);
         }
-        if let Some(owner) = owners.iter().find(|owner| owner.file_id == Some(file)) {
+        let which = OwnedFile::File {
+            id: file,
+            path: path.clone(),
+        };
+        let owners = db.owners_named(arr.id, &which).await?;
+        if let Some((owner, _)) = owners.iter().find(|(o, _)| o.file_id == Some(file)) {
             return Ok(if owner.item == hold.item {
                 Cover::Old
             } else {
@@ -360,18 +359,11 @@ impl Discovery {
         folder: &str,
     ) -> Result<(), Failure> {
         let folder = format!("{}/", folder.trim_end_matches('/'));
-        for hold in db.holds_of(arr.id).await? {
-            if hold.path.starts_with(&folder) && db.release_hold(hold.id).await? {
-                self.dropped(db, arr, hold.item).await?;
+        for hold in db.replacement_holds(None, Some(arr.id)).await? {
+            if hold.path.starts_with(&folder) {
+                let _writing = db.write_permit().await;
+                db.release_hold(hold.id).await?;
             }
-        }
-        Ok(())
-    }
-
-    /// Deletes `item` if nobody needs it any more. A hosted one is left to its own cleanup.
-    async fn dropped(&self, db: &Db, arr: &Arr, item: ItemId) -> Result<(), Failure> {
-        if db.delete_unowned(item).await? {
-            tracing::info!(arr = %arr.name, item = %item, "deleted a file its Arr replaced");
         }
         Ok(())
     }
@@ -380,7 +372,7 @@ impl Discovery {
     pub(super) async fn settle_all(&self, arrs: &[&Arr]) {
         let db = self.queue.db();
         for arr in arrs {
-            match db.holds_of(arr.id).await {
+            match db.replacement_holds(None, Some(arr.id)).await {
                 Ok(holds) if holds.is_empty() => continue,
                 Ok(_) => {}
                 Err(error) => {
@@ -388,7 +380,6 @@ impl Discovery {
                     return;
                 }
             }
-            let _writing = db.write_permit().await;
             let settled = match self.in_flight(arr).await {
                 Ok(flight) => self.settle_holds(db, arr, None, flight.as_ref()).await,
                 Err(error) => Err(error.into()),
@@ -448,29 +439,4 @@ impl InFlight {
             .iter()
             .any(|(k, id)| *k == kind && media.contains(id))
     }
-}
-
-/// The files of Arr `arr` that `which` names, with the download each came from.
-async fn owned(
-    db: &Db,
-    arr: Uuid,
-    which: &OwnedFile,
-) -> Result<Vec<(ArrOwner, Option<JobId>)>, infinidysk_db::Error> {
-    let mut found = Vec::new();
-    for owner in db.owners(arr).await? {
-        let named = match which {
-            OwnedFile::File { id, path } => match owner.file_id {
-                Some(own) => own == *id,
-                None => owner.path == *path,
-            },
-            OwnedFile::Path(path) => owner.path == *path,
-            OwnedFile::Under(_) => false,
-        };
-        if named {
-            let jobs = db.owner_jobs(owner.item).await?;
-            let job = jobs.into_iter().find(|(id, _)| *id == arr);
-            found.push((owner, job.map(|(_, job)| job)));
-        }
-    }
-    Ok(found)
 }

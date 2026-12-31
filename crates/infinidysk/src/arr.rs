@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use infinidysk_arr::{self as arr, Arr, Profile, QbitClient, SabClient};
+use infinidysk_core::ItemId;
 use infinidysk_core::media::{self, Kind};
 use infinidysk_db::{Change, Db, Item, ListingChange, now_ms};
 use infinidysk_health::CategoryMatch;
@@ -33,7 +34,7 @@ use tokio::sync::{Notify, OnceCell, RwLock, broadcast, watch};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-pub(crate) use protect::{MISSING, UPGRADE};
+pub(crate) use infinidysk_db::{HELD_AS_MISSING as MISSING, HELD_FOR_UPGRADE as UPGRADE};
 pub use queue::ArrQueueIssue;
 pub use reconcile::{HeldFile, HeldReconcile};
 pub use webhook::router;
@@ -202,8 +203,9 @@ impl DiscoveredClient {
 #[derive(Clone)]
 struct DiscoveredTorrents {
     name: String,
+    /// The categories it downloads into, each with the media the Arr imports from it. A route
+    /// that sends none has an empty one.
     categories: Vec<(String, &'static [Kind])>,
-    uncategorized: bool,
     adds_stopped: bool,
     /// The torrent client of the settings it signs in as, once the Arr's test of it reached
     /// us.
@@ -211,14 +213,23 @@ struct DiscoveredTorrents {
 }
 
 impl DiscoveredTorrents {
-    fn new(client: QbitClient, login: Option<Uuid>) -> Self {
+    fn new(client: QbitClient, login: Option<Uuid>, profile: Profile) -> Self {
+        let mut categories = client.categories;
+        if client.uncategorized {
+            categories.push((String::new(), profile.media()));
+        }
         Self {
             name: client.name,
-            categories: client.categories,
-            uncategorized: client.uncategorized,
+            categories,
             adds_stopped: client.adds_stopped,
             login,
         }
+    }
+
+    /// The categories it sends, for people to read.
+    fn named(&self) -> Vec<String> {
+        let names = self.categories.iter().map(|(name, _)| name);
+        names.filter(|name| !name.is_empty()).cloned().collect()
     }
 }
 
@@ -348,6 +359,8 @@ pub struct Discovery {
     /// Series and movies of an instance whose reassigned files the webhook worker looks
     /// up, and when.
     rebinds: Mutex<HashMap<(Uuid, arr::library::Media), tokio::time::Instant>>,
+    /// Torrent files whose import could not be confirmed yet, by instance and item.
+    unproved: Mutex<HashMap<(Uuid, ItemId), webhook::Unproved>>,
     /// Library paths Arrs imported from us since the library converter last looked, as
     /// the Arrs see them.
     pub imported: Mutex<Vec<String>>,
@@ -403,8 +416,17 @@ impl Discovery {
             reconcile_requests: Mutex::default(),
             reconcile_wake: Notify::new(),
             rebinds: Mutex::default(),
+            unproved: Mutex::default(),
             imported: Mutex::default(),
         })
+    }
+
+    /// Reads what earlier runs learned about the Arrs. Until each was asked again, that says
+    /// which of them can replace a file with a torrent.
+    pub async fn restore(&self) {
+        if let Err(error) = self.hook_secrets.restore(self.queue.db()).await {
+            tracing::warn!(reason = %error, "reading the secrets of the Arr webhooks failed");
+        }
     }
 
     /// Tells the torrent jobs what each category must contain.
@@ -589,7 +611,7 @@ impl Discovery {
                     arr: k.arr.id,
                     name: k.arr.name.clone(),
                     client: c.name.clone(),
-                    categories: c.categories.iter().map(|(c, _)| c.clone()).collect(),
+                    categories: c.named(),
                     adds_stopped: c.adds_stopped,
                 })
             })
@@ -626,7 +648,7 @@ impl Discovery {
                 let torrents = found
                     .torrents
                     .into_iter()
-                    .map(|(client, login)| DiscoveredTorrents::new(client, login))
+                    .map(|(client, login)| DiscoveredTorrents::new(client, login, arr.profile))
                     .collect();
                 (Some((Some(found.version), clients, torrents)), None)
             }
@@ -949,7 +971,7 @@ impl Discovery {
                     .iter()
                     .map(|c| ArrTorrentClientStatus {
                         name: c.name.clone(),
-                        categories: c.categories.iter().map(|(c, _)| c.clone()).collect(),
+                        categories: c.named(),
                         login: c.login,
                     })
                     .collect(),
@@ -997,9 +1019,8 @@ impl Discovery {
     pub(crate) fn torrent_folders(&self) -> HashSet<String> {
         let mut folders = HashSet::new();
         for client in self.lock().values().flat_map(|k| &k.torrents) {
-            let names = client.categories.iter().map(|(name, _)| name.as_str());
-            let none = client.uncategorized.then_some("");
-            folders.extend(names.chain(none).map(|c| qbit::folder(c).to_lowercase()));
+            let names = client.categories.iter().map(|(name, _)| name);
+            folders.extend(names.map(|name| qbit::folder(name).to_lowercase()));
         }
         folders
     }

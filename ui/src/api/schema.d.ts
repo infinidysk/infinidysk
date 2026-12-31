@@ -920,8 +920,9 @@ export interface paths {
         put?: never;
         post?: never;
         /**
-         * Stops keeping a file for one Arr. The file itself stays: from now on the cleanup jobs
-         *     treat it like any other file. Not while a repair of it runs.
+         * Stops keeping a file for one Arr. After that it is like any other file its Arr let go: a
+         *     Usenet file that no Arr has any more is deleted, a torrent file is left to the cleanup. Not
+         *     while a repair of it runs.
          */
         delete: operations["delete_kept"];
         options?: never;
@@ -5777,7 +5778,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2cb36-4fc7-7356-8345-5ed8fe657670
+             * @default 01a2cb43-cb6c-7527-88bc-01ca7af113a4
              */
             id: string;
             /**

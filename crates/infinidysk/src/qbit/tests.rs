@@ -360,6 +360,19 @@ async fn a_cached_torrent_goes_from_the_add_to_the_delete() {
     );
     assert_eq!(rig.rows(&one).await.len(), 1);
 
+    // The two settings an app has for the priority of a torrent it just added.
+    let hash = [("hashes", &*upper), ("value", "true")];
+    for (call, status) in [
+        ("torrents/setForceStart", StatusCode::OK),
+        ("torrents/topPrio", StatusCode::CONFLICT),
+    ] {
+        assert_eq!(rig.post(&one, call, &hash).await.status, status);
+        assert_eq!(
+            rig.post("", call, &hash).await.status,
+            StatusCode::FORBIDDEN
+        );
+    }
+
     // With a category for imported torrents the app moves the row and deletes it at once.
     let moved = [("hashes", &*upper), ("category", "imported")];
     let refused = rig.post(&one, "torrents/setCategory", &moved).await;
@@ -372,6 +385,30 @@ async fn a_cached_torrent_goes_from_the_add_to_the_delete() {
     let all = rig.get(&one, "torrents/info").await.json();
     assert_eq!(all[0]["category"], "imported");
     assert_eq!(all[0]["save_path"], folder, "its files stay where they are");
+    // The app would wait for this one in `tv`, where it is not.
+    let elsewhere = rig
+        .add_file(&one, pack.torrent(), &[("category", "tv")])
+        .await;
+    assert_eq!(
+        (elsewhere.status, &*elsewhere.body),
+        (StatusCode::OK, REFUSED)
+    );
+    let (reason, seen) = rig.history().await.remove(0);
+    assert!(reason.contains("in another category") && !seen, "{reason}");
+    // A category that is listed can be used, also one that only another torrent has.
+    let other = Pack::single("Part Two.mkv", 50_000);
+    rig.fake.hold(&other, Supply::Cached);
+    let added = rig
+        .add_file(&one, other.torrent(), &[("category", "only its own")])
+        .await;
+    assert_eq!(added.body, "Ok.");
+    let listed = rig.get(&one, "torrents/categories").await.json();
+    assert!(listed["only its own"].is_object(), "{listed}");
+    let moved = [("hashes", &*upper), ("category", "only its own")];
+    let moved = rig.post(&one, "torrents/setCategory", &moved).await;
+    assert_eq!(moved.status, StatusCode::OK);
+    rig.post(&one, "torrents/delete", &[("hashes", other.hash())])
+        .await;
     for _ in 0..2 {
         let deleted = rig.post(&one, "torrents/delete", &delete).await;
         assert_eq!(deleted.status, StatusCode::OK);
@@ -464,11 +501,45 @@ async fn a_refusal_lets_the_app_take_another_release_and_keeps_the_reason() {
     let answer = rig.add_file(&sid, pack(30).torrent(), &[tv]).await;
     expect(answer, before + 1, "Choose in the settings").await;
     let account = rig.accounts.get(ACCOUNT).unwrap();
+    let warnings = async || {
+        let view = serde_json::to_value(rig.qbit.view().await.unwrap()).unwrap();
+        [0, 1].map(|n: usize| view[n]["warnings"].as_array().unwrap().len())
+    };
+    // The missing choice, and that no Arr of the settings was found behind the login.
+    let first = warnings().await;
+    account.suspend(Suspension::Unchecked);
+    assert_eq!(warnings().await, first, "it is about to be checked");
     account.suspend(Suspension::Plan);
+    assert_eq!(warnings().await, first.map(|n| n + 1));
     let two = rig.session(2).await;
     let answer = rig.add_file(&two, pack(31).torrent(), &[tv]).await;
     assert_eq!((answer.status, &*answer.body), (StatusCode::OK, REFUSED));
     assert_eq!(rig.rows(&two).await, [] as [Value; 0]);
+}
+
+/// The client is still offered a torrent that failed. An app that adds it again would wait
+/// for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_torrent_is_not_added_again() {
+    let rig = Rig::new().await;
+    let sid = rig.session(1).await;
+    let pack = Pack::single("Part.mkv", 50_000);
+    rig.fake.hold(&pack, Supply::Cached);
+    let tv = [("category", "tv")];
+    assert_eq!(rig.add_file(&sid, pack.torrent(), &tv).await.body, "Ok.");
+    rig.row(&sid, |row| row["state"] == "stoppedUP").await;
+    let failed = "UPDATE torrent_jobs SET state = 7";
+    let url = format!("sqlite:{}", rig.dir.path().join("db.sqlite").display());
+    let raw = sqlx::SqlitePool::connect(&url).await.unwrap();
+    sqlx::query(failed).execute(&raw).await.unwrap();
+    raw.close().await;
+    let again = rig.add_file(&sid, pack.torrent(), &tv).await;
+    assert_eq!((again.status, &*again.body), (StatusCode::OK, REFUSED));
+    let history = rig.history().await;
+    let kept = history
+        .iter()
+        .any(|(why, seen)| why.contains("has failed") && !seen);
+    assert!(kept, "{history:?}");
 }
 
 /// An app that gave up has taken another release already.

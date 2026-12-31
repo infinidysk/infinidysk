@@ -221,12 +221,14 @@ struct Data {
 }
 
 impl Record {
+    /// The library file the import made, where the record names it.
+    fn file_id(&self) -> Option<i64> {
+        let id = self.data.file_id.as_ref()?;
+        id.as_i64().or_else(|| id.as_str()?.trim().parse().ok())
+    }
+
     fn into_import(self) -> Option<Import> {
-        let file_id = self
-            .data
-            .file_id
-            .as_ref()
-            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()));
+        let file_id = self.file_id();
         Some(Import {
             download_id: self.download_id?.trim().to_owned(),
             dropped: self.data.dropped_path?,
@@ -538,13 +540,15 @@ pub async fn imports(
 }
 
 /// The media of `kind` (`episode`, `movie`) that the instance imported from download
-/// `download` as the library file `imported`, by its history.
+/// `download` as library file `file`, by its history. The history keeps the path of the
+/// import, so a file renamed since is known by its id, and one that got a new id by `path`.
 pub async fn media_of(
     http: &reqwest::Client,
     arr: &Arr,
     kind: &str,
     download: &str,
-    imported: &str,
+    file: Option<i64>,
+    path: &str,
 ) -> Result<Vec<i64>, Error> {
     let s = Session::open(http, arr).await?;
     let page: Page = fetch(s.call(Method::GET, "history").query(&[
@@ -556,7 +560,9 @@ pub async fn media_of(
     let mut media: Vec<i64> = page
         .records
         .into_iter()
-        .filter(|r| r.data.imported_path.as_deref() == Some(imported))
+        .filter(|r| {
+            r.data.imported_path.as_deref() == Some(path) || file.is_some() && r.file_id() == file
+        })
         .filter_map(|r| match kind {
             "episode" => r.episode_id,
             "movie" => r.movie_id,

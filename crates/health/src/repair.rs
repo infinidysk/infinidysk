@@ -189,7 +189,7 @@ impl Health {
                 return self.give_up(item, status, &reason).await;
             }
         };
-        if self.is_superseded(item).await? {
+        if self.is_superseded(item, &arr).await? {
             let reason = format!(
                 "{} replaced it, and the replacement is not confirmed yet",
                 arr.name

@@ -617,6 +617,16 @@ async fn an_arr_event_finds_one_job_or_none() {
             Some(old.id),
             "below its folder"
         );
+        // An Arr that sees our folder somewhere else names the same end of the path.
+        for (path, job) in [
+            ("/downloads/tv/one/a.mkv", Some(old.id)),
+            ("T:\\downloads\\tv\\two\\a.mkv", Some(new.id)),
+            ("/downloads/tv/two", Some(new.id)),
+            ("/downloads/tv/one more/a.mkv", None),
+            ("/downloads/movies/one/a.mkv", None),
+        ] {
+            assert_eq!(find(Some(path)).await, job, "{path}");
+        }
         // A path another job handed off is none of theirs.
         db.record_handoffs(&[Handoff {
             path: "/mnt/tv/other.strm".into(),

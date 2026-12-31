@@ -4,17 +4,13 @@
 use std::collections::HashSet;
 
 use infinidysk_core::name::fold;
-use infinidysk_core::{InfoHash, ItemId};
+use infinidysk_core::{InfoHash, ItemId, JobId};
 use uuid::Uuid;
 
 use super::{
     JobRow, NewTorrentJob, TorrentJob, TorrentState, info_hash, select_jobs, stored_selection,
 };
 use crate::{Change, Db, Error, Pool, on};
-
-/// The longest a submission waits for the service's answer, with room for a slow write. A
-/// job that failed this soon and is on no client's list was refused.
-const REFUSED_WITHIN_MS: i64 = 30 * 1000;
 
 /// The torrents a client was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -68,30 +64,30 @@ impl Db {
         Ok(())
     }
 
-    /// How many torrents each client was refused since `since` (Unix milliseconds).
-    // ponytail: a job that failed within half a minute after it was accepted, and that its
-    // app removed since, counts too. Store the refusal itself if that ever misleads.
+    /// How many torrents each client was refused since `since` (Unix milliseconds), as
+    /// [`TorrentJob::is_refused`] tells.
     pub async fn refused_torrents(&self, since: i64) -> Result<Vec<RefusedTorrents>, Error> {
         const REFUSED: &str = "SELECT client_id, COUNT(*) AS count, MAX(finished_at) AS last_at \
              FROM torrent_jobs WHERE history_visible AND finished_at >= $1 AND state = 7 \
-             AND NOT client_visible AND client_id IS NOT NULL \
-             AND finished_at - created_at <= $2 GROUP BY client_id";
+             AND NOT client_visible AND client_id IS NOT NULL AND download_dir IS NULL \
+             AND finished_at = updated_at GROUP BY client_id";
         Ok(on!(self, pool => sqlx::query_as(REFUSED)
             .bind(since)
-            .bind(REFUSED_WITHIN_MS)
             .fetch_all(pool)
             .await?))
     }
 
-    /// The torrents Arr `instance` has or had a job for.
-    pub async fn torrent_hashes(&self, instance: Uuid) -> Result<HashSet<InfoHash>, Error> {
-        let hashes: Vec<String> = on!(self, pool => sqlx::query_scalar(
-            "SELECT DISTINCT info_hash FROM torrent_jobs WHERE arr_instance = $1",
+    /// Every torrent job Arr `instance` has or had, with its torrent.
+    pub async fn arr_torrents(&self, instance: Uuid) -> Result<Vec<(JobId, InfoHash)>, Error> {
+        let jobs: Vec<(Uuid, String)> = on!(self, pool => sqlx::query_as(
+            "SELECT id, info_hash FROM torrent_jobs WHERE arr_instance = $1",
         )
         .bind(instance)
         .fetch_all(pool)
         .await?);
-        hashes.iter().map(|hash| info_hash(hash)).collect()
+        jobs.into_iter()
+            .map(|(id, hash)| Ok((JobId(id), info_hash(&hash)?)))
+            .collect()
     }
 
     /// The job that Arr `instance` has torrent `hash` queued as: the one its client is still

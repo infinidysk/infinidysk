@@ -203,11 +203,14 @@ async fn an_arr_with_a_torrent_client_gets_its_own_webhook_secret() {
     let key = "placeholder-sab".to_owned();
     let mut settings = rig.config.read().await.settings().clone();
     settings.sab.api_key.0.clone_from(&key);
-    rig.config.write().await.save(settings).await.unwrap();
     let (mixed, usenet) = (
         FakeArr::start("mixed", Profile::Sonarr).await,
         FakeArr::start("usenet", Profile::Radarr).await,
     );
+    let (new, _) = arr_as("new", &base, 2).await;
+    settings.arr_instances = [&mixed, &usenet, &new].map(FakeArr::instance).into();
+    settings.arr_instances[2].enabled = false;
+    rig.config.write().await.save(settings).await.unwrap();
     // The SAB client uses the path SABnzbd has by default.
     mixed.add_sab(&format!("{root}/sabnzbd"), &key);
     usenet.add_sab(&root, &key);
@@ -223,6 +226,11 @@ async fn an_arr_with_a_torrent_client_gets_its_own_webhook_secret() {
             .status()
             .as_u16()
     };
+    // An Arr sends an event once, also one from before anyone looked at it.
+    assert_eq!(
+        (send(&mixed, &key).await, send(&new, &key).await),
+        (200, 404)
+    );
     rig.discovery.discover(&arrs).await;
     assert_eq!(
         (hook_password(&mixed), hook_password(&usenet)),
@@ -263,7 +271,22 @@ async fn an_arr_with_a_torrent_client_gets_its_own_webhook_secret() {
         Arc::default(),
         Arc::clone(&rig.discovery.queue),
     );
-    let known = again.unwrap().hook_secrets.get(&rig.db, mixed.arr.id).await;
+    let again = again.unwrap();
+    // Until it was asked, that secret says it can get torrents, also while its test fails.
+    assert!(!again.has_torrent_client(mixed.arr.id));
+    again.restore().await;
+    let can = |discovery: &Discovery| {
+        (
+            discovery.has_torrent_client(mixed.arr.id),
+            discovery.has_torrent_client(usenet.arr.id),
+        )
+    };
+    assert_eq!(can(&again), (true, false));
+    mixed.password(2, "placeholder-wrong");
+    rig.discovery.discover(&arrs).await;
+    assert_eq!(logins(&rig, &mixed), [None]);
+    assert_eq!(can(&rig.discovery), (true, false));
+    let known = again.hook_secrets.get(&rig.db, mixed.arr.id).await;
     let known = known.unwrap().unwrap();
     assert!(known.secret == secret && !known.previous);
     let settings = {
@@ -275,11 +298,12 @@ async fn an_arr_with_a_torrent_client_gets_its_own_webhook_secret() {
     rig.discovery.discover(&arrs).await;
     assert_eq!(logins(&rig, &mixed), []);
     assert_eq!(hook_password(&mixed), secret);
+    assert_eq!(can(&rig.discovery), (false, false), "it has none");
 
     // One that never had another credential accepts only its own from the start.
-    let (new, _) = arr_as("new", &base, 2).await;
     let mut settings = rig.config.read().await.settings().clone();
     settings.torrents.clients = vec![client(1, None), client(2, None)];
+    settings.arr_instances[2].enabled = true;
     rig.config.write().await.save(settings).await.unwrap();
     rig.discovery.discover(std::slice::from_ref(&new.arr)).await;
     let secret = hook_password(&new);
@@ -287,6 +311,47 @@ async fn an_arr_with_a_torrent_client_gets_its_own_webhook_secret() {
         (send(&new, &key).await, send(&new, &secret).await),
         (401, 200)
     );
+}
+
+/// An app that names no category gets the default folder, with the media its Arr imports.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_without_a_category_uses_the_default_one() {
+    let rig = Rig::new().await;
+    let base = rig.listen().await;
+    let lidarr = FakeArr::start("music", Profile::Lidarr).await;
+    let login = client(1, None);
+    let id = lidarr.add_qbit(&base, &login.username, &login.password.0);
+    lidarr.edit(id, "tvCategory", json!(""));
+    rig.discovery
+        .discover(std::slice::from_ref(&lidarr.arr))
+        .await;
+    let known: Vec<Known> = rig.discovery.lock().values().cloned().collect();
+    let owners = torrent_owners(&known);
+    assert_eq!(owners.keys().collect::<Vec<_>>(), [""]);
+    assert_eq!(owners[""].0, BTreeSet::from([Kind::Audio]));
+    assert_eq!(
+        rig.discovery.torrent_folders(),
+        HashSet::from(["default".to_owned()])
+    );
+    let categories = rig.discovery.verified_categories(lidarr.arr.id);
+    assert_eq!(categories, ["default"]);
+    let view = serde_json::to_value(rig.qbit.view().await.unwrap()).unwrap();
+    assert_eq!(view[0]["arrs"][0]["categories"], json!([]));
+
+    // Its files are music, not the video a category without an Arr must have.
+    let sid = rig.session(1).await;
+    let album = Pack::single("Track 1.flac", 50_000);
+    rig.fake.hold(&album, Supply::Cached);
+    let none = [("category", "")];
+    assert_eq!(rig.add_file(&sid, album.torrent(), &none).await.body, "Ok.");
+    let job = async || rig.db.client_torrents(ONE).await.unwrap().remove(0);
+    while job().await.state.is_active() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let job = job().await;
+    assert_eq!(job.state, infinidysk_db::torrents::TorrentState::Completed);
+    let storage = job.storage.unwrap();
+    assert!(storage.contains("/default/"), "{storage}");
 }
 
 #[test]

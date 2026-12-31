@@ -14,6 +14,8 @@ use infinidysk_arr::{Arr, Profile};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::config::{ArrInstance, ArrProfile, Secret};
+
 const MASK: &str = "********";
 
 /// A library file of the Arr.
@@ -40,6 +42,8 @@ pub(crate) struct Library {
     pub calls: usize,
     /// Answers 503 while set.
     pub down: bool,
+    /// Answers nothing until the sender goes.
+    pub stuck: Option<tokio::sync::watch::Receiver<()>>,
 }
 
 #[derive(Clone)]
@@ -68,6 +72,22 @@ impl FakeArr {
         let app = Router::new().fallback(answer).with_state(fake.clone());
         tokio::spawn(async move { axum::serve(listener, app).await });
         fake
+    }
+
+    /// It as an instance of the settings.
+    pub(crate) fn instance(&self) -> ArrInstance {
+        ArrInstance {
+            id: self.arr.id,
+            name: self.arr.name.clone(),
+            profile: match self.arr.profile {
+                Profile::Radarr => ArrProfile::Radarr,
+                Profile::Lidarr => ArrProfile::Lidarr,
+                _ => ArrProfile::Sonarr,
+            },
+            url: self.arr.url.clone(),
+            api_key: Secret(self.arr.api_key.clone()),
+            enabled: true,
+        }
     }
 
     pub(crate) fn lib(&self) -> MutexGuard<'_, Library> {
@@ -227,9 +247,18 @@ async fn test(client: &Value, password: &str) -> bool {
 }
 
 async fn answer(State(fake): State<FakeArr>, method: Method, uri: Uri, body: Bytes) -> Response {
-    let Some(path) = uri.path().strip_prefix("/api/v3/") else {
+    let root = if fake.arr.profile == Profile::Lidarr {
+        "/api/v1/"
+    } else {
+        "/api/v3/"
+    };
+    let Some(path) = uri.path().strip_prefix(root) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let stuck = fake.lib().stuck.clone();
+    if let Some(mut stuck) = stuck {
+        while stuck.changed().await.is_ok() {}
+    }
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if method == Method::POST && path == "downloadclient/test" {
         fake.lib().changes.push(format!("{method} {path}"));
@@ -300,7 +329,7 @@ fn respond(
     };
     Some(match (method.as_str(), head) {
         ("GET", "system") => json!({
-            "appName": if movies { "Radarr" } else { "Sonarr" }, "version": "4.0.0",
+            "appName": format!("{:?}", fake.arr.profile), "version": "4.0.0",
         }),
         ("GET", "downloadclient") => match number {
             Some(id) => lib.clients.iter().find(|c| c["id"] == id)?.clone(),
