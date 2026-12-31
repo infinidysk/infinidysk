@@ -27,9 +27,7 @@ use super::{Options, Service, content, real_debrid, torbox};
 const LOGGED: &[&str] = &[
     "active",
     "add_only_if_cached",
-    "all",
     "allow_zip",
-    "append_name",
     "bypass_cache",
     "cached",
     "file_id",
@@ -46,7 +44,6 @@ const LOGGED: &[&str] = &[
     "seed",
     "torrent_id",
     "type",
-    "zip_link",
 ];
 
 /// One API request, without secrets.

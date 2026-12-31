@@ -114,16 +114,12 @@ pub(super) enum Phase {
 }
 
 impl Phase {
-    /// Whether the service still works on the item.
-    // MODEL: that Real-Debrid counts every one of these as active.
+    /// Whether the service works on the item.
+    // MODEL: at Real-Debrid an item without a selection does not count.
     pub(super) const fn is_active(&self) -> bool {
         matches!(
             self,
-            Self::Resolving
-                | Self::Waiting
-                | Self::Queued
-                | Self::Downloading { .. }
-                | Self::Finishing { .. }
+            Self::Resolving | Self::Queued | Self::Downloading { .. } | Self::Finishing { .. }
         )
     }
 }
@@ -143,8 +139,7 @@ pub struct Timings {
     /// `TorBox` never does.
     pub give_up: Duration,
     /// How long the lists and the item's own page do not know a new item. Clients report
-    /// a second at Real-Debrid and up to 3.5 at `TorBox`. The default is short, so that
-    /// tests stay fast.
+    /// a second at Real-Debrid and up to 3.5 at `TorBox`. The default is none.
     pub appear: Duration,
     /// How long `TorBox` keeps a download. Documented: 30 days. Measured: an item from the
     /// cache shows no end.
@@ -247,15 +242,17 @@ impl Item {
     }
 
     /// Whether these file ids are what the cache holds.
-    // Measured: the cache is per selection, and a part of a cached pack is downloaded
-    // anew. MODEL: other users chose everything, or everything that streams.
-    pub(super) fn is_usual_choice(&self, ids: &[u32]) -> bool {
+    // MODEL: other users chose everything, or everything that streams.
+    fn is_usual_choice(&self, ids: &[u32]) -> bool {
         let chosen = |file: &RemoteFile| ids.contains(&file.id);
-        self.files.iter().all(chosen)
-            || self
-                .files
-                .iter()
-                .all(|file| chosen(file) == can_stream(file.name()))
+        let mut files = self.files.iter();
+        files.clone().all(chosen) || files.all(|file| chosen(file) == can_stream(file.name()))
+    }
+
+    /// The ids of the selected files.
+    fn chosen(&self) -> Vec<u32> {
+        let chosen = self.files.iter().filter(|file| file.selected);
+        chosen.map(|file| file.id).collect()
     }
 
     pub(super) fn has_shape(&self, shape: Shape) -> bool {
@@ -299,60 +296,36 @@ impl Item {
             return Phase::Queued;
         }
         let total = self.total();
-        let fetched = |rate: u64, most: u64| {
-            let bytes = u128::from(rate) * now.saturating_sub(started).as_millis() / 1000;
-            u64::try_from(bytes)
-                .unwrap_or(u64::MAX)
-                .min(most.min(total))
+        let (rate, end) = match &self.supply {
+            Supply::Download { rate } => (*rate, total),
+            Supply::Stalls { rate, at } | Supply::Fails { rate, at, .. } => (*rate, *at),
+            Supply::Cached | Supply::NoMetadata => (0, 0),
         };
+        let end = end.min(total);
+        let fetched = u128::from(rate) * now.saturating_sub(started).as_millis() / 1000;
+        let done = u64::try_from(fetched).unwrap_or(u64::MAX).min(end);
         match &self.supply {
-            Supply::Download { rate } => {
-                let done = fetched(*rate, total);
-                if now >= ready {
-                    Phase::Ready
-                } else if done == total {
-                    let left = ready.saturating_sub(now).as_millis() * 1000;
-                    let left = left / timings.finish.as_millis().max(1);
-                    let done = 1000 - u32::try_from(left).unwrap_or(1000).min(1000);
-                    Phase::Finishing { done }
-                } else {
-                    Phase::Downloading {
-                        done,
-                        speed: *rate,
-                        seeds: 12,
-                    }
-                }
+            _ if done < end => Phase::Downloading {
+                done,
+                speed: rate,
+                seeds: 12,
+            },
+            Supply::Download { .. } if now >= ready => Phase::Ready,
+            Supply::Download { .. } => {
+                let left = ready.saturating_sub(now).as_millis() * 1000;
+                let left = left / timings.finish.as_millis().max(1);
+                let done = 1000 - u32::try_from(left).unwrap_or(1000).min(1000);
+                Phase::Finishing { done }
             }
-            Supply::Stalls { rate, at } => {
-                let done = fetched(*rate, *at);
-                let going = done < (*at).min(total);
-                Phase::Downloading {
-                    done,
-                    speed: if going { *rate } else { 0 },
-                    seeds: u32::from(going),
-                }
-            }
-            Supply::Fails { rate, at, state } => {
-                let done = fetched(*rate, *at);
-                if done < (*at).min(total) {
-                    Phase::Downloading {
-                        done,
-                        speed: *rate,
-                        seeds: 1,
-                    }
-                } else {
-                    Phase::Failed {
-                        done,
-                        state: state.clone(),
-                    }
-                }
-            }
-            Supply::NoMetadata => Phase::Downloading {
-                done: 0,
+            Supply::Fails { state, .. } => Phase::Failed {
+                done,
+                state: state.clone(),
+            },
+            _ => Phase::Downloading {
+                done,
                 speed: 0,
                 seeds: 0,
             },
-            Supply::Cached => Phase::Ready,
         }
     }
 
@@ -524,6 +497,8 @@ struct Known {
     pack: Pack,
     supply: Supply,
     shapes: Vec<Shape>,
+    /// Real-Debrid: the choices of files that finished, by their ids.
+    finished: Vec<Vec<u32>>,
 }
 
 /// What a change during a listing does.
@@ -601,15 +576,15 @@ impl User {
         }
     }
 
-    /// Counts a request to `path` and returns what is left, or how long to wait.
-    pub(super) fn request(&mut self, path: &str, now: Duration) -> (usize, Result<(), Duration>) {
+    /// Counts a request to `path`. Tells whether there was a place for it, how many are
+    /// left, and how long until the next one or the end of the window.
+    pub(super) fn request(&mut self, path: &str, now: Duration) -> (bool, usize, Duration) {
         let window = self.requests.entry(path.to_owned()).or_insert_with(|| {
             // Documented: refused requests count at Real-Debrid, which has one count.
             Window::new(0, Duration::from_mins(1), path.is_empty())
         });
         window.limit = self.request_limit;
-        let answer = window.hit(now);
-        (window.left(), answer)
+        (window.hit(now), window.left(), window.wait(now))
     }
 
     /// The item with this id, or a deleted one.
@@ -700,8 +675,12 @@ impl Account {
                 pack: pack.clone(),
                 supply: Supply::Cached,
                 shapes: Vec::new(),
-            })
-            .supply = supply;
+                finished: Vec::new(),
+            });
+        if let Some(known) = self.known.get_mut(pack.hash()) {
+            known.supply = supply;
+            known.finished.clear();
+        }
     }
 
     pub(super) fn knows(&self, hash: &str) -> bool {
@@ -712,10 +691,12 @@ impl Account {
         self.known.get(hash).map(|known| &known.pack)
     }
 
-    /// Whether the service really has the content of `hash`.
+    /// What `checkcached` says about `hash`. Measured: a pack that is only there as a zip
+    /// counts as a miss, although a strict add gets it.
     pub(super) fn is_cached(&self, hash: &str) -> bool {
-        let known = self.known.get(hash);
-        known.is_some_and(|known| known.supply == Supply::Cached)
+        self.known.get(hash).is_some_and(|known| {
+            known.supply == Supply::Cached && !known.shapes.contains(&Shape::Zipped)
+        })
     }
 
     /// Presents a pack differently, in the account and in later adds.
@@ -738,8 +719,12 @@ impl Account {
         for item in self.user.items.iter_mut().filter(|item| !item.noted) {
             if item.phase(now, &self.timings) == Phase::Ready {
                 item.noted = true;
-                if let Some(known) = self.known.get_mut(&item.hash) {
-                    known.supply = Supply::Cached;
+                match self.known.get_mut(&item.hash) {
+                    Some(known) if self.service == Service::TorBox => {
+                        known.supply = Supply::Cached;
+                    }
+                    Some(known) => known.finished.push(item.chosen()),
+                    None => {}
                 }
             }
         }
@@ -749,8 +734,41 @@ impl Account {
                 break;
             };
             let waiting = self.user.queue.remove(next);
-            self.add(waiting.source, now);
+            let item = self.add(waiting.source, now);
+            item.appears = now;
+            let id = item.id.clone();
+            self.created.push(id);
         }
+    }
+
+    /// Starts a Real-Debrid item with these file ids. False when that needs a download and
+    /// all slots are taken.
+    pub(super) fn select(&mut self, id: &str, ids: &[u32], now: Duration, slots: usize) -> bool {
+        let Some(item) = self.user.item(id) else {
+            return true;
+        };
+        let hash = item.hash.clone();
+        // Measured: the cache is per selection. A part of a cached pack is downloaded anew.
+        let known = self.known.get(&hash);
+        let finished = known.is_some_and(|known| known.finished.iter().any(|f| f == ids));
+        let cached = finished || (item.cached() && item.is_usual_choice(ids));
+        if !cached && self.active(now) >= slots {
+            return false;
+        }
+        let start = now + self.timings.queue;
+        if let Some(item) = self.change(id, Call::Select) {
+            if cached {
+                item.supply = Supply::Cached;
+            } else if item.cached() {
+                item.supply = Supply::Download { rate: 10_000_000 };
+            }
+            item.noted = cached;
+            item.select(ids, start);
+        }
+        if !cached {
+            self.downloads_started.push(hash);
+        }
+        true
     }
 
     /// What a client's magnet or torrent file means to this service.
@@ -833,6 +851,10 @@ impl Account {
         // Documented: only packs of 100 files or more, unless the client says no.
         if !real_debrid && source.allow_zip && item.files.len() >= 100 {
             item.files = item.archive("zip").into_iter().collect();
+            // Measured: from now on everybody gets the zip, whatever they ask for.
+            if let Some(known) = self.known.get_mut(&item.hash) {
+                known.shapes.push(Shape::Zipped);
+            }
         }
         self.user.items.insert(0, item);
         &mut self.user.items[0]
@@ -859,8 +881,7 @@ impl Account {
             .collect()
     }
 
-    /// Adds an item as the user, in `stage`. `selected` holds indexes in the torrent, or
-    /// `None` for all visible files.
+    /// Adds an item as the user, in `stage`. `selected` holds indexes in the torrent.
     pub(super) fn add_users(
         &mut self,
         pack: &Pack,
@@ -899,8 +920,11 @@ impl Account {
             Stage::Ready => None,
         };
         let item = self.add(source, now);
-        let chosen = |file: &&RemoteFile| {
-            selected.is_none_or(|wanted| file.index.is_some_and(|i| wanted.contains(&i)))
+        // Without a selection, everything that streams, or everything when nothing does.
+        let streams = item.files.iter().any(|file| can_stream(file.name()));
+        let chosen = |file: &&RemoteFile| match selected {
+            Some(wanted) => file.index.is_some_and(|index| wanted.contains(&index)),
+            None => !streams || can_stream(file.name()),
         };
         let ids: Vec<u32> = item.files.iter().filter(chosen).map(|f| f.id).collect();
         if real_debrid && !matches!(fixed, Some(Phase::Resolving | Phase::Waiting)) {

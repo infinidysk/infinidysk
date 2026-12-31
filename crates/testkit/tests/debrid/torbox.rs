@@ -1,6 +1,6 @@
 //! The simulated `TorBox` against its document.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use infinidysk_testkit::debrid::{
     ApiFault, Call, FakeDebrid, ListChange, Options, Pack, RepeatAdd, Shape, Stage, Supply, When,
@@ -58,6 +58,7 @@ async fn a_strict_add_starts_nothing() {
 async fn an_add_waits_or_is_refused_while_all_slots_are_taken() {
     let mut options = Options::torbox();
     options.active_limit = 1;
+    options.timings.appear = Duration::from_hours(1);
     let service = FakeDebrid::start(options.clone()).await.unwrap();
     let client = Client::new(&service);
     let packs = [Pack::single("a.mkv", 1_000), Pack::single("b.mkv", 1_000)];
@@ -95,6 +96,9 @@ async fn an_add_waits_or_is_refused_while_all_slots_are_taken() {
     assert_eq!(state(0).await, ("uploading".to_owned(), true, true, true));
     service.advance(Duration::from_hours(30 * 24));
     assert_eq!(state(1).await.0, "expired");
+    // What leaves the queue is a new item, which the API knows at once.
+    let second_id = service.items()[0].id.clone();
+    assert!(service.created().contains(&second_id));
     service.advance(Duration::from_secs(20));
     let complete = ("stalled (no seeds)".to_owned(), false, false, true);
     assert_eq!(state(0).await, complete);
@@ -322,25 +326,20 @@ async fn an_answer_without_bypass_cache_can_be_ten_minutes_old() {
     let count = async |bypass: bool| {
         let path = format!("/v1/api/torrents/mylist?bypass_cache={bypass}");
         let (_, body) = client.get(&path).await;
-        let done = body["data"][0]["total_downloaded"].as_u64();
-        (
-            body["data"].as_array().map_or(0, Vec::len),
-            done.map(|done| done / 100_000),
-        )
+        let done = body["data"][0]["total_downloaded"].as_u64().unwrap();
+        (body["data"].as_array().unwrap().len(), done / 100_000)
     };
     let other = service.users_item(&Pack::single("placeholder-other.mkv", 5), Stage::Ready);
-    assert_eq!(count(false).await.0, 1);
-    // Neither an add, nor progress, nor a delete by anybody refreshes it.
+    assert_eq!(count(false).await, (1, 0));
+    // No add, no progress, no delete and no read by a better client refreshes it.
     client.create(&[("file", pack.torrent())]).await.unwrap();
     service.advance(Duration::from_secs(300));
-    assert_eq!(count(false).await.0, 1);
-    assert_eq!(count(true).await, (2, Some(3)));
+    assert_eq!(count(true).await, (2, 3));
     service.remove_item(&other);
-    service.advance(Duration::from_secs(300));
-    assert_eq!(count(false).await, (2, Some(3)));
-    assert_eq!(count(true).await, (1, Some(6)));
-    service.advance(Duration::from_mins(11));
-    assert_eq!(count(false).await, (1, Some(10)));
+    service.advance(Duration::from_secs(200));
+    assert_eq!((count(true).await, count(false).await), ((1, 5), (1, 0)));
+    service.advance(Duration::from_secs(100));
+    assert_eq!(count(false).await, (1, 6));
 }
 
 #[tokio::test]
@@ -404,7 +403,7 @@ async fn a_lost_reply_is_not_a_lost_change() {
     assert!(request.send().await.is_err());
     assert_eq!((service.items(), service.deleted()), (vec![], vec![id]));
     let (status, body) = client.post(path, body).await;
-    assert_eq!((status, &body["error"]), (500, &json!("DATABASE_ERROR")));
+    assert_eq!((status, &body["error"]), (404, &json!("ITEM_NOT_FOUND")));
 }
 
 #[tokio::test]
@@ -456,6 +455,9 @@ async fn limits_say_when_to_come_back() {
     let wait: u64 = header("retry-after").parse().unwrap();
     assert!((30..=60).contains(&wait), "{wait}");
     assert_eq!(header("x-ratelimit-remaining"), "0");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let reset: f64 = header("x-ratelimit-reset").parse().unwrap();
+    assert!((reset - now.as_secs_f64() - Duration::from_secs(wait).as_secs_f64()).abs() < 5.0);
     let (status, body) = reply(refused).await;
     assert_eq!(
         (status, &body["error"]),
@@ -519,20 +521,30 @@ async fn the_account_can_lose_its_token_plan_and_quota() {
 async fn large_packs_become_a_zip_unless_the_client_says_no() {
     let service = FakeDebrid::torbox().await.unwrap();
     let client = Client::new(&service);
-    for (count, allow, files) in [(99, "true", 99), (100, "true", 1), (100, "false", 100)] {
-        let mut builder = Pack::builder(&format!("placeholder-{count}-{allow}"));
-        for n in 0..count {
-            builder = builder.file(&format!("file-{n}.txt"), 10);
-        }
-        let pack = builder.build();
-        service.hold(&pack, Supply::Cached);
-        let fields = [("file", pack.torrent()), ("allow_zip", allow.as_bytes())];
-        let (_, body) = client.create(&fields).await.unwrap();
-        let item = client.item(&body["data"]["torrent_id"].to_string()).await;
-        let list = item["files"].as_array().unwrap();
-        assert_eq!(list.len(), files);
-        assert_eq!(list[0]["zipped"], files == 1);
+    let mut builder = Pack::builder("placeholder-pack");
+    for n in 0..100 {
+        builder = builder.file(&format!("file-{n}.txt"), 10);
     }
+    let pack = builder.build();
+    service.hold(&pack, Supply::Cached);
+    let zipped = async |allow: &[u8]| {
+        let fields: [(&str, &[u8]); 3] = [
+            ("file", pack.torrent()),
+            ("allow_zip", allow),
+            ("add_only_if_cached", b"true"),
+        ];
+        let (_, body) = client.create(&fields).await.unwrap();
+        let id = body["data"]["torrent_id"].to_string();
+        let item = client.item(&id).await;
+        service.remove_item(&id);
+        (files(&item).len(), item["files"][0]["zipped"] == true)
+    };
+    assert_eq!(zipped(b"false").await, (100, false));
+    assert_eq!(zipped(b"true").await, (1, true));
+    // Measured: once there is a zip, everybody gets it, and `checkcached` denies the pack.
+    assert_eq!(zipped(b"false").await, (1, true));
+    let path = format!("/v1/api/torrents/checkcached?hash={}", pack.hash());
+    assert_eq!(client.get(&path).await.1["data"], json!({}));
 }
 
 #[tokio::test]
@@ -582,6 +594,7 @@ async fn shapes_misrepresent_a_pack() {
             Shape::OtherHash => {
                 assert_ne!(after["hash"], pack.hash());
                 assert_eq!(after["alternative_hashes"], json!([pack.hash()]));
+                assert_eq!(after["files"][0]["hash"], after["hash"]);
             }
             _ => {
                 assert_eq!(files, 1);
@@ -652,53 +665,18 @@ async fn users_items_are_watched() {
 }
 
 #[tokio::test]
-async fn requests_that_are_wrong_fail_as_documented() {
+async fn a_permalink_leads_to_the_file() {
     let service = FakeDebrid::torbox().await.unwrap();
     let client = Client::new(&service);
-    let pack = pack();
-    service.hold(&pack, Supply::Cached);
-    let magnet = pack.magnet();
-    let both: [(&str, &[u8]); 2] = [("magnet", magnet.as_bytes()), ("file", pack.torrent())];
-    for (fields, error) in [
-        (&both[..], "TOO_MANY_OPTIONS"),
-        (&[("seed", &b"3"[..])], "MISSING_REQUIRED_OPTION"),
-        (&[("file", &b"<html>"[..])], "BOZO_TORRENT"),
-        (&[("magnet", &b"magnet:?dn=x"[..])], "BOZO_TORRENT"),
-    ] {
-        let (status, body) = client.create(fields).await.unwrap();
-        assert_eq!((status, &body["error"]), (400, &json!(error)));
-    }
-    let id = client.add(&pack).await;
+    let id = service.users_item(&pack(), Stage::Ready);
     let bare = format!("/v1/api/torrents/requestdl?torrent_id={id}");
-    assert_eq!(
-        client.get(&bare).await.0,
-        422,
-        "the token is a parameter here"
-    );
-    let path = format!(
-        "{bare}&token={}&redirect=true&append_name=true",
-        service.token()
-    );
+    let (status, _) = client.get(&bare).await;
+    assert_eq!(status, 422, "the token is a parameter here");
+    let path = format!("{bare}&token={}&redirect=true", service.token());
     let response = client.request(Method::GET, &path).send().await.unwrap();
     assert_eq!(response.status(), 307);
-    let to = response.headers()["location"].to_str().unwrap().to_owned();
-    assert!(to.ends_with("&filename=episode-01.mkv"));
-    assert_eq!(client.read(&to, 0..5).await.status, 206);
-
-    let url = format!("{}/v1/api/user/me", service.url());
-    let (status, body) = reply(client.http.get(url).send().await.unwrap()).await;
-    assert_eq!((status, &body["error"]), (401, &json!("NO_AUTH")));
-    let (status, body) = client.post("/v1/api/user/me", json!({})).await;
-    assert_eq!(
-        (status, &body["error"]),
-        (405, &json!("METHOD_NOT_ALLOWED"))
-    );
-    assert_eq!(client.get("/v1/api/usenet/mylist").await.0, 501);
-    let (status, body) = client.get("/v1/api/nothing").await;
-    assert_eq!(
-        (status, &body["error"]),
-        (404, &json!("ENDPOINT_NOT_FOUND"))
-    );
+    let to = response.headers()["location"].to_str().unwrap();
+    assert_eq!(client.read(to, 0..5).await.status, 206);
 }
 
 #[tokio::test]

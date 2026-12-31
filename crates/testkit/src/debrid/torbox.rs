@@ -22,13 +22,13 @@ const ROUTES: &[(&str, &[&str], Call)] = &[
     ("torrents/requestdl", &["GET"], Call::Link),
     ("torrents/controltorrent", &["POST"], Call::Control),
     ("torrents/getqueued", &["GET"], Call::Queued),
-    ("torrents/controlqueued", &["POST"], Call::Queued),
     ("queued/getqueued", &["GET"], Call::Queued),
 ];
 
 /// Documented endpoints next to those, which this simulation does not answer.
 const NOT_MODELLED: &[&str] = &[
     "queued/controlqueued",
+    "torrents/controlqueued",
     "torrents/asynccreatetorrent",
     "torrents/requestdl/batch",
     "torrents/exportdata",
@@ -214,24 +214,21 @@ pub(super) fn answer(api: &Api, ask: &Ask) -> Reply {
 
     let mut account = api.account();
     // MODEL: requests with a bad token count against the same limit.
-    let (left, limited) = account.user.request(path, now);
-    let reply = match limited {
-        Ok(()) => authorize(&account, ask, path)
+    let (free, left, wait) = account.user.request(path, now);
+    let reply = if free {
+        authorize(&account, ask, path)
             .and_then(|()| handle(api, &mut account, ask, path, now))
-            .unwrap_or_else(|refusal| refusal),
-        Err(wait) => too_many(wait),
+            .unwrap_or_else(|refusal| refusal)
+    } else {
+        named_error("RATE_LIMIT_EXCEEDED").with("retry-after", &wait.as_secs().max(1))
     };
     // Documented: these headers. Measured: the reset is the end of the window, with a
     // fraction. MODEL: they come with every reply.
-    let reset = api.clock.unix(now + Duration::from_mins(1));
+    let reset = api.clock.unix(now + wait);
     reply
         .with("x-ratelimit-limit", &account.user.request_limit)
         .with("x-ratelimit-remaining", &left)
         .with("x-ratelimit-reset", &format!("{reset}.5"))
-}
-
-fn too_many(wait: Duration) -> Reply {
-    named_error("RATE_LIMIT_EXCEEDED").with("retry-after", &wait.as_secs().max(1))
 }
 
 fn authorize(account: &Account, ask: &Ask, path: &str) -> Result<(), Reply> {
@@ -274,7 +271,7 @@ fn handle(
         "torrents/requestdl" => link(api, account, ask, now),
         "torrents/controltorrent" => control(account, ask),
         "queued/getqueued" => queued(api, account, ask),
-        // Documented: both old endpoints for the queue always answer this.
+        // Documented: the old endpoint for the queue always answers this.
         _ => Err(named_error("DEPRECATED")),
     }
 }
@@ -404,9 +401,10 @@ fn create(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<
     let cached = source.supply == Supply::Cached;
     // Documented: only uncached adds count here. Measured: refused strict adds count too,
     // which the document denies.
-    if !cached && let Err(wait) = account.user.adds.hit(now) {
-        return Err(error("RATE_LIMIT_EXCEEDED", "60 per 1 hour")
-            .with("retry-after", &wait.as_secs().max(1)));
+    if !cached && !account.user.adds.hit(now) {
+        let wait = account.user.adds.wait(now).as_secs().max(1);
+        let reply = error("RATE_LIMIT_EXCEEDED", "60 per 1 hour");
+        return Err(reply.with("retry-after", &wait));
     }
     if only_if_cached && !cached {
         return Err(named_error("DOWNLOAD_NOT_CACHED"));
@@ -416,17 +414,10 @@ fn create(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<
         return Err(named_error("DIFF_ISSUE"));
     }
     let mut items = account.user.items.iter();
-    match api.options.repeat_add {
-        RepeatAdd::NewItem => {}
-        repeat => {
-            if let Some(item) = items.find(|item| item.hash == source.hash) {
-                if repeat == RepeatAdd::Refuse {
-                    return Err(named_error("DUPLICATE_ITEM"));
-                }
-                let detail = "Found Cached Torrent. Using Cached Torrent.";
-                return Ok(success(detail, added(api, account, item, details, now)));
-            }
-        }
+    let known = items.find(|item| item.hash == source.hash);
+    if let Some(item) = known.filter(|_| api.options.repeat_add == RepeatAdd::SameItem) {
+        let detail = "Found Cached Torrent. Using Cached Torrent.";
+        return Ok(success(detail, added(api, account, item, details, now)));
     }
     let hash = source.hash.clone();
     if !cached {
@@ -582,7 +573,7 @@ fn entry(api: &Api, account: &Account, item: &Item, now: Duration, with_files: b
         // Measured: they do not come in the order of their ids.
         let mut files: Vec<&RemoteFile> = item.files.iter().collect();
         files.sort_by_key(|file| mix(u64::from(file.id)));
-        let files = files.into_iter().map(|f| file(item, f, top));
+        let files = files.into_iter().map(|f| file(&hash, f, top));
         entry["files"] = json!(ready.then(|| files.collect::<Vec<_>>()));
         // Measured: null for an item from the cache.
         let ends = (ready && !item.cached()).then(|| api.clock.utc(since + timings.keep));
@@ -599,7 +590,7 @@ fn ratio(done: u64, total: u64) -> f64 {
     f64::from(u32::try_from(percent).unwrap_or(100)) / 100.0
 }
 
-fn file(item: &Item, file: &RemoteFile, top: Option<&str>) -> Value {
+fn file(hash: &str, file: &RemoteFile, top: Option<&str>) -> Value {
     // MODEL: an archive has no folder.
     let name = match top {
         Some(top) if !file.zipped => format!("{top}/{}", file.path),
@@ -609,11 +600,11 @@ fn file(item: &Item, file: &RemoteFile, top: Option<&str>) -> Value {
         "id": file.id,
         "md5": null,
         // Measured: the info hash, for every file. It says nothing about the file.
-        "hash": item.hash,
+        "hash": hash,
         "name": name,
         "size": file.size,
         "zipped": file.zipped,
-        "s3_path": format!("{}/{name}", item.hash),
+        "s3_path": format!("{hash}/{name}"),
         "infected": false,
         "mimetype": media_type(file.name()),
         "short_name": file.name(),
@@ -622,8 +613,9 @@ fn file(item: &Item, file: &RemoteFile, top: Option<&str>) -> Value {
     })
 }
 
-/// The items as last read, or as they are now when that is too old. Measured:
-/// `bypass_cache` is up to date, and nothing refreshes the old answer for anybody else.
+/// The items as they are now, or as somebody last read them without `bypass_cache`.
+// Measured: `bypass_cache` is up to date, and progress does not refresh the other answer.
+// MODEL: neither does a read with `bypass_cache`. This catches a client that forgets it.
 fn snapshot(
     account: &mut Account,
     key: &str,
@@ -631,12 +623,15 @@ fn snapshot(
     now: Duration,
     read: impl Fn(&Account) -> Vec<Item>,
 ) -> (Duration, Vec<Item>) {
-    let known = account.user.snapshots.get(key).filter(|_| !fresh);
-    if let Some((taken, items)) = known.filter(|(taken, _)| now.saturating_sub(*taken) < LIST_AGE) {
-        return (*taken, items.clone());
+    let known = account.user.snapshots.get(key);
+    let known = known.filter(|(taken, _)| !fresh && now.saturating_sub(*taken) < LIST_AGE);
+    if let Some(known) = known {
+        return known.clone();
     }
     let seen = (now, read(account));
-    account.user.snapshots.insert(key.to_owned(), seen.clone());
+    if !fresh {
+        account.user.snapshots.insert(key.to_owned(), seen.clone());
+    }
     seen
 }
 
@@ -670,7 +665,9 @@ fn list(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<Re
     let limit = number(ask, "limit")?.unwrap_or(1000).min(1000);
 
     let (seen, items) = snapshot(account, "list", fresh, now, |account| account.listed(now));
-    if items.is_empty() && api.options.empty_list_is_404 {
+    // Measured: an account without torrents gets a 404. Documented: filters that match
+    // nothing give an empty list.
+    if items.is_empty() {
         return Ok(nothing("No torrents found for this user."));
     }
     let page: Vec<Value> = items
@@ -785,11 +782,14 @@ fn link(api: &Api, account: &Account, ask: &Ask, now: Duration) -> Result<Reply,
     let Some(id) = number(ask, "torrent_id")? else {
         return Err(invalid("query", "torrent_id", "Field required", "missing"));
     };
-    // Documented: without `file_id` this is file 0, and `zip_link` wins over it.
+    // Documented: without `file_id` this is file 0.
     let file_id = number(ask, "file_id")?.unwrap_or(0);
-    let zip = flag("query", "zip_link", ask.param("zip_link"), false)?;
     let redirect = flag("query", "redirect", ask.param("redirect"), false)?;
-    let append_name = flag("query", "append_name", ask.param("append_name"), false)?;
+    for name in ["zip_link", "append_name"] {
+        if flag("query", name, ask.param(name), false)? {
+            return Err(not_modelled(&format!("the requestdl parameter {name}")));
+        }
+    }
 
     let Some(item) = account.user.item_or_gone(&id.to_string()) else {
         return Err(named_error("ITEM_NOT_FOUND"));
@@ -799,20 +799,15 @@ fn link(api: &Api, account: &Account, ask: &Ask, now: Duration) -> Result<Reply,
                       or it failed, expired or was removed.";
         return Err(error("DOWNLOAD_NOT_CACHED", detail));
     }
-    let archive = zip.then(|| item.archive("zip")).flatten();
-    let known = item.files.iter().find(|f| u64::from(f.id) == file_id);
-    let Some(file) = archive.as_ref().or(known) else {
+    let mut files = item.files.iter();
+    let Some(file) = files.find(|file| u64::from(file.id) == file_id) else {
         let detail = "File not found in this torrent. Please check the file ID and try again.";
         return Err(error("ITEM_NOT_FOUND", detail));
     };
     if account.user.quota_spent {
         return Err(limit_error(api, account, "DAILY_BANDWIDTH_LIMIT_EXCEEDED"));
     }
-    let mut url = api.host.link(&item.id, file.served(&item.hash));
-    if append_name {
-        let name = url::form_urlencoded::byte_serialize(file.name().as_bytes());
-        url = format!("{url}&filename={}", name.collect::<String>());
-    }
+    let url = api.host.link(&item.id, file.served(&item.hash));
     if redirect {
         return Ok(Reply::new(307, None).with("location", &url));
     }
@@ -823,51 +818,19 @@ fn link(api: &Api, account: &Account, ask: &Ask, now: Duration) -> Result<Reply,
 }
 
 fn control(account: &mut Account, ask: &Ask) -> Result<Reply, Reply> {
-    let Some(body) = &ask.json else {
-        return Err(invalid("body", "operation", "Field required", "missing"));
+    let body = ask.json.clone().unwrap_or_default();
+    let (operation, id) = (body["operation"].as_str(), body["torrent_id"].as_u64());
+    let (Some("delete"), Some(id)) = (operation, id) else {
+        return Err(not_modelled("anything but the delete of one torrent"));
     };
-    let Some(operation) = body["operation"].as_str() else {
-        return Err(invalid("body", "operation", "Field required", "missing"));
-    };
-    if !["reannounce", "delete", "resume", "stop_seeding"].contains(&operation) {
-        let detail = "Invalid operation. Please use one of the following: reannounce, \
-                      delete, resume, stop_seeding.";
-        return Err(error("INVALID_OPTION", detail));
+    let id = id.to_string();
+    if account.change(&id, Call::Control).is_none() {
+        // Measured in late 2026. Before that it was a 500, and the document says 409.
+        return Err(named_error("ITEM_NOT_FOUND"));
     }
-    let all = body["all"] == json!(true);
-    let ids: Vec<String> = if all {
-        account
-            .user
-            .items
-            .iter()
-            .map(|item| item.id.clone())
-            .collect()
-    } else {
-        let Some(id) = body["torrent_id"].as_u64() else {
-            let detail = "You must provide a torrent ID.";
-            return Err(error("MISSING_REQUIRED_OPTION", detail));
-        };
-        vec![id.to_string()]
-    };
-    for id in ids {
-        if account.change(&id, Call::Control).is_none() {
-            // Measured: not the documented `NOT_OWNER`.
-            return Err(named_error("DATABASE_ERROR"));
-        }
-        if operation == "delete" {
-            account.remove(&id);
-            account.deleted.push(id);
-        }
-    }
-    Ok(success(
-        match (operation, all) {
-            ("delete", false) => "Torrent deleted successfully.",
-            ("delete", true) => "All torrents are queued to be deleted.",
-            // MODEL: the text for the other operations.
-            _ => "Torrent controlled successfully.",
-        },
-        Value::Null,
-    ))
+    account.remove(&id);
+    account.deleted.push(id);
+    Ok(success("Torrent deleted successfully.", Value::Null))
 }
 
 fn queued(api: &Api, account: &Account, ask: &Ask) -> Result<Reply, Reply> {

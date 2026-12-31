@@ -20,6 +20,8 @@
 //!                                  certificate for clients to trust to DIRECTORY/cert.pem
 //! ```
 //!
+//! A new item is unknown to the API for its first second, as clients report it.
+//!
 //! In a container, pass its own address: `--listen "$(hostname -i)"`. A public address or
 //! `0.0.0.0` is refused, because the control API has no login.
 //!
@@ -49,7 +51,7 @@
 //! {"file_fault": {"when": "always", "fault": {"status": {"code": 503}}, "hash": "…", "index": 0, "from": 0, "to": 9}}
 //! "clear_faults"
 //! "measured_speed"
-//! {"speed": {"connect_ms": 60, "first_byte_ms": 150, "jitter_ms": 50, "per_connection": 20000000, "total": 50000000, "stall": {"every_bytes": 10000000, "millis": 500}}}
+//! {"speed": {"connect_ms": 60, "first_byte_ms": 150, "first_mib_ms": 200, "jitter_ms": 50, "per_connection": 20000000, "total": 50000000, "stall": {"every_bytes": 10000000, "millis": 500}}}
 //! {"users_item": {"hash": "…", "stage": "waiting_for_selection"}}
 //! {"remove_item": "1"}    {"hide_from_list": "1"}    {"expire_item": "1"}
 //! {"subscribed": false}    {"quota_spent": true}    "revoke_token"
@@ -486,6 +488,7 @@ impl Arguments {
         options.files = self.address(&format!("--{name}-files-port"));
         options.host.names.clone_from(&self.names);
         options.unknown = self.unknown.clone();
+        options.timings.appear = Duration::from_secs(1);
         if let Some(token) = token {
             options.token.clone_from(token);
         }
