@@ -1117,6 +1117,119 @@ mod tests {
         check_imported_pointers(true).await;
     }
 
+    /// A Sonarr with two files. Its history knows one, as the download of the old app.
+    async fn sonarr() -> Arr {
+        use axum::Json;
+        use serde_json::json;
+
+        let answer = |path: axum::http::Uri| async move {
+            Json(match path.path() {
+                "/api/v3/system/status" => json!({"appName": "Sonarr", "version": "4.0.0"}),
+                "/api/v3/series" => json!([{"id": 5}]),
+                "/api/v3/episodefile" => json!([
+                    {"id": 91, "seriesId": 5, "path": "/tv/1.mkv"},
+                    {"id": 92, "seriesId": 5, "path": "/tv/2.mkv"}
+                ]),
+                "/api/v3/history" => json!({"totalRecords": 1, "records": [{
+                    "id": 7,
+                    "eventType": "downloadFolderImported",
+                    "downloadId": format!("{:040X}", 2),
+                    "data": {
+                        "droppedPath": "/data/links/tv-1/202/1.mkv",
+                        "importedPath": "/tv/1.mkv",
+                        "fileId": "91"
+                    }
+                }]}),
+                _ => json!([]),
+            })
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(answer);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Arr {
+            id: Uuid::now_v7(),
+            name: "Sonarr".to_owned(),
+            profile: infinidysk_arr::Profile::Sonarr,
+            url,
+            api_key: "key".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_daily_run_finds_the_owner_of_imported_debrid_files() {
+        use std::path::Path;
+        use std::sync::Arc;
+
+        use infinidysk_db::torrents::HandoffState;
+        use infinidysk_nntp::Client;
+        use tokio::sync::RwLock;
+
+        use crate::config::{ConfigStore, LibraryDir, Settings};
+        use crate::upgrade::{AltmountPaths, DECYPHARR_PATHS_KEY};
+
+        let lib = tempfile::tempdir().unwrap();
+        for (name, target) in [
+            ("1.mkv", "__all__/202/1.mkv"),
+            ("2.mkv", "torrents/202/2.mkv"),
+        ] {
+            let target = Path::new("/mnt/decypharr").join(target);
+            std::os::unix::fs::symlink(target, lib.path().join(name)).unwrap();
+        }
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../import/tests/fixtures/decypharr/debrid-v272");
+        let install = infinidysk_import::decypharr::prepare(&source, |_| {})
+            .await
+            .unwrap();
+        install.apply(&db, &Client::new([]), |_| {}).await.unwrap();
+        let paths = AltmountPaths {
+            mount_dir: "/mnt/decypharr".to_owned(),
+            ..AltmountPaths::default()
+        };
+        let paths = serde_json::to_string(&paths).unwrap();
+        db.write_config(&[(DECYPHARR_PATHS_KEY, &paths)], &[])
+            .await
+            .unwrap();
+        let mut store = ConfigStore::load(db.clone(), std::iter::empty())
+            .await
+            .unwrap();
+        let mut settings = Settings::default();
+        settings.imports.library_dirs = vec![LibraryDir {
+            path: lib.path().display().to_string(),
+            arr_path: "/tv".to_owned(),
+        }];
+        store.save(settings).await.unwrap();
+
+        let queue = infinidysk_queue::Queue::new(db.clone(), Arc::new(Client::new([])));
+        let discovery = Discovery::new(
+            Arc::new(RwLock::new(store)),
+            Arc::new(crate::arr::Probes::default()),
+            Arc::new(queue),
+        )
+        .unwrap();
+        let arr = sonarr().await;
+        let clients = [("tv-1", ArrBinding::Verified)];
+        let known = crate::arr::tests::known(&arr, "key", &clients);
+        discovery.lock().insert(arr.id, known);
+        discovery.discovered.send_replace(true);
+
+        assert_eq!(
+            discovery.reconcile(vec![arr.clone()]).await,
+            [] as [Uuid; 0]
+        );
+        let owners = db.owners(arr.id).await.unwrap();
+        for (name, file) in [("1.mkv", 91), ("2.mkv", 92)] {
+            let path = format!("__all__/202/{name}");
+            let item = db.legacy_path(&path).await.unwrap().unwrap();
+            let owner = owners.iter().find(|o| o.item == item).expect(name);
+            assert_eq!(owner.file_id, Some(file), "{name}");
+            let hosted = db.torrent_file(item).await.unwrap().unwrap();
+            assert_eq!(hosted.handoff, HandoffState::Imported, "{name}");
+        }
+        assert_eq!(owners.len(), 2);
+    }
+
     async fn check_imported_pointers(decypharr: bool) {
         use std::os::unix::fs::symlink;
         use std::sync::Arc;

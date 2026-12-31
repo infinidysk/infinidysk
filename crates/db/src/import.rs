@@ -71,6 +71,10 @@ impl Db {
     /// Writes finished torrent jobs with their folders, files and `legacy_paths` rows in one
     /// transaction. No client is offered them, no Arr hears about them, and their files count
     /// as unchecked until the next listing of their account. `now` starts their generation.
+    ///
+    /// The folders carry no job of their own, as those of imported Usenet files do not. An
+    /// Arr's history names the download of the old app, so the reconciliation would never
+    /// take a file of ours for that import and would leave it without an owner.
     pub async fn import_torrents(
         &self,
         torrents: &[ImportedTorrent],
@@ -122,12 +126,6 @@ impl Db {
                     .bind(manifest)
                     .bind(total.cast_signed())
                     .bind(t.folder.id.0)
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query("UPDATE items SET job_id = $2, job_name = $3 WHERE id = $1")
-                    .bind(t.folder.id.0)
-                    .bind(t.id.0)
-                    .bind(&t.name)
                     .execute(&mut *tx)
                     .await?;
                 sqlx::query("INSERT INTO torrent_sources (job_id, data) VALUES ($1, $2)")

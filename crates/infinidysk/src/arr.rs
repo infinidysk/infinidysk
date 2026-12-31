@@ -992,7 +992,7 @@ mod tests {
         }
     }
 
-    fn known(arr: &Arr, key: &str, clients: &[(&str, ArrBinding)]) -> Known {
+    pub(super) fn known(arr: &Arr, key: &str, clients: &[(&str, ArrBinding)]) -> Known {
         Known {
             arr: arr.clone(),
             sab_key: key.to_owned(),
