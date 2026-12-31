@@ -1536,11 +1536,13 @@ impl RangeReader {
             };
             state.task = Some(tokio::spawn(task.run()).abort_handle());
         }
+        let request = state.fetch.as_ref().map(|fetch| fetch.id);
         drop(state);
         if first {
             let waits = &self.account.counters.waits;
             waits.fetch_add(1, Ordering::Relaxed);
-            note(self.trace.as_ref(), HostedStep::Waiting { offset: from });
+            let offset = from;
+            note(self.trace.as_ref(), HostedStep::Waiting { offset, request });
             self.open.wake.notify_one();
         }
         ready!(wait.end.as_mut().poll(cx));

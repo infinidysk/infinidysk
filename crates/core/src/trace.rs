@@ -145,9 +145,11 @@ pub enum HostedStep {
         request: u64,
         how: HostedEnd,
     },
-    /// A read at `offset` found no bytes and waits.
+    /// A read at `offset` found no bytes and waits, for `request` if that one runs already.
     Waiting {
         offset: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request: Option<u64>,
     },
     /// That read waited `ns`, ending now.
     Waited {
@@ -936,18 +938,43 @@ const fn waiting_after(step: Step) -> Cause {
 const HOSTED: (u32, bool) = (u32::MAX, false);
 
 impl HostedStep {
-    /// The wait that starts with it, if it ends the one before.
-    const fn waiting_after(self) -> Option<Cause> {
+    /// The wait for its request that starts with it, if it ends the one before.
+    const fn waiting_after(self) -> Option<(u64, Cause)> {
         match self {
-            Self::LinkAsked { .. } => Some(Cause::Link),
-            Self::Sent { .. } => Some(Cause::Latency),
-            Self::Answered { .. } => Some(Cause::Transfer(0)),
+            Self::LinkAsked { request } => Some((request, Cause::Link)),
+            Self::Sent { request, .. } => Some((request, Cause::Latency)),
+            Self::Answered { request } => Some((request, Cause::Transfer(0))),
             // A place at the file host, or a pause before the next try.
-            Self::LinkGiven { .. } | Self::LinkRefused { .. } | Self::Ended { .. } => {
-                Some(Cause::Other)
-            }
+            Self::LinkGiven { request, .. }
+            | Self::LinkRefused { request, .. }
+            | Self::Ended { request, .. } => Some((request, Cause::Other)),
             Self::Waiting { .. } | Self::Waited { .. } => None,
         }
+    }
+}
+
+/// Which request of a hosted file its reader waits for while a [`Summary`] walks the
+/// records. A reader that jumps leaves its request running for a while and may come back.
+#[derive(Default)]
+struct Awaited {
+    request: u64,
+    /// The wait that each request is in.
+    causes: HashMap<u64, Cause>,
+}
+
+impl Awaited {
+    /// The wait that starts for the reader with `step`.
+    fn next(&mut self, step: HostedStep) -> Option<Cause> {
+        if let HostedStep::Waiting { request, .. } = step {
+            self.request = request?;
+            let cause = self.causes.get(&self.request);
+            return Some(cause.copied().unwrap_or(Cause::Other));
+        }
+        let (request, cause) = step.waiting_after()?;
+        if self.causes.insert(request, cause).is_none() {
+            self.request = request;
+        }
+        (request == self.request).then_some(cause)
     }
 }
 
@@ -1047,6 +1074,7 @@ impl Summary {
         };
         // Keyed by segment and hedge: a hedge's steps interleave with the first fetch's.
         let mut steps: HashMap<(u32, bool), Vec<(u64, Cause)>> = HashMap::new();
+        let mut awaited = Awaited::default();
         let mut stalls = Vec::new();
         // When each sample was taken, and whether it saw idle connections.
         let mut samples: Vec<(u64, bool)> = Vec::new();
@@ -1077,6 +1105,7 @@ impl Summary {
                     requests.cut();
                     // The steps after the last kept event are gone. The mark has the time of
                     // the next kept one.
+                    awaited = Awaited::default();
                     if let Some(timeline) = steps.get_mut(&HOSTED) {
                         timeline.push((record.at_ns.min(last_at + 1), Cause::Other));
                     }
@@ -1137,8 +1166,8 @@ impl Summary {
                     stalls.push((segment, record.at_ns.saturating_sub(ns), record.at_ns));
                 }
                 Event::Hosted { step } => {
-                    // It runs one request at a time, so all of them are one timeline.
-                    if let Some(cause) = step.waiting_after() {
+                    // Its reader waits for one request at a time, so there is one timeline.
+                    if let Some(cause) = awaited.next(step) {
                         let timeline = steps.entry(HOSTED).or_default();
                         timeline.push((record.at_ns, cause));
                     }
@@ -1352,8 +1381,9 @@ mod tests {
             end: 9,
         };
         let waited = |ns, failed| HostedStep::Waited { ns, failed };
+        let waiting = |offset, request| HostedStep::Waiting { offset, request };
         let records = [
-            hosted(0, HostedStep::Waiting { offset: 0 }),
+            hosted(0, waiting(0, None)),
             hosted(5, sent),
             hosted(15, HostedStep::Ended { request, how }),
             hosted(16, HostedStep::LinkAsked { request }),
@@ -1370,7 +1400,7 @@ mod tests {
             // What ended the transfer was not kept.
             at(95, Event::Dropped { events: 3 }),
             hosted(95, waited(10, None)),
-            hosted(100, HostedStep::Waiting { offset: 9 }),
+            hosted(100, waiting(9, Some(1))),
             hosted(110, waited(10, Some("timeout"))),
         ];
         let s = Summary::of(&records, 0);
@@ -1386,6 +1416,44 @@ mod tests {
         );
         assert_eq!((s.stalls, s.stall_ns, s.longest_stall_ns), (3, 95, 75));
         assert_eq!((s.first_byte_ns, s.attempts, s.failed), (Some(75), 1, 1));
+    }
+
+    #[test]
+    fn a_request_that_a_jump_left_behind_counts_only_once_the_reader_is_back() {
+        let hosted = |at_ns, step| at(at_ns, Event::Hosted { step });
+        let sent = |request, start, end| HostedStep::Sent {
+            request,
+            start,
+            end,
+        };
+        let ended = |request, how| HostedStep::Ended { request, how };
+        let waiting = |offset, request| HostedStep::Waiting { offset, request };
+        let waited = |ns| HostedStep::Waited { ns, failed: None };
+        let records = [
+            hosted(0, sent(1, 0, 64)),
+            hosted(10, HostedStep::Answered { request: 1 }),
+            hosted(20, waiting(90, None)),
+            hosted(20, sent(2, 90, 99)),
+            // The first one goes on meanwhile, and a third jump ends it.
+            hosted(30, ended(1, HostedEnd::Cancelled)),
+            hosted(50, HostedStep::Answered { request: 2 }),
+            hosted(55, waited(35)),
+            hosted(60, waiting(70, None)),
+            hosted(60, sent(3, 70, 99)),
+            hosted(65, HostedStep::Answered { request: 3 }),
+            hosted(65, waited(5)),
+            // Back at the second one, which is still in its transfer.
+            hosted(70, waiting(95, Some(2))),
+            hosted(72, ended(3, HostedEnd::Parked)),
+            hosted(77, waited(7)),
+        ];
+        let causes = Summary::of(&records, 0).causes;
+        let expected = Causes {
+            latency: 30 + 5,
+            transfer: 5 + 7,
+            ..Causes::default()
+        };
+        assert_eq!(causes, expected);
     }
 
     #[test]

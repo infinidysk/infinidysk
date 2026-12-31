@@ -70,7 +70,7 @@ type SegmentStep =
   | { step: "reading"; provider: number }
   | { step: "receiving"; provider: number }
   | { step: "done"; provider: number; outcome: Outcome; bytes: number; decode_ns: number };
-/** What the reader of a torrent file does: one request at a time, and no segments. */
+/** What the reader of a torrent file does: it has no segments, and at most two requests run at a time. */
 type HostedStep =
   | { step: "link_asked"; request: number }
   | { step: "link_given"; request: number; renewed: boolean }
@@ -78,7 +78,7 @@ type HostedStep =
   | { step: "sent"; request: number; start: number; end: number }
   | { step: "answered"; request: number }
   | { step: "ended"; request: number; how: "complete" | "parked" | "cancelled" | { failed: string } }
-  | { step: "waiting"; offset: number }
+  | { step: "waiting"; offset: number; request?: number }
   | { step: "waited"; ns: number; failed?: string };
 type TraceEvent = { at_ns: number } & (
   | { type: "open"; size: number }
@@ -407,14 +407,22 @@ const STALL_GAP_NS = 50e6;
 /** One row per request for a torrent file, like a segment: its wait for a link, then what the file host did. */
 function hostedRows(events: TraceEvent[]): Row[] {
   const byRequest = new Map<number, Row>();
+  // The request that the reader waits for. After a jump the one before goes on for a while.
   let row: Row | undefined;
-  // There is one phase at a time, and each step ends the one before.
-  let open: Bar | undefined;
+  // Each request is in one phase at a time, and its next step ends that.
+  const open = new Map<number, Bar>();
   for (const e of events) {
-    // Nobody knows what became of it in the part that was dropped.
-    if (e.type === "dropped") open = row = undefined;
-    if (e.type !== "hosted" || e.step === "waiting") continue;
+    // Nobody knows what became of them in the part that was dropped.
+    if (e.type === "dropped") {
+      open.clear();
+      row = undefined;
+    }
+    if (e.type !== "hosted") continue;
     const at = e.at_ns;
+    if (e.step === "waiting") {
+      row = (e.request && byRequest.get(e.request)) || row;
+      continue;
+    }
     if (e.step === "waited") {
       if (!row) continue;
       const start = at - e.ns;
@@ -426,29 +434,35 @@ function hostedRows(events: TraceEvent[]): Row[] {
       row.first = Math.min(row.first, start);
       continue;
     }
-    row = byRequest.get(e.request) ?? { segment: e.request, first: at, last: at, waits: [], attempts: [], stalls: [] };
-    byRequest.set(e.request, row);
-    row.last = at;
-    const before = open;
+    const known = byRequest.get(e.request);
+    const own: Row = known ?? { segment: e.request, first: at, last: at, waits: [], attempts: [], stalls: [] };
+    if (!known) byRequest.set(e.request, own);
+    if (!known || !row) row = own;
+    own.last = at;
+    const before = open.get(e.request);
     if (before) before.end = at;
-    const attempt = row.attempts.at(-1);
-    const begin = (cause: Cause): Bar => (open = { cause, start: at, end: at });
-    open = undefined;
-    if (e.step === "link_asked") row.waits.push(begin("link"));
+    open.delete(e.request);
+    const attempt = own.attempts.at(-1);
+    const begin = (cause: Cause) => {
+      const bar: Bar = { cause, start: at, end: at };
+      open.set(e.request, bar);
+      return bar;
+    };
+    if (e.step === "link_asked") own.waits.push(begin("link"));
     else if (e.step === "link_given") {
       if (before) before.renewed = e.renewed;
-    } else if (e.step === "link_refused") row.attempts.push({ provider: 0, asks: "link", bars: [], outcome: e.reason === "cancelled" ? e.reason : { not_retrieved: e.reason } });
+    } else if (e.step === "link_refused") own.attempts.push({ provider: 0, asks: "link", bars: [], outcome: e.reason === "cancelled" ? e.reason : { not_retrieved: e.reason } });
     // A redirect sends the same request again.
     else if (e.step === "sent" && attempt && attempt.outcome === undefined) attempt.bars.push(begin("latency"));
-    else if (e.step === "sent") row.attempts.push({ provider: 0, asks: [e.start, e.end], bars: [begin("latency")] });
+    else if (e.step === "sent") own.attempts.push({ provider: 0, asks: [e.start, e.end], bars: [begin("latency")] });
     else if (e.step === "answered") attempt?.bars.push(begin("transfer"));
     else {
       const outcome = typeof e.how === "object" ? { not_retrieved: e.how.failed } : e.how === "complete" ? "retrieved" : e.how;
       if (attempt && attempt.outcome === undefined) attempt.outcome = outcome;
-      else if (typeof outcome === "object") row.attempts.push({ provider: 0, asks: "host", bars: [], outcome });
+      else if (typeof outcome === "object") own.attempts.push({ provider: 0, asks: "host", bars: [], outcome });
     }
   }
-  if (open) open.end = events.at(-1)!.at_ns;
+  for (const bar of open.values()) bar.end = events.at(-1)!.at_ns;
   return [...byRequest.values()].sort((a, b) => a.first - b.first || a.segment - b.segment);
 }
 

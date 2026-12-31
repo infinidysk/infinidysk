@@ -162,3 +162,38 @@ test("a torrent file lists its requests and splits its waiting time", async ({ s
   await expect(page.getByText(msg("traces.hosted.reader_hint")).first()).toBeVisible();
   expect(await overflow(page)).toBe(0);
 });
+
+test("a request that a jump left behind keeps its own times", async ({ signedIn: page }) => {
+  const header = {
+    read: { path: "/test", size: 9_000_000, served: 9_000_000, delivery: "fuse" },
+    providers: [],
+    summary: {
+      stalls: 2, stall_ns: 3e9, longest_stall_ns: 2e9, served: 0, attempts: 2, failed: 0, hedges: 0, hedges_won: 0, seeks: 2, requests: 1, dropped: 0,
+      causes: { budget: 0, permit: 0, connection: 0, pipeline: 0, latency: 2e9, transfer: 1e9, decode: 0, disk: 0, shared: 0, link: 0, other: 0 },
+    },
+  };
+  const hosted = (at: number, step: string, more: object = {}) => ({ at_ns: at * 1e9, type: "hosted", step, ...more });
+  const events = [
+    hosted(0, "sent", { request: 1, start: 0, end: 5_000_000 }),
+    hosted(1, "answered", { request: 1 }),
+    // The reader jumps to the end of the file and comes back.
+    hosted(2, "waiting", { offset: 8_000_000 }),
+    hosted(2, "sent", { request: 2, start: 8_000_000, end: 9_000_000 }),
+    hosted(4, "answered", { request: 2 }),
+    hosted(4, "waited", { ns: 2e9 }),
+    hosted(6, "waiting", { offset: 3_000_000, request: 1 }),
+    hosted(6.5, "ended", { request: 2, how: "complete" }),
+    hosted(7, "waited", { ns: 1e9 }),
+    hosted(9, "ended", { request: 1, how: "complete" }),
+  ];
+  await page.route("**/api/v1/traces/1", (route) =>
+    route.fulfill({ body: [header, ...events].map((row) => JSON.stringify(row)).join("\n") }),
+  );
+  await page.goto("/system/traces/1");
+  for (const [request, transfer, stalled] of [[1, "8000 ms", "1000 ms"], [2, "2500 ms", "2000 ms"]] as const) {
+    const row = page.getByRole("listitem").filter({ has: page.getByRole("button", { name: msg("traces.hosted.row", { request }) }) });
+    await row.getByRole("button").click();
+    await expect(row.getByText(msg("traces.waterfall.phase.transfer", { time: transfer }), { exact: true })).toBeVisible();
+    await expect(row.getByText(msg("traces.waterfall.stalled", { time: stalled }), { exact: true })).toBeVisible();
+  }
+});
