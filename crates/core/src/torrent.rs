@@ -2,8 +2,12 @@
 //! records.
 //!
 //! Torrent files and magnet links are untrusted. Parsing bounds every count, length and
-//! nesting level, and keeps nothing that could carry a passkey: only [`Magnet`]'s hash,
-//! name and plain trackers and the exact `info` bytes of a [`Metainfo`] leave this module.
+//! nesting level.
+//!
+//! A passkey can be in a tracker, in a link parameter or in a field beside `info`. Of
+//! these, only plain trackers and a display name without link parameters leave this module.
+//! The `info` bytes leave it unchanged. Nothing personal can be in them, as it would change
+//! the hash for each user.
 
 mod bencode;
 mod magnet;

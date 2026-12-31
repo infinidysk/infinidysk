@@ -157,6 +157,7 @@ fn string(input: &[u8]) -> Option<(&[u8], usize)> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::{file, pack, padding};
     use super::*;
 
     #[test]
@@ -222,6 +223,15 @@ mod tests {
             "99999999999999999999999:a",
         ] {
             assert!(Raw::parse(input.as_bytes()).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn no_part_of_a_value_is_a_value() {
+        let input = pack(7, [file("x/a", 1), padding(3), file("y/a", 3)]);
+        assert!(Raw::parse(&input).is_ok());
+        for len in 0..input.len() {
+            assert!(Raw::parse(&input[..len]).is_err(), "{len}");
         }
     }
 
