@@ -53,7 +53,7 @@ fn credentials(client: &TorrentClient) -> Digest {
 }
 
 impl Sessions {
-    /// Opens a session for the client with these credentials and returns its id.
+    /// Opens a session for the client with these credentials. Returns its id and that client.
     pub(super) fn log_in(
         &mut self,
         caller: Caller,
@@ -61,7 +61,7 @@ impl Sessions {
         username: &str,
         password: &str,
         now: Instant,
-    ) -> Result<String, Refused> {
+    ) -> Result<(String, Uuid), Refused> {
         // Every client is compared in full, so the time taken names none.
         let (mut named, mut found) = (Uuid::nil(), None);
         for client in clients {
@@ -93,7 +93,7 @@ impl Sessions {
             used: now,
         };
         self.open.insert(Sha256::digest(&id).into(), session);
-        Ok(id)
+        Ok((id, client.id))
     }
 
     /// Drops the session of `client`, or of anyone, that was idle the longest.
@@ -155,6 +155,7 @@ mod tests {
         let c = client(n);
         s.log_in(Caller::Unknown, all, &c.username, &c.password.0, now)
             .unwrap()
+            .0
     }
 
     #[test]

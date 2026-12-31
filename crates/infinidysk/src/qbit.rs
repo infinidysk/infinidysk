@@ -38,9 +38,11 @@ use serde_json::{Value, json};
 use tokio::sync::{RwLock, oneshot};
 use uuid::Uuid;
 
+use crate::arr::{Discovery, Probe};
 use crate::auth;
 use crate::config::{ConfigStore, TorrentClient};
 
+pub(crate) mod api;
 mod form;
 mod sessions;
 
@@ -70,6 +72,10 @@ const MAX_CATEGORIES: usize = 200;
 const CATEGORIES_KEY: &str = "torrents.categories";
 const LOGIN_WARN_EVERY_MS: i64 = 5 * 60 * 1000;
 
+/// How soon discovery looks again for the Arr behind a login, at first and in the end.
+const LOOK_AGAIN: Duration = Duration::from_mins(1);
+const LOOK_SELDOM: Duration = Duration::from_hours(1);
+
 const REFUSED: &str = "Fails.";
 
 /// See the [module](self).
@@ -77,10 +83,21 @@ pub struct Qbit {
     torrents: Arc<Torrents>,
     queue: Arc<Queue>,
     config: Arc<RwLock<ConfigStore>>,
+    discovery: Arc<Discovery>,
     sessions: Mutex<Sessions>,
+    calls: Mutex<HashMap<Uuid, Calls>>,
     /// Orders changes of [`CATEGORIES_KEY`].
     categories: tokio::sync::Mutex<()>,
     last_login_warning: AtomicI64,
+}
+
+/// What is known of a client's calls since this app started.
+struct Calls {
+    /// Unix milliseconds of the last one.
+    last: i64,
+    /// While no Arr is known to use the login: when to look for it, and how long after.
+    look_at: Instant,
+    look_again: Duration,
 }
 
 /// Why a torrent was not taken.
@@ -155,6 +172,10 @@ async fn serve(State(qbit): State<Arc<Qbit>>, request: Request) -> Response {
     let Some(client) = qbit.session(&parts).await else {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     };
+    // Discovery causes a probe's calls itself.
+    if parts.extensions.get::<Probe>().is_none() {
+        qbit.called(client.id, call == "torrents/add");
+    }
     let answer = match call {
         "app/webapiVersion" => Ok(API_VERSION.into_response()),
         "app/preferences" => Ok(qbit.preferences().await),
@@ -212,12 +233,15 @@ impl Qbit {
         torrents: Arc<Torrents>,
         queue: Arc<Queue>,
         config: Arc<RwLock<ConfigStore>>,
+        discovery: Arc<Discovery>,
     ) -> Self {
         Self {
             torrents,
             queue,
             config,
+            discovery,
             sessions: Mutex::default(),
+            calls: Mutex::default(),
             categories: tokio::sync::Mutex::default(),
             last_login_warning: AtomicI64::new(i64::MIN),
         }
@@ -229,6 +253,40 @@ impl Qbit {
 
     fn sessions(&self) -> MutexGuard<'_, Sessions> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn calls(&self) -> MutexGuard<'_, HashMap<Uuid, Calls>> {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes a call of `client`. An Arr that was just set up is found by its first calls, not
+    /// at the next hourly look: until it is known, nobody can tell whose files its jobs are.
+    fn called(&self, client: Uuid, adds: bool) {
+        let now = Instant::now();
+        let known = !self.discovery.torrent_users(client).is_empty();
+        let mut calls = self.calls();
+        let seen = calls.entry(client).or_insert(Calls {
+            last: 0,
+            look_at: now,
+            look_again: LOOK_AGAIN,
+        });
+        seen.last = now_ms();
+        if known {
+            seen.look_again = LOOK_AGAIN;
+            return;
+        }
+        if now < seen.look_at && !(adds && seen.look_again > LOOK_AGAIN) {
+            return;
+        }
+        // An app that is no Arr of the settings is never found, so ask less and less.
+        seen.look_at = now + seen.look_again;
+        seen.look_again = if adds {
+            LOOK_AGAIN
+        } else {
+            (seen.look_again * 2).min(LOOK_SELDOM)
+        };
+        drop(calls);
+        self.discovery.rediscover();
     }
 
     // --- Logging in
@@ -255,14 +313,19 @@ impl Qbit {
             .sessions()
             .log_in(caller, &clients, &username, &password, Instant::now());
         match sid {
-            Ok(sid) => (
-                [(
-                    header::SET_COOKIE,
-                    format!("SID={sid}; HttpOnly; SameSite=Strict; path=/"),
-                )],
-                "Ok.",
-            )
-                .into_response(),
+            Ok((sid, client)) => {
+                if let Some(Probe(nonce)) = extensions.get::<Probe>() {
+                    self.discovery.probes().logged_in(nonce, client);
+                }
+                (
+                    [(
+                        header::SET_COOKIE,
+                        format!("SID={sid}; HttpOnly; SameSite=Strict; path=/"),
+                    )],
+                    "Ok.",
+                )
+                    .into_response()
+            }
             Err(refused) => {
                 self.warn_login(&caller, refused);
                 match refused {
@@ -484,6 +547,13 @@ impl Qbit {
             .collect();
         let ids: Vec<JobId> = jobs.iter().map(|job| job.id).collect();
         if call == "torrents/delete" {
+            // Both Arrs of a shared login see every job, so nobody knows whose this one is.
+            if self.shared_by(client).is_some() && jobs.iter().any(|job| job.state.is_active()) {
+                return refuse(
+                    StatusCode::CONFLICT,
+                    "Another app uses this login too. Only finished torrents can be removed.",
+                );
+            }
             // The files stay whatever `deleteFiles` says: the library link the app just made
             // leads to them. A torrent that is not in the list is gone already.
             let _writing = self.db().write_permit().await;
@@ -588,14 +658,14 @@ impl Qbit {
         let given = given(&form)?;
         let root = self.config.read().await.settings().completed_dir();
         let own = format!("{root}/{}", folder(&category));
-        if let Some(reason) = unmet(&form, &own) {
+        if let Some(reason) = self.shared_by(client).or_else(|| unmet(&form, &own)) {
             return Err(self.keep(client, &given, &category, reason).await?);
         }
         let new = NewTorrent {
             input: given.input(),
             origin: TorrentOrigin::Client,
             client: Some(client.id),
-            arr_instance: None,
+            arr_instance: self.discovery.arr_of(client.id),
             account: client.account,
             downloads: client.downloads,
             category: &category,
@@ -612,6 +682,21 @@ impl Qbit {
                     Refusal::Kept
                 }
             })
+    }
+
+    /// Why nothing is taken from a login that several Arrs use, naming them.
+    fn shared_by(&self, client: &TorrentClient) -> Option<String> {
+        // By name. An Arr can have several download clients with this login.
+        let mut users = self.discovery.torrent_users(client.id);
+        users.dedup_by_key(|user| user.arr);
+        (users.len() > 1).then(|| {
+            let names: Vec<&str> = users.iter().map(|user| &*user.name).collect();
+            format!(
+                "{} use the same login, so each would take the downloads of the others. Every \
+                 torrent is refused until each has its own.",
+                names.join(" and ")
+            )
+        })
     }
 
     /// Keeps a torrent this API refuses by itself in the history, with the reason.
@@ -645,7 +730,7 @@ impl Qbit {
                     created_at: now_ms(),
                     origin: TorrentOrigin::Client,
                     client: Some(client.id),
-                    arr_instance: None,
+                    arr_instance: self.discovery.arr_of(client.id),
                     info_hash: hash,
                     account: client.account.unwrap_or_default(),
                     downloads: client.downloads == Some(true),
@@ -794,4 +879,4 @@ fn eta(job: &TorrentJob, state: &str, speed: u64, now: i64) -> u64 {
 const SESSION: Duration = Duration::from_hours(1);
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

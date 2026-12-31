@@ -19,7 +19,7 @@ use infinidysk_db::{Db, OwnedFile, now_ms};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::{ArrBinding, Discovery, RETRY_MAX, RETRY_MIN, item_at};
+use super::{ArrBinding, Discovery, Found, RETRY_MAX, RETRY_MIN, item_at};
 
 /// Basic auth user name; the password is our SAB API key, which every Arr calling us
 /// already holds and which already grants more than a webhook can do.
@@ -118,10 +118,11 @@ impl Discovery {
     pub(super) async fn register(
         &self,
         arr: &Arr,
-        clients: &[(SabClient, ArrBinding)],
+        found: &Found,
         sab_key: &str,
     ) -> Result<Option<String>, String> {
-        let bases: BTreeSet<String> = clients
+        let bases: BTreeSet<String> = found
+            .sab
             .iter()
             .filter(|(_, b)| *b == ArrBinding::Verified)
             .map(|(c, _)| base(c))

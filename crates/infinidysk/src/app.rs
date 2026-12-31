@@ -479,7 +479,7 @@ pub struct DatabaseUnreachable(String);
 /// 2. Fire `cancel`, `WebDAV` shutdown and the write cutoff, because the server can also
 ///    end without `cancel`.
 /// 3. Wait for the repair task, at most `DRAIN`; abort it after that.
-/// 4. Abort the queue worker, the debrid task, health checks, Arr discovery, cleanup, the library,
+/// 4. Abort the queue worker, the torrent jobs, the debrid task, health checks, Arr discovery, cleanup, the library,
 ///    maintenance, the update check, the warm task and the statistics task. An abort
 ///    asks; nothing waits for these tasks to end.
 /// 5. Stop the PostgreSQL migration worker and wait for it.
@@ -637,6 +637,13 @@ pub async fn serve_with_primary(
     });
     let analyzes = crate::probe::available(&boot.ffprobe).await;
     let worker = start_worker(&queue, health_rx.clone(), analyzes);
+    let torrents = crate::torrents::load(&queue, debrid.accounts(), &vfs, &handoff)
+        .await
+        .context("loading the torrent pause")?;
+    let torrent_task = spawn_named("torrents", {
+        let torrents = Arc::clone(&torrents);
+        async move { torrents.run().await }
+    });
     let config = Arc::new(RwLock::new(store));
     let sab =
         Sab::new(Arc::clone(&queue), Arc::clone(&config)).context("building the NZB fetcher")?;
@@ -646,8 +653,15 @@ pub async fn serve_with_primary(
             Arc::clone(&sab.probes),
             Arc::clone(&queue),
         )
-        .context("building the Arr client")?,
+        .context("building the Arr client")?
+        .with_torrents(Arc::clone(&torrents)),
     );
+    let qbit = Arc::new(crate::qbit::Qbit::new(
+        torrents,
+        Arc::clone(&queue),
+        Arc::clone(&config),
+        Arc::clone(&discovery),
+    ));
     let categories = Arc::clone(&discovery);
     let health_events = Arc::clone(&notifications);
     let health_queue = Arc::clone(&queue);
@@ -935,6 +949,7 @@ pub async fn serve_with_primary(
         queue: Arc::clone(&queue),
         client: Arc::clone(&client),
         debrid,
+        qbit,
         vfs: Arc::clone(&vfs),
         health,
         repairs,
@@ -1022,6 +1037,7 @@ pub async fn serve_with_primary(
     }
     pin_task.abort();
     worker.abort();
+    torrent_task.abort();
     debrid_task.abort();
     health_task.abort();
     discovery_task.abort();
@@ -1518,7 +1534,7 @@ fn mount_config(settings: &Settings, tuning: &Tuning, boot: &Boot) -> infinidysk
     }
 }
 
-/// Every route of the one port: the SAB API, Arr webhooks, the health check, the admin
+/// Every route of the one port: the SAB and qBittorrent APIs, Arr webhooks, the health check, the admin
 /// API, sign-in, `WebDAV` and the UI.
 async fn routes(
     sab: Sab,
@@ -1529,9 +1545,11 @@ async fn routes(
     webdav_stop: infinidysk_webdav::Shutdown,
 ) -> axum::Router {
     let hooks = crate::arr::router(Arc::clone(&admin.arr));
+    let qbit = crate::qbit::router(Arc::clone(&admin.qbit));
     let adoption = Arc::new(crate::upgrade::WebDavAdoption::load(Arc::clone(&admin)).await);
     sab::router(Arc::new(sab))
         .merge(hooks)
+        .merge(qbit)
         .merge(crate::healthcheck::router(healthcheck))
         .merge(admin::router(admin, Arc::clone(&auth)))
         .merge(auth::router(auth))
@@ -1567,13 +1585,19 @@ async fn mark_playback(request: Request, next: axum::middleware::Next) -> axum::
     response
 }
 
-/// Serves an Arr's probe calls, `…/infinidysk-probe-<nonce>/api`, as the SAB API.
-async fn probe_path(mut req: Request) -> Request {
-    if let Some(nonce) = crate::arr::nonce(req.uri().path()).map(str::to_owned) {
-        let uri = req
-            .uri()
-            .query()
-            .map_or_else(|| "/api".to_owned(), |q| format!("/api?{q}"));
+/// Serves an Arr's probe calls: `…/infinidysk-probe-<nonce>/api` as the SAB API, and
+/// `/qbittorrent/infinidysk-probe-<nonce>/api/v2/…` as the qBittorrent one.
+pub(crate) async fn probe_path(mut req: Request) -> Request {
+    let path = req.uri().path();
+    let probe = crate::arr::nonce(path)
+        .map(|nonce| (nonce, "/api".to_owned()))
+        .or_else(|| crate::arr::torrent_nonce(path));
+    if let Some((nonce, path)) = probe {
+        let nonce = nonce.to_owned();
+        let uri = match req.uri().query() {
+            Some(query) => format!("{path}?{query}"),
+            None => path,
+        };
         if let Ok(uri) = uri.parse() {
             *req.uri_mut() = uri;
             req.extensions_mut().insert(Probe(nonce));

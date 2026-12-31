@@ -8,7 +8,7 @@ use infinidysk_stream::Budget;
 use infinidysk_testkit::debrid::{Call, FakeDebrid, Pack, Supply};
 use infinidysk_vfs::Vfs;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tower::ServiceExt as _;
+use tower::{Layer as _, ServiceExt as _};
 
 use super::*;
 use crate::config::{ImportStrategy, Secret};
@@ -28,20 +28,22 @@ pub(crate) fn client(n: u128, downloads: Option<bool>) -> TorrentClient {
 }
 
 /// An installation with one `TorBox` account and two clients.
-struct Rig {
-    db: Db,
-    fake: FakeDebrid,
-    accounts: Arc<Accounts>,
-    torrents: Arc<Torrents>,
-    config: Arc<RwLock<ConfigStore>>,
-    app: Router,
-    dir: tempfile::TempDir,
+pub(crate) struct Rig {
+    pub db: Db,
+    pub fake: FakeDebrid,
+    pub accounts: Arc<Accounts>,
+    pub torrents: Arc<Torrents>,
+    pub config: Arc<RwLock<ConfigStore>>,
+    pub discovery: Arc<Discovery>,
+    pub qbit: Arc<Qbit>,
+    pub app: Router,
+    pub dir: tempfile::TempDir,
 }
 
-struct Answer {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: String,
+pub(crate) struct Answer {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: String,
 }
 
 impl Answer {
@@ -51,7 +53,7 @@ impl Answer {
 }
 
 impl Rig {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite:{}", dir.path().join("db.sqlite").display());
         let db = Db::connect(&url).await.unwrap();
@@ -99,19 +101,48 @@ impl Rig {
             async move { torrents.run().await }
         });
         let config = Arc::new(RwLock::new(store));
-        let qbit = Qbit::new(Arc::clone(&torrents), queue, Arc::clone(&config));
+        let discovery = Discovery::new(Arc::clone(&config), Arc::default(), Arc::clone(&queue));
+        let discovery = Arc::new(discovery.unwrap().with_torrents(Arc::clone(&torrents)));
+        let qbit = Arc::new(Qbit::new(
+            Arc::clone(&torrents),
+            queue,
+            Arc::clone(&config),
+            Arc::clone(&discovery),
+        ));
         Self {
             db,
             fake,
             accounts,
             torrents,
             config,
-            app: router(Arc::new(qbit)),
+            discovery,
+            app: router(Arc::clone(&qbit)),
+            qbit,
             dir,
         }
     }
 
-    async fn send(&self, request: Request) -> Answer {
+    /// Serves the API on loopback, as behind the application's own routes. Returns the base
+    /// for an app.
+    pub(crate) async fn listen(&self) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = self
+            .app
+            .clone()
+            .merge(crate::arr::router(Arc::clone(&self.discovery)));
+        let app = axum::middleware::map_request(crate::app::probe_path).layer(app);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::ServiceExt::<Request>::into_make_service(app),
+            )
+            .await
+        });
+        format!("http://{address}{BASE}")
+    }
+
+    pub(crate) async fn send(&self, request: Request) -> Answer {
         let answer = self.app.clone().oneshot(request).await.unwrap();
         let (status, headers) = (answer.status(), answer.headers().clone());
         let body = answer.into_body().collect().await.unwrap().to_bytes();
@@ -123,13 +154,13 @@ impl Rig {
         }
     }
 
-    async fn log_in(&self, username: &str, password: &str) -> Answer {
+    pub(crate) async fn log_in(&self, username: &str, password: &str) -> Answer {
         let form = encoded(&[("username", username), ("password", password)]);
         self.send(post("auth/login", "", form)).await
     }
 
     /// The session cookie of client `n`.
-    async fn session(&self, n: u128) -> String {
+    pub(crate) async fn session(&self, n: u128) -> String {
         let client = client(n, None);
         let answer = self.log_in(&client.username, &client.password.0).await;
         assert_eq!((answer.status, &*answer.body), (StatusCode::OK, "Ok."));
@@ -137,29 +168,34 @@ impl Rig {
         cookie.split(';').next().unwrap().to_owned()
     }
 
-    async fn get(&self, sid: &str, call: &str) -> Answer {
+    pub(crate) async fn get(&self, sid: &str, call: &str) -> Answer {
         let request = Request::get(format!("/qbittorrent/api/v2/{call}"))
             .header(header::COOKIE, sid)
             .body(Body::empty());
         self.send(request.unwrap()).await
     }
 
-    async fn post(&self, sid: &str, call: &str, fields: &[(&str, &str)]) -> Answer {
+    pub(crate) async fn post(&self, sid: &str, call: &str, fields: &[(&str, &str)]) -> Answer {
         self.send(post(call, sid, encoded(fields))).await
     }
 
-    async fn add_file(&self, sid: &str, torrent: &[u8], fields: &[(&str, &str)]) -> Answer {
+    pub(crate) async fn add_file(
+        &self,
+        sid: &str,
+        torrent: &[u8],
+        fields: &[(&str, &str)],
+    ) -> Answer {
         self.send(upload(sid, torrent, fields)).await
     }
 
-    async fn rows(&self, sid: &str) -> Vec<Value> {
+    pub(crate) async fn rows(&self, sid: &str) -> Vec<Value> {
         let answer = self.get(sid, "torrents/info?category=tv").await;
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
         serde_json::from_str(&answer.body).unwrap()
     }
 
     /// The only row of a client, once `done` accepts it.
-    async fn row(&self, sid: &str, done: impl Fn(&Value) -> bool) -> Value {
+    pub(crate) async fn row(&self, sid: &str, done: impl Fn(&Value) -> bool) -> Value {
         let found = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let rows = self.rows(sid).await;
@@ -173,7 +209,7 @@ impl Rig {
         found.await.expect("the row gets there")
     }
 
-    async fn history(&self) -> Vec<(String, bool)> {
+    pub(crate) async fn history(&self) -> Vec<(String, bool)> {
         let all = infinidysk_db::torrents::TorrentQuery {
             list: infinidysk_db::torrents::TorrentList::Finished,
             limit: 100,

@@ -51,7 +51,8 @@ async fn remove(
             "an Arr uses the default category; set a category on its download client",
         ));
     }
-    let protected = crate::arr::protected_folders(&used, &settings.sab.manual_category);
+    let mut protected = crate::arr::protected_folders(&used, &settings.sab.manual_category);
+    protected.extend(parts.discovery.torrent_folders());
     // `/content/<category>/<job>/…`; `Vfs::remove` already refused anything shallower.
     let parts_of: Vec<&str> = item.path.split('/').filter(|p| !p.is_empty()).collect();
     let [_, category, job_name, ..] = parts_of.as_slice() else {
@@ -62,7 +63,15 @@ async fn remove(
     // Like remove unread downloads: check both the folder name and the history row's category
     // (which can differ after name sanitization or a 1.x import).
     let history_category = match job {
-        Some(id) => parts.db.history_entry(id).await?.map(|h| h.category),
+        Some(id) => match parts.db.history_entry(id).await? {
+            Some(entry) => Some(entry.category),
+            // A torrent job keeps the category it was submitted for: that decided its folder.
+            None => parts
+                .db
+                .torrent_job(id)
+                .await?
+                .map(|j| j.submitted_category),
+        },
         None => None,
     };
     if protected.contains(&category.to_lowercase())

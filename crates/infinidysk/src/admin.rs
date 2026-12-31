@@ -64,6 +64,7 @@ pub struct Admin {
     pub queue: Arc<Queue>,
     pub client: Arc<Client>,
     pub debrid: Arc<crate::debrid::Debrid>,
+    pub qbit: Arc<crate::qbit::Qbit>,
     pub vfs: Arc<Vfs>,
     pub(crate) pins: crate::pins::Pins,
     pub health: Arc<Health>,
@@ -115,6 +116,7 @@ pub struct Admin {
         (name = "queue", description = "Adding, inspecting, pausing and removing NZB import jobs"),
         (name = "settings", description = "Settings, providers, provider tests and quotas"),
         (name = "status", description = "Version, mount and cache state, logs, restart and support packs"),
+        (name = "torrents", description = "Torrent clients: the logins of the apps that add torrents"),
         (name = "tracing", description = "Open reads and read traces for bug reports"),
         (name = "upgrade", description = "The one-time import from 1.x and the 1.x data it left behind"),
     ),
@@ -199,6 +201,7 @@ pub struct Admin {
         crate::debrid::api::get_debrid_accounts,
         crate::debrid::api::post_debrid_test,
         crate::debrid::api::post_debrid_reconnect,
+        crate::qbit::api::get_torrent_clients,
         status::get_logs,
         support::post_support_pack,
         traces::get_reads,
@@ -484,6 +487,10 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route(
             "/api/v1/debrid/test",
             post(crate::debrid::api::post_debrid_test),
+        )
+        .route(
+            "/api/v1/torrents/clients",
+            get(crate::qbit::api::get_torrent_clients),
         )
         .route("/api/v1/logs", get(status::get_logs))
         .route("/api/v1/support-pack", post(support::post_support_pack))
