@@ -40,6 +40,7 @@ use uuid::Uuid;
 
 use crate::admin::{Admin, Fail};
 
+mod debrid;
 mod idle_trim;
 mod runtime;
 pub(crate) mod unread;
@@ -3401,15 +3402,27 @@ pub async fn get_live(State(admin): State<Arc<Admin>>) -> Json<LiveView> {
     (status = 200, content_type = "text/plain", body = String),
     (status = 404, description = "Prometheus metrics are turned off")))]
 pub async fn get_prometheus(State(admin): State<Arc<Admin>>) -> Response {
-    if !admin.config.read().await.settings().metrics.prometheus {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+    let accounts = {
+        let config = admin.config.read().await;
+        if !config.settings().metrics.prometheus {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        config.settings().debrid.accounts.clone()
+    };
+    let mut text = admin.metrics.prometheus();
+    debrid::export(
+        &mut text,
+        admin.vfs.db(),
+        &accounts,
+        admin.debrid.accounts(),
+    )
+    .await;
     (
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        admin.metrics.prometheus(),
+        text,
     )
         .into_response()
 }

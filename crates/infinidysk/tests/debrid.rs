@@ -424,6 +424,20 @@ impl Server {
         self.get("debrid/accounts").await
     }
 
+    /// The Prometheus lines about debrid accounts and torrents, without their help.
+    async fn metrics(&self) -> Vec<String> {
+        let request = self.http.get(format!("http://{}/metrics", self.addr));
+        let response = request.bearer_auth("adminkey").send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let text = response.text().await.unwrap();
+        assert!(text.contains("infinidysk_open_reads 0"), "{text}");
+        let lines = text.lines().filter(|l| !l.starts_with('#'));
+        lines
+            .filter(|l| l.contains("debrid") || l.contains("torrent"))
+            .map(str::to_owned)
+            .collect()
+    }
+
     async fn stop(self) {
         self.cancel.cancel();
         self.task.await.unwrap().unwrap();
@@ -1391,6 +1405,9 @@ async fn the_health_of_hosted_files_is_told_over_the_api() {
     // Without its account a file is not lost, but it cannot be read.
     let health = server.get("health/hosted").await;
     assert_eq!(health["accounts"], json!([]), "nobody added one yet");
+    let on = json!({"metrics": {"prometheus": true}});
+    assert_eq!(server.patch(on).await.0, 200);
+    assert_eq!(server.metrics().await, Vec::<String>::new());
     let one = server.get(&format!("{file}/hosted")).await;
     assert_eq!(
         (&one["state"], &one["action"]),
@@ -1454,6 +1471,19 @@ async fn the_health_of_hosted_files_is_told_over_the_api() {
     let main = server.get("health/hosted").await["accounts"][0].clone();
     assert_eq!(main["files"]["suspected"], 1, "{main}");
     assert_eq!(main["action"], "wait");
+    let metrics = server.metrics().await;
+    for line in [
+        "infinidysk_debrid_account_ready{account=\"main\",service=\"torbox\"} 1".to_owned(),
+        format!(
+            "infinidysk_debrid_requests_total{{account=\"main\",service=\"torbox\",\
+             kind=\"file\"}} {sent}"
+        ),
+        "infinidysk_debrid_files{account=\"main\",service=\"torbox\",state=\"suspected\"} 1"
+            .to_owned(),
+        "infinidysk_torrent_jobs{state=\"failed\"} 0".to_owned(),
+    ] {
+        assert!(metrics.contains(&line), "{line} in {metrics:#?}");
+    }
 
     // While the account serves nothing, that is told once. The list keeps what it knows of
     // each file.
@@ -1493,6 +1523,10 @@ async fn the_health_of_hosted_files_is_told_over_the_api() {
         assert_eq!(status, 400, "{action}");
     }
     assert_eq!(server.get("health/action-needed").await["total"], 0);
+    let (status, _) = server.patch(json!({"debrid": {"accounts": []}})).await;
+    assert_eq!(status, 200);
+    let left = server.metrics().await;
+    assert_eq!(left, Vec::<String>::new(), "it left the settings");
     server.stop().await;
     let _ = std::fs::remove_dir_all(home);
 }
