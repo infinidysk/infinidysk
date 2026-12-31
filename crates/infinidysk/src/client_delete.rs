@@ -65,7 +65,7 @@ async fn remove(
     let history_category = match job {
         Some(id) => match parts.db.history_entry(id).await? {
             Some(entry) => Some(entry.category),
-            // A torrent job keeps the category it was submitted for: that decided its folder.
+            // A torrent job keeps the category its app sent it with, whatever it is now.
             None => parts
                 .db
                 .torrent_job(id)

@@ -772,6 +772,35 @@ async fn an_arr_with_torrents_alone_gets_its_first_owners() {
     }
 }
 
+/// The other Arrs cannot be asked for one file, and several files make one album or book. So
+/// their imports count as they say, and what they replace goes at once, as without torrents.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_arr_with_many_files_for_one_work_holds_nothing() {
+    for rig in Rig::all(Profile::Lidarr).await {
+        let arr = &rig.arr;
+        let (old, new) = (rig.usenet("old", 1).await, rig.hosted("new", 1, 1).await);
+        let event = |job: &Job, file: i64, replaced: &[i64]| {
+            let replaced: Vec<Value> = replaced
+                .iter()
+                .map(|id| json!({ "id": id, "path": format!("/tv/{id}.mkv") }))
+                .collect();
+            json!({
+                "eventType": "Download", "downloadId": job.download, "album": { "id": 1 },
+                "trackFiles": [{ "id": file, "path": format!("/tv/{file}.mkv"),
+                    "sourcePath": format!("/mnt/completed-symlinks/tv/{}/1.mkv", job.folder) }],
+                "deletedFiles": replaced,
+            })
+        };
+        rig.deliver(arr, &event(&old, 1, &[])).await;
+        rig.deliver(arr, &event(&new, 2, &[1])).await;
+        assert_eq!(rig.owners(arr, &new).await, [Some(2)]);
+        assert_eq!(rig.handoff(&new, 1).await, HandoffState::Imported);
+        assert_eq!(rig.holds().await, []);
+        assert!(!rig.exists(&old, 1).await);
+        rig.close().await;
+    }
+}
+
 /// Only a library entry that leads to the file proves the import, where it can be seen.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_library_entry_must_lead_to_the_hosted_file() {

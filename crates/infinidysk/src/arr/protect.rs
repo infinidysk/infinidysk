@@ -62,7 +62,7 @@ pub(super) struct InFlight {
 
 /// The kind of media one file of `arr` covers. Albums and books have several files, which
 /// nothing tells apart, so their Arrs hold nothing.
-fn kind(arr: &Arr) -> Option<&'static str> {
+pub(super) const fn kind(arr: &Arr) -> Option<&'static str> {
     match arr.profile {
         Profile::Radarr => Some("movie"),
         Profile::Sonarr => Some("episode"),

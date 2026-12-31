@@ -13,14 +13,14 @@ use axum::routing::post;
 use infinidysk_arr::inventory::LibraryFile;
 use infinidysk_arr::library as arr_library;
 use infinidysk_arr::webhook::{self, DeleteReason, Event, File, Hook, Media};
-use infinidysk_arr::{self as arr, Arr, Profile};
+use infinidysk_arr::{self as arr, Arr};
 use infinidysk_core::{ItemId, JobId};
 use infinidysk_db::replacements::Download;
 use infinidysk_db::{Db, OwnedFile, now_ms};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::protect::Pointer;
+use super::protect::{self, Pointer};
 use super::{ArrBinding, Discovery, Found, RETRY_MAX, RETRY_MIN, downloads, item_at};
 
 /// Basic auth user name. The password is our SAB API key, which an Arr with a SAB client
@@ -621,12 +621,12 @@ impl Discovery {
         let Some(id) = file.id else {
             return Ok(Proof::Later);
         };
-        let kind = if arr.profile == Profile::Radarr {
-            "movie"
-        } else {
-            "episode"
+        // An Arr whose files cannot be asked for one by one is taken at its word.
+        let path = match protect::kind(arr) {
+            Some(kind) => arr_library::file_path(&self.http, arr, kind, id).await?,
+            None => Some(file.path.clone()),
         };
-        let Some(path) = arr_library::file_path(&self.http, arr, kind, id).await? else {
+        let Some(path) = path else {
             return Ok(Proof::Stale);
         };
         let settings = self.config.read().await.settings().clone();
