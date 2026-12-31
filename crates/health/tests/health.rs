@@ -1531,7 +1531,7 @@ async fn carried_over_file_is_repaired_through_its_recorded_download() {
 
 /// Repairs a file that was adopted from a library link, so its Arr's file id 7 is known and no
 /// download. `recorded` is where we know it. What became of it, and what was asked of the Arr.
-async fn repair_carried(recorded: &str) -> (HealthState, Vec<String>) {
+async fn repair_carried(recorded: &str) -> (infinidysk_db::HealthStatus, Vec<String>) {
     let (articles, len) = mkv("g");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (source, item, _) = import(&server, &articles, len).await;
@@ -1567,13 +1567,13 @@ async fn repair_carried(recorded: &str) -> (HealthState, Vec<String>) {
     assert!(health.step().await.unwrap());
     let (_, status) = db.health(item.id).await.unwrap().unwrap();
     let asked = log.0.lock().unwrap().clone();
-    (status.state, asked)
+    (status, asked)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn carried_over_file_without_a_download_is_replaced_by_search() {
-    let (state, asked) = repair_carried("/tv/Show/S01E01.strm").await;
-    assert_eq!(state, HealthState::Hidden);
+    let (status, asked) = repair_carried("/tv/Show/S01E01.strm").await;
+    assert_eq!(status.state, HealthState::Hidden);
     assert_eq!(
         asked,
         [
@@ -1592,12 +1592,14 @@ async fn carried_over_file_without_a_download_is_replaced_by_search() {
 /// is another one then, and nothing is wrong with it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repair_never_deletes_another_file_by_an_id_that_moved() {
-    let (state, asked) = repair_carried("/tv/Show/S01E09.strm").await;
-    assert_eq!(state, HealthState::Repairing, "it is tried again");
+    let (status, asked) = repair_carried("/tv/Show/S01E09.strm").await;
     assert!(
         asked.iter().all(|call| call.starts_with("GET ")),
         "{asked:?}"
     );
+    // An attempt that failed, so it ends with PAR2 or a person, not tried every hour for ever.
+    assert_eq!(status.state, HealthState::Repairing);
+    assert_eq!(status.repair_attempts, 1);
 }
 
 /// Answers like Lidarr or Chaptarr (`/api/v1`) or Whisparr v3 (`/api/v3`) for one file

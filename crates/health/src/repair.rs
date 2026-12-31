@@ -1254,6 +1254,8 @@ impl Health {
                 // An Arr with a new or restored database numbers its files anew. Then a repair
                 // by that id would delete another file.
                 Ok(Some(owner)) if by_id && own.is_none_or(|(_, o)| o.path != owner.file().1) => {
+                    // Only the daily look can put that right, so it is no outage to wait for.
+                    transient = false;
                     failures.push(format!(
                         "{}: it lists another file under the id this one had",
                         instance.name

@@ -20,7 +20,7 @@ use infinidysk_db::{ArrOwner, Db, HELD_BY_REPAIR, OwnedFile, ReplacementHold, Su
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use super::reconcile::{Linked, made_by, root_populated};
+use super::reconcile::{Linked, made_by};
 use super::webhook::Failure;
 use super::{Discovery, MISSING, UPGRADE, downloads};
 use crate::config::Settings;
@@ -65,17 +65,6 @@ impl Links<'_> {
             Ok(None) | Err(_) => Pointer::Unreadable,
         });
         read.await.map_err(|e| Failure::Retry(e.to_string()))
-    }
-
-    /// Whether nothing is at `path`, in a library folder that is there.
-    pub(super) async fn is_gone(&self, path: &str) -> bool {
-        let dirs = &self.settings.imports.library_dirs;
-        let Some(local) = library::local(dirs, path) else {
-            return false;
-        };
-        let found = tokio::fs::symlink_metadata(&local).await;
-        found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            && root_populated(dirs, &local).await
     }
 }
 
@@ -168,33 +157,19 @@ impl Discovery {
             && (self.has_torrent_client(arr.id) || db.has_torrent_work(arr.id).await?))
     }
 
-    /// Holds `files`, which `arr` replaced, and takes them from it. Leaves out those of
-    /// download `new`: an event that comes again must not take the new file. `media` is what
-    /// the event says; `whole` when that is all the files covered.
+    /// Holds `files`, which `arr` replaced, and takes them from it. `media` is what the event
+    /// says; `whole` when that is all the files covered.
     pub(super) async fn supersede(
         &self,
-        db: &Db,
         arr: &Arr,
         files: &[File],
-        new: Option<JobId>,
         media: Option<&Media>,
         whole: bool,
+        links: &Links<'_>,
     ) -> Result<(), Failure> {
+        let db = links.db;
         for file in files {
-            self.unmix(db, arr, file.id, &file.path).await?;
-            let which = super::webhook::which(file.id, &file.path);
-            for (owner, job) in db.owners_named(arr.id, &which).await? {
-                if job.is_some() && job == new {
-                    continue;
-                }
-                // A path can hold a newer file by the time an event without an id arrives.
-                if let (None, Some(id), Some(kind)) = (file.id, owner.file_id, kind(arr))
-                    && arr_library::file_path(&self.http, arr, kind, id)
-                        .await?
-                        .is_some()
-                {
-                    continue;
-                }
+            for (owner, job) in self.let_go(arr, file, links).await? {
                 let served = if whole && let Some(media) = media {
                     media.ids.clone()
                 } else {
