@@ -419,6 +419,8 @@ impl HandoffWriter for Writer {
             move |progress| {
                 let root = match Root::open(Path::new(&root)) {
                     Ok(root) => root,
+                    // Without the folder nothing in it is left.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
                     Err(error) => return Err(format!("{root}: {error}")),
                 };
                 for output in &outputs {
@@ -974,6 +976,12 @@ mod tests {
         fs::remove_file(&srt).unwrap();
         writer.withdraw(root, outputs).await.unwrap();
         assert!(!strm_dir.join("tv/job").exists(), "no empty folder stays");
+
+        // The whole completed STRM directory is gone: nothing is left to take back.
+        let plan = writer.plan(request()).await.unwrap();
+        let outputs = plan.files.iter().map(PlannedFile::placed).collect();
+        fs::remove_dir_all(&strm_dir).unwrap();
+        assert_eq!(writer.withdraw(plan.root, outputs).await, Ok(()));
     }
 
     #[tokio::test]

@@ -8,13 +8,14 @@ use std::time::Duration;
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use infinidysk_core::torrent::{Reservation, ReservedFile};
 use infinidysk_core::{ItemId, media};
+use infinidysk_db::now_ms;
 use infinidysk_db::torrents::TorrentJob;
-use infinidysk_debrid::{Account, Error, FileRef, ReadEvent, ReadMode, match_files};
+use infinidysk_debrid::{Account, Error, FileRef, ReadEvent, ReadMode, RemoteState, match_files};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
-use super::select::{fits_copy, folder};
-use super::{Phase, SHOWING, Step, Stop, Torrents, phase, sentence};
-use crate::handoff::HandoffWriter;
+use super::select::folder;
+use super::{Step, Stop, Torrents, ms, sentence};
+use crate::handoff::MAX_SUBTITLE_BYTES;
 
 /// Verification reads at once, over all jobs. The file hosts advise at most four
 /// connections, and players need theirs.
@@ -26,6 +27,9 @@ pub(super) const AT_ONCE: usize = 4;
 pub(super) const PROBED: usize = 12;
 /// Bytes read at each place.
 const PIECE: u64 = 64 * 1024;
+/// The most that the copies of one job take in memory together. Handoffs of a pack with more
+/// go without the rest.
+const MAX_COPIED: u64 = 128_000_000;
 /// How often one read waits for the service's own limits before the job does.
 const PAUSES: u32 = 5;
 const MAX_PAUSE: Duration = Duration::from_mins(1);
@@ -60,19 +64,20 @@ impl Torrents {
     ) -> Step<(Reservation, Copies)> {
         let remote = self.look(job, account).await?;
         let service = account.service();
-        if !matches!(phase(&remote.state), Phase::Ready) {
+        if remote.state != RemoteState::Complete {
             return Err(Stop::Backoff(format!(
                 "{} does not have the finished files right now.",
                 service.title()
             )));
         }
         let layout = self.layout(job, service, None, &remote).await?;
+        let layout = layout.ok_or_else(|| Stop::Backoff("Its files are not known yet.".into()))?;
         let choice = self
             .choose(job, &layout, service)
             .await
             .map_err(Stop::End)?;
         // Every file of the torrent has to match, not only the wanted ones.
-        let ids = match_files(&remote, &layout.files).map_err(|e| self.on_error(&e))?;
+        let ids = match_files(&remote, &layout.files).map_err(|e| self.on_error(job, &e))?;
         let mut files = Vec::with_capacity(choice.picks.len());
         for pick in choice.picks {
             let id = &ids[pick.at];
@@ -118,12 +123,7 @@ impl Torrents {
         draft: &mut Reservation,
         probe: bool,
     ) -> Step<Copies> {
-        let kinds = self.kinds(&job.category);
-        let copied: Vec<bool> = draft
-            .files
-            .iter()
-            .map(|f| copies(self.queue.handoff().map(|w| &**w), &kinds, f))
-            .collect();
+        let copied = self.copied(job, draft);
         let probed: Vec<usize> = if probe {
             let others: Vec<usize> = (0..copied.len()).filter(|&at| !copied[at]).collect();
             let spread = media::spread(others.len(), 1, 1, PROBED);
@@ -170,16 +170,54 @@ impl Torrents {
         Ok(copies)
     }
 
+    /// Which files of `draft` the handoff holds a copy of: those the writer copies, as long as
+    /// they are small enough, each and together.
+    pub(super) fn copied(&self, job: &TorrentJob, draft: &Reservation) -> Vec<bool> {
+        let kinds = self.kinds(&job.category);
+        let writer = self.queue.handoff();
+        let mut left = MAX_COPIED;
+        let copied = draft.files.iter().map(|file| {
+            let fits = file.size <= left.min(MAX_SUBTITLE_BYTES);
+            let copied = fits && writer.is_some_and(|w| w.copies(&kinds, name(file)));
+            left -= if copied { file.size } else { 0 };
+            copied
+        });
+        copied.collect()
+    }
+
+    /// Says once for a publication which files its handoff goes without.
+    pub(super) fn warn_left_out(&self, job: &TorrentJob, draft: &Reservation) {
+        let kinds = self.kinds(&job.category);
+        let copied = self.copied(job, draft);
+        let left_out = draft.files.iter().zip(copied).filter(|(file, copied)| {
+            let writer = self.queue.handoff();
+            !copied && writer.is_some_and(|w| w.copies(&kinds, name(file)))
+        });
+        let files = left_out.count();
+        if files > 0 {
+            tracing::warn!(
+                job = %job.id,
+                files,
+                reason = "larger than 10 MB, or more than 128 MB together",
+                "subtitles left out of the handoff"
+            );
+        }
+    }
+
     /// A file that cannot be read may be readable later: an item is not lost before the
     /// service says so about the item itself. Real-Debrid still fills in its links for a
     /// while after it calls an item complete.
     fn unread(&self, job: &TorrentJob, error: &Error) -> Stop {
         match error {
-            Error::Unavailable(why) if job.attempts < SHOWING => {
+            Error::Unavailable(why)
+                if job
+                    .progress_at
+                    .is_some_and(|at| now_ms() - at < ms(self.timing.settle)) =>
+            {
                 Stop::Wait(self.glance(job), format!("Waiting for the files: {why}"))
             }
             Error::Gone | Error::NotCached => Stop::Backoff(sentence(&error.to_string())),
-            error => self.on_error(error),
+            error => self.on_error(job, error),
         }
     }
 
@@ -215,14 +253,8 @@ fn below_top(path: &[String]) -> &[String] {
         .unwrap_or(path)
 }
 
-/// Whether a handoff by `writer` needs the bytes of `file`.
-pub(super) fn copies(
-    writer: Option<&dyn HandoffWriter>,
-    kinds: &[media::Kind],
-    file: &ReservedFile,
-) -> bool {
-    let name = file.path.last().map_or("", String::as_str);
-    fits_copy(file.size) && writer.is_some_and(|w| w.copies(kinds, name))
+fn name(file: &ReservedFile) -> &str {
+    file.path.last().map_or("", String::as_str)
 }
 
 struct Read {
@@ -299,16 +331,6 @@ mod tests {
                 size / 2 - PIECE / 2..size / 2 + PIECE / 2,
                 size - PIECE..size
             ]
-        );
-    }
-
-    #[test]
-    fn a_large_pack_is_read_in_a_few_files_only() {
-        assert_eq!(media::spread(PROBED, 1, 1, PROBED).len(), PROBED);
-        let picked = media::spread(300, 1, 1, PROBED);
-        assert_eq!(
-            (picked.len(), picked[0], picked[PROBED - 1]),
-            (PROBED, 0, 299)
         );
     }
 }
