@@ -9,8 +9,8 @@ const VERSION: u16 = 1;
 /// Room for [`super::MAX_TORRENT_BYTES`], the trackers we add back and a magnet link.
 const MAX_PAYLOAD: usize = 11_000_000;
 
-/// A magnet link and, when the job started from one, the sanitized torrent file. It is
-/// made only from parsed input, so everything in it is safe to forward.
+/// A magnet link and, when the job started from a v1 torrent file, its sanitized form. It
+/// is made only from parsed input, so everything in it is safe to forward.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Source {
     magnet: Magnet,
@@ -30,7 +30,7 @@ impl fmt::Debug for Source {
 impl From<Magnet> for Source {
     fn from(magnet: Magnet) -> Self {
         Self {
-            magnet,
+            magnet: magnet.public(),
             torrent: None,
         }
     }
@@ -40,7 +40,7 @@ impl From<&Metainfo> for Source {
     fn from(metainfo: &Metainfo) -> Self {
         Self {
             magnet: metainfo.magnet(),
-            torrent: Some(metainfo.sanitized()),
+            torrent: metainfo.sanitized(),
         }
     }
 }
@@ -50,7 +50,7 @@ impl Source {
         &self.magnet
     }
 
-    /// The sanitized torrent file.
+    /// The sanitized torrent file. See [`Metainfo::sanitized`].
     pub fn torrent(&self) -> Option<&[u8]> {
         self.torrent.as_deref()
     }
@@ -86,7 +86,7 @@ impl Source {
         };
         if let Some(torrent) = torrent {
             let metainfo = Metainfo::read(torrent)?;
-            if metainfo.hash != magnet.hash || metainfo.sanitized() != torrent {
+            if metainfo.hash != magnet.hash || metainfo.sanitized().as_deref() != Some(torrent) {
                 return Err(Error::Malformed("its stored form was changed").into());
             }
         }
@@ -118,19 +118,18 @@ mod tests {
     fn a_source_survives_storage_and_pins_its_bytes() {
         let metainfo = metainfo();
         let from_file = Source::from(&metainfo);
-        assert_eq!(from_file.torrent(), Some(&*metainfo.sanitized()));
+        assert_eq!(from_file.torrent(), metainfo.sanitized().as_deref());
         // The link alone no longer shows that its trackers were lost.
         let from_link = Source::from(Magnet {
+            trackers: Vec::new(),
             lost_trackers: true,
             ..metainfo.magnet()
         });
         assert_eq!(from_link.torrent(), None);
 
-        let link = format!(
-            "magnet:?xt=urn:btih:{}&dn=pack&tr=http%3A%2F%2Ft.example%2Fannounce",
-            metainfo.hash
-        );
-        for source in [from_link, from_file] {
+        let bare = format!("magnet:?xt=urn:btih:{}&dn=pack", metainfo.hash);
+        let tracked = format!("{bare}&tr=http%3A%2F%2Ft.example%2Fannounce");
+        for (source, link) in [(from_link, bare), (from_file, tracked)] {
             let bytes = source.encode().unwrap();
             assert_eq!(&bytes[..6], b"IDB\x04\x01\x00");
             assert_eq!(Source::decode(&bytes).unwrap(), source);
@@ -174,7 +173,7 @@ mod tests {
     #[test]
     fn a_stored_torrent_must_be_the_sanitized_one_of_the_link() {
         let metainfo = metainfo();
-        let clean = metainfo.sanitized();
+        let clean = metainfo.sanitized().unwrap();
         let decode = |hash: &str, torrent: &[u8]| {
             let link = format!("magnet:?xt=urn:btih:{hash}");
             let v1 = postcard::to_stdvec(&(link, false, Some(torrent))).unwrap();

@@ -6,6 +6,7 @@ use std::net::Ipv6Addr;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
+use super::manifest::turns_text;
 use super::{Error, InfoHash, MAX_MAGNET_BYTES, MAX_PATH_BYTES};
 
 /// Most trackers we forward. A service that needs more of them finds none.
@@ -83,19 +84,31 @@ impl Magnet {
         })
     }
 
-    /// The link we store and forward. It applies the tracker and name rules again, so a
-    /// link that was put together by hand cannot carry more than a parsed one.
+    /// Only what may be forwarded. A parsed magnet holds nothing else, but one that was put
+    /// together by hand can.
+    pub(super) fn public(&self) -> Self {
+        let (trackers, lost) = public_trackers(self.trackers.iter().map(String::as_bytes));
+        Self {
+            hash: self.hash,
+            name: self.name.as_deref().and_then(plain_name),
+            lost_trackers: lost || (self.lost_trackers && trackers.is_empty()),
+            trackers,
+        }
+    }
+
+    /// The link we store and forward.
     pub fn to_uri(&self) -> String {
+        let public = self.public();
         let mut uri = format!("magnet:?xt=urn:btih:{}", self.hash);
         let mut add = |key: &str, value: &str| {
             uri.push_str(key);
             uri.extend(utf8_percent_encode(value, ESCAPED));
         };
-        if let Some(name) = self.name.as_deref().and_then(plain_name) {
-            add("&dn=", &name);
+        if let Some(name) = &public.name {
+            add("&dn=", name);
         }
-        for tracker in public_trackers(self.trackers.iter().map(String::as_bytes)).0 {
-            add("&tr=", &tracker);
+        for tracker in &public.trackers {
+            add("&tr=", tracker);
         }
         uri
     }
@@ -122,7 +135,7 @@ pub(super) fn plain_name(name: &str) -> Option<String> {
     let plain = !name.is_empty()
         && name.len() <= MAX_PATH_BYTES
         && !name.contains("://")
-        && !name.contains(char::is_control)
+        && !name.contains(|c: char| c.is_control() || turns_text(c))
         && !escaped
         && !parameters;
     plain.then(|| name.to_owned())
@@ -158,28 +171,34 @@ fn public_tracker(url: &str) -> Option<String> {
         (scheme.as_str(), path),
         ("udp" | "http" | "https", "/announce") | ("udp", "" | "/")
     );
-    (plain && is_public_host(&authority)).then(|| format!("{scheme}://{authority}{path}"))
+    let authority = public_authority(&authority).filter(|_| plain)?;
+    Some(format!("{scheme}://{authority}{path}"))
 }
 
-/// Whether `authority` is a plain host with an optional port.
-fn is_public_host(authority: &str) -> bool {
-    let (host_ok, port) = if let Some(rest) = authority.strip_prefix('[') {
-        let Some((host, port)) = rest.split_once(']') else {
-            return false;
-        };
-        (host.parse::<Ipv6Addr>().is_ok(), port)
-    } else {
-        let (host, port) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
-        (
-            host.len() <= 253 && host.split('.').all(is_public_label),
-            port,
-        )
+/// `authority` if it is a plain host with an optional port. The port is written in plain
+/// decimal, as leading zeros could make the link too long to read again.
+fn public_authority(authority: &str) -> Option<String> {
+    // The last colon starts the port, unless it is inside the brackets of an IPv6 address.
+    let colon = authority
+        .rfind(':')
+        .filter(|&at| !authority[at..].contains(']'));
+    let (host, port) = authority.split_at(colon.unwrap_or(authority.len()));
+    let plain = match host.strip_prefix('[') {
+        Some(v6) => v6.strip_suffix(']')?.parse::<Ipv6Addr>().is_ok(),
+        None => host.len() <= 253 && host.split('.').all(is_public_label),
     };
-    let port_ok = port.is_empty()
-        || port.strip_prefix(':').is_some_and(|port| {
-            port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0)
-        });
-    host_ok && port_ok
+    if !plain {
+        return None;
+    }
+    let Some(port) = port.strip_prefix(':') else {
+        return Some(host.to_owned());
+    };
+    let digits = port.bytes().all(|b| b.is_ascii_digit());
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|&port| digits && port > 0)?;
+    Some(format!("{host}:{port}"))
 }
 
 /// Whether one part of a host name is a name. Some trackers hand out personal host names,
@@ -195,6 +214,7 @@ fn is_public_label(label: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Source;
     use super::*;
 
     const HEX: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -276,6 +296,7 @@ mod tests {
             (" udp://t.example/announce ", "udp://t.example/announce"),
             ("udp://t.example:6969", "udp://t.example:6969"),
             ("UDP://T.example:6969/", "udp://t.example:6969/"),
+            ("udp://t.example:0080", "udp://t.example:80"),
         ] {
             assert_eq!(public_tracker(url).as_deref(), Some(kept), "{url}");
         }
@@ -349,6 +370,7 @@ mod tests {
             "dn=a%2526passkey%253DKEY",
             "dn=a%26passkey%3DKEY",
             "DN=http://t.example/KEY",
+            "dn=a%E2%80%AEb",
         ] {
             let magnet = parse(&format!("{query}&xt=V1")).unwrap();
             assert_eq!(
@@ -389,8 +411,14 @@ mod tests {
             trackers: vec!["http://t.example/announce?KEY".into(), "x&KEY=1".into()],
             lost_trackers: false,
         };
-        assert_eq!(magnet.to_uri(), format!("magnet:?xt=urn:btih:{HEX}"));
+        let bare = format!("magnet:?xt=urn:btih:{HEX}");
+        assert_eq!(magnet.to_uri(), bare);
         assert!(!format!("{magnet:?}").contains("KEY"));
+        let lost = Magnet {
+            lost_trackers: true,
+            ..Magnet::parse(&bare).unwrap()
+        };
+        assert_eq!(Source::from(magnet).magnet(), &lost);
     }
 
     #[test]

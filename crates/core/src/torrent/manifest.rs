@@ -19,8 +19,9 @@ const MAX_PAYLOAD: usize = 16_000_000;
 /// Longest cleaned name. A folder name may have 255 bytes, and a publisher may add to it.
 const MAX_NAME_BYTES: usize = 230;
 
-/// The files of a torrent. In every manifest this module returns, their paths are safe to
-/// join and no two of them fold to the same path.
+/// The files of a torrent. In every manifest this module returns, no path leads outside
+/// its folder and no two of them fold to the same path. The names are still the source's
+/// own, so a publisher has to clean them and check for collisions again.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub hash: InfoHash,
@@ -80,16 +81,19 @@ pub fn is_padding_path(path: &[String]) -> bool {
         if dir == ".pad" && !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether `c` turns the direction of the text around it.
+pub(super) const fn turns_text(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 /// `name` with everything replaced that a folder name cannot hold on Linux or Windows, or
 /// that changes how the text around it is shown.
 pub(super) fn clean_name(name: &str, hash: InfoHash) -> String {
     let name: String = name
         .chars()
         .map(|c| match c {
-            '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
-            // Marks that turn the direction of the text.
-            | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => '_',
-            c if c.is_control() => '_',
+            '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            c if c.is_control() || turns_text(c) => '_',
             c => c,
         })
         .collect();
