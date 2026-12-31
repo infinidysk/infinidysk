@@ -2019,6 +2019,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/torrents/clients": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Each torrent client with the Arr that uses it, its last call and what is wrong with it. */
+        get: operations["get_torrent_clients"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/torrents/delete": {
         parameters: {
             query?: never;
@@ -2679,6 +2696,8 @@ export interface components {
              *     queue is too long to read in full.
              */
             queue_issues: components["schemas"]["ArrQueueIssue"][];
+            /** @description Its qBittorrent clients with the address of this installation. */
+            torrent_clients: components["schemas"]["ArrTorrentClientStatus"][];
             version?: string | null;
             /** @description Settings of this Arr that work against this app. */
             warnings: string[];
@@ -2726,6 +2745,16 @@ export interface components {
             error?: string | null;
             /** @description The Arr's version when it answered with this key and type. */
             version?: string | null;
+        };
+        ArrTorrentClientStatus: {
+            categories: string[];
+            /**
+             * Format: uuid
+             * @description The torrent client of the settings it signs in as; `None` while no test of it has
+             *     reached us with a known username and password.
+             */
+            login?: string | null;
+            name: string;
         };
         /** @description A restore or undo started in this run. */
         Attempt: {
@@ -5667,7 +5696,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2caf6-ace1-7530-ab7d-fbf641939d62
+             * @default 01a2cb0c-c4c4-75a0-967f-bd4db933e401
              */
             id: string;
             /**
@@ -7129,6 +7158,46 @@ export interface components {
              */
             password?: components["schemas"]["Secret"];
             username: string;
+        };
+        TorrentClientArr: {
+            categories: string[];
+            /** @description The name of the download client in that Arr. */
+            download_client: string;
+            /**
+             * Format: uuid
+             * @description The Arr instance of the settings.
+             */
+            id: string;
+            name: string;
+        };
+        /**
+         * @description A torrent client of the settings as it is used now. Its username, account and choice are
+         *     in the settings.
+         */
+        TorrentClientStatus: {
+            /**
+             * @description The Arrs whose own test of their download client signed in with this login. More than
+             *     one is a mistake, and the client then refuses every torrent.
+             */
+            arrs: components["schemas"]["TorrentClientArr"][];
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: int64
+             * @description When an app last called with this login since infinidysk started.
+             */
+            last_call_at?: number | null;
+            /** Format: int64 */
+            last_refused_at?: number | null;
+            name: string;
+            /**
+             * Format: int64
+             * @description Torrents refused when they were added, in the last 24 hours. Sonarr and Radarr show
+             *     none of them. The finished torrent jobs keep each with its reason.
+             */
+            refused_last_day: number;
+            /** @description What a person should change, each as one or two sentences. */
+            warnings: string[];
         };
         TorrentDetails: components["schemas"]["TorrentJobView"] & {
             /** @description How many files the torrent has. */
@@ -11388,6 +11457,25 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_torrent_clients: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TorrentClientStatus"][];
                 };
             };
         };
