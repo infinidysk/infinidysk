@@ -55,6 +55,7 @@ export function KeptFile({ id, torrent }: { id: string; torrent: boolean }) {
           <AlertTitle>{t("kept.title")}</AlertTitle>
           <AlertDescription>
             <p title={stamp(file.since)}>{t(why[file.reason], { arr: arrName(file, t("kept.removed_arr")), time: ago(file.since) })}</p>
+            {file.note && <p lang="en">{file.note}</p>}
             <p>{t("kept.until")}</p>
             <div className="mt-2">
               <ConfirmButton
@@ -90,6 +91,8 @@ export function KeptFiles() {
   const failure = kept.isError && (uses || !!kept.data?.total) && <Failure error={kept.error} className="mb-6" />;
   if (!kept.data?.total) return failure || null;
   const { files, total } = kept.data;
+  // The same for every file it is about, so it is said once.
+  const notes = new Set(files.flatMap((file) => file.note ?? []));
   return (
     <>
       {failure}
@@ -97,6 +100,11 @@ export function KeptFiles() {
         <div className="border-b px-4 py-3">
           <h2 className="font-medium">{t("kept.overdue", { count: total })}</h2>
           <p className="text-muted-foreground text-xs text-pretty">{t("kept.overdue_about")}</p>
+          {[...notes].map((note) => (
+            <p key={note} lang="en" className="mt-1 text-xs text-pretty">
+              {note}
+            </p>
+          ))}
         </div>
         {/* Reachable by keyboard: a list that scrolls needs something in it that takes focus, and each row is a link. */}
         <ul className="max-h-64 divide-y overflow-y-auto px-4 text-xs">

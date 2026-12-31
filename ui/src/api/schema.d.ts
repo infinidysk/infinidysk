@@ -4215,6 +4215,11 @@ export interface components {
             /** Format: uuid */
             item_id: string;
             name: string;
+            /**
+             * @description What keeps the new file from ever being confirmed, and what to do about it, where that
+             *     is known.
+             */
+            note?: string | null;
             path: string;
             reason: components["schemas"]["HoldReason"];
             /**
@@ -5778,7 +5783,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2cb43-cb6c-7527-88bc-01ca7af113a4
+             * @default 01a2cb6b-6493-71b6-ac77-5658bc7f87c9
              */
             id: string;
             /**
