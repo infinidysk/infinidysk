@@ -1347,7 +1347,7 @@
           "imports": "A file that waits for an import is given up only when its torrent left the download client a day ago and the Arr's queue, history and library do not have it. A late import takes it back.",
           "library": "Files go only while your library folders cover every root folder of every enabled Arr and can be read. Until then every file stays, and the report says what is missing.",
           "meaning": "A file is unused when no Arr has or awaits it, no symlink or STRM file in your library folders points to it, it is in no download list or history, and nobody plays it.",
-          "review": "It waits for you to review the list when a library folder left the settings or lost most of its links since the last run, or when too many files are unused at once.",
+          "review": "It waits for you to review the list when a library folder was removed from settings or lost most of its links since the last run, or when too many files are unused at once.",
           "two_runs": "A file goes only once two runs at least 20 hours apart both found it unused.",
           "unowned": "Files that no Arr ever had stay until you review a dry run and confirm it. Those that have not waited 20 hours yet need another review later."
         },
