@@ -114,18 +114,20 @@ impl Torrents {
     /// Takes the account's turn to add at Real-Debrid. Every other job waits without asking.
     fn take_turn(&self, account: Uuid) -> Step {
         let now = now_ms();
+        let after = now.saturating_add(ms(self.timing.between_adds));
         let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
-        let next = turns.entry(account).or_default();
-        if *next > now {
-            let wait = Duration::from_millis((*next - now).cast_unsigned());
-            return Err(Stop::Wait(
-                wait,
-                "Real-Debrid takes a new torrent every 20 seconds. Waiting for its turn."
-                    .to_owned(),
-            ));
+        let next = *turns.get(&account).unwrap_or(&0);
+        if next <= now {
+            turns.insert(account, after);
         }
-        *next = now.saturating_add(ms(self.timing.between_adds));
-        Ok(())
+        drop(turns);
+        if next <= now {
+            return Ok(());
+        }
+        Err(Stop::Wait(
+            Duration::from_millis((next - now).cast_unsigned()),
+            "Real-Debrid takes a new torrent every 20 seconds. Waiting for its turn.".to_owned(),
+        ))
     }
 
     fn next_turn(&self, account: Uuid, after: Duration) {
@@ -222,7 +224,12 @@ impl Torrents {
     }
 
     /// Records the remote item of a job.
-    async fn have(&self, job: &mut TorrentJob, id: &RemoteId, layout: Option<&Manifest>) -> Step {
+    pub(super) async fn have(
+        &self,
+        job: &mut TorrentJob,
+        id: &RemoteId,
+        layout: Option<&Manifest>,
+    ) -> Step {
         let encoded = layout.map(Manifest::encode).transpose();
         let encoded = encoded.map_err(|e| Stop::End(sentence(&e.to_string())))?;
         let step = TorrentStep {
@@ -452,7 +459,7 @@ impl Torrents {
         self.resolve_as(job, &account, &remote, given).await
     }
 
-    async fn resolve_as(
+    pub(super) async fn resolve_as(
         &self,
         job: &mut TorrentJob,
         account: &Account,
@@ -543,7 +550,7 @@ impl Torrents {
     }
 
     /// Stores what the service says about a download. Returns when that takes it further.
-    async fn note(&self, job: &mut TorrentJob, remote: &Remote) -> Step {
+    pub(super) async fn note(&self, job: &mut TorrentJob, remote: &Remote) -> Step {
         const STILL: &str =
             "The debrid service makes no progress with this download. Nobody may be sharing it.";
         let step = match remote.state {

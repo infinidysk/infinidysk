@@ -9,6 +9,7 @@ use infinidysk_db::torrents::{NewTorrentJob, TorrentJob, TorrentOrigin, TorrentS
 use infinidysk_debrid::Suspension;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{TorrentState, Torrents, Working, sentence, stored_layout};
@@ -252,10 +253,10 @@ impl Torrents {
         let id = job.id;
         let until = Instant::now() + self.timing.answer;
         // A new id, so nobody else works on it.
-        let ended = working
-            .as_ref()
-            .map(|w| w.ended.clone())
-            .unwrap_or_default();
+        let ended = match &working {
+            Some(working) => working.ended.clone(),
+            None => CancellationToken::new(),
+        };
         let torrents = Arc::clone(self);
         let task = Arc::clone(&asked);
         let work = async move {

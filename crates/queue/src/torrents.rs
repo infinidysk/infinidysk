@@ -386,13 +386,11 @@ impl Torrents {
 
     /// What is worth knowing about a job that is no failure, for a person.
     pub async fn notes(&self, job: &TorrentJob) -> Result<Vec<String>, infinidysk_db::Error> {
-        let service = match self.accounts.get(job.account) {
-            Some(account) => Some(account.service()),
-            None => {
-                let stored = self.db.debrid_account(job.account).await?;
-                stored.and_then(|a| a.service.parse().ok())
-            }
-        };
+        let mut service = self.accounts.get(job.account).map(|a| a.service());
+        if service.is_none() {
+            let stored = self.db.debrid_account(job.account).await?;
+            service = stored.and_then(|a| a.service.parse().ok());
+        }
         // TorBox delivers every file.
         let (Some(Service::RealDebrid), Some(manifest)) = (service, job.manifest) else {
             return Ok(Vec::new());
@@ -580,7 +578,9 @@ impl Torrents {
     /// then on the worker takes its turn with the job.
     async fn drive(&self, mut job: TorrentJob, layout: Option<Manifest>, asked: Option<&Asked>) {
         while job.state.is_active() && !job.paused && !self.is_paused() {
-            let step = AssertUnwindSafe(self.step(&mut job, layout.as_ref()));
+            // Boxed, so a task holds the state of a step only while it runs.
+            let step = Box::pin(self.step(&mut job, layout.as_ref()));
+            let step = AssertUnwindSafe(step);
             let stop = match step.catch_unwind().await {
                 Ok(Ok(())) => None,
                 Ok(Err(stop)) => Some(stop),
