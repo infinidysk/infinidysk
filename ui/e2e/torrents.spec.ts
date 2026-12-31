@@ -238,6 +238,8 @@ test("the tab stays with its jobs when the account is gone, and one switched off
 });
 
 test("a failed poll keeps the list, and a failed search keeps the box", async ({ signedIn: page, simulator }) => {
+  // Each read is tried several times before it counts as failed.
+  test.slow();
   const pack = await simulator.pack({ name: "slow", files: [{ path: "one.mkv", size: 50_000_000 }] });
   await simulator.run("torbox", { hold: { hash: pack.hash, supply: { download: { rate: 100_000 } } } });
   await connect(page);
