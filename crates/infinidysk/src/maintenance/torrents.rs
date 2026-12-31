@@ -124,7 +124,7 @@ struct ArrWork {
 fn base(path: &str) -> String {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let name = infinidysk_core::name::fold(name);
-    let name = name.strip_suffix(".strm").unwrap_or(&name);
+    let name = name.trim_suffix(".strm");
     let stem = name.rsplit_once('.').filter(|_| media::is_analyzable(name));
     stem.map_or(name, |(stem, _)| stem).to_owned()
 }

@@ -115,7 +115,11 @@ async fn accounts(db: &Db, settings: &Settings, fake: &FakeDebrid) -> Arc<Debrid
     )];
     let debrid = Debrid::start(db.clone(), settings, None, endpoints(&vars).unwrap());
     let debrid = Arc::new(debrid.await.unwrap());
-    assert_eq!(debrid.look(MAIN, true).await, Look::Serves);
+    let look = debrid.look(MAIN, true).await;
+    assert!(
+        matches!(look, Look::Serves | Look::Suspended(_)),
+        "{look:?}"
+    );
     debrid
 }
 
@@ -613,6 +617,29 @@ async fn a_revoked_account_is_one_problem_and_not_one_per_file() {
         assert_eq!(report.result, AccessResult::AccountDown);
         assert_eq!(rig.fake.log().len(), calls);
         rig.assert_harmless();
+        rig.close().await;
+    }
+}
+
+/// A refusal the first look after a start finds is news. One from before the start is not.
+#[tokio::test]
+async fn a_refusal_is_told_once_whatever_restarts() {
+    for mut rig in Rig::all(Fake::RealDebrid).await {
+        let hook = rig.webhook().await;
+        rig.fake.revoke_token();
+        for _ in 0..2 {
+            rig.restart().await;
+            rig.checks.step().await;
+            assert_eq!(told(&hook, 1).await.len(), 1);
+        }
+        rig.fake.log_in(&rig.fake.token(), 1);
+        rig.restart().await;
+        rig.checks.step().await;
+        rig.advance(STEADY);
+        rig.checks.step().await;
+        let told = told(&hook, 2).await;
+        let events: Vec<&str> = told.iter().map(|(event, _)| event.as_str()).collect();
+        assert_eq!(events, ["provider.unavailable", "provider.recovered"]);
         rig.close().await;
     }
 }
