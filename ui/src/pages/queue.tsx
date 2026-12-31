@@ -504,7 +504,7 @@ export function ArrIssues() {
         <Alert id="arr-issues" className="mb-6 scroll-mt-4">
           <TriangleAlert className="text-warning-text" />
           <AlertTitle>
-            {t("queue.issues.title", { count: issues.length })}
+            {t("queue.issues.needs_you", { count: issues.length })}
           </AlertTitle>
           <AlertDescription>
             <div>{instances.map((i) => t("queue.issues.in_arr", { count: i.downloads.length, arr: i.name })).join(" · ")}</div>

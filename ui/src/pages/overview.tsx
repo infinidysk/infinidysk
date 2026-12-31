@@ -296,7 +296,7 @@ function Attention({ live }: { live?: Live }) {
   }
   if (actionNeeded > 0) items.push({ id: "action-needed", to: "/health", tone: "warning", text: t("overview.attention.action_needed", { count: actionNeeded }) });
   if (troubled > 0) items.push({ id: "torrent-files", to: "/health", tone: "warning", text: t("overview.attention.torrent_files", { count: troubled }) });
-  if (arrIssues > 0) items.push({ id: "arr-issues", to: `${queuePage}#arr-issues`, tone: "warning", text: t("overview.attention.arr_issues", { count: arrIssues }) });
+  if (arrIssues > 0) items.push({ id: "arr-issues", to: `${queuePage}#arr-issues`, tone: "warning", text: t("overview.attention.arr_needs_you", { count: arrIssues }) });
   for (const q of partialQueues) {
     items.push({
       id: `partial-${q.name}`,

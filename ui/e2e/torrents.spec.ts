@@ -412,7 +412,7 @@ test("an install without Usenet counts what comes from debrid, apart from provid
   const arr = { id: ACCOUNT, name: "Arr", clients: [], torrent_clients: [], warnings: [], queue_issues: [issue] };
   await page.route("/api/v1/arr/status", (route) => route.fulfill({ json: { categories: [], instances: [arr] } satisfies Schemas["ArrStatus"] }));
   await page.goto(MAIN.overview.path);
-  await page.getByRole("link", { name: msg("overview.attention.arr_issues", { count: 1 }) }).click();
+  await page.getByRole("link", { name: msg("overview.attention.arr_needs_you", { count: 1 }), exact: true }).click();
   await expect(page).toHaveURL(`${PATH}#arr-issues`);
   await expect(page.getByRole("button", { name: msg("queue.issues.downloads") })).toHaveAttribute("aria-expanded", "true");
 
