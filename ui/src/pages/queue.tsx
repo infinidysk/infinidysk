@@ -172,7 +172,7 @@ function ActiveStatus({ job }: { job: Schemas["QueueJob"] }) {
   );
 }
 
-/** A finished job's status; a failure with a message opens it. */
+/** A finished job's status; a failure with a message opens it. Only a job that kept its NZB can be retried. */
 function FinishedStatus({ job, onRetry }: { job: Schemas["HistoryJob"]; onRetry: () => void }) {
   const { t } = useTranslation();
   if (job.status === "completed") {
@@ -188,7 +188,16 @@ function FinishedStatus({ job, onRetry }: { job: Schemas["HistoryJob"]; onRetry:
     </Status>
   );
   if (!job.fail_message) return failed;
-  return <ErrorDetails status={failed} title={t("queue.error.import_failed")} name={job.name} message={job.fail_message} onRetry={onRetry} />;
+  return (
+    <ErrorDetails
+      status={failed}
+      title={t("queue.error.import_failed")}
+      name={job.name}
+      message={job.fail_message}
+      note={job.has_nzb ? undefined : t("queue.error.no_nzb")}
+      onRetry={job.has_nzb ? onRetry : undefined}
+    />
+  );
 }
 
 /** Size and relative time for the phone layout, with the absolute time on hover like the wide-screen cells. */
@@ -786,13 +795,13 @@ export function Queue() {
                           <RowActions
                             name={job.name}
                             actions={[
-                              job.status === "failed" && {
+                              job.status === "failed" && job.has_nzb && {
                                 label: t("queue.retry"),
                                 icon: <RotateCcw />,
                                 disabled: retry.isPending,
                                 onSelect: () => retry.mutate(job.id),
                               },
-                              { label: t("queue.action.download_nzb"), icon: <Download />, href: `/api/v1/history/${job.id}/nzb` },
+                              job.has_nzb && { label: t("queue.action.download_nzb"), icon: <Download />, href: `/api/v1/history/${job.id}/nzb` },
                               {
                                 label: t("queue.action.remove"),
                                 icon: <Trash2 />,

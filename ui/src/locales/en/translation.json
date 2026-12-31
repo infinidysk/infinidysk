@@ -2646,6 +2646,7 @@
       "import_failed": "Import failed",
       "last_attempt": "Last import attempt failed",
       "next_try": "next try {{time}}",
+      "no_nzb": "infinidysk kept no copy of this NZB, so it cannot retry the import. To try again, add the NZB again.",
       "show": "Show error",
       "stalled_one": "stalled {{count, number}} times",
       "stalled_other": "stalled {{count, number}} times",

@@ -2972,6 +2972,83 @@ async fn a_file_without_its_nzb_still_plays_and_offers_no_export() {
         .expect("the requests and the shutdown finish in time");
 }
 
+/// Retry and the NZB download start from the NZB a job keeps. A refused submission kept none.
+#[tokio::test]
+async fn history_says_which_jobs_still_have_their_nzb() {
+    use infinidysk_core::{BlobId, blob};
+
+    let (addr, cancel, server, database_url) = start().await;
+    // Nothing answers on port 1, so the fetch fails and the submission is refused.
+    let add = "GET /api?mode=addurl&name=http://127.0.0.1:1/job.nzb&nzbname=refused&apikey=sabkey \
+               HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let (code, body) = send(addr, add).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+
+    let db = infinidysk_db::Db::connect(&database_url).await.unwrap();
+    let nzb = blob::encode_nzb(NZB.as_bytes()).unwrap();
+    let kept = |name: &str, status: JobStatus| HistoryEntry {
+        id: JobId::new(),
+        created_at: 1,
+        file_name: format!("{name}.nzb"),
+        job_name: name.to_owned(),
+        category: "tv".to_owned(),
+        status,
+        total_bytes: 1,
+        download_seconds: 1,
+        fail_message: (status == JobStatus::Failed).then(|| "articles are missing".to_owned()),
+        download_dir: None,
+        nzb_blob: Some(BlobId::new()),
+        storage: None,
+    };
+    let failed = kept("failed", JobStatus::Failed);
+    let done = kept("done", JobStatus::Completed);
+    for job in [&failed, &done] {
+        let blobs = [(job.nzb_blob.unwrap(), &*nzb)];
+        db.add_history(job, &[], &blobs).await.unwrap();
+    }
+    db.close().await;
+
+    let list = admin_request("GET", "/api/v1/history", "");
+    let (code, body) = send(addr, &list).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let jobs: Vec<Value> = serde_json::from_str(&body).unwrap();
+    let job = |name: &str| jobs.iter().find(|j| j["name"] == name).unwrap();
+    let action = |name: &str, method: &str, action: &str| {
+        let id = job(name)["id"].as_str().unwrap();
+        admin_request(method, &format!("/api/v1/history/{id}{action}"), "")
+    };
+    for (name, stored, has_nzb, download, retry) in [
+        (
+            "refused",
+            "failed",
+            false,
+            "404 Not Found",
+            "400 Bad Request",
+        ),
+        ("failed", "failed", true, "200 OK", "201 Created"),
+        // Its folder is gone, so SAB reports it as failed and a retry is allowed. The admin
+        // API keeps the stored status.
+        ("done", "completed", true, "200 OK", "201 Created"),
+    ] {
+        assert_eq!(job(name)["status"], stored, "{name}");
+        assert_eq!(job(name)["has_nzb"], has_nzb, "{name}");
+        let code = status(addr, &action(name, "GET", "/nzb")).await;
+        assert_eq!(code, format!("HTTP/1.1 {download}"), "{name}");
+        let code = status(addr, &action(name, "POST", "/retry")).await;
+        assert_eq!(code, format!("HTTP/1.1 {retry}"), "{name}");
+    }
+
+    // The list a browser holds can be older than the job: each action checks again.
+    let code = status(addr, &action("failed", "DELETE", "")).await;
+    assert_eq!(code, "HTTP/1.1 204 No Content");
+    for (method, path) in [("GET", "/nzb"), ("POST", "/retry")] {
+        let code = status(addr, &action("failed", method, path)).await;
+        assert_eq!(code, "HTTP/1.1 404 Not Found", "{path}");
+    }
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
 /// Downloads stuck in an Arr queue for a known reason are removed; others are shown.
 async fn queue_management(addr: SocketAddr, database_url: &str) {
     let db = infinidysk_db::Db::connect(database_url).await.unwrap();
