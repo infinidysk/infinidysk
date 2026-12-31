@@ -6,11 +6,12 @@ use infinidysk_core::torrent::{self, Magnet, Manifest, Metainfo, Source};
 use infinidysk_core::{JobId, blob, name::fold};
 use infinidysk_db::now_ms;
 use infinidysk_db::torrents::{NewTorrentJob, TorrentJob, TorrentOrigin, TorrentSubmission};
+use infinidysk_debrid::Suspension;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::{TorrentState, Torrents, Working, layout_of, sentence, stored_layout};
+use super::{TorrentState, Torrents, Working, sentence, stored_layout};
 use crate::service::blocking;
 
 pub(super) const NO_ACCOUNT: &str =
@@ -109,7 +110,7 @@ fn parse(input: Input<'_>) -> Result<Parsed, SubmitError> {
         }
         Input::File(bytes) => {
             let metainfo = Metainfo::parse(bytes)?;
-            let layout = layout_of(&metainfo);
+            let layout = metainfo.manifest();
             (Source::from(&metainfo), Some(metainfo.name), Some(layout))
         }
     };
@@ -191,7 +192,7 @@ impl Torrents {
                 return Err(SubmitError::Conflict(reason));
             }
         };
-        if let Some(reason) = self.policy(&new) {
+        if let Some(reason) = self.policy(&new, &job, parsed.layout.as_ref()).await {
             tracing::warn!(job = %id, %reason, "torrent refused");
             self.db
                 .fail_torrent(&job.stamp(), &reason, true, now_ms())
@@ -207,8 +208,14 @@ impl Torrents {
         self.admit(job, parsed.layout, working).await
     }
 
-    /// Why the settings refuse this torrent, whatever the service would say.
-    fn policy(&self, new: &NewTorrent<'_>) -> Option<String> {
+    /// Why this torrent is refused, whatever the service would say, and also while all torrent
+    /// work is paused.
+    async fn policy(
+        &self,
+        new: &NewTorrent<'_>,
+        job: &TorrentJob,
+        layout: Option<&Manifest>,
+    ) -> Option<String> {
         let Some(id) = new.account else {
             return Some(NO_ACCOUNT.to_owned());
         };
@@ -224,8 +231,12 @@ impl Torrents {
                 "The debrid account of this download client is not in the settings.".to_owned(),
             );
         };
-        let why = account.suspension()?;
-        Some(sentence(&why.to_string()))
+        match account.suspension() {
+            // Checked in a moment, and the job can wait for that.
+            None | Some(Suspension::Unchecked) => {}
+            Some(why) => return Some(sentence(&why.to_string())),
+        }
+        self.choose(job, layout?, account.service()).await.err()
     }
 
     /// Asks the service in a task of its own, so an add that takes long is not cut off when
@@ -240,11 +251,18 @@ impl Torrents {
         let asked = Arc::new(Asked(Mutex::new(Some(answer))));
         let id = job.id;
         let until = Instant::now() + self.timing.answer;
+        // A new id, so nobody else works on it.
+        let ended = working
+            .as_ref()
+            .map(|w| w.ended.clone())
+            .unwrap_or_default();
         let torrents = Arc::clone(self);
         let task = Arc::clone(&asked);
         let work = async move {
-            let _working = working;
-            torrents.ask(job, layout, &task, until).await;
+            if let Some(working) = &working {
+                working.run(torrents.ask(job, layout, &task, until)).await;
+            }
+            drop(working);
             task.accept();
             torrents.wake.notify_one();
         };
@@ -254,6 +272,7 @@ impl Torrents {
             tokio::select! {
                 () = tokio::time::sleep_until(until) => {}
                 () = self.stopping.cancelled() => {}
+                () = ended.cancelled() => {}
             }
         };
         let refused = tokio::select! {

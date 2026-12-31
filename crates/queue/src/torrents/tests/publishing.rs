@@ -43,7 +43,7 @@ async fn files_are_written_with_the_bytes_of_the_torrent() {
             assert!(notes.is_empty(), "{notes:?}");
         } else {
             assert!(!subtitle.exists());
-            assert!(notes[0].contains("without the 1 subtitle"), "{notes:?}");
+            assert!(notes[0].contains("without 1 subtitle file of"), "{notes:?}");
             assert_eq!(job.last_error, None, "it is no failure");
         }
         // Each pointer names the item that serves its file.
@@ -295,16 +295,14 @@ async fn missing_links_are_waited_for() {
         (timing.backoff, timing.backoff_most) = (slow, slow);
         let id = torrents.store(strict(&pack)).await.id;
         torrents.bring_to(id, TorrentState::Verifying).await;
-        for looks in 1..=SHOWING + 1 {
-            // The way to this state ended with the first look.
-            if looks > 1 {
-                torrents.drive(rig.job(id).await, None, None).await;
-            }
-            let job = rig.job(id).await;
-            assert_eq!((job.state, job.attempts), (TorrentState::Verifying, looks));
-            let wait = job.retry_at.unwrap() - job.updated_at;
-            assert_eq!(wait == ms(slow), looks > SHOWING, "{looks}: {wait} ms");
-        }
+        let job = rig.job(id).await;
+        assert_eq!((job.state, job.attempts), (TorrentState::Verifying, 0));
+        assert!(job.retry_at.unwrap() - job.updated_at < ms(slow), "{job:?}");
+        tokio::time::sleep(QUICK.settle).await;
+        torrents.drive(rig.job(id).await, None, None).await;
+        let job = rig.job(id).await;
+        assert_eq!((job.state, job.attempts), (TorrentState::Verifying, 1));
+        assert_eq!(job.retry_at.unwrap() - job.updated_at, ms(slow));
         rig.database.close().await;
     }
 }

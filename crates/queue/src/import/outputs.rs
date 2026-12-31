@@ -50,14 +50,19 @@ pub(crate) fn filter<T: Candidate>(outputs: Vec<T>, blocklist: &[String]) -> Vec
             let Some(size) = video_size(output) else {
                 return true;
             };
-            let in_sample_dir = dirs
-                .iter()
-                .any(|d| d.eq_ignore_ascii_case("sample") || d.eq_ignore_ascii_case("samples"));
-            let stem = file.rsplit_once('.').map_or(file.as_str(), |(s, _)| s);
             let small = size.saturating_mul(SAMPLE_FRACTION) < largest;
-            !(in_sample_dir || (names::is_sample(stem) && small))
+            !(in_sample_folder(dirs) || (is_named_sample(file) && small))
         })
         .collect()
+}
+
+pub(crate) fn in_sample_folder(dirs: &[String]) -> bool {
+    dirs.iter()
+        .any(|d| d.eq_ignore_ascii_case("sample") || d.eq_ignore_ascii_case("samples"))
+}
+
+pub(crate) fn is_named_sample(file: &str) -> bool {
+    names::is_sample(file.rsplit_once('.').map_or(file, |(stem, _)| stem))
 }
 
 /// Fails unless some file is of a kind the category's Arr imports; no kinds means any.
@@ -121,12 +126,17 @@ pub(crate) fn require<T: Candidate>(
 
 /// Renames obfuscated videos and gives duplicate paths a ` (n)` suffix. Deobfuscates the
 /// whole list before limiting the output, yielding so inspections can time out.
-pub(crate) async fn name<T: Candidate>(outputs: Vec<T>, release: &str, limit: usize) -> Vec<T> {
+pub(super) async fn name(outputs: Vec<Output>, release: &str, limit: usize) -> Vec<Output> {
     let mut kept = outputs;
     deobfuscate(&mut kept, release).await;
+    unique(kept, limit).await
+}
+
+/// The first `limit` of `outputs`, with a ` (n)` suffix for duplicate paths.
+pub(crate) async fn unique<T: Candidate>(outputs: Vec<T>, limit: usize) -> Vec<T> {
     let mut taken = HashSet::new();
     let mut out = Vec::new();
-    for mut output in kept.into_iter().take(limit) {
+    for mut output in outputs.into_iter().take(limit) {
         tokio::task::consume_budget().await;
         let base = output.path().last().cloned().unwrap_or_default();
         let mut n = 1;
@@ -134,12 +144,8 @@ pub(crate) async fn name<T: Candidate>(outputs: Vec<T>, release: &str, limit: us
         while !taken.insert(fold(&output.path().join("/"))) {
             tokio::task::consume_budget().await;
             n += 1;
-            let renamed = match base.rsplit_once('.') {
-                Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
-                _ => format!("{base} ({n})"),
-            };
             if let Some(file) = output.path_mut().last_mut() {
-                *file = renamed;
+                *file = numbered(&base, n);
             }
         }
         out.push(output);
@@ -147,11 +153,19 @@ pub(crate) async fn name<T: Candidate>(outputs: Vec<T>, release: &str, limit: us
     out
 }
 
+/// `name` with the number `n` before its extension.
+pub(crate) fn numbered(name: &str, n: u32) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
+        _ => format!("{name} ({n})"),
+    }
+}
+
 /// Names obfuscated videos, and files sharing their stem such as subtitles, after the
 /// nearest folder with a readable name, or the release. Videos with an episode tag, and
 /// their sidecars, keep their names when their folder has videos of different episodes:
 /// one shared name would lose which is which.
-async fn deobfuscate<T: Candidate>(outputs: &mut [T], release: &str) {
+async fn deobfuscate(outputs: &mut [Output], release: &str) {
     // Folders that differ only in case are published as one.
     let folder = |dirs: &[String]| fold(&dirs.join("/"));
     let mut episodes: HashMap<String, HashSet<Vec<u16>>> = HashMap::new();

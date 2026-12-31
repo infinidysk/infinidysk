@@ -15,7 +15,7 @@ use infinidysk_db::{Handoff, Item, now_ms};
 use tokio::sync::MutexGuard;
 
 use super::select::folder;
-use super::verify::{Copies, copies};
+use super::verify::Copies;
 use super::{Step, Stop, Torrents, moved, sentence};
 use crate::handoff::{
     Answer, Existing, HandoffContent, HandoffError, HandoffFile, HandoffJob, HandoffPlan, Placed,
@@ -136,6 +136,8 @@ impl Torrents {
     /// Reserves the folder unless it is, writes the handoff and commits. All of it under the
     /// publish lock, and nothing here waits for a service.
     async fn place(&self, job: &mut TorrentJob, mut draft: Reservation, copied: &Copies) -> Step {
+        // First the permit: an import holds one while it waits for the lock.
+        let _writing = self.db.write_permit().await;
         let _hold = self.queue.hold_publishing().await;
         let now = self.db.torrent_job(job.id).await?.ok_or(Stop::Stale)?;
         if now.stamp() != job.stamp() || now.paused {
@@ -151,7 +153,7 @@ impl Torrents {
             } else {
                 // The settings changed since. The old outputs go before others take their
                 // place in the record.
-                self.withdraw(&draft, |_| true).await?;
+                self.withdraw(&draft).await?;
             }
         } else if now.category != job.category {
             // Another category can want other files.
@@ -161,6 +163,11 @@ impl Torrents {
             ));
         } else {
             draft.category = names::sanitize(&job.category).unwrap_or_else(|| "default".to_owned());
+            // Somebody deleted the folder this job published before. Its outputs go before
+            // their record does.
+            if let Ok(old) = self.reservation(job.id).await {
+                self.withdraw(&old).await?;
+            }
         }
         let category = self.queue.dir(&content, &draft.category).await?;
         let plan = match plan {
@@ -222,6 +229,7 @@ impl Torrents {
                 Reserved::Done(stamp) => {
                     moved(job, stamp);
                     job.reserved = true;
+                    self.warn_left_out(job, draft);
                     return Ok(plan);
                 }
                 // Taken since the look, by something that does not hold the lock.
@@ -245,9 +253,10 @@ impl Torrents {
             });
         };
         let kinds = self.kinds(&job.category);
+        let needed = self.copied(job, draft);
         let mut files = Vec::with_capacity(draft.files.len());
-        for (file, bytes) in draft.files.iter().zip(copied) {
-            if bytes.is_none() && copies(Some(&**writer), &kinds, file) {
+        for ((file, bytes), needed) in draft.files.iter().zip(copied).zip(needed) {
+            if bytes.is_none() && needed {
                 // Reading it here would hold up every other import.
                 return Err(Stop::Wait(
                     std::time::Duration::ZERO,
@@ -336,6 +345,10 @@ impl Torrents {
             reservation.outputs.iter().map(|o| (o.item, o)).collect();
         // A copy holds the bytes itself.
         files.retain(|f| written.get(&f.item).is_none_or(|o| o.size.is_none()));
+        // The links of the files that were read before are still at hand.
+        if files.iter().any(|f| f.access.proof.is_some()) {
+            files.retain(|f| f.access.proof.is_some());
+        }
         for at in media::spread(files.len(), 1, 1, READ_BACK) {
             let file = &files[at];
             // Deleted since the commit: nobody will read it.
@@ -357,7 +370,7 @@ impl Torrents {
                 Err(ReadBackError::Hosted(
                     error @ (infinidysk_debrid::Error::Gone | infinidysk_debrid::Error::Refused(_)),
                 )) => return Err(Stop::Backoff(sentence(&error.to_string()))),
-                Err(ReadBackError::Hosted(error)) => return Err(self.on_error(&error)),
+                Err(ReadBackError::Hosted(error)) => return Err(self.on_error(job, &error)),
                 Err(ReadBackError::Path(why)) => {
                     return Err(Stop::Backoff(format!(
                         "The published files cannot be read yet: {why}"
@@ -367,6 +380,7 @@ impl Torrents {
         }
         #[cfg(test)]
         self.crash.at(super::tests::Point::ReadBack).await;
+        let _writing = self.db.write_permit().await;
         if !self.db.finish_torrent(&job.stamp(), now_ms()).await? {
             return Err(Stop::Stale);
         }
@@ -379,7 +393,7 @@ impl Torrents {
     pub(super) async fn undo(&self, job: &TorrentJob) -> bool {
         let undone = async {
             let reservation = self.reservation(job.id).await?;
-            self.withdraw(&reservation, |_| true).await?;
+            self.withdraw(&reservation).await?;
             self.db
                 .clear_torrent_reservation(&job.stamp(), now_ms())
                 .await?;
@@ -399,12 +413,8 @@ impl Torrents {
         }
     }
 
-    async fn withdraw(
-        &self,
-        reservation: &Reservation,
-        keep: impl Fn(&ReservedOutput) -> bool,
-    ) -> Step {
-        let outputs = placed(reservation, keep);
+    async fn withdraw(&self, reservation: &Reservation) -> Step {
+        let outputs = placed(reservation, |_| true);
         match self.queue.handoff() {
             Some(writer) if !outputs.is_empty() => {
                 let withdrawn = writer.withdraw(reservation.root.clone(), outputs);

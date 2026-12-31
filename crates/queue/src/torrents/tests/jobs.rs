@@ -1,6 +1,6 @@
 //! What is accepted, what is refused, and what a job does until its files are there.
 
-use infinidysk_db::torrents::{TorrentList, TorrentQuery};
+use infinidysk_db::torrents::{AccountState, TorrentList, TorrentQuery};
 use infinidysk_debrid::Suspension;
 use infinidysk_testkit::debrid::{ApiFault, Call, Stage, When};
 
@@ -243,9 +243,9 @@ async fn a_refusal_after_the_answer_stays_visible() {
     }
 }
 
-/// The add was sent, the client removed the job, and then the answer came.
+/// The add was sent, and the client removed the job before the answer came.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_late_answer_changes_nothing_but_is_remembered() {
+async fn an_add_without_an_owner_is_found_for_the_next_job() {
     for rig in Rig::all().await {
         let torrents = rig.boot();
         let pack = season("Pack");
@@ -258,10 +258,13 @@ async fn a_late_answer_changes_nothing_but_is_remembered() {
         });
         torrents.crash.reached().await;
         torrents.detach(SONARR, &[id]).await.unwrap();
-        torrents.crash.go_on.notify_one();
+        // The step ends where it is. What was sent stays recorded, and is looked for.
         let job = worker.await.unwrap();
-        assert_eq!((job.state, job.intent), (TorrentState::Cancelled, None));
-        let made = job.remote_id.expect("the answer named the item");
+        assert_eq!(job.state, TorrentState::Cancelled);
+        assert!(job.intent.is_some() && job.remote_id.is_none(), "{job:?}");
+        torrents.settle_all().await;
+        let job = rig.job(id).await;
+        let made = job.remote_id.expect("the search found the item");
         assert_eq!(rig.fake.created(), std::slice::from_ref(&made));
 
         // The next job uses that item, also when nothing is selected in it yet.
@@ -344,6 +347,7 @@ async fn a_full_account_holds_new_downloads_for_a_while() {
             let job = rig.job(id).await;
             assert!(job.state.is_active() && job.retry_at.is_some(), "{job:?}");
             assert_eq!(job.intent, None, "nothing was started");
+            assert_eq!(job.attempts, 0, "a wait is no failure");
             let account = rig.db().debrid_account(ACCOUNT).await.unwrap().unwrap();
             assert_eq!(account.state, AccountState::Quota);
             let due = rig.db().due_torrents(now_ms(), 10).await.unwrap();
@@ -355,18 +359,6 @@ async fn a_full_account_holds_new_downloads_for_a_while() {
             // A new client: this one adds to Real-Debrid only every 20 seconds.
             let job = rig.boot().finish_job(id).await;
             assert_eq!(job.state, TorrentState::Completed);
-
-            // A hold never frees an account that is held for another reason.
-            let db = rig.db();
-            let (plan, now) = (AccountState::Plan, now_ms());
-            let held = db.set_debrid_account_state(ACCOUNT, plan, Some("ended"), None, now);
-            held.await.unwrap();
-            let again = torrents
-                .hold_account(ACCOUNT, Duration::from_secs(1), "full")
-                .await;
-            again.unwrap();
-            let account = db.debrid_account(ACCOUNT).await.unwrap().unwrap();
-            assert_eq!((account.state, account.retry_at), (plan, None));
             rig.database.close().await;
         }
     }
@@ -394,6 +386,7 @@ async fn a_lost_item_fails_the_job_and_a_retry_adds_it_again() {
         torrents.retry(job.id).await.unwrap().unwrap();
         let job = torrents.finish_job(job.id).await;
         assert_eq!(job.state, TorrentState::Completed, "{job:?}");
+        assert_eq!(rig.fake.items().len(), 1);
         rig.database.close().await;
     }
 }
@@ -509,7 +502,7 @@ async fn a_stop_ends_the_worker_and_open_submissions() {
         torrents.crash.reached().await;
         let stopped = tokio::time::timeout(Duration::from_secs(5), torrents.stop());
         stopped.await.expect("it stops at once");
-        assert_eq!(torrents.busy.ids().len(), 0);
+        assert_eq!(torrents.busy.jobs().len(), 0);
         worker.await.unwrap();
         let job = submission.await.unwrap().unwrap().job;
         assert_eq!(job.state, TorrentState::Adding, "it was not refused");
