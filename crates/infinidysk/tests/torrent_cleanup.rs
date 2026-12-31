@@ -462,7 +462,7 @@ async fn only_what_nobody_needs_goes_and_only_with_the_whole_library_in_view() {
         // No library folder is set: nothing goes, and the report says why.
         let report = run().await;
         assert_eq!(report["report"]["outcome"], "finished", "{report}");
-        assert_eq!(report["report"]["deferred"], 2, "{report}");
+        assert_eq!(report["report"]["deferred"], 0, "time does not help them");
         assert!(warnings(&report).contains("Set your library folders"));
         // One is set, but an Arr keeps files somewhere else.
         let lib = install.root.path().join("lib");
@@ -685,7 +685,7 @@ async fn an_import_is_given_up_only_when_the_arr_knows_nothing_of_it() {
         install.wait().await;
         let report = run(json!({})).await;
         assert_eq!(report["report"]["removed"], 0, "{report}");
-        assert_eq!(report["report"]["deferred"], 1, "a run leaves it alone");
+        assert_eq!(report["report"]["deferred"], 0, "it waits for a person");
         assert!(warnings(&report).contains("No Arr ever had 1"), "{report}");
         // What the review deletes at once is what the dry run says it does.
         let report = run(json!({ "dry_run": true })).await;
@@ -704,6 +704,115 @@ async fn an_import_is_given_up_only_when_the_arr_knows_nothing_of_it() {
         // A late import takes a file back that was given up.
         install.owned(arr, late, true).await;
         assert_eq!(install.handoff(late).await, HandoffState::Imported);
+        install.stop().await;
+    }
+}
+
+/// Part of a library goes out of view, and what a run does meanwhile hides that from none of
+/// the next ones.
+#[tokio::test]
+async fn a_folder_out_of_view_is_missed_until_a_person_has_seen_it() {
+    for install in Install::all().await {
+        let arr = Uuid::now_v7();
+        let (_, sonarr) = sonarr().await;
+        let names: Vec<String> = (0..9).map(|n| format!("{n}.mkv")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let movies = install.torrent(1, "movies", &names, true).await;
+        // Enough others that a client still has, so that nine files are no large share.
+        let rest: Vec<String> = (0..30).map(|n| format!("{n}.mkv")).collect();
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        install.torrent(2, "rest", &rest, false).await;
+        let extra = install
+            .torrent(3, "extra", &["gone.mkv", "used.mkv"], true)
+            .await;
+        let [gone, used] = extra.files[..] else {
+            panic!("two files")
+        };
+        for id in movies.files.iter().chain(&extra.files) {
+            install.owned(arr, *id, false).await;
+        }
+        install
+            .db
+            .prune_torrents(Some(i64::MAX), i64::MAX)
+            .await
+            .unwrap();
+        let root = install.root.path();
+        let (tv, films, away) = (root.join("lib"), root.join("films"), root.join("away"));
+        fs::create_dir_all(films.join("a")).unwrap();
+        for n in 0..8 {
+            install.link(&format!("other-{n}.mkv"), ItemId::new());
+        }
+        install.link("used.mkv", used);
+        // Nine links in one folder of the films, and one beside it.
+        for id in &movies.files {
+            let name = format!("a/{}.mkv", id.0);
+            std::os::unix::fs::symlink(root.join("mnt").join(id.ids_path()), films.join(name))
+                .unwrap();
+        }
+        let other = root.join("mnt").join(ItemId::new().ids_path());
+        std::os::unix::fs::symlink(other, films.join("beside.mkv")).unwrap();
+        install
+            .settings(|s| {
+                s["imports"]["library_dirs"] = json!([
+                    { "path": tv, "arr_path": "/tv" }, { "path": films, "arr_path": "/films" },
+                ]);
+                s["arr_instances"] = json!([{ "id": arr, "name": "series", "profile": "sonarr",
+                    "url": format!("http://{sonarr}"), "api_key": "k" }]);
+            })
+            .await;
+        let run = async |path, body| install.run(path, body).await;
+        let films_kept = async || {
+            for id in &movies.files {
+                assert!(install.exists(*id).await);
+            }
+        };
+        // The whole library, with one file that nothing uses.
+        let report = run("run", json!({})).await;
+        assert_eq!(paths(&report), ["/content/tv/extra/gone.mkv"], "{report}");
+        let dry = run("run", json!({ "dry_run": true })).await;
+        assert_eq!(dry["report"]["outcome"], "finished", "{dry}");
+
+        // The films go out of view between a dry run and its confirmation.
+        fs::rename(films.join("a"), &away).unwrap();
+        let confirm = async |report: &Value| {
+            let at = report["report"]["at_ms"].clone();
+            run("report/confirm", json!({ "at_ms": at })).await
+        };
+        confirm(&dry).await;
+        for _ in 0..3 {
+            install.wait().await;
+            let report = run("run", json!({})).await;
+            assert_eq!(report["report"]["outcome"], "held", "{report}");
+            let reason = report["report"]["reason"].as_str().unwrap();
+            assert!(reason.contains("1 of the 10 links"), "{reason}");
+        }
+        films_kept().await;
+
+        // They come back, and go again while the only released file is a linked one.
+        fs::rename(&away, films.join("a")).unwrap();
+        install.db.delete_item(gone).await.unwrap();
+        let report = run("run", json!({})).await;
+        assert_eq!(report["report"]["outcome"], "finished", "{report}");
+        assert_eq!(paths(&report), Vec::<&str>::new());
+        for id in &movies.files {
+            install.owned(arr, *id, true).await;
+        }
+        fs::rename(films.join("a"), &away).unwrap();
+        let report = run("run", json!({})).await;
+        assert_eq!(report["report"]["outcome"], "finished", "{report}");
+        for id in &movies.files {
+            install.release(arr, *id).await;
+        }
+        let report = run("run", json!({})).await;
+        assert_eq!(report["report"]["outcome"], "held", "{report}");
+        films_kept().await;
+
+        // A person confirms the report that names the folder: now they know.
+        confirm(&report).await;
+        install.wait().await;
+        let report = run("run", json!({})).await;
+        assert_eq!(report["report"]["removed"], 9, "{report}");
+        assert!(install.exists(used).await);
         install.stop().await;
     }
 }

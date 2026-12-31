@@ -26,6 +26,9 @@ pub const HOSTED_RETRY_MS: i64 = 30 * 60 * 1000;
 pub const HOSTED_UNAVAILABLE_MS: i64 = 24 * 60 * 60 * 1000;
 /// A verified read is not written again within this time while it changes nothing else.
 const READ_NOTE_MS: i64 = 60 * 60 * 1000;
+/// Files of a listing's page that one transaction writes, so that a page of large packs does
+/// not keep other writers waiting.
+pub(super) const LISTED_BATCH: usize = 500;
 /// Ranges a fault keeps apart; more are joined to the nearest one.
 // ponytail: past this a check reads some bytes again that did not fail. Raise it if files
 // with that many separate faults show up.
@@ -494,12 +497,6 @@ const FILE: &str = select_files!("WHERE f.item_id = $1");
 /// [`FILE`], keeping other writers of it out until the transaction ends (PostgreSQL).
 const FILE_LOCKED: &str = select_files!("WHERE f.item_id = $1 FOR UPDATE");
 
-/// Up to `$4` files of account `$1` after remote item `$2` and id `$3`.
-pub(super) const OF_ACCOUNT: &str = select_files!(
-    "WHERE f.account_id = $1 AND (f.remote_id, f.item_id) > ($2, $3) \
-     ORDER BY f.remote_id, f.item_id LIMIT $4"
-);
-
 const SET_ACCESS: &str = "UPDATE torrent_files SET presence = $2, presence_at = $3, \
      missed_at = $4, checked_at = $5, check_reason = $6, next_check_at = $7, unavailable_at = $8 \
      WHERE item_id = $1";
@@ -572,25 +569,6 @@ impl Db {
         files(on!(self, pool => sqlx::query_as(sql).bind(job.0).fetch_all(pool).await?))
     }
 
-    /// Up to `limit` hosted items of account `account` after `after`, the remote item and id
-    /// of the last one before. The files of one remote item come together.
-    pub async fn account_torrent_files(
-        &self,
-        account: Uuid,
-        after: Option<(&str, ItemId)>,
-        limit: i64,
-    ) -> Result<Vec<TorrentFile>, Error> {
-        // Every stored pair sorts after the empty text and the nil id.
-        let (remote_id, item) = after.unwrap_or(("", ItemId::ROOT));
-        files(on!(self, pool => sqlx::query_as(OF_ACCOUNT)
-            .bind(account)
-            .bind(remote_id)
-            .bind(item.0)
-            .bind(limit)
-            .fetch_all(pool)
-            .await?))
-    }
-
     /// Records that a page of account `account`'s listing begun at `started` showed `files`,
     /// each with its generation, ready at the account. It shows a file present that nothing
     /// was known about, as of `started`, so a lookup that ran meanwhile still counts; it never
@@ -614,10 +592,11 @@ impl Db {
             .iter()
             .map(|(id, generation)| (id.0, *generation))
             .collect();
+        let files: Vec<(Uuid, i64)> = files.into_iter().collect();
         let mut listed = 0;
-        on!(self, pool => {
+        on!(self, pool => for batch in files.chunks(LISTED_BATCH) {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            for (item, generation) in files {
+            for (item, generation) in batch {
                 listed += sqlx::query(LISTED)
                     .bind(item)
                     .bind(generation)
@@ -649,13 +628,14 @@ impl Db {
     }
 
     /// Applies a lookup of hosted item `id` and returns what is known now. `None`, changing
-    /// nothing, when the file is gone or bound anew, or something newer is known.
+    /// nothing, when the file is gone or bound anew, or something newer is known. Most lookups
+    /// say what was known before, and that is not announced.
     pub async fn record_torrent_check(
         &self,
         id: ItemId,
         check: &AccessCheck<'_>,
     ) -> Result<Option<Access>, Error> {
-        let next = on!(self, pool => {
+        let (next, changed) = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             let row: Option<FileRow> = sqlx::query_as(self.file_for_update())
                 .bind(id.0)
@@ -663,12 +643,12 @@ impl Db {
                 .await?;
             let file = row.map(TorrentFile::try_from).transpose()?;
             let file = file.filter(|f| f.generation == check.generation);
-            let closed = file.as_ref().is_some_and(|f| f.handoff == HandoffState::Unowned);
-            let Some(mut next) = file.and_then(|f| f.access.after(check)) else {
+            let next = file.as_ref().and_then(|f| f.access.after(check));
+            let (Some(file), Some(mut next)) = (file, next) else {
                 tx.rollback().await?;
                 return Ok(None);
             };
-            if closed {
+            if file.handoff == HandoffState::Unowned {
                 // Nobody asks again until it is imported, and that time counts for nothing.
                 next.next_check_at = None;
                 next.unavailable_at = None;
@@ -685,9 +665,13 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
-            next
+            let seen = |a: &Access| (a.presence, a.unavailable_at, a.check_reason.clone());
+            let changed = seen(&file.access) != seen(&next);
+            (next, changed)
         });
-        self.notify(Change::Torrents);
+        if changed {
+            self.notify(Change::Torrents);
+        }
         Ok(Some(next))
     }
 
