@@ -269,6 +269,14 @@ async fn a_stalled_body_ends_when_the_client_leaves() {
     assert_eq!((host.open_transfers(), got), (1, 100_000));
     drop(response);
     wait_for("the transfer ends", || host.open_transfers() == 0).await;
+    assert!(host.requests().last().unwrap().fault.is_some());
+
+    // A client that leaves before the cut never met it, and the log does not say so.
+    let cut = HostFault::Truncate(19 * MB);
+    host.fault(Target::default(), When::Once, cut);
+    drop(client.http.get(&url).send().await.unwrap());
+    wait_for("the transfer ends", || host.open_transfers() == 0).await;
+    assert_eq!(host.requests().last().unwrap().fault, None);
 
     let pause = HostFault::Stall {
         after: 100_000,
