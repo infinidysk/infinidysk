@@ -807,12 +807,14 @@ async fn exercise(db: &Db) {
     db.move_owner(a, ep.id, Some(7), "/tv/S/e.mkv", "/tv/S/e.mkv", true)
         .await
         .expect("pending");
-    db.rename_owner(a, Some(7), "/tv/S/e.mkv", "/tv/S/f.mkv")
-        .await
-        .expect("rename");
+    let of_a = async || db.owners(a).await.expect("query").remove(0);
+    let read = of_a().await;
+    let moved = db.refit_owner(a, &read, Some(7), "/tv/S/f.mkv").await;
+    assert!(moved.expect("rename"));
+    let late = db.refit_owner(a, &read, None, "/tv/S/x.mkv").await;
+    assert!(!late.expect("rename"), "it changed since it was read");
     assert!(!db.item_remap_pending(ep.id).await.expect("renamed"));
-    let forget =
-        |arr, which| async move { db.forget_owners(arr, &which, None).await.expect("forget") };
+    let forget = |arr, which| async move { db.forget_owners(arr, &which).await.expect("forget") };
     assert_eq!(forget(a, OwnedFile::Path("/tv/S/e.mkv".into())).await, []);
     let mut owners = db.owner_instances(ep.id).await.expect("query");
     owners.sort_unstable();
@@ -829,8 +831,8 @@ async fn exercise(db: &Db) {
         .await,
         []
     );
-    // An in-place override clears the file id while keeping ownership; a rename or delete
-    // under the new id still matches by path.
+    // An in-place override clears the file id while keeping ownership; a delete under the
+    // new id still matches by path.
     db.move_owner(a, ep.id, Some(7), "/tv/S/f.mkv", "/tv/S/f.mkv", true)
         .await
         .expect("pending");
@@ -841,11 +843,8 @@ async fn exercise(db: &Db) {
         "nothing left to clear"
     );
     assert_eq!(db.owner_file(a, ep.id).await.expect("query"), None);
-    db.rename_owner(a, Some(12), "/tv/S/f.mkv", "/tv/S/g.mkv")
-        .await
-        .expect("rename after override");
-    // The rename moves the path but gives no id: another download may have imported the
-    // file, and only a lookup that checks the import history may give it.
+    let moved = db.refit_owner(a, &of_a().await, None, "/tv/S/g.mkv").await;
+    assert!(moved.expect("rename after override"));
     let cleared = ArrOwner {
         item: ep.id,
         file_id: None,
@@ -857,11 +856,6 @@ async fn exercise(db: &Db) {
         std::slice::from_ref(&cleared)
     );
     assert!(db.refile_owner(a, &cleared, 12).await.expect("refile"));
-    // A rename for an unknown id never hijacks an owner that still holds its own id.
-    db.rename_owner(a, Some(13), "/tv/S/g.mkv", "/tv/S/h.mkv")
-        .await
-        .expect("rename mismatch");
-    assert_eq!(db.owners(a).await.expect("query")[0].path, "/tv/S/g.mkv");
     assert!(db.clear_owner_file(a, 12).await.expect("clear"));
     assert_eq!(
         forget(

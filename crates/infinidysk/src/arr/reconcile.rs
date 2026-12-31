@@ -788,7 +788,7 @@ impl Discovery {
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         let _writing = db.write_permit().await;
-                        db.forget_owners(arr.id, &OwnedFile::Path(old.path.clone()), None)
+                        db.forget_owners(arr.id, &OwnedFile::Path(old.path.clone()))
                             .await
                             .map_err(|e| e.to_string())?;
                     }
@@ -996,7 +996,7 @@ impl Discovery {
             let linked = self.linked(db, &arr, &files, &gone).await?;
             let linked = linked.ok_or("a library link cannot be read now")?;
             gone.retain(|owner| !linked.contains_key(&owner.item));
-            self.let_go(db, &arr, &gone, linked).await?
+            self.let_all_go(db, &arr, &gone, linked).await?
         } else {
             forget(db, &arr, &gone).await.map_err(|e| e.to_string())?
         };
@@ -1009,7 +1009,7 @@ impl Discovery {
     /// replacement is proved.
     // ponytail: asks the Arr's history once for each file; read it once for all if somebody
     // ever confirms thousands.
-    async fn let_go(
+    async fn let_all_go(
         &self,
         db: &Db,
         arr: &Arr,
@@ -1123,10 +1123,7 @@ async fn forget(db: &Db, arr: &Arr, gone: &[ArrOwner]) -> Result<usize, infinidy
 
 /// Whether the library folder holding `local` lists at least one entry. Only then
 /// does a missing path mean the pointer was removed.
-pub(super) async fn root_populated(
-    dirs: &[crate::config::LibraryDir],
-    local: &std::path::Path,
-) -> bool {
+async fn root_populated(dirs: &[crate::config::LibraryDir], local: &std::path::Path) -> bool {
     let Some(root) = dirs.iter().find(|d| local.starts_with(&d.path)) else {
         return false;
     };
