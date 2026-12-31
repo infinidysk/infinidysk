@@ -444,9 +444,12 @@ impl Discovery {
         }
         let taken = self.taken(db, arr, &files, protects).await?;
         let mut linked = None;
+        let mut doubtful = missing(&owners, &files, &taken);
         if protects {
-            let mut doubtful = missing(&owners, &files, &taken);
             doubtful.extend(shifted(&owners, &files));
+        }
+        // No Arr loses a file that its library links lead to, whatever it lists it as.
+        if protects || !doubtful.is_empty() {
             linked = self.linked(db, arr, &files, &doubtful).await?;
             let Some(linked) = &linked else {
                 return Ok(false);
@@ -478,7 +481,8 @@ impl Discovery {
                 }
             }
         }
-        self.settle_reconciled(db, arr, linked).await?;
+        self.settle_reconciled(db, arr, linked.filter(|_| protects))
+            .await?;
         if held.is_empty() {
             self.set_held(arr.id, None).await?;
             return Ok(true);
@@ -587,8 +591,9 @@ impl Discovery {
             let other = owner.file_id.and_then(|id| by_id.get(&id));
             let (item, file) = match (linked.get(&owner.item), other) {
                 (Some(file), _) => (owner.item, file),
-                (None, Some(other)) => (*other, &linked[other]),
-                (None, None) => continue,
+                // A link can outlive its item.
+                (None, Some(other)) if db.item(*other).await?.is_some() => (*other, &linked[other]),
+                (None, _) => continue,
             };
             // An import of this file that waits to be confirmed says whose it is.
             let _writing = db.write_permit().await;
@@ -992,10 +997,10 @@ impl Discovery {
         let protects = self.protects(db, &arr).await.map_err(|e| e.to_string())?;
         let taken = self.taken(db, &arr, &files, protects).await?;
         let mut gone = missing(&reviewed, &files, &taken);
+        let linked = self.linked(db, &arr, &files, &gone).await?;
+        let linked = linked.ok_or("a library link cannot be read now")?;
+        gone.retain(|owner| !linked.contains_key(&owner.item));
         let deleted = if protects {
-            let linked = self.linked(db, &arr, &files, &gone).await?;
-            let linked = linked.ok_or("a library link cannot be read now")?;
-            gone.retain(|owner| !linked.contains_key(&owner.item));
             self.let_all_go(db, &arr, &gone, linked).await?
         } else {
             forget(db, &arr, &gone).await.map_err(|e| e.to_string())?

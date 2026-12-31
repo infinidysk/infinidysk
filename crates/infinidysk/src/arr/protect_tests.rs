@@ -959,6 +959,28 @@ async fn a_wrong_owner_never_takes_the_file_in_use() {
 /// lists it under another id and another name, only the link tells that it is still there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_listed_anew_is_found_by_its_link() {
+    // An Arr without torrents holds nothing, and keeps the file all the same.
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        rig.know(arr, true, false);
+        let library = rig.full_library(arr).await;
+        let one = rig.usenet("one", 1).await;
+        Rig::link(&library, "1.mkv", &one, 1);
+        rig.import(arr, &one, 1, 1, &[1], &[]).await;
+        assert!(rig.reconcile(arr).await);
+        // Somebody renamed it on disk, and the Arr found it.
+        move_file(arr, |name| library.join(name), 1, "by hand.mkv");
+        let held = arr.lib().files.remove(&1).unwrap();
+        arr.lib().files.insert(77, held);
+        assert!(rig.reconcile(arr).await);
+        assert!(rig.exists(&one, 1).await);
+        assert_eq!(rig.owners(arr, &one).await, [Some(77)]);
+        std::fs::remove_file(library.join("by hand.mkv")).unwrap();
+        arr.remove(77);
+        assert!(rig.reconcile(arr).await);
+        assert!(!rig.exists(&one, 1).await, "nothing leads to it");
+        rig.close().await;
+    }
     for rig in Rig::all(Profile::Sonarr).await {
         let arr = &rig.arr;
         let library = rig.full_library(arr).await;
@@ -1001,6 +1023,43 @@ async fn a_file_listed_anew_is_found_by_its_link() {
         assert!(!rig.exists(&gone, 1).await, "nothing leads to it");
         assert!(rig.exists(&found, 1).await);
         rig.close().await;
+    }
+}
+
+/// Many files are listed anew at once while no link can be seen, so a person is asked. What the
+/// links lead to by the time they answer stays, for every Arr.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_loss_spares_what_the_library_links_to() {
+    for torrents in [false, true] {
+        for rig in Rig::all(Profile::Sonarr).await {
+            let arr = &rig.arr;
+            rig.know(arr, true, torrents);
+            let library = rig.full_library(arr).await;
+            let job = rig.usenet("season", 3).await;
+            for n in 1..=3_u8 {
+                Rig::link(&library, &format!("{n}.mkv"), &job, n.into());
+                rig.import(arr, &job, n.into(), n.into(), &[n.into()], &[])
+                    .await;
+            }
+            assert!(rig.reconcile(arr).await);
+            rig.unmap_library().await;
+            for n in 1..=3 {
+                move_file(arr, |name| library.join(name), n, &format!("new {n}.mkv"));
+                let held = arr.lib().files.remove(&n).unwrap();
+                arr.lib().files.insert(70 + n, held);
+            }
+            rig.reconcile(arr).await;
+            let held = rig.discovery.held().await;
+            assert_eq!((held.len(), held[0].files.len()), (1, 3));
+            rig.map_library().await;
+            std::fs::remove_file(library.join("new 3.mkv")).unwrap();
+            arr.remove(73);
+            let confirmed = rig.discovery.confirm_held(arr.arr.id, held[0].at_ms);
+            assert_eq!(confirmed.await, Ok(Some(1)), "{torrents}");
+            assert!(rig.exists(&job, 1).await && rig.exists(&job, 2).await);
+            assert!(!rig.exists(&job, 3).await);
+            rig.close().await;
+        }
     }
 }
 
@@ -1444,6 +1503,32 @@ async fn a_file_replaced_by_its_own_download_goes() {
             assert!(rig.exists(&pack, 2).await);
             rig.close().await;
         }
+    }
+}
+
+/// A library link can outlive its item. It gives no id to what is gone, and the daily look goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_link_does_not_stop_the_daily_look() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        let library = rig.full_library(arr).await;
+        let (one, two) = (rig.usenet("one", 1).await, rig.usenet("two", 1).await);
+        for (job, n) in [(&one, 1), (&two, 2)] {
+            Rig::link(&library, &format!("{n}.mkv"), job, 1);
+            rig.import(arr, job, 1, n, &[n], &[]).await;
+        }
+        assert!(rig.reconcile(arr).await);
+        let first = infinidysk_db::OwnedFile::Path("/tv/1.mkv".into());
+        rig.db.forget_owners(arr.arr.id, &first).await.unwrap();
+        assert!(rig.db.delete_unowned(one.files[0]).await.unwrap());
+        // The restored Arr lists the dead link as file 2.
+        let held = arr.lib().files[&1].clone();
+        arr.remove(1);
+        arr.lib().files.insert(2, held);
+        std::fs::remove_file(library.join("2.mkv")).unwrap();
+        assert!(rig.reconcile(arr).await);
+        assert_eq!(rig.db.item_owners(one.files[0]).await.unwrap(), []);
+        rig.close().await;
     }
 }
 
