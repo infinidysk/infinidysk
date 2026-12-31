@@ -13,7 +13,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { type Live, useLive } from "../live-sample";
-import { Failure, InfoTip, Loading, NotRefreshed, PageHeader, ReadFailure, ReleaseName, Status, useReadFailed } from "../ui";
+import { Meter } from "../progress";
+import { Failure, InfoTip, Loading, NotRefreshed, PageHeader, ReadFailure, ReleaseName, Status, Swatch, useReadFailed } from "../ui";
 import { useSettings } from "../settings";
 import { BucketState, BucketUnreadable, par2Jobs, useBucketStatus } from "../par2";
 import { type BucketStatus, JOBS_UPLOADS_POLL_MS, access, bucketKey, uploading } from "../repair-bucket";
@@ -362,7 +363,7 @@ const Workloads = memo(function Workloads({ history: h, span }: { history: Histo
               <TableRow key={w.workload}>
                 <TableCell className="whitespace-normal">
                   <span className="flex items-center gap-2 font-medium">
-                    <span className="size-2 shrink-0 rounded-full" style={{ background: s?.color }} aria-hidden />
+                    <Swatch color={s?.color} />
                     {/* Long single words ("Integritätsprüfungen") hyphenate by the page's `lang`, or break, instead of widening the table. */}
                     <span className="min-w-0 hyphens-auto wrap-anywhere">
                       {/* A workload this UI does not know yet shows as the server names it. */}
@@ -427,9 +428,7 @@ const TopReads = memo(function TopReads({ history: h, span }: { history: History
                 </Link>
               </TableCell>
               <TableCell className="hidden md:table-cell">
-                <div className="bg-muted h-1.5 overflow-hidden rounded-full">
-                  <div className="bg-primary h-full rounded-full" style={{ width: `${most > 0 ? (r.served / most) * 100 : 0}%` }} />
-                </div>
+                <Meter value={most > 0 ? (r.served / most) * 100 : 0} />
               </TableCell>
               <TableCell className="text-right tabular-nums">{bytes(r.served)}</TableCell>
               <TableCell className="text-right tabular-nums">{num(r.reads)}</TableCell>
@@ -477,9 +476,7 @@ const Apps = memo(function Apps({ history: h, span }: { history: History; span: 
                 </div>
               </TableCell>
               <TableCell className="hidden md:table-cell">
-                <div className="bg-muted h-1.5 overflow-hidden rounded-full">
-                  <div className="bg-primary h-full rounded-full" style={{ width: `${most > 0 ? (a.served / most) * 100 : 0}%` }} />
-                </div>
+                <Meter value={most > 0 ? (a.served / most) * 100 : 0} />
               </TableCell>
               <TableCell className="text-right tabular-nums">{bytes(a.served)}</TableCell>
               <TableCell className="text-right tabular-nums">{num(a.reads)}</TableCell>
@@ -587,19 +584,19 @@ const Rescues = memo(function Rescues({ history: h, span }: { history: History; 
           </div>
           <div className="mt-5">
             <div className="text-muted-foreground mb-2 text-xs">{t("stats.rescues.why")}</div>
-            <div className="bg-muted flex h-2 overflow-hidden rounded-full">
-              {reasons.map(([reason, n]) => (
-                <div
-                  key={reason}
-                  style={{ width: `${(n / totals.rescues) * 100}%`, background: reasonColor(reason) }}
-                  title={t("stats.rescues.reason_count", { reason: reasonLabel(reason), rescues: n })}
-                />
-              ))}
-            </div>
+            <Meter
+              className="h-2"
+              parts={reasons.map(([reason, n]) => ({
+                id: reason,
+                percent: (n / totals.rescues) * 100,
+                color: reasonColor(reason),
+                title: t("stats.rescues.reason_count", { reason: reasonLabel(reason), rescues: n }),
+              }))}
+            />
             <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs">
               {reasons.map(([reason, n]) => (
                 <span key={reason} className="inline-flex items-center gap-1.5">
-                  <span className="size-2 rounded-full" style={{ background: reasonColor(reason) }} aria-hidden />
+                  <Swatch color={reasonColor(reason)} />
                   <span lang={reasonLabels[reason] ? undefined : "en"}>{reasonLabel(reason)}</span>{" "}
                   <span className="text-muted-foreground tabular-nums">{num(n)}</span>
                 </span>
@@ -616,9 +613,7 @@ const Rescues = memo(function Rescues({ history: h, span }: { history: History; 
                 <span className="w-40 truncate" title={who}>
                   {who}
                 </span>
-                <div className="bg-muted h-1.5 flex-1 overflow-hidden rounded-full">
-                  <div className="bg-warning/80 h-full rounded-full" style={{ width: `${(n / misses[0]![1]) * 100}%` }} />
-                </div>
+                <Meter className="flex-1" parts={[{ id: who, percent: (n / misses[0]![1]) * 100, className: "bg-warning/80" }]} />
                 <span className="w-16 text-right tabular-nums">{num(n)}</span>
                 <span className="text-muted-foreground w-12 text-right text-xs tabular-nums">{share(n, totals.rescues)}</span>
               </div>

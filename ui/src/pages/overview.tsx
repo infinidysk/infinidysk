@@ -8,9 +8,11 @@ import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { ago, bucketTime, bytes, clock, duration, fixed, lastTime, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
 import { useConnection, useOutdated } from "../connection";
+import { GetStarted } from "../get-started";
 import type { MessageKey } from "../i18n";
 import { parseImportReport } from "../import-report";
 import { type Live, useLive } from "../live-sample";
+import { Meter } from "../progress";
 import { copyText } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -20,7 +22,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { Empty, Failure, InfoTip, inlineLink, NotRefreshed, PageHeader, Panel, ReleaseName, Status, type Tone, TryAgain } from "../ui";
+import { Empty, Failure, InfoTip, inlineLink, NotRefreshed, PageHeader, Panel, ReleaseName, Status, Swatch, type Tone, TryAgain } from "../ui";
 
 export type Window = Schemas["Window"];
 export type History = Schemas["Overview"];
@@ -190,6 +192,7 @@ export function Overview() {
       <Leftovers />
       <WriterError error={live.data?.writer_error ?? history.data?.writer_error} />
       <Attention live={live.data} />
+      <GetStarted empty={history.data?.catalogue.files === 0 && history.data.lifetime.imports === 0} />
       <div className="space-y-6">
         {live.isPending ? (
           <Card title={t("overview.now.title")}>
@@ -671,7 +674,7 @@ function Now({ live }: { live: Live }) {
           [t("overview.now.throughput"), old ? "–" : rate(live.read_bps), !old && `${bytes(live.read_minute)} / min`],
           [
             t("overview.now.article_memory"),
-            <span className={cn(nearCap && "text-warning-text")}>{bytes(live.article_bytes)}</span>,
+            <span className={cn(nearCap && !old && "text-warning-text")}>{bytes(live.article_bytes)}</span>,
             live.article_cap > 0 ? t("overview.now.article_cap", { size: bytes(live.article_cap) }) : undefined,
           ],
           [
@@ -710,9 +713,7 @@ function Now({ live }: { live: Live }) {
                 </TableCell>
                 <TableCell className="hidden md:table-cell">
                   <div className="flex items-center gap-2">
-                    <div className="bg-muted h-1.5 w-28 flex-none overflow-hidden rounded-full">
-                      <div className="bg-primary h-full" style={{ width: `${r.size > 0 ? (r.position / r.size) * 100 : 0}%` }} />
-                    </div>
+                    <Meter className="w-28 flex-none" value={r.size > 0 ? (r.position / r.size) * 100 : 0} />
                     <span className="text-muted-foreground w-9 text-right text-xs tabular-nums">
                       {pct(r.size > 0 ? Math.floor((r.position / r.size) * 100) : 0)}
                     </span>
@@ -947,13 +948,13 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
               onClick={() => toggle(s.key)}
               className={cn("hover:bg-muted inline-flex items-center gap-1.5 rounded-md px-2 py-1.5", off && "text-muted-foreground line-through")}
             >
-              <span className={cn("size-2 rounded-full", off && "opacity-40")} style={{ background: s.color }} aria-hidden />
+              <Swatch color={s.color} className={off ? "opacity-40" : undefined} />
               {t(s.label)} · <span className="tabular-nums">{bytes(sum(s.bytes), true)}</span>
             </button>
           );
         })}
         <span className="inline-flex items-center gap-1.5 px-2 py-1.5">
-          <span className="bg-destructive size-2 rounded-full" aria-hidden />
+          <Swatch color="var(--destructive)" />
           {t("overview.activity.errors")} · <span className={cn("tabular-nums", errors > 0 && "text-destructive")}>{num(errors)}</span>
         </span>
       </div>
@@ -1014,7 +1015,7 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
             </div>
             {shown.map((s) => (
               <div key={s.key} className="flex items-center gap-2">
-                <span className="size-2 rounded-full" style={{ background: s.color }} aria-hidden />
+                <Swatch color={s.color} />
                 {t(s.tip, { rate: rate(at[s.bytes] / secs(hover)) })}
               </div>
             ))}

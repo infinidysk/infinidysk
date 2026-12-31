@@ -373,11 +373,11 @@ function FieldLabel({
   const fields = useContext(AdvancedFields);
   const field = id ? fields[id] : undefined;
   const reset = field?.changed && field.reset;
-  // A group is named by its label. A label belongs to one control, so there it points at none.
-  const labelId = id && (reset || group) ? `${id}-label` : undefined;
   const text = (
     <Label
-      id={labelId}
+      // It names a group, the reset button and a second control of the setting.
+      id={id && `${id}-label`}
+      // A label belongs to one control, so on a group it points at none.
       htmlFor={group ? undefined : id}
       // On a phone the "Set by environment" badge goes below a label that leaves no room for it.
       className="min-w-0 flex-wrap gap-y-1 wrap-anywhere *:data-[slot=badge]:ml-0"
@@ -617,15 +617,13 @@ const AdvancedFields = createContext<AdvancedFieldMap>({});
 
 /**
  * Moves the focus to a setting and brings it into view. Returns false when nothing there can take the focus, as in a
- * closed group. A locked or disabled control cannot: then its stand-in does, the control with the ID `<id>-instead`,
- * or else its label, which says that the environment sets it.
+ * closed group. A locked or disabled control cannot: then its label does, which says that the environment sets it.
  */
 export function focusSetting(id: string): boolean {
   const setting = document.getElementById(id);
   const group = setting?.role === "group";
   const places = [
     group ? setting : (setting?.querySelector<HTMLElement>('[role="slider"]') ?? setting),
-    document.getElementById(`${id}-instead`),
     document.querySelector<HTMLElement>(`label[for="${CSS.escape(id)}"]`),
   ];
   return places.some((place) => {
@@ -933,10 +931,15 @@ export function Status({
         className,
       )}
     >
-      <span className={cn("size-2 shrink-0 rounded-full", wrap && (compact ? "mt-1 sm:mt-1.5" : "mt-1.5"), dots[tone])} aria-hidden />
+      <span data-slot="status-dot" className={cn("size-2 shrink-0 rounded-full", wrap && (compact ? "mt-1 sm:mt-1.5" : "mt-1.5"), dots[tone])} aria-hidden />
       {dot ? <span className="sr-only sm:not-sr-only">{children}</span> : wrap ? <span className="min-w-0">{children}</span> : children}
     </span>
   );
+}
+
+/** The color of a series, beside its name in a legend. */
+export function Swatch({ color, className }: { color?: string; className?: string }) {
+  return <span data-slot="swatch" aria-hidden className={cn("size-2 shrink-0 rounded-full", className)} style={{ background: color }} />;
 }
 
 /** Episode tags win over years, so a year in an episode title stays muted; greedy, so the last tag wins. */

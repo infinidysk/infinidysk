@@ -237,8 +237,8 @@ function Version() {
       to="/system"
       className={cn(
         "hover:bg-sidebar-accent/60 flex items-center gap-2.5 rounded-md border px-2 py-1.5",
-        // Light `warning` is below 3:1 on the sidebar; `warning-text` passes in both themes.
-        status.update ? "border-warning-text" : "border-transparent",
+        // A contrast theme shows a transparent border, so there it takes the color of the background.
+        status.update ? "border-warning-text" : "border-transparent forced-colors:border-[Canvas]",
       )}
     >
       <HardDrive className="text-muted-foreground size-4 shrink-0" />
@@ -285,7 +285,7 @@ function Now() {
       <Link to="/overview" className="hover:bg-sidebar-accent/60 block space-y-0.5 rounded-md px-2 py-1.5 text-xs">
         <span className="flex flex-wrap items-baseline gap-x-2">
           <span className="text-muted-foreground flex items-center gap-1.5 whitespace-nowrap">
-            <span className={cn("size-2 shrink-0 rounded-full", reads > 0 ? "bg-success" : "bg-muted-foreground/50")} />
+            <span data-slot="status-dot" className={cn("size-2 shrink-0 rounded-full", reads > 0 ? "bg-success" : "bg-muted-foreground/50")} />
             {t("layout.now.files_open", { count: reads })}
           </span>
           <span className="ml-auto whitespace-nowrap tabular-nums">{rate(live.read_bps)}</span>
@@ -560,7 +560,7 @@ export function Layout() {
         {t("layout.skip_to_content")}
       </a>
       {/* The banner of the page from `lg`, as the top bar is below it: exactly one of the two shows. */}
-      <header className="bg-sidebar sticky top-0 hidden h-screen w-56 shrink-0 flex-col border-r lg:flex">
+      <header className="shell dark bg-sidebar text-foreground sticky top-0 hidden h-screen w-56 shrink-0 flex-col border-r lg:flex">
         <div className="flex h-12 items-center border-b px-4">
           <Brand />
         </div>
@@ -570,7 +570,7 @@ export function Layout() {
         <Footer />
       </header>
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="bg-sidebar sticky top-0 z-30 border-b lg:hidden">
+        <header className="shell dark bg-sidebar text-foreground sticky top-0 z-30 border-b lg:hidden">
           <div className="flex h-12 items-center justify-between px-3">
             <Brand />
             <span className="mr-2 ml-auto">

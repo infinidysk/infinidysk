@@ -6,12 +6,13 @@ import { Link, useParams } from "react-router";
 import { api, body, type Schemas } from "../api/client";
 import { ago, bytes, fixed, nanos, num, pct, stamp, time } from "../format";
 import type { MessageKey } from "../i18n";
+import { Meter } from "../progress";
 import { cn } from "@/lib/utils";
 import { Slider } from "@/components/ui/slider";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Empty, Failure, IconButton, InfoTip, Loading, NotRefreshed, PageHeader, Panel, ReadFailure, Status } from "../ui";
+import { Empty, Failure, IconButton, InfoTip, Loading, NotRefreshed, PageHeader, Panel, ReadFailure, Status, Swatch } from "../ui";
 
 // The server sends these untyped (`summary`, JSON lines); they mirror `infinidysk_core::trace`.
 type Cause = "budget" | "permit" | "connection" | "pipeline" | "latency" | "transfer" | "decode" | "disk" | "shared" | "other";
@@ -629,23 +630,23 @@ function Attribution({ summary }: { summary: Summary }) {
     <section className="mb-6">
       <h2 className="mb-1 font-medium">{t("traces.attribution.title")}</h2>
       <p className="text-muted-foreground mb-3 text-xs">{t("traces.attribution.description")}</p>
-      <div className="bg-muted flex h-3 overflow-hidden rounded-full">
-        {causes.map(({ cause }) =>
-          summary.causes[cause] > 0 ? (
-            <div
-              key={cause}
-              style={{ width: `${(summary.causes[cause] / summary.stall_ns) * 100}%`, background: color[cause] }}
-              title={t("traces.attribution.bar", { cause: t(causeLabels[cause]), time: nanos(summary.causes[cause]) })}
-            />
-          ) : null,
-        )}
-      </div>
+      <Meter
+        className="h-3"
+        parts={causes
+          .filter(({ cause }) => summary.causes[cause] > 0)
+          .map(({ cause }) => ({
+            id: cause,
+            percent: (summary.causes[cause] / summary.stall_ns) * 100,
+            color: color[cause],
+            title: t("traces.attribution.bar", { cause: t(causeLabels[cause]), time: nanos(summary.causes[cause]) }),
+          }))}
+      />
       <ul className="mt-3 grid grid-cols-2 gap-x-6 gap-y-1.5 sm:grid-cols-3">
         {causes
           .filter(({ cause }) => summary.causes[cause] > 0)
           .map(({ cause }) => (
             <li key={cause} className="flex items-baseline gap-2" title={t(causeHints[cause])}>
-              <span className="size-2 shrink-0 rounded-full" style={{ background: color[cause] }} aria-hidden />
+              <Swatch color={color[cause]} />
               <span>{t(causeLabels[cause])}</span>
               <span className="text-muted-foreground ml-auto tabular-nums">
                 {nanos(summary.causes[cause])} · {pct(Math.round((summary.causes[cause] / summary.stall_ns) * 100))}
@@ -726,7 +727,7 @@ function Samples({ samples }: { samples: Sample[] }) {
       <p className="text-muted-foreground mb-3 text-xs">
         {t("traces.samples.range", { ready: min.ready, at: nanos(min.at_ns), peak, count: min.permits_free, budget: bytes(min.budget_free) })}
       </p>
-      <div aria-hidden className="bg-card rounded-lg border p-1">
+      <div aria-hidden className="bg-card rounded-lg border p-1 forced-color-adjust-none">
         <div data-testid="sample-plot" className="flex h-13.5 gap-px">
           {bars.map((bar, i) => bar ? (
             <div key={i} className="relative flex-1">
@@ -797,16 +798,16 @@ function Legend() {
         .filter((c) => c.cause !== "other")
         .map(({ cause }) => (
           <li key={cause} className="inline-flex items-center gap-1.5" title={t(causeHints[cause])}>
-            <span className="h-2 w-3 rounded-sm" style={{ background: color[cause] }} aria-hidden />
+            <Swatch color={color[cause]} className="w-3 rounded-sm" />
             {t(causeLabels[cause])}
           </li>
         ))}
       <li className="inline-flex items-center gap-1.5">
-        <span className="bg-destructive/25 h-2 w-3 rounded-sm" aria-hidden />
+        <Swatch className="bg-destructive/25 w-3 rounded-sm" />
         {t("traces.legend.stall")}
       </li>
       <li className="inline-flex items-center gap-1.5">
-        <span className="bg-foreground h-2 w-0.5" aria-hidden />
+        <Swatch className="bg-foreground w-0.5 rounded-none" />
         {t("traces.legend.served")}
       </li>
     </ul>
@@ -846,7 +847,7 @@ function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
           t("traces.outcome.failed", { reason: o.not_retrieved });
   const phase = (b: Bar) => (
     <span className="inline-flex items-center gap-1.5">
-      <span className="h-2 w-3 shrink-0 rounded-sm" style={{ background: color[b.cause] }} aria-hidden />
+      <Swatch color={color[b.cause]} className="w-3 rounded-sm" />
       {t(phaseTitles[b.cause], { time: nanos(b.end - b.start) })}
     </span>
   );
@@ -877,7 +878,7 @@ function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
                   <ChevronRight className={cn("size-3 shrink-0 transition-transform", open && "rotate-90")} aria-hidden />
                   {r.segment}
                 </span>
-                <span className="relative block flex-1" style={{ height: `${Math.max(1, r.attempts.length) * 6 + 4}px` }}>
+                <span className="forced-colors:bg-card relative block flex-1 forced-color-adjust-none" style={{ height: `${Math.max(1, r.attempts.length) * 6 + 4}px` }}>
                   {r.stalls.map((st, i) => (
                     <span
                       key={`s${i}`}

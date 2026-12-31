@@ -461,6 +461,15 @@
       "test": "Test connection"
     }
   },
+  "duration": {
+    "custom": "Custom…",
+    "custom_days": "Number of days",
+    "days_one": "{{count, number}} day",
+    "days_other": "{{count, number}} days",
+    "default": "default",
+    "unit": "days",
+    "year": "1 year"
+  },
   "explorer": {
     "action": {
       "details": "Details",
@@ -660,6 +669,39 @@
       "list": "List",
       "tree": "Tree"
     }
+  },
+  "get_started": {
+    "arr": {
+      "action": "Add Arr instance",
+      "title": "Add your Arrs here",
+      "why": "Broken files are then replaced, and imports that got stuck are cleared."
+    },
+    "client": {
+      "action": "Show address and key",
+      "later": "infinidysk sees it after the next step.",
+      "title": "Add infinidysk to your Arrs",
+      "unconfirmed": "infinidysk cannot confirm this in <arrs>{{names}}</arrs>, so it may already be done.",
+      "why": "In Sonarr, Radarr and the others, add a SABnzbd download client with the address and API key from here."
+    },
+    "dismiss": "Hide these steps",
+    "done": "{{done, number}} of {{total, number}} done",
+    "import": {
+      "action": "Open queue",
+      "title": "Import something",
+      "why": "Search for a release in an Arr, or add an NZB by hand. These steps go away once it is in."
+    },
+    "mount": {
+      "action": "Open mount settings",
+      "title": "Mount the files",
+      "why": "Your media server and the Arrs read them from the mount."
+    },
+    "provider": {
+      "action": "Add provider",
+      "title": "Add a Usenet provider",
+      "why": "Every file streams from your providers. Nothing imports or plays without one."
+    },
+    "step_done": "Done",
+    "title": "Get started"
   },
   "health": {
     "about": {
@@ -1464,8 +1506,8 @@
       "categories": "Target category folders",
       "categories_hint": "Folder names under /content, as they appear there, one per entry; case does not matter. In a folder an enabled Arr downloads into, only downloads added with the unread cleanup key qualify, even when listed.",
       "category": "Category folder {{n, number}}",
-      "days": "Unread for (days)",
-      "days_hint": "A download goes once none of its files was played for this long. At least 7.",
+      "days": "Unread for",
+      "days_hint": "A download goes once none of its files was played for this long. At least 7 days.",
       "remove_category": "Remove category folder {{n, number}}"
     },
     "window": {
@@ -2206,10 +2248,6 @@
     "video_time_in_use": "About {{time}} of 4K video. {{used}} of {{capacity}} in use."
   },
   "pins": {
-    "custom": "Custom duration",
-    "custom_days": "Number of days",
-    "days_one": "{{count, number}} day",
-    "days_other": "{{count, number}} days",
     "duration": "Pin duration",
     "empty": "No pins on this page.",
     "expires": "Expires {{date}}",
@@ -2232,7 +2270,6 @@
     "space": "{{protected}} pinned · {{reserved}} reserved · {{available}} available",
     "state": "Status",
     "title": "Disk cache",
-    "unit": "days",
     "unpin": "Unpin",
     "unpinned": "Unpinned"
   },
@@ -2982,15 +3019,16 @@
       "concurrency_about": "About imports at once",
       "concurrency_hint": "Raise it to finish a long queue sooner. Imports then use more of your provider connections.",
       "concurrency_tip": "Playback always goes first. Lowering it lets running imports finish.",
-      "history": "Completed download history (days)",
+      "history": "Completed download history",
       "history_hint": "Keep entries for 1 to {{max, number}} days or until removed. Expiring entries leaves downloads in place. Failed downloads and health checks stay in history for 30 days.",
       "history_never": "Never expire",
       "history_unlimited": "History and its NZBs can grow indefinitely, increasing backup size. The <settings_link>Remove unlinked files</settings_link> job skips downloads still in history. The Remove unread downloads job can still delete them.",
-      "nzb_lifetime": "Counted from when no job, history entry or file needs the NZB any more. 0 deletes it at once.",
+      "nzb_counted": "Counted from when no job, history entry or file needs the NZB any more.",
       "nzb_reuse": "Sending the same NZB again reuses the stored copy.",
       "panel": "Imports",
-      "retention": "Keep unused NZBs (days)",
-      "retention_about": "About keep unused NZBs (days)",
+      "retention": "Keep unused NZBs",
+      "retention_about": "About keep unused NZBs",
+      "retention_none": "Delete at once",
       "sample": "Import sample size",
       "sample_cost": "Larger samples check more articles and can slow imports. At 100%, a passed import counts as its first health check. Sampling alone can miss misplaced articles.",
       "shorten_confirm": "Save shorter retention",
@@ -3628,6 +3666,9 @@
       "fewer": "Show fewer",
       "filter": "Filter",
       "filter_label": "Filter logs",
+      "follow": "Follow new entries",
+      "held": "Paused while you read",
+      "latest": "Show latest",
       "level": {
         "debug": "Debug",
         "error": "Errors",
@@ -3636,7 +3677,10 @@
       },
       "level_label": "Level",
       "more": "Show more",
+      "new_one": "{{count, number}} new entry",
+      "new_other": "{{count, number}} new entries",
       "no_match": "No entries match the filter.",
+      "pause": "Pause new entries",
       "restarted": "Restarted",
       "shown": "{{shown, number}} of {{total, number}}",
       "task": "Task",
