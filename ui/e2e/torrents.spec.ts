@@ -218,6 +218,23 @@ test("a failed poll keeps the list, and a failed search keeps the box", async ({
   await expect.poll(() => failed, { timeout: 10_000 }).toBeGreaterThan(0);
   await expect(page.getByRole("alert")).toContainText("placeholder-failure");
   await expect(row(page, "slow")).toBeVisible();
+  // The details keep what they showed too.
+  const { id } = (await jobs(page, "active"))[0]!;
+  await row(page, "slow").getByRole("button", { name: msg("common.more_actions", { name: "slow" }) }).click();
+  await page.getByRole("menuitem", { name: msg("torrents.action.details") }).click();
+  const sheet = page.getByRole("dialog", { name: "slow" });
+  await expect(sheet.getByText(id)).toBeVisible();
+  await page.route(`/api/v1/torrents/${id}`, (route) => route.fulfill({ status: 500, json: { error: "placeholder-details" } }));
+  await expect(sheet.getByRole("alert")).toContainText("placeholder-details", { timeout: 10_000 });
+  await expect(sheet.getByText(id)).toBeVisible();
+  await page.keyboard.press("Escape");
+  // The error of an action goes when the next one starts.
+  await page.route(`/api/v1/torrents/${id}/pause`, (route) => route.fulfill({ status: 500, json: { error: "placeholder-action" } }));
+  await row(page, "slow").getByRole("button", { name: msg("queue.action.pause") }).click();
+  await expect(page.getByText("placeholder-action")).toBeVisible();
+  await page.getByRole("button", { name: msg("torrents.pause_all") }).click();
+  await expect(page.getByText(msg("torrents.paused.title"), { exact: true })).toBeVisible();
+  await expect(page.getByText("placeholder-action")).toHaveCount(0);
   const search = page.getByRole("textbox", { name: msg("queue.search") });
   await search.fill("slo");
   await expect(page.getByRole("alert")).toContainText("placeholder-failure");

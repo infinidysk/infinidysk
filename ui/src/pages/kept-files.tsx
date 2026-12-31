@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { TFunction } from "i18next";
 import { Info } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
@@ -22,6 +23,9 @@ const why: Record<Schemas["HoldReason"], MessageKey> = {
   missing: "kept.why.missing",
   repair: "kept.why.repair",
 };
+
+const whyKept = (t: TFunction, file: Kept) =>
+  file.arr_name != null ? t(why[file.reason], { arr: file.arr_name, time: ago(file.since) }) : t("kept.arr_gone", { time: ago(file.since) });
 
 /**
  * Whether an Arr waits here for a replacement of the file, since when, and the way to end that. It does what the Arr's
@@ -54,7 +58,7 @@ export function KeptFile({ id, torrent }: { id: string; torrent: boolean }) {
           <Info />
           <AlertTitle>{t("kept.title")}</AlertTitle>
           <AlertDescription>
-            <p title={stamp(file.since)}>{t(why[file.reason], { arr: arrName(file, t("kept.removed_arr")), time: ago(file.since) })}</p>
+            <p title={stamp(file.since)}>{whyKept(t, file)}</p>
             {file.note && <p lang="en">{file.note}</p>}
             <p>{t("kept.until")}</p>
             <div className="mt-2">
@@ -76,8 +80,6 @@ export function KeptFile({ id, torrent }: { id: string; torrent: boolean }) {
     </>
   );
 }
-
-const arrName = (file: Kept, removed: string) => file.arr_name ?? removed;
 
 /** The files that have waited for more than a day. Nothing ends that by itself, so a person has to look. */
 export function KeptFiles() {
@@ -114,7 +116,7 @@ export function KeptFiles() {
                 <ReleaseName name={file.name} />
               </Link>
               <span className="text-muted-foreground max-sm:pb-3" title={stamp(file.since)}>
-                {t(why[file.reason], { arr: arrName(file, t("kept.removed_arr")), time: ago(file.since) })}
+                {whyKept(t, file)}
               </span>
             </li>
           ))}

@@ -194,6 +194,11 @@ export function TorrentClients({ first, address, connection }: { /** Nothing is 
                       <PolicyLine client={c} account={accounts.find((a) => a.id === c.account)} />
                       <AccountTrouble account={accountViews?.find((a) => a.id === c.account)} />
                       <Use status={used.data?.find((s) => s.id === c.id)} />
+                      {used.isError && (
+                        <p lang="en" className="text-destructive text-xs break-words">
+                          {used.error.message}
+                        </p>
+                      )}
                       <Login client={c} />
                     </div>
                     <div className="flex shrink-0 gap-2 max-sm:[&_button]:size-9">

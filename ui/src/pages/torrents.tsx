@@ -119,11 +119,17 @@ export function Torrents() {
   }, [settled, total]);
   const paused = useQuery({ queryKey: [...TORRENTS, "paused"], queryFn: () => body(api.GET("/api/v1/torrents/paused")) });
 
+  // Both share the place of their error, so the one that starts takes away what is left of the other.
+  const forget = (other: { isPending: boolean; reset: () => void }) => {
+    if (!other.isPending) other.reset();
+  };
   const setPaused = useMutation({
+    onMutate: (): void => forget(act),
     mutationFn: (value: boolean) => body(api.PUT("/api/v1/torrents/paused", { body: { paused: value } })),
     onSettled: refresh,
   });
   const act = useMutation({
+    onMutate: (): void => forget(setPaused),
     mutationFn: ({ id, action }: { id: string; action: "pause" | "resume" | "retry" | "remove" }) => {
       const params = { params: { path: { id } } };
       if (action === "pause") return body(api.POST("/api/v1/torrents/{id}/pause", params));
@@ -278,7 +284,11 @@ export function Torrents() {
           {!error && <Pager offset={offset} more={offset + PAGE < total} onChange={setOffset} />}
         </>
       )}
-      {settings && <AddTorrents open={adding} settings={settings} onClose={() => setAdding(false)} onAdded={refresh} />}
+      {settings && <AddTorrents open={adding} settings={settings} onClose={() => setAdding(false)} onAdded={() => {
+            forget(act);
+            forget(setPaused);
+            void refresh();
+          }} />}
       {shown && <Details key={shown} id={shown} onClose={() => setShown(undefined)} />}
     </>
   );
@@ -302,7 +312,7 @@ function Row({ job, busy, onAct, onDetails }: { job: Job; busy: boolean; onAct: 
   const time = stamp(at);
   const live = isRunning(job.state);
   const sent = job.added_by === "client";
-  const service = job.service ? serviceNames[job.service] : t("torrents.service");
+  const service = job.service && serviceNames[job.service];
   const size = job.total_bytes > 0 ? bytes(job.total_bytes) : "–";
   return (
     <TableRow>
@@ -355,9 +365,11 @@ function Row({ job, busy, onAct, onDetails }: { job: Job; busy: boolean; onAct: 
                 title: t("torrents.remove.title"),
                 // Only a job of a login has an Arr that sees it.
                 message: live
-                  ? sent
-                    ? t("torrents.remove.running", { service })
-                    : t("torrents.remove.running_by_hand", { service })
+                  ? !service
+                    ? t("torrents.remove.running_unknown")
+                    : sent
+                      ? t("torrents.remove.running", { service })
+                      : t("torrents.remove.running_by_hand", { service })
                   : sent
                     ? t("torrents.remove.finished")
                     : t("torrents.remove.finished_by_hand"),
@@ -425,10 +437,10 @@ function Details({ id, onClose }: { id: string; onClose: () => void }) {
           <SheetDescription>{job ? <Origin job={job} /> : "\u00a0"}</SheetDescription>
         </SheetHeader>
         <div className="min-h-0 flex-1 space-y-6 overflow-y-auto p-4">
-          {details.isError ? (
-            <Failure error={details.error} />
-          ) : !job ? (
-            <Loading />
+          {/* A failed poll keeps what is there, below its failure. */}
+          {details.isError && <Failure error={details.error} />}
+          {!job ? (
+            !details.isError && <Loading />
           ) : (
             <>
               {job.reason && (
