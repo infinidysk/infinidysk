@@ -74,6 +74,9 @@ impl Maintenance {
 pub struct Pointers {
     /// Nonempty folders the walk actually entered, in their configured spelling.
     pub(super) populated: HashSet<PathBuf>,
+    /// A missing target may be an offline directory. Only claims below the
+    /// link need protection, not a file previously at the link itself.
+    pub(super) unresolved: HashSet<PathBuf>,
     /// Ids a pointer names; `true` when one pointer file named only this entry.
     ids: HashMap<ItemId, bool>,
     /// `/content` paths; a file under one is kept. `true` as for `ids`.
@@ -317,9 +320,10 @@ impl Walk<'_> {
                                 path.display()
                             )));
                         }
-                        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                            return Err(failed(e, &path));
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            self.pointers.unresolved.insert(path);
                         }
+                        Err(e) => return Err(failed(e, &path)),
                         _ => {}
                     }
                 }

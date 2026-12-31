@@ -225,6 +225,104 @@ async fn download_in(
     (job, items.split_off(1))
 }
 
+async fn wait_for_discovery(addr: SocketAddr) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, status) = admin(addr, "GET", "/api/v1/arr/status", "").await;
+        if status["instances"][0]["checked_at_ms"].is_i64() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "discovery did not finish");
+    }
+}
+
+#[tokio::test]
+async fn unlinked_cleanup_keeps_claims_below_dangling_links_but_not_at_them() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let lib = root.path().join("lib");
+    let mount = root.path().join("mnt");
+    fs::create_dir_all(lib.join("empty")).unwrap();
+    fs::create_dir_all(mount.join(".ids")).unwrap();
+    symlink(root.path().join("offline"), lib.join("dir")).unwrap();
+    symlink(root.path().join("missing"), lib.join("file.mkv")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/sonarr", listener.local_addr().unwrap());
+    let fake = axum::Router::new().fallback(|req: Request| async move {
+        Json(match req.uri().path() {
+            "/sonarr/api/v3/system/status" => json!({"appName":"Sonarr","version":"4.0",
+                "instanceName":"HolyArrs","packageAuthor":"HolyArrs"}),
+            "/sonarr/api/v3/rootfolder" => json!([{"path":"/tv","accessible":true}]),
+            _ => json!([]),
+        })
+    });
+    tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+    let (addr, server, cancel) = start(root.path(), &[]).await;
+    let (_, view) = admin(addr, "GET", "/api/v1/settings", "").await;
+    let mut settings = view["settings"].clone();
+    let instance = ItemId::new().0;
+    settings["imports"]["library_dirs"] = json!([{ "path": lib, "arr_path": "/tv" }]);
+    settings["health"]["enabled"] = json!(false);
+    settings["arr_instances"] = json!([{
+        "id": instance, "name": "shows", "profile": "holyarrs",
+        "url": url, "api_key": "placeholder-shows"
+    }]);
+    let (code, _) = admin(addr, "PUT", "/api/v1/settings", &settings.to_string()).await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        root.path().join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let (job, files) = download(
+        &db,
+        "old",
+        &[
+            "a.mkv", "b.mkv", "c.mkv", "d.mkv", "e.mkv", "f.mkv", "g.mkv", "h.mkv", "i.mkv",
+        ],
+    )
+    .await;
+    db.delete_history(&[job]).await.unwrap();
+    for item in &files[..5] {
+        symlink(mount.join(item.id.ids_path()), lib.join(&item.name)).unwrap();
+    }
+    // The first two claims are hidden by the same link. One instance was removed.
+    for (item, owner, path) in [
+        (&files[5], instance, "/tv/dir/sub/f.mkv"),
+        (&files[6], ItemId::new().0, "/tv/dir/g.mkv"),
+        (&files[7], instance, "/tv/file.mkv"),
+        (&files[8], instance, "/tv/empty/i.mkv"),
+    ] {
+        db.record_owner(owner, item.id, None, path, None)
+            .await
+            .unwrap();
+    }
+    let due: Vec<_> = files[5..].iter().map(|f| f.id).collect();
+    db.note_unlinked(&due, &due, infinidysk_db::now_ms() - 21 * HOUR_MS, 0)
+        .await
+        .unwrap();
+    wait_for_discovery(addr).await;
+    let report = run(addr, &format!("{JOB}/run"), json!({})).await;
+    assert_eq!(report["outcome"], "finished", "{report}");
+    for item in &files[5..7] {
+        assert!(
+            db.item(item.id).await.unwrap().is_some(),
+            "hidden claim: {report}"
+        );
+    }
+    for item in &files[7..] {
+        assert!(
+            db.item(item.id).await.unwrap().is_none(),
+            "visible parent: {report}"
+        );
+    }
+    assert_eq!(db.unlinked_records().await.unwrap(), []);
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn removes_only_files_no_library_link_points_to() {
     let root = std::env::temp_dir().join(format!("infinidysk-maintenance-{}", ItemId::new()));
@@ -822,14 +920,7 @@ async fn dead_link_cleanup_stops_when_a_peer_is_added_during_the_lookup() {
     tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
     let (code, _) = admin(addr, "PUT", "/api/v1/settings", &settings.to_string()).await;
     assert_eq!(code, "HTTP/1.1 200 OK");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let (_, status) = admin(addr, "GET", "/api/v1/arr/status", "").await;
-        if status["instances"][0]["checked_at_ms"].is_i64() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "discovery did not finish");
-    }
+    wait_for_discovery(addr).await;
     let dry = run(addr, &format!("{DEAD}/run"), json!({"dry_run": true})).await;
     assert_eq!(dry["outcome"], "held", "{dry}");
     let report = run(

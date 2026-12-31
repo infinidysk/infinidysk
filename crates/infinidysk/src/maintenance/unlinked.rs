@@ -131,24 +131,29 @@ impl Maintenance {
                 .map(|r| (r.id, r.first_seen_at))
                 .collect()
         };
-        // For a removed instance each walk must still reach the parent of
-        // its last claim. A mapping alone can hide a skipped directory link.
+        // Both walks must protect claims hidden behind a dangling directory
+        // link. For a removed instance the parent must also be populated.
         let keep = |walk: &super::pointers::Pointers, id, path: &str| {
             if walk.keep(id, path) {
                 return true;
             }
             for claim in claims.get(&id).into_iter().flatten() {
-                if settings
+                let configured = settings
                     .arr_instances
                     .iter()
-                    .any(|a| a.id == claim.instance)
-                {
+                    .any(|a| a.id == claim.instance);
+                if configured && walk.unresolved.is_empty() {
                     continue;
                 }
                 let Ok(Some(local)) = crate::arr::holyarrs::mapped(dirs, &claim.path) else {
                     return true;
                 };
-                if local.parent().is_none_or(|p| !walk.populated.contains(p)) {
+                if local
+                    .ancestors()
+                    .skip(1)
+                    .any(|p| walk.unresolved.contains(p))
+                    || (!configured && local.parent().is_none_or(|p| !walk.populated.contains(p)))
+                {
                     return true;
                 }
             }
