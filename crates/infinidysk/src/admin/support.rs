@@ -107,10 +107,10 @@ reads the kernel answered from its page cache, what the player did, and which th
 memory stall hit. Pressure (PSI) shows that tasks in the cgroup stalled on memory, not
 which ones; swap in use alone does not show a stall.
 
-Privacy: passwords, API keys, provider usernames, credentials in URLs and public IP
-addresses are removed. File paths, release names, host names and private network
-addresses stay, because they are needed to diagnose problems. Review the pack and share
-it only with people you trust.
+Privacy: passwords, API keys, debrid tokens, the usernames of providers and torrent
+logins, credentials in URLs and public IP addresses are removed. File paths, release
+names, host names and private network addresses stay, because they are needed to diagnose
+problems. Review the pack and share it only with people you trust.
 ";
 
 #[derive(Deserialize, ToSchema)]
