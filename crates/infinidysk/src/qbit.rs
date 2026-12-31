@@ -364,14 +364,8 @@ impl Qbit {
             }
             Err(refused) => {
                 self.warn_login(&caller, refused);
-                match refused {
-                    sessions::Refused::Credentials => REFUSED.into_response(),
-                    sessions::Refused::Blocked => (
-                        StatusCode::FORBIDDEN,
-                        "Too many failed logins. Try again later.",
-                    )
-                        .into_response(),
-                }
+                // Not why: unknown names are blocked together, so that tells which exist.
+                REFUSED.into_response()
             }
         }
     }
