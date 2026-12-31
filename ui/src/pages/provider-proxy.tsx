@@ -3,13 +3,13 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Trans, useTranslation } from "react-i18next";
 import { CircleAlert, Loader2, Pencil, PlugZap, TriangleAlert } from "lucide-react";
 import { api, body, HttpError, type Schemas } from "../api/client";
-import { MASK, notAPassword, type Settings } from "../settings";
+import { MASK, notAPassword, type Settings, useSettings } from "../settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { Failure, Field, hasInvalidNumber, Locked, NumberInput, SettingGroup, SettingsPanel, Status, Toggle, useDiscardGuard } from "../ui";
+import { Failure, Field, hasInvalidNumber, Locked, NumberInput, ReadFailure, SettingGroup, SettingsPanel, Status, Toggle, useDiscardGuard } from "../ui";
 
 type Proxy = Schemas["ProviderProxy"];
 type View = Schemas["SettingsView"];
@@ -98,6 +98,8 @@ function ProxyDialog({
 }) {
   const { t } = useTranslation();
   const settings: Settings = view.settings;
+  // The page shows a failed refresh too, but the dialog covers it.
+  const read = useSettings();
   // The revision and proxy the draft started from; a refetch while open does not move them.
   const revision = useRef(view.revision);
   const [base] = useState(() => ({ revision, proxy: view.settings.network.provider_proxy }));
@@ -314,6 +316,7 @@ function ProxyDialog({
                     : t("providers.proxy.test_add_first")}
               </p>
             </div>
+            <ReadFailure query={read} modal />
             {save.isError && !(save.error instanceof HttpError && save.error.path?.startsWith(PATH)) && <Failure error={save.error} />}
             <DialogFooter>
               <Button type="button" variant="outline" onClick={guard.requestClose}>

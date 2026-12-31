@@ -640,7 +640,11 @@ function Now({ live }: { live: Live }) {
         <Status tone={live.reads.length > 0 && !old ? "success" : "muted"}>
           {old ? (
             <span>
-              {t("connection.last_known")} <span className="text-muted-foreground font-normal tabular-nums">{lastTime(at)}</span>
+              <Trans
+                i18nKey="connection.last_known"
+                values={{ time: lastTime(at) }}
+                components={{ time: <span className="text-muted-foreground font-normal tabular-nums" /> }}
+              />
             </span>
           ) : (
             <span>{t("overview.now.title")}</span>

@@ -710,9 +710,8 @@ function RepairBucket() {
   });
   const bucket = on ? jobs.data?.bucket : undefined;
   const transfers = status.data?.transfers;
-  const statusFailed = useReadFailed(status);
-  const jobsFailed = useReadFailed(jobs);
-  if (!statusFailed && !jobsFailed && bucket == null && transfers == null) return null;
+  const failed = useReadFailed([status, jobs]);
+  if (!failed && bucket == null && transfers == null) return null;
   const stored = (objects: Schemas["StoredObjects"]) => t("stats.bucket.objects", { count: objects.objects });
   return (
     <Card
@@ -725,7 +724,7 @@ function RepairBucket() {
       }
     >
       <div className="space-y-4">
-        <ReadFailure query={statusFailed ? status : jobs} />
+        <ReadFailure query={[status, jobs]} />
         {bucket && <BucketUnreadable bucket={bucket} status={status.data} />}
         <Tiles
           flush

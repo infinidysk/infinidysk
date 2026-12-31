@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { ExternalLink, Info, TriangleAlert } from "lucide-react";
 import { Fragment, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -9,7 +9,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Failure, Loading } from "./ui";
+import { Failure, Loading, NotRefreshed, ReadFailure } from "./ui";
 
 const RELEASE_URL = "https://github.com/infinidysk/infinidysk/releases/tag/v";
 const MAX_RELEASES = 3;
@@ -92,6 +92,7 @@ export function ReleaseNotesDialog({
           <Failure error={notes.error} />
         ) : (
           <div className="space-y-6">
+            <NotRefreshed query={notes} modal />
             {notes.data.map((release) => (
               <section key={release.version}>
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -199,12 +200,15 @@ function ReleaseHighlights({ release, breakingOnly = false }: { release: Release
 }
 
 function WhatsNewDialog({
+  query,
   open,
   onOpenChange,
   description,
   releases,
   onAllNotes,
 }: {
+  /** The read that `releases` come from. */
+  query: UseQueryResult<unknown>;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   description: string;
@@ -234,6 +238,7 @@ function WhatsNewDialog({
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         <div className="space-y-6">
+          <NotRefreshed query={query} modal />
           {visible.map((release) => (
             <ReleaseHighlights key={release.version} release={release} />
           ))}
@@ -347,6 +352,7 @@ export function WhatsNew() {
       )}
       {data && (
         <WhatsNewDialog
+          query={query}
           open={open}
           onOpenChange={handleDialogOpenChange}
           description={
@@ -392,13 +398,9 @@ export function WhatsNewReopenDialog({
             <DialogTitle>{t("whats_new.dialog.title")}</DialogTitle>
             <DialogDescription>{t("whats_new.dialog.description_version", { version })}</DialogDescription>
           </DialogHeader>
-          {notes.isPending ? (
-            <Loading />
-          ) : !notes.data ? (
-            <Failure error={notes.error} />
-          ) : (
-            <p className="text-muted-foreground text-sm">{t("whats_new.dialog.no_features")}</p>
-          )}
+          <ReadFailure query={notes} modal />
+          {/* Older notes do not have a newer version, so only a good answer says that there is nothing about it. */}
+          {notes.isPending ? <Loading /> : !notes.error && <p className="text-muted-foreground text-sm">{t("whats_new.dialog.no_features")}</p>}
           <DialogFooter>
             <Button variant="outline" onClick={onAllNotes}>
               {t("whats_new.dialog.all_notes")}
@@ -412,6 +414,7 @@ export function WhatsNewReopenDialog({
 
   return (
     <WhatsNewDialog
+      query={notes}
       open={open}
       onOpenChange={onOpenChange}
       description={t("whats_new.dialog.description_version", { version })}

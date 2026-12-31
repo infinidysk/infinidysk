@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createConnection, PROBE_MS, PROBE_REQUEST_MS, STALE_MS, TICK_MS } from "../src/connection.ts";
+import { createConnection, PROBE_MS, PROBE_REQUEST_MS, STALE_MS, TICK_MS, whenBack } from "../src/connection.ts";
 
 /** A connection on a clock the test moves, and a server that answers or not. */
 function setup() {
@@ -147,4 +147,28 @@ test("asking by hand answers at once, and a sample that arrives meanwhile wins",
   s.server(true);
   await s.c.ask(s.probe);
   assert.equal(s.shown(), 1);
+});
+
+test("the end of an outage is told once, whether a sample or an answer ends it", async () => {
+  const s = setup();
+  let back = 0;
+  const stop = whenBack(s.c, () => (back += 1));
+  await s.run(10_000, true);
+  assert.equal(back, 0);
+  s.server(false);
+  await s.run(2 * PROBE_MS);
+  assert.equal(s.c.get().state, "lost");
+  // The stream is back before any request is.
+  s.c.heard();
+  assert.equal(back, 1);
+  await s.run(2 * PROBE_MS);
+  s.server(true);
+  await s.run(3 * PROBE_MS);
+  assert.equal(s.c.get().state, "polling");
+  assert.equal(back, 2);
+  stop();
+  s.server(false);
+  await s.run(2 * PROBE_MS);
+  s.c.heard();
+  assert.equal(back, 2);
 });

@@ -35,7 +35,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { HttpError, type Schemas } from "./api/client";
-import { useConnection, useExpectedRestart } from "./connection";
+import { useConnection, useExpectedRestart, useOnline } from "./connection";
 import { lastTime } from "./format";
 import type { MessageKey } from "./i18n";
 import { StaleSettings, useSettings } from "./settings";
@@ -100,33 +100,47 @@ export function Failure({ error, className }: { error: Error; className?: string
   );
 }
 
-/** For a button that goes away once its action worked: the focus moves to the page instead of getting lost. */
-export const keepFocus = () =>
+/** The `ref` of a button that can go away while it has the focus. The focus then moves to the page instead of getting lost. */
+export const keepFocus = (button: HTMLElement | null) => () => {
+  if (button !== document.activeElement) return;
   requestAnimationFrame(() => {
     if (document.activeElement === document.body) document.getElementById("main")?.focus({ preventScroll: true });
   });
+};
 
-/** "Try again" for a read that failed. It keeps the focus while it runs, and hands it on when it goes away. */
-export function TryAgain({ query, size = "xs" }: { query: UseQueryResult<unknown>; size?: "xs" | "sm" }) {
+/** One read, or several that fill the same place and share one notice. */
+type Reads = UseQueryResult<unknown> | UseQueryResult<unknown>[];
+const each = (reads: Reads) => (Array.isArray(reads) ? reads : [reads]);
+
+/** "Try again" for reads that failed. It keeps the focus while they run, and hands it on when it goes away. */
+export function TryAgain({ query, size = "xs" }: { query: Reads; size?: "xs" | "sm" }) {
   const { t } = useTranslation();
+  // Since the click, not while anything loads: a read that asks every few seconds would make the button flicker.
+  const [trying, setTrying] = useState(false);
   return (
     <Button
+      ref={keepFocus}
       type="button"
       size={size}
       variant="outline"
-      aria-disabled={query.isFetching || undefined}
+      aria-disabled={trying || undefined}
       className="aria-disabled:opacity-50"
       onClick={() => {
-        if (!query.isFetching) void query.refetch().then(keepFocus);
+        if (trying) return;
+        setTrying(true);
+        // Not one that never ran, because nothing needs it. One that runs already is joined.
+        const wanted = each(query).filter((read) => read.isFetched);
+        void Promise.all(wanted.map((read) => read.refetch({ cancelRefetch: false }))).then(() => setTrying(false));
       }}
     >
-      <RefreshCw /> {t("common.try_again")}
+      {trying ? <Loader2 className="animate-spin" /> : <RefreshCw />} {t("common.try_again")}
     </Button>
   );
 }
 
 type ReadProps = {
-  query: UseQueryResult<unknown>;
+  /** Reads that fill the same place go together: the notice then has the oldest time, and one retry for all of them. */
+  query: Reads;
   /** The first read of a sheet or a dialog, which covers the notice of the page: it also speaks while the server is away. */
   modal?: boolean;
   className?: string;
@@ -136,18 +150,27 @@ type ReadProps = {
  * Whether `ReadFailure` has something to say. A section that hides while it has nothing to show stays then: "nothing"
  * may be an old answer.
  */
-export function useReadFailed(query: UseQueryResult<unknown>, modal = false) {
+export function useReadFailed(query: Reads, modal = false) {
   const { state } = useConnection();
   // The restart that this tab started says so itself.
   const restarting = useExpectedRestart();
-  if (query.data === undefined) return query.error !== null;
-  return !restarting && (state === "lost" ? modal : query.error !== null);
+  return each(query).some(({ data, error }) => {
+    if (data === undefined) return error !== null;
+    return !restarting && (state === "lost" ? modal : error !== null);
+  });
 }
 
-/** For a read that failed: the error where there is no data, or `NotRefreshed` above the data it keeps. */
+/** For reads that failed: the error where there is no data, or `NotRefreshed` above the data they keep. */
 export function ReadFailure({ query, modal, className }: ReadProps) {
-  if (query.data !== undefined) return <NotRefreshed query={query} modal={modal} className={className} />;
-  return query.error && <Failure error={query.error} className={className} />;
+  const missing = new Map(each(query).flatMap(({ data, error }) => (data === undefined && error ? [[error.message, error]] : [])));
+  return (
+    <>
+      {[...missing].map(([message, error]) => (
+        <Failure key={message} error={error} className={className} />
+      ))}
+      <NotRefreshed query={query} modal={modal} className={className} />
+    </>
+  );
 }
 
 /**
@@ -156,24 +179,24 @@ export function ReadFailure({ query, modal, className }: ReadProps) {
  * Put it before anything that depends on the data, such as an empty state.
  */
 export function NotRefreshed({ query, modal, className }: ReadProps) {
-  const { t } = useTranslation();
-  const { state } = useConnection();
-  const failed = useReadFailed(query, modal);
-  const { error, data, dataUpdatedAt } = query;
-  if (!failed || data === undefined) return null;
-  const away = state === "lost" ? (navigator.onLine ? t("connection.lost.title") : t("connection.offline.title")) : undefined;
+  const lost = useConnection().state === "lost";
+  const online = useOnline();
+  const kept = each(query).filter(({ data }) => data !== undefined);
+  const failed = useReadFailed(kept, modal);
+  if (!failed) return null;
+  const old = (lost ? kept : kept.filter((read) => read.error)).reduce((a, b) => (b.dataUpdatedAt < a.dataUpdatedAt ? b : a));
   return (
     <div role="status" className={cn("flex flex-wrap items-center gap-x-3 gap-y-1 text-xs", className)}>
       <p className="flex min-w-0 items-start gap-1.5">
         <TriangleAlert className="text-warning-text mt-px size-3.5 shrink-0" aria-hidden />
         <span className="min-w-0 wrap-anywhere">
-          {/* Server messages are English whatever the UI language; messages built in the browser are translated. */}
           <Trans
-            i18nKey="common.not_refreshed"
-            values={{ time: lastTime(dataUpdatedAt), error: away ?? error?.message }}
+            i18nKey={!lost ? "common.not_refreshed" : online ? "common.not_refreshed_away" : "common.not_refreshed_offline"}
+            values={{ time: lastTime(old.dataUpdatedAt), error: old.error?.message }}
             components={{
               since: <span className="font-medium" />,
-              reason: <span className="text-muted-foreground" lang={!away && error instanceof HttpError && error.server ? "en" : undefined} />,
+              // Server messages are English whatever the UI language; messages built in the browser are translated.
+              reason: <span className="text-muted-foreground" lang={!lost && old.error instanceof HttpError && old.error.server ? "en" : undefined} />,
             }}
           />
         </span>

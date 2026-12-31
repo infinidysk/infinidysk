@@ -95,13 +95,34 @@ export function createConnection(now: () => number = Date.now) {
 /** The one connection of this tab. The app shell feeds it (`useLiveUpdates`). */
 export const connection = createConnection();
 
+const outdated = (state: ConnectionState) => state === "stale" || state === "lost";
+
+/** Runs `run` each time an outage ends, whether a sample or an answer was first. Returns how to stop. */
+export function whenBack(from: ReturnType<typeof createConnection>, run: () => void) {
+  let was = outdated(from.get().state);
+  return from.subscribe(() => {
+    const is = outdated(from.get().state);
+    if (was && !is) run();
+    was = is;
+  });
+}
+
 export const useConnection = () => useSyncExternalStore(connection.subscribe, connection.get);
 
 /** True while live values are from before an outage. Then no rate, live dot, countdown or time left may show. */
-export function useOutdated() {
-  const { state } = useConnection();
-  return state === "stale" || state === "lost";
-}
+export const useOutdated = () => outdated(useConnection().state);
+
+const onlineEvents = ["online", "offline"];
+
+/** Whether this device has a network at all. */
+export const useOnline = () =>
+  useSyncExternalStore(
+    (run) => {
+      for (const event of onlineEvents) window.addEventListener(event, run);
+      return () => onlineEvents.forEach((event) => window.removeEventListener(event, run));
+    },
+    () => navigator.onLine,
+  );
 
 let restarts = 0;
 const restartListeners = new Set<() => void>();

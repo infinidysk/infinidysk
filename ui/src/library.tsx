@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { useEffect, useId, useState } from "react";
 import type { TFunction } from "i18next";
 import { Trans, useTranslation } from "react-i18next";
@@ -224,6 +224,7 @@ export function PreviewDialog({ request, onClose }: { request: PreviewRequest | 
               : t("library.preview.description")}
           </DialogDescription>
         </DialogHeader>
+        <NotRefreshed query={library} modal />
         {start.isError ? (
           <Alert variant="destructive">
             <CircleAlert />
@@ -327,8 +328,10 @@ export function PreviewDialog({ request, onClose }: { request: PreviewRequest | 
   );
 }
 
-function Details({ v, open, onOpenChange }: { v: View; open: boolean; onOpenChange: (open: boolean) => void }) {
+function Details({ library, open, onOpenChange }: { library: UseQueryResult<View>; open: boolean; onOpenChange: (open: boolean) => void }) {
   const { t } = useTranslation();
+  const v = library.data;
+  if (!v) return null;
   const p = v.progress;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -337,6 +340,7 @@ function Details({ v, open, onOpenChange }: { v: View; open: boolean; onOpenChan
           <DialogTitle>{t("library.details.title")}</DialogTitle>
           <DialogDescription>{p.folder ? t("library.details.now_in", { folder: p.folder }) : t("library.details.last_run")}</DialogDescription>
         </DialogHeader>
+        <NotRefreshed query={library} modal />
         <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
           <dt className="text-muted-foreground">{t("library.details.converted")}</dt>
           <dd className="tabular-nums">{num(p.converted)}</dd>
@@ -616,7 +620,7 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
         </section>
       )}
       {failed && <Failure error={failed} />}
-      <Details v={v} open={details} onOpenChange={setDetails} />
+      <Details library={library} open={details} onOpenChange={setDetails} />
     </div>
   );
 }

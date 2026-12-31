@@ -15,7 +15,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { Empty, Failure, Field, InfoTip, Loading, NotRefreshed, PageHeader, Panel, Status, Toggle } from "../ui";
+import { Empty, Failure, Field, InfoTip, Loading, NotRefreshed, PageHeader, Panel, ReadFailure, Status, Toggle } from "../ui";
 import { UpdateMethod, UpdateNotice } from "../update";
 import { ReleaseNotesDialog, WhatsNewReopenDialog } from "../whats-new";
 import { ImportReportDialog } from "./overview";
@@ -216,7 +216,7 @@ function SupportPack() {
           <Toggle
             id="support-traces"
             label={t("system.support.traces")}
-            hint={count > 0 ? t("system.support.traces_kept", { count }) : t("system.support.no_traces")}
+            hint={count > 0 ? t("system.support.traces_kept", { count }) : kept.data && t("system.support.no_traces")}
             checked={traces && count > 0}
             disabled={count === 0}
             onChange={setTraces}
@@ -225,6 +225,7 @@ function SupportPack() {
             <Info className="mt-px size-3.5 shrink-0" />
             {t("system.support.privacy")}
           </p>
+          <ReadFailure query={kept} modal />
           {pack.isError && <Failure error={pack.error} />}
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setOpen(false)}>

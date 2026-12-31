@@ -351,6 +351,8 @@
     "more_actions": "More actions for {{name}}",
     "no_results": "No results found",
     "not_refreshed": "<since>Not updated since {{time}}.</since> <reason>{{error}}</reason>",
+    "not_refreshed_away": "<since>Not updated since {{time}}.</since> <reason>infinidysk is not answering.</reason>",
+    "not_refreshed_offline": "<since>Not updated since {{time}}.</since> <reason>This browser is offline.</reason>",
     "pager": {
       "next": "Next",
       "page": "Page {{page, number}}",
@@ -375,7 +377,7 @@
     "type_to_confirm": "Type <code>{{expected}}</code> to confirm"
   },
   "connection": {
-    "last_known": "Last known",
+    "last_known": "Last known <time>{{time}}</time>",
     "last_update": "Last update {{time}}",
     "lost": {
       "description": "This page shows the last values, from {{time}}. It reconnects by itself. If that takes more than a minute, check that infinidysk is still running.",
@@ -881,7 +883,8 @@
       "menu_local_no_sign_in": "No sign-in on LAN, theme and language",
       "menu_no_sign_in": "No sign-in needed, theme and language",
       "no_sign_in": "No sign-in needed",
-      "sign_out": "Sign out"
+      "sign_out": "Sign out",
+      "sign_out_failed": "Could not sign out. You are still signed in."
     },
     "count": {
       "action_needed_one": "{{count, number}} need action",

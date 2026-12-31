@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { HttpError } from "./api/client";
-import { PROBE_MS, useConnection, useExpectedRestart } from "./connection";
+import { PROBE_MS, useConnection, useExpectedRestart, useOnline } from "./connection";
 import { fixed, lastTime } from "./format";
 import { InfoTip, keepFocus, useTitle } from "./ui";
 
@@ -15,6 +15,7 @@ import { InfoTip, keepFocus, useTitle } from "./ui";
 export function ConnectionNotice({ onRetry }: { onRetry: () => Promise<void> }) {
   const { t } = useTranslation();
   const { state, at } = useConnection();
+  const online = useOnline();
   const restarting = useExpectedRestart();
   const [trying, setTrying] = useState(false);
   const values = { time: lastTime(at) };
@@ -23,10 +24,11 @@ export function ConnectionNotice({ onRetry }: { onRetry: () => Promise<void> }) 
       {state === "lost" && !restarting && (
         <Alert className="mb-6">
           <Unplug className="text-warning-text" />
-          <AlertTitle>{navigator.onLine ? t("connection.lost.title") : t("connection.offline.title")}</AlertTitle>
+          <AlertTitle>{online ? t("connection.lost.title") : t("connection.offline.title")}</AlertTitle>
           <AlertDescription>
-            <p>{navigator.onLine ? t("connection.lost.description", values) : t("connection.offline.description", values)}</p>
+            <p>{online ? t("connection.lost.description", values) : t("connection.offline.description", values)}</p>
             <Button
+              ref={keepFocus}
               size="sm"
               variant="outline"
               // Not `disabled`: the button would lose the focus each time.
@@ -35,10 +37,7 @@ export function ConnectionNotice({ onRetry }: { onRetry: () => Promise<void> }) 
               onClick={() => {
                 if (trying) return;
                 setTrying(true);
-                void onRetry().finally(() => {
-                  setTrying(false);
-                  keepFocus();
-                });
+                void onRetry().finally(() => setTrying(false));
               }}
             >
               {trying ? <Loader2 className="animate-spin" /> : <RefreshCw />}

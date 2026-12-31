@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Component, type ReactNode, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, NavLink, Outlet, useLocation } from "react-router";
@@ -43,7 +43,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, body, HttpError } from "./api/client";
 import { authKey, useAuth, Wordmark } from "./auth";
-import { connection, PROBE_REQUEST_MS, TICK_MS, useConnection } from "./connection";
+import { connection, PROBE_REQUEST_MS, TICK_MS, useConnection, whenBack } from "./connection";
 import { ConnectionNotice, Reconnecting, SlowRefresh } from "./connection-notice";
 import { buildChannel, num, rate } from "./format";
 import { browserLanguage, languages, type MessageKey, setLanguage, storedLanguage } from "./i18n";
@@ -76,7 +76,8 @@ function useLiveUpdates() {
     let dropped = false;
     const refresh = liveRefresh(client);
     // What failed while the server was away loads now, not at its next poll.
-    const loadFailed = () => void client.refetchQueries({ type: "active", predicate: (query) => query.state.status === "error" });
+    const loadFailed = () =>
+      void client.refetchQueries({ type: "active", predicate: ({ state }) => state.status === "error" && state.fetchStatus === "idle" });
     const connect = () => {
       source = new EventSource("/api/v1/events");
       for (const name of ["queue", "history", "health", "resync"]) {
@@ -125,6 +126,8 @@ function useLiveUpdates() {
     connect();
     // The clock starts here, not when the tab opened: nothing was sent before the sign-in.
     connection.heard();
+    // The stream can be back before a request is, and it may never have broken.
+    const stop = whenBack(connection, loadFailed);
     const ticker = window.setInterval(() => connection.tick(probe), TICK_MS);
     again.current = () => {
       source.close();
@@ -133,6 +136,7 @@ function useLiveUpdates() {
       return connection.ask(probe);
     };
     return () => {
+      stop();
       window.clearInterval(ticker);
       source.close();
       window.clearTimeout(retry);
@@ -340,10 +344,15 @@ function Account() {
   const browserTag = storedLanguage() ? browserLanguage() : (i18n.resolvedLanguage ?? "en");
   const browserLanguageName = languages.find((l) => l.tag === browserTag)?.name ?? "English";
   const theme = useTheme();
-  const logout = async () => {
-    await api.POST("/api/v1/auth/logout");
-    await client.invalidateQueries();
-  };
+  const logout = useMutation({
+    mutationFn: () => body(api.POST("/api/v1/auth/logout")),
+    onSuccess: async () => {
+      // Not a refresh: that keeps the old answer when it fails, and with it the app on screen.
+      await client.resetQueries({ queryKey: authKey });
+      client.removeQueries({ type: "inactive" });
+    },
+    onError: (error) => toast.error(t("layout.account.sign_out_failed"), { description: error.message }),
+  });
   return (
     // Not modal: a modal menu marks the rest of the page `aria-hidden` while its links stay focusable (axe
     // `aria-hidden-focus`). Escape and a click outside still close it, and focus returns to the button.
@@ -405,7 +414,7 @@ function Account() {
         {user && (
           <>
             <DropdownMenuSeparator />
-            <DropdownMenuItem onSelect={() => void logout()}>
+            <DropdownMenuItem onSelect={() => logout.mutate()}>
               <LogOut /> {t("layout.account.sign_out")}
             </DropdownMenuItem>
           </>

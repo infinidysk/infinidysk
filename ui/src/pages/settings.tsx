@@ -19,6 +19,7 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import { useAuth } from "../auth";
+import { useOutdated } from "../connection";
 import { num, pct } from "../format";
 import type { MessageKey } from "../i18n";
 import {
@@ -661,8 +662,11 @@ function RestartBanner({ required }: { required: boolean }) {
   const restart = useRestart();
   // Kept fresh by the `live` server-sent event.
   const live = useQuery({ queryKey: ["live"], queryFn: () => body(api.GET("/api/v1/live")), staleTime: Infinity }).data;
-  const reads = live?.reads.length ?? 0;
-  const imports = live?.imports.length ?? 0;
+  const outdated = useOutdated();
+  // Without a current answer nobody knows what a restart would interrupt.
+  const known = live !== undefined && !outdated;
+  const reads = known ? live.reads.length : 0;
+  const imports = known ? live.imports.length : 0;
   const run = () =>
     restart.mutate(undefined, {
       onSuccess: () => {
@@ -692,7 +696,8 @@ function RestartBanner({ required }: { required: boolean }) {
               {/* Whole sentences, each its own message, shown one after another. */}
               {[
                 t("settings.restart.affected"),
-                reads + imports === 0 && t("settings.restart.idle"),
+                !known && t("update.dialog.activity_unknown"),
+                known && reads + imports === 0 && t("settings.restart.idle"),
                 reads > 0 && t("settings.restart.streams", { count: reads }),
                 imports > 0 && t("settings.restart.imports", { count: imports }),
               ]

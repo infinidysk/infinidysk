@@ -12,7 +12,8 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Failure, InfoTip } from "./ui";
+import { useOutdated } from "./connection";
+import { Failure, InfoTip, NotRefreshed } from "./ui";
 
 type View = Schemas["UpdateView"];
 type Job = Schemas["UpdateJob"];
@@ -114,7 +115,8 @@ async function installTaken(before: number, version: string): Promise<boolean> {
 export function UpdateNotice() {
   const { t } = useTranslation();
   const client = useQueryClient();
-  const view = useUpdate().data;
+  const update = useUpdate();
+  const view = update.data;
   const [seen, setSeen] = useState(() => Number(localStorage.getItem(SEEN)) || 0);
   // The download the dialog asks about. Kept after the restart clears `job`, so an error still names it.
   const [target, setTarget] = useState<Job | null>(null);
@@ -259,6 +261,7 @@ export function UpdateNotice() {
         <CircleArrowUp />
         <AlertTitle>{t("update.offer.title", { version })}</AlertTitle>
         <AlertDescription>
+          <NotRefreshed query={update} className="text-foreground" />
           {!can && !job ? (
             <>
               <p lang="en">{view.advice}</p>
@@ -367,7 +370,9 @@ function InstallDialog({
   // Kept fresh by the `live` server-sent event.
   const live = useQuery({ queryKey: ["live"], queryFn: () => body(api.GET("/api/v1/live")), staleTime: Infinity }).data;
   const current = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }).data?.version;
-  const view = useUpdate().data;
+  const update = useUpdate();
+  const view = update.data;
+  const outdated = useOutdated();
   // Only a schema change needs to know where the backup comes from.
   const database = useQuery({
     queryKey: ["database"],
@@ -393,7 +398,7 @@ function InstallDialog({
           <DialogTitle>{t("update.dialog.title", { version })}</DialogTitle>
           <DialogDescription>
             {t("update.dialog.restart")}{" "}
-            {!live
+            {!live || outdated
               ? t("update.dialog.activity_unknown")
               : reads + imports === 0
                 ? t("update.dialog.idle")
@@ -405,6 +410,7 @@ function InstallDialog({
                     .join(" ")}
           </DialogDescription>
         </DialogHeader>
+        <NotRefreshed query={update} modal />
         {job.schema_changed ? (
           <Alert>
             <TriangleAlert className="text-warning-text" />

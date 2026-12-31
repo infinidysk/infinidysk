@@ -1,7 +1,7 @@
 // What the page says when the server is away, and what it must not lose meanwhile.
 
 import type { Page } from "@playwright/test";
-import { type Schemas, api, compact, expect, settled, test } from "./fixtures";
+import { type Schemas, api, compact, expect, openAccountMenu, settled, test } from "./fixtures";
 import { msg } from "./messages";
 import { MAIN } from "./routes";
 
@@ -32,13 +32,23 @@ const notice = (page: Page) => page.getByText(msg("connection.lost.title"), { ex
 const FAULT = "the fixture fails";
 const ID = "00000000-0000-4000-8000-000000000001";
 
-/** Lets a read that worked fail from now on, and makes the page read everything again, as after a lost network. */
+/** Makes the page read everything again, as after a lost network, until `path` answers with `status`. */
+async function readAgain(page: Page, path: string, status: number) {
+  // More than once, because the page joins a request that is on its way already, and that one has the answer from before.
+  await expect(async () => {
+    const read = page.waitForResponse((response) => new URL(response.url()).pathname === path && response.status() === status, { timeout: 2_000 });
+    await page.context().setOffline(true);
+    await page.context().setOffline(false);
+    await read;
+  }).toPass();
+}
+
+/** Lets a read that worked fail from now on. Returns how to let it work again. */
 async function failRefresh(page: Page, path: string) {
-  await page.route((url) => url.pathname === path, (route) => route.fulfill({ status: 500, json: { error: FAULT } }));
-  const read = page.waitForResponse((response) => new URL(response.url()).pathname === path);
-  await page.context().setOffline(true);
-  await page.context().setOffline(false);
-  expect((await read).status()).toBe(500);
+  const at = (url: URL) => url.pathname === path;
+  await page.route(at, (route) => route.fulfill({ status: 500, json: { error: FAULT } }));
+  await readAgain(page, path, 500);
+  return () => page.unroute(at);
 }
 
 test("a server that is away is named, and an edit on the page survives until it is back", async ({ signedIn: page }) => {
@@ -160,12 +170,80 @@ test("the history still follows its filter when the queue above it cannot be rea
   );
   await page.goto(MAIN.queue.path);
   await expect(page.getByText(job("completed").name)).toBeVisible();
-  await failRefresh(page, "/api/v1/queue");
+  const restore = await failRefresh(page, "/api/v1/queue");
   await expect(page.getByText(FAULT)).toBeVisible();
   await page.getByRole("combobox", { name: msg("queue.filter.label") }).click();
   await page.getByRole("option", { name: msg("queue.status.failed") }).click();
   await expect(page.getByText(job("failed").name)).toBeVisible();
   await expect(page.getByText(job("completed").name)).toHaveCount(0);
+
+  // The page has one notice for both reads, and its button asks for both.
+  const restoreHistory = await failRefresh(page, "/api/v1/history");
+  await expect(page.getByText(FAULT)).toHaveCount(1);
+  await restore();
+  await restoreHistory();
+  await page.getByRole("button", { name: msg("common.try_again") }).click();
+  await expect(page.getByText(FAULT)).toHaveCount(0);
+  await expect(page.locator("#main")).toBeFocused();
+});
+
+// Every section that loads again by itself, and what it reads.
+const POLLED: Record<string, string[]> = {
+  "/queue": ["queue", "history", "arr/status"],
+  "/explorer": ["files"],
+  "/health": ["health/action-needed", "health/schedule", "health", "health/par2"],
+  "/stats": ["overview", "health/par2/bucket"],
+  "/system": ["status", "tracing", "traces", "logs"],
+  "/settings/providers": ["providers/status", "provider-usage", "settings"],
+  "/settings/arr": ["arr/status"],
+  "/settings/library": ["library"],
+  "/settings/notifications": ["notifications"],
+  "/settings/performance": ["performance"],
+  "/settings/database": ["database"],
+  "/settings/backups": ["backups", "maintenance"],
+  "/settings/maintenance": ["maintenance"],
+};
+
+test("every section that loads again by itself says when that failed", async ({ signedIn: page, isMobile }) => {
+  test.skip(isMobile, "the desktop project checks the same sections");
+  test.setTimeout(120_000);
+  for (const [path, reads] of Object.entries(POLLED)) {
+    await page.goto(path);
+    await settled(page);
+    for (const read of reads) {
+      const restore = await failRefresh(page, `/api/v1/${read}`);
+      await expect(page.getByText(FAULT).first(), `${path} without ${read}`).toBeVisible();
+      await restore();
+      await readAgain(page, `/api/v1/${read}`, 200);
+      await expect(page.getByText(FAULT), `${path} with ${read} again`).toHaveCount(0);
+    }
+  }
+});
+
+test("signing out leaves nothing on screen when the server goes away, and says when it failed", async ({ signedIn: page }) => {
+  await page.goto(MAIN.overview.path);
+  const overview = page.getByRole("heading", { level: 1, name: msg("overview.title") });
+  await expect(overview).toBeVisible();
+  const signOut = async () => {
+    await openAccountMenu(page);
+    await page.getByRole("menuitem", { name: msg("layout.account.sign_out") }).click();
+  };
+  const at = (path: string) => (url: URL) => url.pathname === path;
+  const away = { status: 502, json: { error: FAULT } };
+
+  await page.route(at("/api/v1/auth/logout"), (route) => route.fulfill(away));
+  await signOut();
+  await expect(page.getByText(msg("layout.account.sign_out_failed"))).toBeVisible();
+  await expect(overview).toBeVisible();
+
+  // The session ends, and the next read finds no server.
+  await page.unrouteAll();
+  await page.reload();
+  await expect(overview).toBeVisible();
+  await page.route(at("/api/v1/auth"), (route) => route.fulfill(away));
+  await signOut();
+  await expect(page.getByText(msg("connection.unreachable.description"))).toBeVisible();
+  await expect(overview).toHaveCount(0);
 });
 
 test("during an outage no rate shows, and a sheet that covers the page notice says it itself", async ({ signedIn: page }) => {

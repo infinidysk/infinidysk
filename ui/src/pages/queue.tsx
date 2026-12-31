@@ -1,4 +1,4 @@
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { CheckCheck, ChevronRight, Download, Info, Loader2, Pause, Play, RotateCcw, Search, Trash2, TriangleAlert, Upload } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
@@ -375,16 +375,13 @@ function AddNzbs() {
 }
 
 /** Finished downloads an Arr will not import for a reason only the user can settle, counted per Arr, and Arr queues too long to read in full. */
-function ArrIssues() {
+function ArrIssues({ status }: { status: UseQueryResult<Schemas["ArrStatus"]> }) {
   const { t } = useTranslation();
   // Overview links here with this hash: open the list, since the Arr's messages are the point of the visit.
   const { hash } = useLocation();
-  const status = useQuery({
-    queryKey: ["arr-status"],
-    queryFn: () => body(api.GET("/api/v1/arr/status")),
-    refetchInterval: 10000,
-  });
-  const all = status.data?.instances ?? [];
+  // Without an answer nobody knows whether an Arr waits for the user.
+  if (!status.data) return status.error && <Failure error={status.error} className="mb-6" />;
+  const all = status.data.instances;
   const instances = all
     .map((i) => ({ name: i.name, downloads: i.queue_issues.flatMap((issue) => (issue.kind === "download" ? [issue] : [])) }))
     .filter((i) => i.downloads.length > 0);
@@ -510,6 +507,7 @@ export function Queue() {
     refetchInterval: filtered ? false : 60_000,
     placeholderData: keepPreviousData,
   });
+  const arrs = useQuery({ queryKey: ["arr-status"], queryFn: () => body(api.GET("/api/v1/arr/status")), refetchInterval: 10_000 });
   const removeJob = useMutation({
     mutationFn: (id: string) => body(api.DELETE("/api/v1/queue/{id}", { params: { path: { id } } })),
     onSettled: () => client.invalidateQueries({ queryKey: ["queue"] }),
@@ -606,8 +604,8 @@ export function Queue() {
         </Alert>
       )}
       {removeError && <Failure error={removeError} className="mb-6" />}
-      <ArrIssues />
-      <NotRefreshed query={queue.isError ? queue : history} className="mb-3" />
+      <ArrIssues status={arrs} />
+      <NotRefreshed query={[queue, history, arrs]} className="mb-3" />
       {error && (!queue.data || !history.data) ? (
         <Failure error={error} />
       ) : !queue.data || !history.data || (blank && !anyHistory.data && !anyHistory.isError) ? (
