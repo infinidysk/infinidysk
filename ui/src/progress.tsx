@@ -27,7 +27,7 @@ export function ProgressBar({ label, percent, idle }: { label: string; percent?:
     >
       {percent === undefined ? (
         <div data-slot="progress-fill" className="bg-primary/30 h-full">
-          {!outdated && <div className="bg-primary h-full w-1/4 motion-safe:animate-(--animate-travel) motion-reduce:hidden" />}
+          {!outdated && <div data-slot="progress-segment" className="bg-primary h-full w-1/4 motion-safe:animate-(--animate-travel) motion-reduce:hidden" />}
         </div>
       ) : (
         <div
@@ -104,6 +104,46 @@ export function JobProgress({
           {children}
         </div>
       )}
+    </div>
+  );
+}
+
+type MeterPart = { id: string; percent: number; className?: string; color?: string; title?: string };
+
+/**
+ * How much of something is used, or a share of a whole. Not progress: it can fall. With `label` it is a meter that a
+ * screen reader reads. Without one the same numbers stand beside it as text, and it is skipped.
+ */
+export function Meter({
+  label,
+  value = 0,
+  parts = [{ id: "value", percent: value }],
+  className,
+}: {
+  label?: string;
+  /** Percent, for one part in the accent color. */
+  value?: number;
+  parts?: MeterPart[];
+  className?: string;
+}) {
+  const total = Math.min(100, parts.reduce((sum, part) => sum + part.percent, 0));
+  return (
+    <div
+      data-slot="meter"
+      {...(label === undefined
+        ? { "aria-hidden": true }
+        : { role: "meter", "aria-label": label, "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(total) })}
+      className={cn("bg-muted flex h-1.5 overflow-hidden rounded-full", className)}
+    >
+      {parts.map((part) => (
+        <div
+          key={part.id}
+          title={part.title}
+          data-slot="meter-part"
+          className={cn("h-full", part.color === undefined && (part.className ?? "bg-primary"))}
+          style={{ width: `${part.percent}%`, background: part.color }}
+        />
+      ))}
     </div>
   );
 }

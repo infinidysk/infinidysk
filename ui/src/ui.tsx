@@ -933,10 +933,15 @@ export function Status({
         className,
       )}
     >
-      <span className={cn("size-2 shrink-0 rounded-full", wrap && (compact ? "mt-1 sm:mt-1.5" : "mt-1.5"), dots[tone])} aria-hidden />
+      <span data-slot="status-dot" className={cn("size-2 shrink-0 rounded-full", wrap && (compact ? "mt-1 sm:mt-1.5" : "mt-1.5"), dots[tone])} aria-hidden />
       {dot ? <span className="sr-only sm:not-sr-only">{children}</span> : wrap ? <span className="min-w-0">{children}</span> : children}
     </span>
   );
+}
+
+/** The color of a series, beside its name in a legend. */
+export function Swatch({ color, className }: { color?: string; className?: string }) {
+  return <span data-slot="swatch" aria-hidden className={cn("size-2 shrink-0 rounded-full", className)} style={{ background: color }} />;
 }
 
 /** Episode tags win over years, so a year in an episode title stays muted; greedy, so the last tag wins. */

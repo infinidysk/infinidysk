@@ -33,14 +33,14 @@ colors:
   border: "oklch(0.91 0.006 260)"
   input: "oklch(0.89 0.006 260)"
   ring: "oklch(0.5 0.19 248)"
-  sidebar: "oklch(0.975 0.003 260)"
-  sidebar-foreground: "oklch(0.3 0.02 260)"
-  sidebar-primary: "oklch(0.5 0.19 248)"
-  sidebar-primary-foreground: "oklch(0.99 0 0)"
-  sidebar-accent: "oklch(0.94 0.006 260)"
-  sidebar-accent-foreground: "oklch(0.2 0.02 260)"
-  sidebar-border: "oklch(0.91 0.006 260)"
-  sidebar-ring: "oklch(0.5 0.19 248)"
+  sidebar: "oklch(0.205 0.036 262)"
+  sidebar-foreground: "oklch(0.86 0.014 262)"
+  sidebar-primary: "oklch(0.7 0.15 248)"
+  sidebar-primary-foreground: "oklch(0.165 0.012 260)"
+  sidebar-accent: "oklch(0.285 0.042 262)"
+  sidebar-accent-foreground: "oklch(0.97 0.004 260)"
+  sidebar-border: "oklch(1 0 0 / 8%)"
+  sidebar-ring: "oklch(0.7 0.15 248)"
   # Dark theme: `.dark` in ui/src/index.css
   primary-dark: "oklch(0.64 0.18 248)"
   primary-foreground-dark: "oklch(0.165 0.012 260)"
@@ -239,7 +239,7 @@ infinidysk's UI is an operator console for a media backend. People open it to ch
 
 The look follows Supabase Studio:
 
-- **Quiet neutrals.** Blue-gray surfaces in both themes. Dark is near-black with the logo background's blue tint (`#070e1c`); light is near-white. The theme follows the OS unless the user picks Light or Dark in the account menu.
+- **Quiet neutrals.** Blue-gray surfaces in both themes. Dark is near-black with the logo background's blue tint (`#070e1c`); light is near-white beside a navy shell, the one part that is dark in both. The theme follows the OS unless the user picks Light or Dark in the account menu.
 - **Structure from lines, not shadows.** 1px borders and rings separate surfaces; elevation is a small tonal step.
 - **One accent.** infinidysk blue (the logo arrow, `#0194f7`) marks the main action, links, focus, selection and work in progress. Everything else is neutral; status colors only report state, and data colors only appear in charts.
 - **Dense and technical.** 14px body text, 12px secondary text, 32px controls (28px in toolbars and tables), compact tables. Technical values (paths, hosts, keys, IDs, versions, logs) are set in Geist Mono; numbers use tabular figures.
@@ -247,7 +247,7 @@ The look follows Supabase Studio:
 
 ## Colors
 
-The palette is the one already implemented in the app; keep it. It comes from the logo: the arrow's blue (`#0194f7`) is `primary`, its green (`#23a336`) is `success`, `chart-playback` sits near its teal (`#139c8f`), and dark surfaces take the logo background's navy tint (`#070e1c`). Neutrals are blue-gray (hue 260) in both themes.
+The palette is the one already implemented in the app; keep it. It comes from the logo: the arrow's blue (`#0194f7`) is `primary`, its green (`#23a336`) is `success`, `chart-playback` sits near its teal (`#139c8f`), and dark surfaces take the logo background's navy tint (`#070e1c`). The shell of the light theme is that navy, lifted off black. Neutrals are blue-gray (hue 260) in both themes.
 
 ### Roles
 
@@ -268,7 +268,14 @@ The palette is the one already implemented in the app; keep it. It comes from th
 | Focus | `ring` | Focus rings (`border-ring` with `ring-ring/50`; the base `outline-ring`) |
 | Status | `success`, `warning`, `destructive`; `success-text`, `warning-text` | Healthy or completed; degraded or needs a look; failed, blocking or destructive. The `-text` pair is for status-colored text |
 | Data | `chart-playback`, `chart-imports`, `stall-*`, backbone hues | Chart series and categories (Data palettes) |
-| Shell | `sidebar`, `sidebar-foreground`, `sidebar-accent`, `sidebar-accent-foreground`, `sidebar-primary`, `sidebar-border`, `sidebar-ring` | Sidebar and mobile top bar |
+| Shell | `sidebar`, `sidebar-foreground`, `sidebar-accent`, `sidebar-accent-foreground`, `sidebar-primary`, `sidebar-border`, `sidebar-ring` | Sidebar and mobile top bar: navy in light, a step darker than the page in dark (Navy shell) |
+
+### Navy shell
+
+- Both shell `<header>`s carry `shell dark` in both themes, so everything on them takes the dark tokens: text, pills, dots, focus rings and native controls. Write shell markup with the normal token classes and no `dark:` variants.
+- `.shell` in `index.css` corrects three of them for the light theme's navy. `muted-foreground` is `oklch(0.76 0.02 262)`, and `primary` and `ring` are `oklch(0.7 0.15 248)`: the dark theme's own miss 4.5:1 on the active row and in the account initial. `muted` is `sidebar-accent`, so a muted fill is navy and not gray.
+- What the shell opens (menus, tooltips) renders outside it and follows the page's theme.
+- Navy is for the shell only. A panel, a header or an empty state on the page never takes it.
 
 ### Accent
 
@@ -338,10 +345,21 @@ WCAG 2 ratios computed from the oklch values (sRGB):
 | `success` | 3.9:1 | 7.7:1 | No; use `success-text`. Icons, dots, borders |
 | `warning` | 2.9:1 | 9.4:1 | No; use `warning-text`. Icons only beside a label in light |
 | `success-text` | 5.5:1 (4.7:1 on its `/15` tint) | 7.7:1 | Yes |
-| `warning-text` | 5.8:1 (5.3:1 on `muted`; on its `/10` tint, 5.0:1 over `sidebar` and 4.6:1 over `sidebar-accent`) | 9.4:1 | Yes |
+| `warning-text` | 5.8:1 (5.3:1 on `muted`) | 9.4:1 | Yes |
 | `destructive` | 4.7:1 (4.0:1 on its `/10` tint) | 6.1:1 (4.8:1 on its `/20` tint) | Yes, except on its own tint in light |
 | `chart-imports`, `chart-playback` on `card` | 4.2:1, 3.4:1 | 6.0:1, 7.8:1 | Chart marks |
 | Stall causes, backbone hues on `card` | 2.4–4.0:1 | 4.6–7.8:1 | Chart marks, always labelled |
+
+On the navy shell of the light theme:
+
+| Element | On `sidebar` | On `sidebar-accent` (active row) |
+|---|---|---|
+| Nav text (`sidebar-foreground/80`; active `sidebar-accent-foreground`) | 7.9:1 | 13.2:1 |
+| `muted-foreground` | 8.4:1 | 6.7:1 |
+| `primary` (wordmark, active icon, focus ring) | 6.8:1 | 5.4:1 |
+| Count pill (`muted-foreground` on `foreground/10`) | 6.5:1 | 5.0:1 |
+| Warning pill (`warning-text` on `warning/10`) | 7.5:1 | 5.9:1 |
+| Account initial (`primary` on `primary/15`) | 5.3:1 | 4.6:1 on the `/60` hover |
 
 Targets: 4.5:1 for text; 3:1 for large text (24px, or 18.7px at weight 700), icons, control borders, focus rings and chart marks. The palette stays as implemented: meet the targets by choosing where each color appears (the "As text" column), not by adding or shifting colors. The exceptions: `success-text` and `warning-text` exist because light `success` and `warning` can't carry text; and for `primary`, light uses a deeper blue than the logo so white labels pass, while dark buttons carry near-black labels because no blue passes both as text on the dark page and under a white label. Filled `primary` hovers at `/90`; lower opacities drop the label below 4.5:1.
 
@@ -403,8 +421,8 @@ Fonts: **Geist Variable** for UI text and **Geist Mono Variable** for technical 
 
 ### App shell
 
-- From `lg` (1024px): a 224px sidebar (`w-56 bg-sidebar border-r`), sticky at full height. It is the page's `<header>`, as the top bar is below `lg`, so the brand, status and version are in a landmark at every width. Top to bottom: the 48px brand row (`border-b px-4`; the wordmark is lowercase `infinidysk` with `dysk` in `text-primary`, as on the docs site), primary nav (scrolls when the window is short), and a footer (`border-t p-2`) with the live status block, the account menu and the version link. On an unreleased build the version link shows the build name (`edge-20261203.1530`) in mono, with an outline badge for its channel (`Edge`, `Nightly`) after the wordmark.
-- Below `lg`: a sticky 48px top bar (`bg-sidebar border-b z-30`) with the brand and a menu button; the menu opens inline below it with the same nav, status, account and version, and scrolls within the viewport.
+- From `lg` (1024px): a 224px sidebar (`shell dark w-56 bg-sidebar border-r`), sticky at full height. It is the page's `<header>`, as the top bar is below `lg`, so the brand, status and version are in a landmark at every width. Top to bottom: the 48px brand row (`border-b px-4`; the wordmark is lowercase `infinidysk` with `dysk` in `text-primary`, as on the docs site), primary nav (scrolls when the window is short), and a footer (`border-t p-2`) with the live status block, the account menu and the version link. On an unreleased build the version link shows the build name (`edge-20261203.1530`) in mono, with an outline badge for its channel (`Edge`, `Nightly`) after the wordmark.
+- Below `lg`: a sticky 48px top bar (`shell dark bg-sidebar border-b z-30`) with the brand and a menu button; the menu opens inline below it with the same nav, status, account and version, and scrolls within the viewport.
 - The live maintenance row shows the job title above a wrapping step label, with a non-shrinking count or percentage at the right. Neither label is truncated.
 - Main column: `mx-auto w-full max-w-6xl px-4 py-6 lg:px-8 lg:py-8`. App-wide banners render at the top of main, for a condition that affects every page: the lost connection first, then a new build and the library conversion; each page renders inside an error boundary keyed by route.
 
@@ -471,7 +489,7 @@ Flat, like Studio: hierarchy comes from tonal steps and 1px lines, not shadows.
 
 | Level | Treatment | Used for |
 |---|---|---|
-| Shell | `sidebar`, a step darker than the page in both themes | Sidebar, mobile top bar |
+| Shell | `sidebar`: navy in light, a step darker than the page in dark | Sidebar, mobile top bar |
 | Page | `background` | Page |
 | Raised | `card` with a 1px `border` (or the primitives' `ring-1 ring-foreground/10`) | Panels, cards, tiles, alerts |
 | Floating | `popover` with the ring; menus and select lists add `shadow-md` | Menus, selects, dialogs, toasts |
@@ -517,6 +535,8 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | Whole server away | `Banner` | `ConnectionNotice`, `Unreachable` (`ui/src/connection-notice.tsx`) |
 | Loading | `ShimmeringLoader`, `Skeleton` | `Loading`, `Skeleton` |
 | Progress of a running job | — | `JobProgress`, or `ProgressBar` where a page has its own headline (`ui/src/progress.tsx`); Long-running jobs |
+| How much of something is used, or a share | — | `Meter` (`ui/src/progress.tsx`), with `parts` for a stacked one |
+| Color of a series in a legend | — | `Swatch` (`ui/src/ui.tsx`) |
 | Empty state | `EmptyStatePresentational` | `Empty` |
 | State label | Badge states, `StatusCode` | `Status`, `CheckStatus` |
 | Metadata tag | `Badge` | `Badge` |
@@ -658,6 +678,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 - Refetches keep the previous data on screen (`placeholderData: keepPreviousData`), also when they fail (Live data), and may dim it (`opacity-80`); never swap back to a skeleton.
 - Spinners (`Loader2 animate-spin`) only in buttons and inline status, never full page.
 - Progress bars come from `ProgressBar`: an `h-1.5 rounded-full bg-muted` track with a `bg-primary` fill and `role="progressbar"`. Never draw one by hand. How a job shows its progress: UI Patterns › Long-running jobs.
+- `Meter` is the same bar for an amount that can also fall: memory, disk, a quota, a share in a table. It takes a `label` and is a `role="meter"`, unless the same numbers stand beside it as text; then it has none and is `aria-hidden`.
 - An unknown amount tints the whole track (`bg-primary/30`) and omits `aria-valuenow`. A quarter of the track travels along it, and hides with reduced motion. A partly filled bar always means an amount: never use one to show mere activity.
 
 ### Icons
@@ -842,7 +863,7 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 - Counters beside nav items show work waiting for the user (jobs in the queue, files that need action). An item can carry a neutral and a needs-action counter side by side (Queue: jobs, then downloads that need you in the Arr).
 - Overview opens with a needs-attention list when something does (files that need action, downloads that need you in an Arr, providers with an open circuit, a paused queue, the mount down): one row per problem with a `Status` and a link to where it is fixed. It renders nothing when all is well, and a neutral row with "Try again" for a check that did not load: no answer is not good news.
 - Overview activity plots average download speed per bucket as bars stacked by workload, Playback at the bottom. The header shows what was downloaded and served, each with its fastest 2 s rate; the legend above the plot gives each workload's total and toggles it. Errors draw in a lane under the bars.
-- The live status block (files open, read rate, connections) links to Overview; the version block links to System, which holds the version card and the support pack. When an update is available it gets a `warning-text` border and an "Update available" line with `CircleArrowUp` in `text-warning-text` (light `warning` is below 3:1 on the sidebar, and an icon needs a label beside it). The link has no `aria-label`: its name is the text it shows, plus an `sr-only` "System".
+- The live status block (files open, read rate, connections) links to Overview; the version block links to System, which holds the version card and the support pack. When an update is available it gets a `warning-text` border and an "Update available" line with `CircleArrowUp` in `text-warning-text` (an icon needs a label beside it). The link has no `aria-label`: its name is the text it shows, plus an `sr-only` "System".
 - Without samples the live status block says "Reconnecting…" and the time of the last update instead of its values (Live data).
 - The live status block puts each value beside its label, or under it whole when it does not fit; a value never breaks mid-phrase.
 - Sub-navigation changes the URL (Supabase NavMenu): settings categories are `/settings/:category`; search and filters worth sharing live in the query string (`/explorer?search=`). Segmented controls only switch view state.
@@ -927,7 +948,7 @@ Imports, repairs, maintenance, conversions, moves, uploads, downloads and tests 
 - A window draws at most about 120 bars, so bars stay at least 2 px wide on a phone: all-time history switches from days to weeks past 120 days.
 - Series and category colors follow Colors › Data palettes; a series keeps its color on every chart (Supabase).
 - Status colors only for series that measure a problem (errors, stalls, missing articles, outages), never for neutral metrics; amber on a neutral metric reads as a problem (Supabase).
-- Categories (stall causes, backbones, rescue reasons) always come with a labelled legend; their colors never carry meaning alone.
+- Categories (stall causes, backbones, rescue reasons) always come with a labelled legend of `Swatch`es; their colors never carry meaning alone.
 - Loading, empty and disabled states fill the plot area at its normal height: a skeleton, "No data for this window", or an overlay with the reason and action (Supabase `ChartContent`).
 - The time window is a segmented control in the section header with an explicit "All".
 
@@ -1138,6 +1159,14 @@ Before shipping: every interactive element is keyboard-focusable; unavailable ac
 - Sizes in rem; the layout holds at 200% zoom; no fixed-height boxes that clip text.
 - Motion stays short (the primitives' 100ms fades and zooms); wrap anything larger in `motion-safe:`. Sheets use a 200ms slide and fade, reduced to a 100ms fade when the user prefers reduced motion. Spinners only for pending work.
 
+**Contrast themes** (Windows, `forced-colors: active`)
+
+- The browser replaces every background and text color with the user's own and drops shadows. A state that only a fill or a shadow shows is lost, so it needs an edge too. The rules are in one block at the end of `ui/src/index.css`, by `data-slot` and ARIA state: a switch, a slider or a bar needs no class of its own.
+- What is on, chosen or focused has the system's `Highlight`: the switch, the chosen segment, the current page, the highlighted menu item, the focus outline. What is not has none.
+- Colors that identify data stay. `Swatch` and `Meter` do that, with an edge in the text color between shades. A plot drawn with backgrounds takes `forced-color-adjust-none` on its container, which must have a background of its own.
+- A transparent border shows. Where it only keeps the size, give it the background's color (`forced-colors:border-[Canvas]`).
+- Check with the browser's emulation, in a dark and a light contrast theme.
+
 **Touch targets**
 
 - At least 24×24px. Extend compact targets with an invisible pseudo-element (`relative after:absolute after:-inset-2`, as `InfoTip` and `Switch` do; Supabase `hit-area`) and keep 8px between neighbours so the areas don't overlap.
@@ -1197,7 +1226,7 @@ Report one finding per issue with `file:line`, the rule (section › heading), a
 - [ ] Tokens here match `ui/src/index.css` in both themes and the data palettes in `pages/traces.tsx` and `pages/providers.tsx`.
 - [ ] No color literals outside `index.css` and those two data palettes: `#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|oklch\(`.
 - [ ] No Tailwind palette colors: `\b(text|bg|border|fill|stroke|ring|outline|from|via|to)-(red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|slate|gray|zinc|neutral|stone)-\d{2,3}\b`.
-- [ ] `dark:` only under `components/ui/`.
+- [ ] `dark:` only under `components/ui/`; the `dark` class only on `<html>` and the two shell headers; navy nowhere but the shell.
 - [ ] Status colors always come with a label or icon; colored text only where Colors › Contrast allows it.
 - [ ] Charts follow Colors › Data palettes; status colors only on problem series; categories labelled.
 
@@ -1240,6 +1269,7 @@ Report one finding per issue with `file:line`, the rule (section › heading), a
 - [ ] Icon-only buttons (`size="icon…"`) and head-less columns labelled.
 - [ ] Custom radio groups take arrow keys; skip link present; disabled controls with a hidden reason stay focusable.
 - [ ] Contrast per Colors › Contrast; touch targets at least 24px.
+- [ ] In a contrast theme, on and off, chosen and not chosen, and the focus are still told apart, and legends keep their colors.
 
 **Responsive**
 

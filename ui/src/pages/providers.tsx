@@ -42,6 +42,7 @@ import {
 } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { api, body, type Schemas } from "../api/client";
+import { Meter } from "../progress";
 import { draftRevision, type Editing, rebased, staleEntry, StaleSettings, useCatalog, usePatchSettings, useSettings } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -605,12 +606,10 @@ function UsageLine({ usage }: { usage: Usage }) {
   return (
     <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
       {usage.cap != null && (
-        <div className="bg-muted h-1.5 w-24 shrink-0 overflow-hidden rounded-full">
-          <div
-            className={cn("h-full rounded-full", usage.exhausted ? "bg-destructive" : share > 0.9 ? "bg-warning" : "bg-primary/70")}
-            style={{ width: `${share * 100}%` }}
-          />
-        </div>
+        <Meter
+          className="w-24 shrink-0"
+          parts={[{ id: "used", percent: share * 100, className: usage.exhausted ? "bg-destructive" : share > 0.9 ? "bg-warning" : "bg-primary/70" }]}
+        />
       )}
       <span className="text-muted-foreground min-w-0 tabular-nums">
         {usage.cap != null

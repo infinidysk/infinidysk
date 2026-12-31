@@ -16,7 +16,8 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { Empty, Failure, Field, InfoTip, Loading, NotRefreshed, PageHeader, Panel, ReadFailure, Status, Toggle } from "../ui";
+import { Meter } from "../progress";
+import { Empty, Failure, Field, InfoTip, Loading, NotRefreshed, PageHeader, Panel, ReadFailure, Status, Swatch, Toggle } from "../ui";
 import { UpdateMethod, UpdateNotice, useUpdate } from "../update";
 import { ReleaseNotesDialog, WhatsNewReopenDialog } from "../whats-new";
 import { ImportReportDialog } from "./overview";
@@ -438,16 +439,7 @@ function Resources({ live }: { live?: Schemas["LiveView"] }) {
             })}
           </span>
         </div>
-        <div
-          className="bg-muted mt-2 h-1.5 overflow-hidden rounded-full"
-          role="progressbar"
-          aria-label={t("system.resources.cpu_use")}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={Math.round(share(r.cpu_cores ?? 0, r.cpu_limit_cores))}
-        >
-          <div className="bg-primary h-full" style={{ width: percent(r.cpu_cores ?? 0, r.cpu_limit_cores) }} />
-        </div>
+        <Meter className="mt-2" label={t("system.resources.cpu_use")} value={share(r.cpu_cores ?? 0, r.cpu_limit_cores)} />
       </Card>
       <Card icon={MemoryStick}>
         <div className="flex items-baseline justify-between gap-3">
@@ -459,24 +451,14 @@ function Resources({ live }: { live?: Schemas["LiveView"] }) {
           </span>
         </div>
         <div className="relative mt-2">
-          <div
-            className="bg-muted flex h-1.5 overflow-hidden rounded-full"
-            role="progressbar"
-            aria-label={t("system.resources.memory_use")}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={Math.round(
-              share(r.memory_process_bytes + r.memory_kernel_cache_bytes, r.memory_limit_bytes),
-            )}
-          >
-            {memory.map((m) => (
-              <div key={m.id} className={cn(m.tone, "h-full")} style={{ width: percent(m.size, r.memory_limit_bytes) }} />
-            ))}
-          </div>
+          <Meter
+            label={t("system.resources.memory_use")}
+            parts={memory.map((m) => ({ id: m.id, percent: share(m.size, r.memory_limit_bytes), className: m.tone }))}
+          />
           {budget > 0 && (
             <div
               aria-hidden
-              className="bg-foreground/60 absolute -top-0.5 h-2.5 w-px"
+              className="bg-foreground/60 absolute -top-0.5 h-2.5 w-px forced-colors:bg-[CanvasText]"
               style={{ left: percent(app + budget, r.memory_limit_bytes) }}
             />
           )}
@@ -484,7 +466,7 @@ function Resources({ live }: { live?: Schemas["LiveView"] }) {
         <div className="text-muted-foreground mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums">
           {memory.map((m) => (
             <span key={m.id} className="flex items-center gap-1.5">
-              <span className={cn(m.tone, "size-2 rounded-full")} aria-hidden />
+              <Swatch className={m.tone} />
               {m.text}
               <InfoTip label={m.about}>{m.hint}</InfoTip>
             </span>
@@ -543,16 +525,7 @@ function DiskCache({ cache: c }: { cache: Schemas["DiskCacheStatus"] }) {
           {t("system.disk.used", { used: bytes(c.used_bytes), capacity: bytes(c.capacity_bytes) })}
         </span>
       </div>
-      <div
-        className="bg-muted mt-2 h-1.5 overflow-hidden rounded-full"
-        role="progressbar"
-        aria-label={t("system.disk.use")}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={Math.round(share(c.used_bytes, c.capacity_bytes))}
-      >
-        <div className="bg-primary h-full" style={{ width: percent(c.used_bytes, c.capacity_bytes) }} />
-      </div>
+      <Meter className="mt-2" label={t("system.disk.use")} value={share(c.used_bytes, c.capacity_bytes)} />
       <div className="text-muted-foreground mt-1.5 space-y-1 text-xs tabular-nums">
         <p>
           {c.free_bytes != null
@@ -706,7 +679,7 @@ function Logs() {
               </li>
               {i + 1 < Math.min(limit, shown.length) && shown[i + 1]?.run !== e.run && (
                 <li className="bg-muted/40 text-muted-foreground flex items-center gap-2 px-3 py-1.5 font-sans">
-                  <span className="bg-primary size-1.5 rounded-full" />
+                  <span data-slot="status-dot" className="bg-primary size-1.5 rounded-full" />
                   <span className="text-foreground font-medium">{t("system.logs.restarted")}</span>
                   {e.run && <time className="tabular-nums">{stamp(e.run)}</time>}
                 </li>
