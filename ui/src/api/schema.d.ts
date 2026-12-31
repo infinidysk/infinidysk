@@ -3750,7 +3750,10 @@ export interface components {
             item: string;
             path: string;
         };
-        /** @description A reconciliation held back for being too large. */
+        /**
+         * @description A reconciliation held back for a person: too many files are gone, or the Arr lists files that
+         *     cannot be seen here.
+         */
         HeldReconcile: {
             /** Format: int64 */
             at_ms: number;

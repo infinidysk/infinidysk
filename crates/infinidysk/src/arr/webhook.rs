@@ -603,9 +603,15 @@ impl Discovery {
                 gone.push((owner, job));
                 continue;
             }
+            // Only the library conversion can restore a record that waits for a rescan.
+            if owner.remap_pending {
+                continue;
+            }
             let lost = match links.at(&owner.path).await? {
-                Pointer::Leads(item) => item != owner.item,
-                // Radarr names what it replaced by the path alone.
+                Pointer::Leads(item) if item == owner.item => false,
+                // Radarr names what it replaced by the path alone. That can be a newer file
+                // which moved on before we got to this event.
+                Pointer::Leads(_) if file.id.is_some() || owner.file_id.is_none() => true,
                 _ if file.id.is_none() => self.is_unlisted(arr, &owner).await?,
                 _ => false,
             };
@@ -676,6 +682,8 @@ impl Discovery {
                 .into_iter()
                 .filter(|(owner, _)| owner.path != previous),
         );
+        // As in `let_go`.
+        records.retain(|(owner, _)| !owner.remap_pending);
         if records.is_empty() {
             return Ok(());
         }

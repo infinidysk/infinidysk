@@ -714,9 +714,18 @@ impl Qbit {
         let job = &taken.job;
         // The app looks for its download in the category it asked for, and would wait for one
         // that is not there or never finishes.
-        if taken.existing && (job.category != category || job.state == TorrentState::Failed) {
-            let reason = "This torrent is already in another category or has failed. Remove it \
-                          there first.";
+        // Its files can go without its folder.
+        let ended = match job.state {
+            TorrentState::Failed => true,
+            TorrentState::Completed if taken.existing => {
+                let files = self.queue.db().torrent_job_files(job.id).await;
+                files.map_err(Refusal::Db)?.is_empty()
+            }
+            _ => false,
+        };
+        if taken.existing && (job.category != category || ended) {
+            let reason = "This torrent is already in another category, has failed or lost its \
+                          files. Remove it there first.";
             let refused = self.torrents.refuse(new, reason.to_owned()).await;
             return Err(refusal(refused));
         }

@@ -559,6 +559,34 @@ async fn a_failed_torrent_is_not_added_again() {
     assert!(kept, "{history:?}");
 }
 
+/// The same with one that finished, when its files were deleted since, with or without the folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_that_lost_its_files_is_not_added_again() {
+    let rig = Rig::new().await;
+    let sid = rig.session(1).await;
+    let pack = Pack::season("Pack", 2, 50_000);
+    rig.fake.hold(&pack, Supply::Cached);
+    let tv = [("category", "tv")];
+    assert_eq!(rig.add_file(&sid, pack.torrent(), &tv).await.body, "Ok.");
+    rig.row(&sid, |row| row["state"] == "stoppedUP").await;
+    let tv_folder = rig.db.item_by_path("/content/tv").await.unwrap().unwrap();
+    let folder = rig.db.children(tv_folder.id).await.unwrap().remove(0);
+    let files = rig.db.children(folder.id).await.unwrap();
+    let last = files.len() - 1;
+    for (n, item) in files.iter().chain([&folder]).enumerate() {
+        rig.db.delete_item(item.id).await.unwrap();
+        let again = rig.add_file(&sid, pack.torrent(), &tv).await;
+        assert_eq!(again.status, StatusCode::OK);
+        let answer = if n < last { "Ok." } else { REFUSED };
+        assert_eq!(again.body, answer, "{n} of {}", files.len());
+    }
+    let history = rig.history().await;
+    let kept = history
+        .iter()
+        .any(|(why, seen)| why.contains("lost its files") && !seen);
+    assert!(kept, "{history:?}");
+}
+
 /// An app that gave up has taken another release already.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_grab_whose_app_hung_up_is_cancelled() {
