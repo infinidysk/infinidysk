@@ -62,7 +62,8 @@ impl Metainfo {
         let (name, files) = info.layout(hash)?;
 
         let tiers = tiers.and_then(Raw::list).into_iter().flatten();
-        let tiers = tiers.filter_map(Raw::list).flatten();
+        // Some files list trackers without tiers, so an entry can be a tracker itself.
+        let tiers = tiers.flat_map(|tier| tier.list().into_iter().flatten().chain([tier]));
         let trackers = announce.into_iter().chain(tiers);
         let (trackers, lost_trackers) = public_trackers(trackers.filter_map(Raw::bytes));
         Ok(Self {
@@ -590,7 +591,8 @@ mod tests {
                         secret("https://a.example/announce?passkey=KEY"),
                     ]),
                     list([secret("udp://B.example:6969/announce"), int(1)]),
-                    text("not a tier"),
+                    secret("udp://c.example:1/KEY"),
+                    secret("udp://c.example:1"),
                     list([secret("HTTPS://A.example/announce")]),
                 ]),
             ),
@@ -606,7 +608,8 @@ mod tests {
         let clean = parsed.sanitized().unwrap();
         let expected = [
             b"d8:announce26:https://a.example/announce13:announce-list".as_slice(),
-            b"ll26:https://a.example/announceel29:udp://b.example:6969/announceee4:info",
+            b"ll26:https://a.example/announceel29:udp://b.example:6969/announcee",
+            b"l17:udp://c.example:1ee4:info",
             &original,
             b"e",
         ]
@@ -620,11 +623,17 @@ mod tests {
         assert!(!format!("{parsed:?}").contains("example"));
 
         let bare = dict([("info", original.clone())]);
-        for (announce, lost) in [("http://t.example/KEY/announce", true), ("", false)] {
-            let input = dict([("announce", secret(announce)), ("info", original.clone())]);
+        let private = secret("http://t.example/KEY/announce");
+        for (key, value, lost) in [
+            ("announce", text(""), false),
+            ("announce", private.clone(), true),
+            ("announce-list", list([list([private.clone()])]), true),
+            ("announce-list", list([private]), true),
+        ] {
+            let input = dict([(key, value), ("info", original.clone())]);
             let parsed = Metainfo::parse(&input).unwrap();
-            assert_eq!(parsed.lost_trackers, lost, "{announce}");
-            assert_eq!(parsed.magnet().lost_trackers, lost, "{announce}");
+            assert_eq!(parsed.lost_trackers, lost, "{key}");
+            assert_eq!(parsed.magnet().lost_trackers, lost, "{key}");
             assert_eq!(parsed.sanitized().as_ref(), Some(&bare));
         }
     }

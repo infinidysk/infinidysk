@@ -121,16 +121,15 @@ mod tests {
         assert_eq!(from_file.torrent(), metainfo.sanitized().as_deref());
         // The link alone no longer shows that its trackers were lost.
         let from_link = Source::from(Magnet {
+            trackers: Vec::new(),
             lost_trackers: true,
             ..metainfo.magnet()
         });
         assert_eq!(from_link.torrent(), None);
 
-        let link = format!(
-            "magnet:?xt=urn:btih:{}&dn=pack&tr=http%3A%2F%2Ft.example%2Fannounce",
-            metainfo.hash
-        );
-        for source in [from_link, from_file] {
+        let bare = format!("magnet:?xt=urn:btih:{}&dn=pack", metainfo.hash);
+        let tracked = format!("{bare}&tr=http%3A%2F%2Ft.example%2Fannounce");
+        for (source, link) in [(from_link, bare), (from_file, tracked)] {
             let bytes = source.encode().unwrap();
             assert_eq!(&bytes[..6], b"IDB\x04\x01\x00");
             assert_eq!(Source::decode(&bytes).unwrap(), source);

@@ -158,28 +158,34 @@ fn public_tracker(url: &str) -> Option<String> {
         (scheme.as_str(), path),
         ("udp" | "http" | "https", "/announce") | ("udp", "" | "/")
     );
-    (plain && is_public_host(&authority)).then(|| format!("{scheme}://{authority}{path}"))
+    let authority = public_authority(&authority).filter(|_| plain)?;
+    Some(format!("{scheme}://{authority}{path}"))
 }
 
-/// Whether `authority` is a plain host with an optional port.
-fn is_public_host(authority: &str) -> bool {
-    let (host_ok, port) = if let Some(rest) = authority.strip_prefix('[') {
-        let Some((host, port)) = rest.split_once(']') else {
-            return false;
-        };
-        (host.parse::<Ipv6Addr>().is_ok(), port)
-    } else {
-        let (host, port) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
-        (
-            host.len() <= 253 && host.split('.').all(is_public_label),
-            port,
-        )
+/// `authority` if it is a plain host with an optional port. The port is written in plain
+/// decimal, as leading zeros could make the link too long to read again.
+fn public_authority(authority: &str) -> Option<String> {
+    // The last colon starts the port, unless it is inside the brackets of an IPv6 address.
+    let colon = authority
+        .rfind(':')
+        .filter(|&at| !authority[at..].contains(']'));
+    let (host, port) = authority.split_at(colon.unwrap_or(authority.len()));
+    let plain = match host.strip_prefix('[') {
+        Some(v6) => v6.strip_suffix(']')?.parse::<Ipv6Addr>().is_ok(),
+        None => host.len() <= 253 && host.split('.').all(is_public_label),
     };
-    let port_ok = port.is_empty()
-        || port.strip_prefix(':').is_some_and(|port| {
-            port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0)
-        });
-    host_ok && port_ok
+    if !plain {
+        return None;
+    }
+    let Some(port) = port.strip_prefix(':') else {
+        return Some(host.to_owned());
+    };
+    let digits = port.bytes().all(|b| b.is_ascii_digit());
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|&port| digits && port > 0)?;
+    Some(format!("{host}:{port}"))
 }
 
 /// Whether one part of a host name is a name. Some trackers hand out personal host names,
@@ -276,6 +282,7 @@ mod tests {
             (" udp://t.example/announce ", "udp://t.example/announce"),
             ("udp://t.example:6969", "udp://t.example:6969"),
             ("UDP://T.example:6969/", "udp://t.example:6969/"),
+            ("udp://t.example:0080", "udp://t.example:80"),
         ] {
             assert_eq!(public_tracker(url).as_deref(), Some(kept), "{url}");
         }
