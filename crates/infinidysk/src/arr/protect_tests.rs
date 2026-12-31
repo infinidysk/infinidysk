@@ -979,8 +979,11 @@ async fn a_file_listed_anew_is_found_by_its_link() {
         assert!(rig.reconcile(arr).await);
         assert!(rig.exists(&one, 1).await);
         assert_eq!(rig.owners(arr, &one).await, [Some(77)]);
-        std::fs::remove_file(library.join("by hand.mkv")).unwrap();
+        // Taken out of the Arr with its files left, it stays as long as they do.
         arr.remove(77);
+        assert!(rig.reconcile(arr).await);
+        assert!(rig.exists(&one, 1).await);
+        std::fs::remove_file(library.join("by hand.mkv")).unwrap();
         assert!(rig.reconcile(arr).await);
         assert!(!rig.exists(&one, 1).await, "nothing leads to it");
         rig.close().await;
@@ -1058,6 +1061,9 @@ async fn a_confirmed_loss_spares_what_the_library_links_to() {
             rig.map_library().await;
             std::fs::remove_file(library.join("new 3.mkv")).unwrap();
             arr.remove(73);
+            // One is not listed any more, but its old link is still there.
+            std::fs::rename(library.join("new 2.mkv"), library.join("2.mkv")).unwrap();
+            arr.remove(72);
             let confirmed = rig.discovery.confirm_held(arr.arr.id, held[0].at_ms);
             assert_eq!(confirmed.await, Ok(Some(1)), "{torrents}");
             assert!(rig.exists(&job, 1).await && rig.exists(&job, 2).await);

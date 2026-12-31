@@ -493,6 +493,13 @@ impl Discovery {
                     .map_err(|e| e.to_string())?;
             linked = Some(view.linked);
         }
+        // A hold looks at that link by itself.
+        if !protects {
+            let gone = missing(&owners, &files, &taken);
+            let (left, unreadable) = self.left_behind(&gone).await?;
+            owners.retain(|o| !left.contains(&o.item));
+            unseen |= unreadable;
+        }
         // Each kind by itself: many hosted files must not make a loss of Usenet files small.
         let hosted = db.hosted_owned(arr.id).await.map_err(|e| e.to_string())?;
         let (hosted, usenet): (Vec<ArrOwner>, Vec<ArrOwner>) =
@@ -622,6 +629,22 @@ impl Discovery {
         view.linked = linked.map(|(i, item)| (item, files[i].clone())).collect();
         view.absent = read.absent.into_iter().map(|i| files[i].clone()).collect();
         Ok((read.unreadable == 0).then_some(view))
+    }
+
+    /// Those of `gone` that the link at their own library path still leads to: an Arr can let go
+    /// of a title and leave its files in the library. Also whether such a path cannot be read.
+    async fn left_behind(&self, gone: &[ArrOwner]) -> Result<(HashSet<ItemId>, bool), String> {
+        let settings = self.config.read().await.settings().clone();
+        let dirs = &settings.imports.library_dirs;
+        let own = |(i, o): (usize, &ArrOwner)| Some((i, library::local(dirs, &o.path)?));
+        let candidates: Vec<_> = gone.iter().enumerate().filter_map(own).collect();
+        if candidates.is_empty() {
+            return Ok(Default::default());
+        }
+        let read = self.read_links(&settings, candidates, true, false).await?;
+        let linked = read.linked.into_iter();
+        let left = linked.filter(|(i, item)| gone[*i].item == *item);
+        Ok((left.map(|(_, item)| item).collect(), read.unreadable > 0))
     }
 
     /// Records the library files that lead to `doubtful` owners, whose own file id and path the
@@ -1142,7 +1165,8 @@ impl Discovery {
         let mut gone = missing(&reviewed, &files, &taken);
         let view = self.view(db, &arr, &files, &gone).await?;
         let View { linked, absent, .. } = view.ok_or("a library link cannot be read now")?;
-        gone.retain(|owner| !linked.contains_key(&owner.item));
+        let (left, _) = self.left_behind(&gone).await?;
+        gone.retain(|o| !linked.contains_key(&o.item) && !left.contains(&o.item));
         let unseen = unrecorded(db, &arr, &absent).await;
         if !gone.is_empty() && unseen.map_err(|e| e.to_string())? {
             return Err(
