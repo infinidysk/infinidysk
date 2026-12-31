@@ -15,6 +15,7 @@ use anyhow::Context as _;
 use axum::extract::Request;
 use infinidysk_core::ItemId;
 use infinidysk_db::Db;
+use infinidysk_debrid::Accounts;
 use infinidysk_health::{
     Arr, Health, Profile, Settings as HealthSettings, UnownedAction, Unverified,
 };
@@ -487,7 +488,7 @@ pub struct DatabaseUnreachable(String);
 /// 8. Wait for the mount task (Linux). It ends when the unmount is done.
 /// 9. Seal tracked read sessions, verify none remains open, and save the last read times
 ///    (clearing the recording marker only when every tracked read ended and saved cleanly),
-///    at most `DRAIN`.
+///    at most `DRAIN`. Then save what reads of hosted files showed, at most `DRAIN`.
 /// 10. Close the provider connections, at most `DRAIN`.
 /// 11. Close the database.
 pub async fn serve(
@@ -609,7 +610,15 @@ pub async fn serve_with_primary(
     let (arr_tx, arr_rx) = watch::channel(arr_instances(&settings.arr_instances));
     let (health_tx, health_rx) = watch::channel(health_settings(&settings.health));
     let (fault_tx, fault_rx) = mpsc::unbounded_channel::<FaultReport>();
-    let vfs = build_vfs(&db, &client, &cache, &tuning, &settings, fault_tx);
+    let vfs = build_vfs(
+        &db,
+        &client,
+        &cache,
+        &tuning,
+        &settings,
+        debrid.accounts(),
+        fault_tx,
+    );
     let pins = crate::pins::Pins::restore(&cache, &vfs, pin_rows).await;
     crate::metrics::warn_memory_budget(&tuning, settings.performance.preset);
     let handoff = Arc::new(crate::handoff::Writer::new(
@@ -925,7 +934,7 @@ pub async fn serve_with_primary(
         queue: Arc::clone(&queue),
         client: Arc::clone(&client),
         debrid,
-        vfs,
+        vfs: Arc::clone(&vfs),
         health,
         repairs,
         live,
@@ -1041,6 +1050,13 @@ pub async fn serve_with_primary(
         saver.finish(DRAIN).await;
     }
     unread_saver.finish(DRAIN, served.is_ok()).await;
+    if tokio::time::timeout(DRAIN, vfs.save_hosted_reads())
+        .await
+        .is_err()
+    {
+        warn!("saving what reads of torrent files showed did not finish in time");
+    }
+    drop(vfs);
     client.close(DRAIN).await;
     db.close().await;
     info!("stopped");
@@ -1341,6 +1357,7 @@ fn build_vfs(
     cache: &Arc<Cache>,
     tuning: &Tuning,
     settings: &Settings,
+    accounts: &Arc<Accounts>,
     fault_tx: mpsc::UnboundedSender<FaultReport>,
 ) -> Arc<Vfs> {
     let vfs = Vfs::new(
@@ -1354,6 +1371,7 @@ fn build_vfs(
     )
     .with_meta_cache_bytes(settings.performance.preset.meta_cache_bytes())
     .with_cache(Arc::clone(cache))
+    .with_accounts(Arc::clone(accounts))
     .with_report(Arc::new(move |id, version, index, fault| {
         // Fails only at shutdown, when nobody records damage anymore.
         let _ = fault_tx.send((id, version, index, fault));

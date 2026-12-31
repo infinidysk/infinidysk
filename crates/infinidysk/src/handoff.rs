@@ -227,6 +227,7 @@ impl Writer {
     }
 
     /// A subtitle's bytes, up to [`MAX_SUBTITLE_BYTES`].
+    #[allow(clippy::significant_drop_tightening)] // The reader ends with the function.
     async fn read(
         &self,
         meta: &FileMeta,

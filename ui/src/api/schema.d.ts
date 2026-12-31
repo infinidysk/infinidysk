@@ -3853,6 +3853,15 @@ export interface components {
              */
             stage_ms?: number | null;
         };
+        LiveHosted: {
+            /**
+             * Format: uuid
+             * @description Its id in the settings.
+             */
+            account: string;
+            /** @description `torbox` or `real_debrid`. */
+            service: string;
+        };
         /** @description A queue job importing now. */
         LiveImport: {
             /**
@@ -3965,6 +3974,7 @@ export interface components {
              */
             handle?: number | null;
             head?: components["schemas"]["LiveHead"] | null;
+            hosted?: components["schemas"]["LiveHosted"] | null;
             /** Format: int64 */
             id: number;
             /** Format: int64 */
@@ -3980,6 +3990,8 @@ export interface components {
             served: number;
             /** Format: int64 */
             size: number;
+            /** @description `usenet` or `torrent`. */
+            source: string;
             /**
              * @description Providers that delivered articles to this read, in the order they first did.
              *     Cache hits and fetches shared with another read are not counted.

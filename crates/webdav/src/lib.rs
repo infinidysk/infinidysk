@@ -754,7 +754,23 @@ fn failed(error: &infinidysk_vfs::Error) -> Response {
         return shutting_down_response();
     }
     tracing::warn!(reason = %error, "webdav request failed");
+    if matches!(error, infinidysk_vfs::Error::Hosted(_)) {
+        return hosted_unavailable(error);
+    }
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+/// A hosted file that cannot be served now. The file stays, so this is never a 404. It
+/// names a time only when asking again then can help.
+fn hosted_unavailable(error: &infinidysk_vfs::Error) -> Response {
+    let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+    if let Some(after) = error.retry_after() {
+        // Whole seconds, and never too early.
+        let seconds = (after.as_secs() + u64::from(after.subsec_nanos() > 0)).max(1);
+        let headers = response.headers_mut();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    response
 }
 
 /// Whether `headers` carry the credentials `auth` asks for.
@@ -1162,7 +1178,7 @@ async fn get(
     // here: they are zero-filled and reported to health.
     let fence = match node {
         Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item) => {
-            vfs.coordinated_fence(item.id)
+            vfs.coordinated_fence(item)
         }
         _ => None,
     };
@@ -1174,7 +1190,10 @@ async fn get(
             Ok(first) => first,
             Err(error) => {
                 tracing::warn!(reason = %error, "webdav read failed before the response started");
-                return shutting_down_response();
+                return match infinidysk_vfs::Error::of_read(error) {
+                    error @ infinidysk_vfs::Error::Hosted(_) => hosted_unavailable(&error),
+                    _ => shutting_down_response(),
+                };
             }
         },
     };
