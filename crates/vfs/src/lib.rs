@@ -9,6 +9,7 @@
 
 mod fence;
 mod hide;
+mod hosted;
 mod live;
 mod reader;
 mod scope;
@@ -27,6 +28,7 @@ use infinidysk_core::{
     BlobId, FileMeta, FilePart, ItemId, ItemKind, Par2Proof, Segment, Segments, Slice, blob,
 };
 use infinidysk_db::{Db, HealthState, Item, QueueEntry};
+use infinidysk_debrid::ReadMode;
 use infinidysk_nntp::Client;
 use infinidysk_stream::{Budget, Cache, Fault, Gaps};
 use uuid::Uuid;
@@ -34,6 +36,7 @@ use uuid::Uuid;
 pub use fence::{
     ArmedWrites, Publication, ReadFence, ReadLease, ReadVersion, RetiredWrites, WriteLease, Writers,
 };
+pub use hosted::{Hosted, Revocations, Revoked};
 pub use reader::{PartsReader, PinLayout, ReadAhead, Reader};
 pub use session::{
     Delivery, FuseOp, FuseOps, Handle, OpInFlight, Origin, PendingOp, PendingRead, ReadStage,
@@ -75,6 +78,9 @@ pub enum Error {
     Blob(#[from] blob::Error),
     #[error("stored data is invalid: {0}")]
     Corrupt(&'static str),
+    /// A debrid account or its file host does not serve a hosted file. The file stays.
+    #[error(transparent)]
+    Hosted(#[from] infinidysk_debrid::Error),
     #[error("server is shutting down")]
     ShuttingDown,
 }
@@ -256,6 +262,8 @@ pub struct Vfs {
     remover: OnceLock<Remover>,
     /// Flagged `lookup`-only fallback for imported `legacy_paths`, cleared once retired.
     legacy_paths: RwLock<Option<Arc<LegacyPaths>>>,
+    /// The debrid accounts that serve hosted files.
+    hosted: Option<hosted::Source>,
 }
 
 /// Deletes a download a client asked to delete, after [`Vfs::remove`]'s own checks: the
@@ -437,6 +445,7 @@ impl Vfs {
             deleted: Arc::default(),
             remover: OnceLock::new(),
             legacy_paths: RwLock::new(None),
+            hosted: None,
         }
     }
 
@@ -567,9 +576,11 @@ impl Vfs {
         self.fences.get(item)
     }
 
-    /// [`Self::read_fence`] when reads coordinate with repairs.
-    pub fn coordinated_fence(&self, item: ItemId) -> Option<ReadFence> {
-        self.coordinates_repairs().then(|| self.fences.get(item))
+    /// [`Self::read_fence`] when reads coordinate with repairs. No repair changes the bytes
+    /// of a hosted file.
+    pub fn coordinated_fence(&self, item: &Item) -> Option<ReadFence> {
+        (item.kind != ItemKind::TorrentFile && self.coordinates_repairs())
+            .then(|| self.fences.get(item.id))
     }
 
     pub fn uses_database(&self, db: &Db) -> bool {
@@ -1015,6 +1026,11 @@ impl Vfs {
                 memory(blob::decode_nzb(&raw)?)
             }
             Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item)
+                if item.kind == ItemKind::TorrentFile =>
+            {
+                self.open_hosted(item, origin).await.map(Some)
+            }
+            Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item)
                 if item.kind != ItemKind::Directory =>
             {
                 let Opening {
@@ -1060,8 +1076,13 @@ impl Vfs {
     }
 
     /// A reader for media analysis: shared cache, minimum read window, no session or
-    /// fault reports, and reads fail instead of zero-filling.
+    /// fault reports, and reads fail instead of zero-filling. A hosted file is probed: it
+    /// is not read ahead either.
     pub async fn open_analysis(&self, item: &Item) -> Result<Reader, Error> {
+        if item.kind == ItemKind::TorrentFile {
+            let (reader, _) = self.hosted_reader(item, ReadMode::Probe).await?;
+            return Ok(Reader::Hosted(Box::new(reader)));
+        }
         let Opening {
             item,
             meta,

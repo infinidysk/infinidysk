@@ -3628,6 +3628,15 @@ export interface components {
              */
             stage_ms?: number | null;
         };
+        LiveHosted: {
+            /**
+             * Format: uuid
+             * @description Its id in the settings.
+             */
+            account: string;
+            /** @description `torbox` or `real_debrid`. */
+            service: string;
+        };
         /** @description A queue job importing now. */
         LiveImport: {
             /**
@@ -3740,6 +3749,7 @@ export interface components {
              */
             handle?: number | null;
             head?: components["schemas"]["LiveHead"] | null;
+            hosted?: components["schemas"]["LiveHosted"] | null;
             /** Format: int64 */
             id: number;
             /** Format: int64 */
@@ -3755,6 +3765,8 @@ export interface components {
             served: number;
             /** Format: int64 */
             size: number;
+            /** @description `usenet` or `torrent`. */
+            source: string;
             /**
              * @description Providers that delivered articles to this read, in the order they first did.
              *     Cache hits and fetches shared with another read are not counted.
@@ -6278,7 +6290,7 @@ export interface components {
         /** @enum {string} */
         StepName: "create_only" | "read_back" | "repeat_create" | "plain_write" | "absent_read";
         /** @enum {string} */
-        Storage: "nzb_file" | "multipart";
+        Storage: "nzb_file" | "multipart" | "torrent_file";
         StoredObjects: {
             /** Format: int64 */
             encoded_bytes: number;
@@ -7673,7 +7685,7 @@ export interface operations {
                 path?: string;
                 /** @description Case-insensitive part of the path (name only outside `/content`). */
                 search?: string;
-                kind?: "directory" | "nzb_file" | "multipart";
+                kind?: "directory" | "nzb_file" | "multipart" | "torrent_file";
                 category?: string;
                 /** @description Health state; hidden files are listed only when asked for. */
                 state?: "unchecked" | "healthy" | "degraded" | "suspect" | "repairing" | "hidden" | "action_needed" | "ignored";

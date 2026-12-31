@@ -14,7 +14,7 @@ use infinidysk_core::trace::{Event, Reply, Trace};
 use infinidysk_core::wait::{Watch, age, now_ns};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 
-use crate::Reader;
+use crate::{Hosted, Reader};
 
 /// Finished traced reads kept for inspection.
 const KEPT_TRACES: usize = 20;
@@ -76,6 +76,8 @@ pub struct Session {
     pub player: Option<String>,
     pub opened_at: SystemTime,
     pub size: u64,
+    /// The account that serves the file; `None` for a Usenet file.
+    pub hosted: Option<Hosted>,
     pub trace: Option<Arc<Trace>>,
     served: AtomicU64,
     pos: AtomicU64,
@@ -650,6 +652,18 @@ impl Sessions {
         size: u64,
         origin: Origin,
     ) -> Option<Guard> {
+        self.start_from(item, path, size, origin, None)
+    }
+
+    /// [`start`](Self::start) for a file that `hosted` may serve.
+    pub(crate) fn start_from(
+        self: &Arc<Self>,
+        item: ItemId,
+        path: String,
+        size: u64,
+        origin: Origin,
+        hosted: Option<Hosted>,
+    ) -> Option<Guard> {
         let mut inner = self.lock();
         if inner.sealed {
             return None;
@@ -670,6 +684,7 @@ impl Sessions {
             player: origin.player,
             opened_at: SystemTime::now(),
             size,
+            hosted,
             trace,
             served: AtomicU64::new(0),
             pos: AtomicU64::new(0),
@@ -904,6 +919,7 @@ impl AsyncSeek for Handle {
 }
 
 #[cfg(test)]
+#[allow(clippy::significant_drop_tightening)] // Readers stay open to the end of a test.
 mod tests {
     use std::io::Cursor;
 

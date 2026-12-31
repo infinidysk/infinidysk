@@ -484,7 +484,7 @@ pub struct DatabaseUnreachable(String);
 /// 8. Wait for the mount task (Linux). It ends when the unmount is done.
 /// 9. Seal tracked read sessions, verify none remains open, and save the last read times
 ///    (clearing the recording marker only when every tracked read ended and saved cleanly),
-///    at most `DRAIN`.
+///    at most `DRAIN`. Then save what reads of hosted files showed, at most `DRAIN`.
 /// 10. Close the provider connections, at most `DRAIN`.
 /// 11. Close the database.
 pub async fn serve(
@@ -906,7 +906,7 @@ pub async fn serve_with_primary(
         config: Arc::clone(&config),
         queue: Arc::clone(&queue),
         client: Arc::clone(&client),
-        vfs,
+        vfs: Arc::clone(&vfs),
         health,
         repairs,
         live,
@@ -1021,6 +1021,13 @@ pub async fn serve_with_primary(
         saver.finish(DRAIN).await;
     }
     unread_saver.finish(DRAIN, served.is_ok()).await;
+    if tokio::time::timeout(DRAIN, vfs.save_hosted_reads())
+        .await
+        .is_err()
+    {
+        warn!("saving what reads of torrent files showed did not finish in time");
+    }
+    drop(vfs);
     client.close(DRAIN).await;
     db.close().await;
     info!("stopped");
