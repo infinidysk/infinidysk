@@ -617,7 +617,7 @@ impl Discovery {
         if candidates.is_empty() {
             return Ok(Some(view));
         }
-        let read = self.read_links(&settings, candidates, true).await?;
+        let read = self.read_links(&settings, candidates, true, false).await?;
         let linked = read.linked.into_iter();
         view.linked = linked.map(|(i, item)| (item, files[i].clone())).collect();
         view.absent = read.absent.into_iter().map(|i| files[i].clone()).collect();
