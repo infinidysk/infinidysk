@@ -32,9 +32,13 @@ use uuid::Uuid;
 
 use crate::config::{self, Preset, Settings};
 
+mod access;
 pub(crate) mod api;
+pub(crate) mod checks;
+pub(crate) mod health_api;
 #[cfg(test)]
 mod tests;
+mod verdict;
 
 /// Replaces the addresses of both services with simulated ones, as
 /// `torbox=http://127.0.0.1:4101,real_debrid=http://127.0.0.1:4102`. For tests with

@@ -86,8 +86,8 @@ pub struct DebridUsage {
 pub struct DebridAccountView {
     pub(super) id: Uuid,
     /// Its name in the settings; empty once removed.
-    name: String,
-    service: DebridService,
+    pub(super) name: String,
+    pub(super) service: DebridService,
     pub(super) state: DebridState,
     /// Why it is not `ready`, for a person.
     pub(super) reason: Option<String>,
@@ -111,9 +111,9 @@ pub struct DebridAccountView {
     /// Files with an open fault, or that the service may no longer hold.
     troubled_files: i64,
     /// When the last complete listing of the account's content ended.
-    listed_at: Option<i64>,
+    pub(super) listed_at: Option<i64>,
     /// When the listing under way began.
-    listing_since: Option<i64>,
+    pub(super) listing_since: Option<i64>,
 }
 
 impl Debrid {

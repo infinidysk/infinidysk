@@ -452,7 +452,7 @@ pub struct DatabaseUnreachable(String);
 /// 6. The queue, restored, with its rules and categories. It does not run yet.
 /// 7. The virtual filesystem and the handoff writer.
 /// 8. The queue worker.
-/// 9. Health checks, then the playback damage recorder.
+/// 9. Health checks, those of hosted files, then the playback damage recorder.
 /// 10. Read recording, then the FUSE mount (Linux, when it is on).
 /// 11. The task that saves read times, then metrics.
 /// 12. The counter of C# STRM key uses, `WebDAV`, the live settings, the admin account,
@@ -667,6 +667,17 @@ pub async fn serve_with_primary(
         let health = Arc::clone(&health);
         spawn_named("health", async move { health.run().await })
     };
+    let checks = Arc::new(debrid::checks::Checks::new(
+        Arc::clone(&debrid),
+        db.clone(),
+        health_tx.subscribe(),
+        {
+            let (queue, sessions) = (Arc::clone(&queue), Arc::clone(vfs.sessions()));
+            move || sessions.has_open() || !queue.active().is_empty()
+        },
+        Arc::clone(&notifications),
+    ));
+    let checks_task = spawn_named("hosted-health", Arc::clone(&checks).run());
     // Playback damage, batched per file so a broken stretch costs one blob rewrite.
     spawn_named(
         "playback-damage",
@@ -934,6 +945,7 @@ pub async fn serve_with_primary(
         queue: Arc::clone(&queue),
         client: Arc::clone(&client),
         debrid,
+        checks,
         vfs: Arc::clone(&vfs),
         health,
         repairs,
@@ -1022,6 +1034,7 @@ pub async fn serve_with_primary(
     pin_task.abort();
     worker.abort();
     debrid_task.abort();
+    checks_task.abort();
     health_task.abort();
     discovery_task.abort();
     cleanup_task.abort();

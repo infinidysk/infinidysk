@@ -64,6 +64,7 @@ pub struct Admin {
     pub queue: Arc<Queue>,
     pub client: Arc<Client>,
     pub debrid: Arc<crate::debrid::Debrid>,
+    pub(crate) checks: Arc<crate::debrid::checks::Checks>,
     pub vfs: Arc<Vfs>,
     pub(crate) pins: crate::pins::Pins,
     pub health: Arc<Health>,
@@ -199,6 +200,10 @@ pub struct Admin {
         crate::debrid::api::get_debrid_accounts,
         crate::debrid::api::post_debrid_test,
         crate::debrid::api::post_debrid_reconnect,
+        crate::debrid::health_api::get_hosted_health,
+        crate::debrid::health_api::get_hosted_files,
+        crate::debrid::health_api::get_hosted_file,
+        crate::debrid::health_api::post_check_access,
         status::get_logs,
         support::post_support_pack,
         traces::get_reads,
@@ -484,6 +489,22 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route(
             "/api/v1/debrid/test",
             post(crate::debrid::api::post_debrid_test),
+        )
+        .route(
+            "/api/v1/health/hosted",
+            get(crate::debrid::health_api::get_hosted_health),
+        )
+        .route(
+            "/api/v1/health/hosted/files",
+            get(crate::debrid::health_api::get_hosted_files),
+        )
+        .route(
+            "/api/v1/files/{id}/hosted",
+            get(crate::debrid::health_api::get_hosted_file),
+        )
+        .route(
+            "/api/v1/files/{id}/check-access",
+            post(crate::debrid::health_api::post_check_access),
         )
         .route("/api/v1/logs", get(status::get_logs))
         .route("/api/v1/support-pack", post(support::post_support_pack))
