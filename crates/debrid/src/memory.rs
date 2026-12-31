@@ -60,11 +60,6 @@ impl Memory {
         self.lock().held
     }
 
-    /// The limit itself, to keep a single request below it.
-    pub(crate) fn limit(&self) -> u64 {
-        self.lock().limit
-    }
-
     /// Up to `bytes`, whatever is free now. For a read that waits, so it goes before every
     /// waiter.
     pub(crate) fn take_some(self: &Arc<Self>, bytes: u64) -> Lease {
@@ -81,7 +76,7 @@ impl Memory {
         (state.queue.is_empty() && state.take(bytes)).then(|| self.lease(bytes))
     }
 
-    /// Waits for `bytes`.
+    /// Waits for `bytes`, or for the whole limit where that is less.
     pub(crate) async fn take(self: &Arc<Self>, bytes: u64) -> Lease {
         let place = Place::new(self);
         loop {
@@ -89,7 +84,8 @@ impl Memory {
             changed.as_mut().enable();
             {
                 let mut state = self.lock();
-                if state.queue.front() == Some(&place.arrival) && state.take(bytes) {
+                let bytes = bytes.min(state.limit);
+                if state.queue.front() == Some(&place.arrival) && bytes > 0 && state.take(bytes) {
                     return self.lease(bytes);
                 }
             }
@@ -211,6 +207,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_new_limit_applies_to_waiters_and_new_requests() {
         let memory = Memory::new(0);
+        assert_eq!(memory.take_some(1).bytes(), 0);
         assert!(timeout(SOON, memory.take(4)).await.is_err());
         let waiter = tokio::spawn({
             let memory = Arc::clone(&memory);
@@ -223,5 +220,7 @@ mod tests {
         assert!(memory.try_take(1).is_none());
         drop(lease);
         assert!(memory.try_take(2).is_some());
+        // A limit below the request is no reason to wait for ever.
+        assert_eq!(memory.take(4).await.bytes(), 2);
     }
 }

@@ -6,7 +6,8 @@
 //!   anything. There is no delete call at all.
 //! - A reader serves only bytes of a response that was checked against the file it was
 //!   opened for, and ends the file only at its real end.
-//! - Tokens and delivery links never appear in an error, a log line or `Debug` output.
+//! - Tokens and delivery links never appear in an error, a log line or `Debug` output. A
+//!   `TorBox` link holds the account's token, so a link is a secret like the token itself.
 
 mod account;
 mod api;
@@ -25,9 +26,8 @@ pub use account::{
     Account, AccountConfig, Accounts, Endpoints, Service, Suspended, UnknownService, Usage,
 };
 pub use error::{Error, Suspension};
-pub use net::Proof;
 pub use reader::{RangeReader, ReadEvent, ReadEvents, ReadLimits, ReadMode};
 pub use remote::{
-    Added, Cursor, FileRef, FileState, InvalidCursor, Lookup, Page, Profile, Remote, RemoteFile,
-    RemoteFileId, RemoteId, RemoteState, match_files,
+    Added, Cursor, FileRef, FileState, InvalidCursor, Lookup, Page, Profile, Proof, Remote,
+    RemoteFile, RemoteFileId, RemoteId, RemoteState, match_files,
 };
