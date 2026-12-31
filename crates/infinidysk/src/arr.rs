@@ -631,7 +631,6 @@ impl Discovery {
             }
             if due {
                 let done = if let Some(pending) = snapshot {
-                    let _writing = db.write_permit().await;
                     let known: Vec<Known> = self.lock().values().cloned().collect();
                     self.send_pending(db, pending, known).await
                 } else {
@@ -650,7 +649,6 @@ impl Discovery {
 
     /// One refresh round; `true` when nothing is left pending.
     async fn refresh(&self, db: &infinidysk_db::Db) -> bool {
-        let _writing = db.write_permit().await;
         let pending = match db.pending_refreshes().await {
             Ok(pending) => pending,
             Err(error) => {
@@ -700,7 +698,10 @@ impl Discovery {
             }
             if !told {
                 done = false;
-            } else if let Err(error) = db.refreshed(&category, generation).await {
+                continue;
+            }
+            let _writing = db.write_permit().await;
+            if let Err(error) = db.refreshed(&category, generation).await {
                 tracing::warn!(reason = %error, "recording an Arr refresh failed");
                 done = false;
             }
