@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use infinidysk_core::{BlobId, FileMeta, ItemId, media};
 use infinidysk_db::{Db, Handoff};
-pub use infinidysk_queue::handoff::MAX_SUBTITLE_BYTES;
 use infinidysk_queue::handoff::{Answer, Placed, fingerprint};
+pub use infinidysk_queue::handoff::{MAX_SUBTITLE_BYTES, is_subtitle};
 use infinidysk_queue::{
     Existing, HandoffContent, HandoffError, HandoffJob, HandoffPlan, HandoffWriter, PlannedFile,
     Written,
@@ -29,8 +29,6 @@ use tracing::{info, warn};
 use crate::config::{ImportStrategy, Settings};
 use crate::confined::{self, Entry, Publish, Root};
 
-/// Release subtitles written beside the STRMs; Arrs import them with the video.
-const SUBTITLES: [&str; 7] = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"];
 /// Anything larger is not one of our STRMs.
 pub const MAX_STRM_BYTES: u64 = 8192;
 /// Progress sampling window for completed STRM directory calls.
@@ -452,11 +450,6 @@ fn keep_or_create(root: &Root, path: &Path, bytes: &[u8], owner: (u32, u32)) -> 
     }
     // It may be from an attempt that ended before its folder was synced.
     root.sync(path).map(|()| true)
-}
-
-pub fn is_subtitle(name: &str) -> bool {
-    name.rsplit_once('.')
-        .is_some_and(|(_, e)| SUBTITLES.iter().any(|s| e.eq_ignore_ascii_case(s)))
 }
 
 /// The STRM name of each video among `paths` (components below the job folder):

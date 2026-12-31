@@ -112,7 +112,7 @@ pub struct Queue {
     /// Serializes claiming jobs, publishing results and removing jobs, so two jobs never
     /// claim the same row or folder, a claim never sees a row whose result is being written,
     /// and a removal never falls between a claim's read and its registration.
-    serial: tokio::sync::Mutex<()>,
+    pub(crate) serial: tokio::sync::Mutex<()>,
     /// Serializes the duplicate check with the insert, so the same NZB sent twice at once
     /// queues once.
     submit: tokio::sync::Mutex<()>,
@@ -180,7 +180,7 @@ impl InspectionSlot<'_> {
         let mut parsed =
             blocking(move || nzb::decompress(&raw).and_then(|xml| nzb::parse(&xml))).await?;
         let job_name = names::job_name(file_name);
-        let rules = Arc::clone(&queue.rules.lock().unwrap_or_else(PoisonError::into_inner));
+        let rules = queue.rules();
         let mut inspector = Inspector::default();
         tokio::time::timeout_at(inspector.deadline(), async {
             for level in 0..=INNER_NZBS {
@@ -595,6 +595,15 @@ impl Queue {
 
     fn count(&self, counter: usize, n: u64) {
         self.counters[counter].fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// The rules imports use now.
+    pub(crate) fn rules(&self) -> Arc<import::Rules> {
+        Arc::clone(&self.rules.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub(crate) fn handoff(&self) -> Option<&Arc<dyn HandoffWriter>> {
+        self.handoff.get()
     }
 
     pub fn db(&self) -> &Db {
@@ -1079,7 +1088,7 @@ impl Queue {
             .ok_or(infinidysk_db::Error::Corrupt("/content is missing"))?;
         let category = names::sanitize(&job.category).unwrap_or_else(|| "default".to_owned());
         let category = self.dir(&content, &category).await?;
-        let Some(dir) = self.free_dir(&category, &job.job_name).await? else {
+        let Some(dir) = self.free_dir(&category, &job.job_name, None).await? else {
             let reason = "Duplicate NZB: the download folder for this NZB already exists.";
             return self.fail(job, started, reason.into()).await;
         };
@@ -1101,7 +1110,7 @@ impl Queue {
             ));
         }
         let written = if let Some(writer) = self.handoff.get() {
-            let rules = Arc::clone(&self.rules.lock().unwrap_or_else(PoisonError::into_inner));
+            let rules = self.rules();
             let kinds = rules.owners.get(&job.category.to_lowercase());
             let request = HandoffJob {
                 job: job.id,
@@ -1241,7 +1250,7 @@ impl Queue {
                 }));
             }
         };
-        let mut rules = Arc::clone(&self.rules.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut rules = self.rules();
         let mut inner: Option<Inner> = None;
         for _ in 0..=INNER_NZBS {
             // Classified once per attempt and per inner NZB, before its import starts. A
@@ -1565,7 +1574,7 @@ impl Queue {
         Ok(())
     }
 
-    async fn dir(&self, parent: &Item, name: &str) -> Result<Item, Error> {
+    pub(crate) async fn dir(&self, parent: &Item, name: &str) -> Result<Item, Error> {
         let item = Item::child(parent, name, ItemKind::Directory)?;
         if let Some(found) = self.db.item_by_path(&item.path).await? {
             return Ok(found);
@@ -1582,10 +1591,16 @@ impl Queue {
     }
 
     /// A not yet existing job directory that no torrent job reserved: `name`, then
-    /// `name (2)` … `name (99)`, compared case-insensitively as Windows clients do.
+    /// `name (2)` … `name (99)`, compared case-insensitively as Windows clients do. A
+    /// torrent job that chooses again may keep the folder `own` it reserved below `parent`.
     // A WARN span so slow-query warnings name the caller even when logs are filtered to warnings.
     #[tracing::instrument(level = "warn", skip_all)]
-    async fn free_dir(&self, parent: &Item, name: &str) -> Result<Option<Item>, Error> {
+    pub(crate) async fn free_dir(
+        &self,
+        parent: &Item,
+        name: &str,
+        own: Option<&str>,
+    ) -> Result<Option<Item>, Error> {
         let handoff = self.handoff.get();
         for n in 1..=MAX_DUPLICATES {
             let name = if n == 1 {
@@ -1593,8 +1608,9 @@ impl Queue {
             } else {
                 format!("{name} ({n})")
             };
+            let is_own = own.is_some_and(|own| fold(own) == fold(&name));
             if self.db.has_child_named(parent.id, &name).await?
-                || self.db.folder_reserved(parent.id, &name).await?
+                || (!is_own && self.db.folder_reserved(parent.id, &name).await?)
             {
                 continue;
             }
@@ -1621,6 +1637,51 @@ struct ImportedFile {
     output: Output,
 }
 
+/// A job directory with what is below it, parents first. Directories whose names differ
+/// only in case are one.
+pub(crate) struct Tree {
+    pub(crate) items: Vec<Item>,
+    /// Places in `items` by folded path.
+    dirs: HashMap<Vec<String>, usize>,
+}
+
+impl Tree {
+    pub(crate) fn new(dir: Item) -> Self {
+        Self {
+            items: vec![dir],
+            dirs: HashMap::new(),
+        }
+    }
+
+    /// Adds a file at `path` below the job directory, with the directories it needs. `None`
+    /// for an empty path.
+    pub(crate) fn add(
+        &mut self,
+        path: &[String],
+        kind: ItemKind,
+    ) -> Result<Option<&mut Item>, infinidysk_db::Error> {
+        let Some((file, parents)) = path.split_last() else {
+            return Ok(None);
+        };
+        let mut parent = 0;
+        for depth in 1..=parents.len() {
+            let key: Vec<String> = parents[..depth].iter().map(|p| fold(p)).collect();
+            parent = if let Some(&at) = self.dirs.get(&key) {
+                at
+            } else {
+                let name = &parents[depth - 1];
+                let item = Item::child(&self.items[parent], name, ItemKind::Directory)?;
+                self.items.push(item);
+                self.dirs.insert(key, self.items.len() - 1);
+                self.items.len() - 1
+            };
+        }
+        let item = Item::child(&self.items[parent], file, kind)?;
+        self.items.push(item);
+        Ok(self.items.last_mut())
+    }
+}
+
 /// The job directory, its subdirectories and files (parents first), metadata blobs and
 /// files; `released` is the posting time in Unix seconds.
 fn tree(
@@ -1630,33 +1691,19 @@ fn tree(
     outputs: Vec<Output>,
 ) -> Result<(Vec<Item>, Blobs, Vec<ImportedFile>), Error> {
     dir.nzb_blob = Some(nzb);
-    let mut items = vec![dir];
-    let mut dirs: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut tree = Tree::new(dir);
     let mut blobs = Vec::with_capacity(outputs.len());
     let mut files = Vec::with_capacity(outputs.len());
     for (index, output) in outputs.into_iter().enumerate() {
-        let Some((file, parents)) = output.path.split_last() else {
-            continue;
-        };
-        let mut parent = 0;
-        for depth in 1..=parents.len() {
-            let key: Vec<String> = parents[..depth].iter().map(|p| fold(p)).collect();
-            parent = if let Some(&at) = dirs.get(&key) {
-                at
-            } else {
-                let item = Item::child(&items[parent], &parents[depth - 1], ItemKind::Directory)?;
-                items.push(item);
-                dirs.insert(key, items.len() - 1);
-                items.len() - 1
-            };
-        }
         let kind = match output.meta {
             infinidysk_core::FileMeta::Nzb(_) => ItemKind::NzbFile,
             infinidysk_core::FileMeta::Multipart(_) | infinidysk_core::FileMeta::Sliced(_) => {
                 ItemKind::Multipart
             }
         };
-        let mut item = Item::child(&items[parent], file, kind)?;
+        let Some(item) = tree.add(&output.path, kind)? else {
+            continue;
+        };
         let id = BlobId::new();
         item.size = Some(output.meta.size());
         item.encrypted = output.meta.encrypted();
@@ -1670,8 +1717,8 @@ fn tree(
             index,
             output,
         });
-        items.push(item);
     }
+    let items = tree.items;
     Ok((items, blobs, files))
 }
 
@@ -1718,7 +1765,7 @@ async fn parse_inner(raw: Vec<u8>) -> Result<(Vec<u8>, nzb::Nzb), String> {
 }
 
 /// Runs CPU-heavy NZB work (hundreds of ms for a large NZB) off the async runtime.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     match tokio::task::spawn_blocking(f).await {
         Ok(value) => value,
         // Cancellation only happens at runtime shutdown.

@@ -10,14 +10,14 @@ use crate::names::{self};
 
 /// A file the rules decide about: one an NZB holds, or one of a torrent. The same rules for
 /// both make a category publish the same files whichever it is.
-pub(crate) trait Member {
+pub(crate) trait Candidate {
     /// Sanitized path components below the job directory, never none.
     fn path(&self) -> &[String];
     fn path_mut(&mut self) -> &mut [String];
     fn size(&self) -> u64;
 }
 
-impl Member for Output {
+impl Candidate for Output {
     fn path(&self) -> &[String] {
         &self.path
     }
@@ -32,7 +32,7 @@ impl Member for Output {
 }
 
 /// Drops files the built-in rules or a `blocklist` glob name, and video samples.
-pub(crate) fn filter<T: Member>(outputs: Vec<T>, blocklist: &[String]) -> Vec<T> {
+pub(crate) fn filter<T: Candidate>(outputs: Vec<T>, blocklist: &[String]) -> Vec<T> {
     let video_size = |o: &T| {
         o.path()
             .last()
@@ -64,7 +64,7 @@ pub(crate) fn filter<T: Member>(outputs: Vec<T>, blocklist: &[String]) -> Vec<T>
 /// Video Arrs cannot import full Blu-ray or DVD discs: they pick a stream, often an extra.
 /// Otherwise a `dropped` missing file stands in for the failure: it may have been the
 /// wanted media under an obfuscated name.
-pub(crate) fn require<T: Member>(
+pub(crate) fn require<T: Candidate>(
     outputs: &[T],
     kinds: &[media::Kind],
     dropped: Option<Error>,
@@ -121,7 +121,7 @@ pub(crate) fn require<T: Member>(
 
 /// Renames obfuscated videos and gives duplicate paths a ` (n)` suffix. Deobfuscates the
 /// whole list before limiting the output, yielding so inspections can time out.
-pub(crate) async fn name<T: Member>(outputs: Vec<T>, release: &str, limit: usize) -> Vec<T> {
+pub(crate) async fn name<T: Candidate>(outputs: Vec<T>, release: &str, limit: usize) -> Vec<T> {
     let mut kept = outputs;
     deobfuscate(&mut kept, release).await;
     let mut taken = HashSet::new();
@@ -151,7 +151,7 @@ pub(crate) async fn name<T: Member>(outputs: Vec<T>, release: &str, limit: usize
 /// nearest folder with a readable name, or the release. Videos with an episode tag, and
 /// their sidecars, keep their names when their folder has videos of different episodes:
 /// one shared name would lose which is which.
-async fn deobfuscate<T: Member>(outputs: &mut [T], release: &str) {
+async fn deobfuscate<T: Candidate>(outputs: &mut [T], release: &str) {
     // Folders that differ only in case are published as one.
     let folder = |dirs: &[String]| fold(&dirs.join("/"));
     let mut episodes: HashMap<String, HashSet<Vec<u16>>> = HashMap::new();

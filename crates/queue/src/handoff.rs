@@ -14,6 +14,14 @@ use sha2::{Digest as _, Sha256};
 /// The largest release subtitle a handoff copies.
 pub const MAX_SUBTITLE_BYTES: u64 = 10_000_000;
 
+/// Release subtitles written beside the STRMs; Arrs import them with the video.
+const SUBTITLES: [&str; 7] = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"];
+
+pub fn is_subtitle(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, e)| SUBTITLES.iter().any(|s| e.eq_ignore_ascii_case(s)))
+}
+
 /// What a [`HandoffWriter`] returns.
 pub type Answer<'a, T, E = String> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 

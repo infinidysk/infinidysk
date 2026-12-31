@@ -40,7 +40,7 @@ use archive::{expand, rar_set, sevenzip_set};
 use articles::join_all;
 use check::{check_articles, media_outputs, ready, verify};
 use layout::layout;
-use outputs::{filter, name, require};
+pub(crate) use outputs::{Candidate, filter, name, require};
 use par2::{proof, read_par2};
 
 pub use inspect::{
