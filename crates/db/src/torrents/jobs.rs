@@ -189,6 +189,17 @@ pub(super) const DUE: &str = select_jobs!(concat!(
     ") ORDER BY COALESCE(retry_at, created_at), id LIMIT $2"
 ));
 
+/// Ended jobs to settle at `$1`. Each half reads its own small index; an `OR` of the two
+/// would read every job.
+pub(super) const UNSETTLED: &str = select_jobs!(concat!(
+    "WHERE id IN (SELECT id FROM torrent_jobs \
+         WHERE intent IS NOT NULL AND state >= 6 AND NOT ",
+    account_held!("account_id"),
+    " UNION ALL SELECT id FROM torrent_jobs WHERE reserved_parent IS NOT NULL AND (state = 8 \
+         OR (state = 7 AND NOT client_visible AND NOT history_visible))) \
+     AND (retry_at IS NULL OR retry_at <= $1) ORDER BY id"
+));
+
 /// Whether a job used remote item `$2` of account `$1`.
 pub(super) const OURS: &str =
     "SELECT EXISTS (SELECT 1 FROM torrent_jobs WHERE account_id = $1 AND remote_id = $2)";
@@ -706,7 +717,10 @@ impl Db {
     /// time does not count as a download that stands still.
     pub async fn restart_torrent_clocks(&self, now: i64) -> Result<(), Error> {
         on!(self, pool => {
-            sqlx::query("UPDATE torrent_jobs SET progress_at = $1 WHERE state = 3 AND NOT paused")
+            sqlx::query(
+                "UPDATE torrent_jobs SET progress_at = $1 \
+                 WHERE state < 6 AND state = 3 AND NOT paused",
+            )
                 .bind(now)
                 .execute(pool)
                 .await?;
@@ -1106,13 +1120,6 @@ impl Db {
     /// cancelled, or failed and is on no list anymore. A search for a change waits with the
     /// account; outputs do not need it.
     pub async fn unsettled_torrents(&self, now: i64) -> Result<Vec<TorrentJob>, Error> {
-        const UNSETTLED: &str = select_jobs!(concat!(
-            "WHERE ((intent IS NOT NULL AND state >= 6 AND NOT ",
-            account_held!("account_id"),
-            ") OR (reserved_parent IS NOT NULL AND (state = 8 \
-                 OR (state = 7 AND NOT client_visible AND NOT history_visible)))) \
-             AND (retry_at IS NULL OR retry_at <= $1) ORDER BY id"
-        ));
         jobs(on!(self, pool => sqlx::query_as(UNSETTLED).bind(now).fetch_all(pool).await?))
     }
 

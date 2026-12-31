@@ -457,6 +457,12 @@ mod tests {
                 "torrent_jobs_hash (info_hash=? AND client_id=?)",
             ),
             (jobs::DUE, "torrent_jobs_active"),
+            (accounts::RESUME, "torrent_jobs_active"),
+            (accounts::ACCOUNT_FILES, "INDEX torrent_files_trouble"),
+            (
+                accounts::ACCOUNT_FILES,
+                "COVERING INDEX torrent_files_remote",
+            ),
             (files::DUE, "torrent_files_due (next_check_at"),
             (
                 files::OF_ACCOUNT,
@@ -483,6 +489,31 @@ mod tests {
                 plan.iter().any(|step| step.3.contains(index)),
                 "{index}: {plan:?}"
             );
+        }
+        // Every delete asks these, and the worker asks for unsettled jobs all the time. Only
+        // the subtree and the two small indexes may be read from end to end.
+        for sql in [
+            crate::arr::CHECK_AUTOMATIC,
+            crate::arr::CHECK_CLIENT,
+            crate::arr::CHECK_CLIENT_EXACT,
+            crate::KEPT_FROM_CLEANUP,
+            jobs::UNSETTLED,
+        ] {
+            let explain = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}"));
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(explain).fetch_all(pool).await.expect("plan");
+            let small = [
+                "SCAN sub",
+                "torrent_jobs_claim",
+                "torrent_jobs_reserved",
+                "CONSTANT ROW",
+            ];
+            for (.., step) in &plan {
+                assert!(
+                    !step.starts_with("SCAN") || small.iter().any(|s| step.contains(s)),
+                    "{step}: {plan:?}"
+                );
+            }
         }
         db.close().await;
         for suffix in ["", "-wal", "-shm"] {
