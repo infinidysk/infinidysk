@@ -156,7 +156,9 @@ const eventHints: Record<NotificationEvent, MessageKey> = {
 };
 
 /** What the same event covers where torrents are used. */
-const torrentHints: Partial<Record<NotificationEvent, MessageKey>> = {
+const torrentHints: Record<NotificationEvent, MessageKey> = {
+  "queue.import.failed": "notifications.event_torrents.queue_import_failed",
+  "queue.import.completed": "notifications.event_torrents.queue_import_completed",
   "health.action_needed": "notifications.event_torrents.health_action_needed",
   "health.recovered": "notifications.event_torrents.health_recovered",
   "provider.unavailable": "notifications.event_torrents.provider_unavailable",
@@ -608,7 +610,7 @@ function DestinationSheet({
                       <Label htmlFor={id}>{t(eventLabels[e])}</Label>
                       <p id={`${id}-hint`} className="text-muted-foreground text-xs">
                         {t(eventHints[e])}
-                        {torrents && torrentHints[e] && ` ${t(torrentHints[e])}`}
+                        {torrents && ` ${t(torrentHints[e])}`}
                       </p>
                     </div>
                   </li>

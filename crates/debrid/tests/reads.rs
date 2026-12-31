@@ -1188,12 +1188,11 @@ async fn a_host_that_asks_for_a_pause_is_left_alone_by_everyone() {
         };
         let target = Target::file(&pack, 0).starting(9 * MB..30 * MB);
         rig.fake.host().fault(target, When::Always, limited);
-        // The first one hears the host's own time. For the others no pause is longer than
-        // ten minutes.
+        // It asks for an hour, and no pause is longer than ten minutes.
         let begun = Instant::now();
         let mut player = play(&rig, &file);
         let first = read_at(&mut player, &pack, 9 * MB, 1).await;
-        let after = Duration::from_hours(1);
+        let after = Duration::from_mins(10);
         assert_eq!(first, Err((0, Error::Throttled { after })), "{code}");
         let sent = rig.fake.host().requests().len();
         for _ in 0..3 {

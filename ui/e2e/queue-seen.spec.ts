@@ -119,11 +119,11 @@ test("the Overview Arr warning opens Queue with the download issues expanded", a
   };
   await page.route("/api/v1/arr/status", (route) => route.fulfill({ json: status }));
   await page.goto(MAIN.overview.path);
-  await page.getByRole("link", { name: msg("overview.attention.arr_issues", { count: 1 }) }).click();
+  await page.getByRole("link", { name: msg("overview.attention.arr_needs_you", { count: 1 }), exact: true }).click();
   await expect(page).toHaveURL(`${MAIN.queue.path}#arr-issues`);
   await expect(page.getByRole("button", { name: msg("queue.issues.downloads") })).toHaveAttribute("aria-expanded", "true");
   await expect(page.getByText(reason, { exact: true })).toBeVisible();
   // It covers torrents too, so their tab tells the same.
   await page.goto("/queue/torrents");
-  await expect(page.getByText(msg("queue.issues.title", { count: 1 }))).toBeVisible();
+  await expect(page.getByText(msg("queue.issues.needs_you", { count: 1 }), { exact: true })).toBeVisible();
 });

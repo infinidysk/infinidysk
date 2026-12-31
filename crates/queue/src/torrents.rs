@@ -41,10 +41,12 @@ use uuid::Uuid;
 
 pub use publish::{Committed, CommittedReader, CommittedStrm, ReadBackError};
 pub use submit::{Input, NewTorrent, SubmitError, Submitted};
+pub use verify::places;
 
 use crate::Queue;
+use crate::service::{ImportReport, UNNAMED};
 use select::{Choice, Policy, choose};
-use submit::Asked;
+use submit::{Asked, Told};
 
 /// Config key holding the pause of all torrent work, `true` or absent.
 const PAUSED_KEY: &str = "torrents.paused";
@@ -89,6 +91,10 @@ struct Timing {
     full: Duration,
     /// The time Real-Debrid wants between two adds.
     between_adds: Duration,
+    /// How long one read before or after publishing may take: a sample, or a whole file that a
+    /// handoff copies.
+    sample: Duration,
+    copy: Duration,
 }
 
 impl Default for Timing {
@@ -104,6 +110,8 @@ impl Default for Timing {
             held: Duration::from_mins(1),
             full: Duration::from_mins(5),
             between_adds: Duration::from_secs(20),
+            sample: Duration::from_mins(2),
+            copy: Duration::from_mins(5),
         }
     }
 }
@@ -274,6 +282,8 @@ pub struct Torrents {
     wake: Notify,
     paused: AtomicBool,
     busy: Busy,
+    /// Submissions by their job, as long as somebody has them.
+    submissions: Mutex<HashMap<JobId, Told>>,
     watched: Mutex<HashMap<JobId, Watched>>,
     /// Media kinds the Arrs owning each lowercased category through a torrent client import.
     owners: Mutex<Arc<HashMap<String, Vec<media::Kind>>>>,
@@ -309,6 +319,7 @@ impl Torrents {
             wake: Notify::new(),
             paused: AtomicBool::new(false),
             busy: Busy::default(),
+            submissions: Mutex::default(),
             watched: Mutex::default(),
             owners: Mutex::default(),
             probes: Semaphore::new(verify::AT_ONCE),
@@ -631,6 +642,12 @@ impl Torrents {
         self.listings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn submissions(&self) -> MutexGuard<'_, HashMap<JobId, Told>> {
+        self.submissions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn watched(&self) -> MutexGuard<'_, HashMap<JobId, Watched>> {
         self.watched.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -755,11 +772,17 @@ impl Torrents {
                 let answer = asked.and_then(Asked::take);
                 tracing::warn!(job = %job.id, %reason, "torrent job failed");
                 // A change without a clear answer stays recorded, and is looked for after this.
-                if matches!(stop, Stop::Lost(_)) && answer.is_none() {
-                    self.db.lose_torrent(&stamp, reason, now).await?;
+                let failed = if matches!(stop, Stop::Lost(_)) && answer.is_none() {
+                    self.db.lose_torrent(&stamp, reason, now).await?
                 } else {
                     let refused = answer.is_some();
-                    self.db.fail_torrent(&stamp, reason, refused, now).await?;
+                    self.db.fail_torrent(&stamp, reason, refused, now).await?
+                };
+                if failed && answer.is_none() {
+                    self.report(
+                        job,
+                        Err("The torrent failed. Its details in Queue say why."),
+                    );
                 }
                 self.watched().remove(&job.id);
                 if let Some(answer) = answer {
@@ -770,6 +793,21 @@ impl Torrents {
             Stop::Db(error) => return Err(error),
         }
         Ok(())
+    }
+
+    /// Tells how a job that was accepted ended. Not once an admin took it off every list.
+    fn report(&self, job: &TorrentJob, result: Result<usize, &'static str>) {
+        if job.history_visible {
+            let named = !submit::is_unnamed(job);
+            self.queue.report(ImportReport {
+                // A retry has a result of its own.
+                id: JobId::new(),
+                name: if named { &job.name } else { UNNAMED },
+                category: &job.category,
+                total_bytes: job.total_bytes,
+                result,
+            });
+        }
     }
 
     /// The service answered about a job that waits for it, so what failed before is over.

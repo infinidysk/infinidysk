@@ -45,12 +45,17 @@ pub struct NewTorrent<'a> {
     pub selection: Option<&'a [u32]>,
 }
 
+/// Whether another submission of a new job's torrent was told yes about it. Locked while the
+/// job's own submission waits for the service.
+pub(super) type Told = Arc<tokio::sync::Mutex<bool>>;
+
 /// An accepted torrent.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Submitted {
     pub job: TorrentJob,
     /// The client had this torrent already, so nothing new was started.
     pub existing: bool,
+    told: Told,
 }
 
 /// Why a torrent was not accepted. The text tells a person what to do.
@@ -168,42 +173,107 @@ impl Torrents {
     /// refusal is the answer and the client can take another release. A job whose outcome is
     /// not known by then is accepted, and any later refusal stays visible as a failure.
     ///
-    /// The same torrent with the same files again returns the job the client has. Never
-    /// starts a download at the service unless `downloads` allows it.
+    /// The same torrent with the same files again returns the job the client has, or the
+    /// refusal when its first submission still waits and ends so. Never starts a download at
+    /// the service unless `downloads` allows it.
     pub async fn submit(self: &Arc<Self>, new: NewTorrent<'_>) -> Result<Submitted, SubmitError> {
         let parsed = read(new.input).await?;
         let id = JobId::new();
         // The worker must not take the job before this call did.
         let working = self.busy.take_new(id);
-        let job = match self.db.submit_torrent(&parsed.job(id, &new)).await? {
-            TorrentSubmission::Created(job) => job,
-            TorrentSubmission::Existing(job) => {
-                return Ok(Submitted {
-                    job,
-                    existing: true,
-                });
-            }
-            TorrentSubmission::Conflict(job) => {
-                let reason = "This torrent is in the list already, with other files or on \
-                              another account. Remove it there first.";
-                tracing::warn!(job = %job.id, %reason, "torrent refused");
-                return Err(SubmitError::Conflict(reason));
+        let told = Told::default();
+        // Free when this call ends, however that is.
+        let _waiting = Arc::clone(&told).lock_owned().await;
+        {
+            let mut open = self.submissions();
+            // Those that nobody has any more.
+            open.retain(|_, told| Arc::strong_count(told) > 1);
+            open.insert(id, Arc::clone(&told));
+        }
+        let job = loop {
+            let writing = self.db.write_permit().await;
+            let stored = self.db.submit_torrent(&parsed.job(id, &new)).await?;
+            drop(writing);
+            match stored {
+                TorrentSubmission::Created(job) => break job,
+                TorrentSubmission::Existing(job) => {
+                    if let Some(same) = self.same(job).await? {
+                        return Ok(same);
+                    }
+                }
+                TorrentSubmission::Conflict(job) => {
+                    let reason = "This torrent is in the list already, with other files or on \
+                                  another account. Remove it there first.";
+                    tracing::warn!(job = %job.id, %reason, "torrent refused");
+                    return Err(SubmitError::Conflict(reason));
+                }
             }
         };
         if let Some(reason) = self.policy(&new, &job, parsed.layout.as_ref()).await {
             tracing::warn!(job = %id, %reason, "torrent refused");
+            let _writing = self.db.write_permit().await;
             self.db
                 .fail_torrent(&job.stamp(), &reason, true, now_ms())
                 .await?;
             return Err(SubmitError::Refused { job: id, reason });
         }
-        if self.is_paused() {
-            return Ok(Submitted {
-                job,
-                existing: false,
+        let job = if self.is_paused() {
+            job
+        } else {
+            self.admit(job, parsed.layout, working).await?
+        };
+        Ok(Submitted {
+            job,
+            existing: false,
+            told,
+        })
+    }
+
+    /// Answers for a torrent that is `job` already. While the submission of that job waits for
+    /// the service, so does this one, or its client would be told yes about a torrent that is
+    /// refused a moment later. `None` when the job is no longer offered after that.
+    async fn same(&self, job: TorrentJob) -> Result<Option<Submitted>, SubmitError> {
+        let open = self.submissions().get(&job.id).cloned();
+        let told = open.unwrap_or_default();
+        let mut yes = told.lock().await;
+        let Some(job) = self.db.torrent_job(job.id).await? else {
+            return Ok(None);
+        };
+        if job.is_refused() {
+            let reason = job.last_error.unwrap_or_default();
+            return Err(SubmitError::Refused {
+                job: job.id,
+                reason,
             });
         }
-        self.admit(job, parsed.layout, working).await
+        if !job.client_visible {
+            return Ok(None);
+        }
+        *yes = true;
+        drop(yes);
+        Ok(Some(Submitted {
+            job,
+            existing: true,
+            told,
+        }))
+    }
+
+    /// Takes a new job back whose client did not wait for the answer. Returns whether it did:
+    /// not once another submission of the same torrent was told yes.
+    pub async fn take_back(
+        &self,
+        client: Uuid,
+        new: &Submitted,
+    ) -> Result<bool, infinidysk_db::Error> {
+        // Another submission waits for this, and then finds no job and makes its own.
+        let told = new.told.lock().await;
+        if new.existing || *told {
+            return Ok(false);
+        }
+        let _writing = self.db.write_permit().await;
+        let gone = self.detach(client, &[new.job.id]).await?;
+        drop(told);
+        Ok(!gone.is_empty())
     }
 
     /// Refuses a torrent for a `reason` of its client, and keeps it in the history with it.
@@ -224,11 +294,9 @@ impl Torrents {
 
     /// Why debrid account `id` gets no torrents now; `None` when it does, or is about to be
     /// checked.
-    pub fn account_fault(&self, id: Uuid) -> Option<String> {
+    fn account_fault(&self, id: Uuid) -> Option<String> {
         let Some(account) = self.accounts.get(id) else {
-            return Some(
-                "The debrid account of this download client is not in the settings.".to_owned(),
-            );
+            return Some("The chosen debrid account is not in the settings.".to_owned());
         };
         match account.suspension() {
             // Checked in a moment, and the job can wait for that.
@@ -272,7 +340,7 @@ impl Torrents {
         job: TorrentJob,
         layout: Option<Manifest>,
         working: Working,
-    ) -> Result<Submitted, SubmitError> {
+    ) -> Result<TorrentJob, SubmitError> {
         let (answer, mut outcome) = oneshot::channel();
         let asked = Arc::new(Asked(Mutex::new(Some(answer))));
         let id = job.id;
@@ -310,11 +378,7 @@ impl Torrents {
             return Err(SubmitError::Refused { job: id, reason });
         }
         let job = self.db.torrent_job(id).await?;
-        let job = job.ok_or(infinidysk_db::Error::Corrupt("a new torrent job is gone"))?;
-        Ok(Submitted {
-            job,
-            existing: false,
-        })
+        Ok(job.ok_or(infinidysk_db::Error::Corrupt("a new torrent job is gone"))?)
     }
 
     /// Drives a new job. While the submission waits, tries again as soon as the job is due.

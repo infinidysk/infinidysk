@@ -218,6 +218,23 @@ test("a failed poll keeps the list, and a failed search keeps the box", async ({
   await expect.poll(() => failed, { timeout: 10_000 }).toBeGreaterThan(0);
   await expect(page.getByRole("alert")).toContainText("placeholder-failure");
   await expect(row(page, "slow")).toBeVisible();
+  // The details keep what they showed too.
+  const { id } = (await jobs(page, "active"))[0]!;
+  await row(page, "slow").getByRole("button", { name: msg("common.more_actions", { name: "slow" }) }).click();
+  await page.getByRole("menuitem", { name: msg("torrents.action.details") }).click();
+  const sheet = page.getByRole("dialog", { name: "slow" });
+  await expect(sheet.getByText(id)).toBeVisible();
+  await page.route(`/api/v1/torrents/${id}`, (route) => route.fulfill({ status: 500, json: { error: "placeholder-details" } }));
+  await expect(sheet.getByRole("alert")).toContainText("placeholder-details", { timeout: 10_000 });
+  await expect(sheet.getByText(id)).toBeVisible();
+  await page.keyboard.press("Escape");
+  // The error of an action goes when the next one starts.
+  await page.route(`/api/v1/torrents/${id}/pause`, (route) => route.fulfill({ status: 500, json: { error: "placeholder-action" } }));
+  await row(page, "slow").getByRole("button", { name: msg("queue.action.pause") }).click();
+  await expect(page.getByText("placeholder-action")).toBeVisible();
+  await page.getByRole("button", { name: msg("torrents.pause_all") }).click();
+  await expect(page.getByText(msg("torrents.paused.title"), { exact: true })).toBeVisible();
+  await expect(page.getByText("placeholder-action")).toHaveCount(0);
   const search = page.getByRole("textbox", { name: msg("queue.search") });
   await search.fill("slo");
   await expect(page.getByRole("alert")).toContainText("placeholder-failure");
@@ -321,7 +338,8 @@ test("a running torrent shows its progress, and only its own pause holds it", as
   await row(page, "slow").getByRole("button", { name: msg("common.more_actions", { name: "slow" }) }).click();
   await page.getByRole("menuitem", { name: msg("queue.action.remove") }).click();
   const confirm = page.getByRole("alertdialog", { name: msg("torrents.remove.title") });
-  await expect(confirm).toContainText(msg("torrents.remove.running", { service: "TorBox" }));
+  // It was added by hand, so there is no Arr to speak of.
+  await expect(confirm).toContainText(msg("torrents.remove.running_by_hand", { service: "TorBox" }));
   await confirm.getByRole("button", { name: msg("queue.action.remove") }).click();
   await expect(page.getByText(msg("torrents.empty.title"))).toBeVisible();
   expect(await jobs(page, "active")).toEqual([]);
@@ -411,7 +429,7 @@ test("an install without Usenet counts what comes from debrid, apart from provid
   const arr = { id: ACCOUNT, name: "Arr", clients: [], torrent_clients: [], warnings: [], queue_issues: [issue] };
   await page.route("/api/v1/arr/status", (route) => route.fulfill({ json: { categories: [], instances: [arr] } satisfies Schemas["ArrStatus"] }));
   await page.goto(MAIN.overview.path);
-  await page.getByRole("link", { name: msg("overview.attention.arr_issues", { count: 1 }) }).click();
+  await page.getByRole("link", { name: msg("overview.attention.arr_needs_you", { count: 1 }), exact: true }).click();
   await expect(page).toHaveURL(`${PATH}#arr-issues`);
   await expect(page.getByRole("button", { name: msg("queue.issues.downloads") })).toHaveAttribute("aria-expanded", "true");
 

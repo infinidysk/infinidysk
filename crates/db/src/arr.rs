@@ -566,33 +566,31 @@ impl Db {
         Ok(cleared > 0)
     }
 
-    /// Moves the file of Arr `instance` from `previous` to `path`. A `file_id` matches its
-    /// owner, or else an owner at `previous` whose file id was cleared. That owner keeps no
-    /// file id: only a lookup that checks the Arr's import history may give it the new one,
-    /// since another download may have imported the file now at its path.
-    pub async fn rename_owner(
+    /// Gives exactly `owner` of Arr `instance` another file id and path; `false` when it
+    /// changed since it was read.
+    pub async fn refit_owner(
         &self,
         instance: Uuid,
+        owner: &ArrOwner,
         file_id: Option<i64>,
-        previous: &str,
         path: &str,
-    ) -> Result<(), Error> {
-        // One statement, so the cleared owner moves only while no owner holds the id.
-        const BY_FILE: &str = "UPDATE arr_owners SET path = $4, remap_pending = FALSE \
-                               WHERE path <> $4 AND instance_id = $1 AND (file_id = $2 OR (file_id IS NULL \
-                               AND path = $3 AND NOT EXISTS (SELECT 1 FROM arr_owners o \
-                               WHERE o.instance_id = $1 AND o.file_id = $2)))";
-        const BY_PATH: &str = "UPDATE arr_owners SET path = $3, remap_pending = FALSE \
-                               WHERE path <> $3 AND instance_id = $1 AND path = $2";
-        on!(self, pool => {
-            match file_id {
-                Some(id) => sqlx::query(BY_FILE).bind(instance).bind(id).bind(previous).bind(path),
-                None => sqlx::query(BY_PATH).bind(instance).bind(previous).bind(path),
-            }
-            .execute(pool)
-            .await?;
+    ) -> Result<bool, Error> {
+        let sql = "UPDATE arr_owners SET file_id = $5, path = $6, remap_pending = FALSE \
+                   WHERE instance_id = $1 AND item_id = $2 \
+                   AND file_id IS NOT DISTINCT FROM $3 AND path = $4";
+        let changed = on!(self, pool => {
+            sqlx::query(sql)
+                .bind(instance)
+                .bind(owner.item.0)
+                .bind(owner.file_id)
+                .bind(&owner.path)
+                .bind(file_id)
+                .bind(path)
+                .execute(pool)
+                .await?
+                .rows_affected()
         });
-        Ok(())
+        Ok(changed > 0)
     }
 
     /// The Arr instances that own `item`.
@@ -686,15 +684,15 @@ impl Db {
             .collect())
     }
 
-    /// Forgets exactly `owner` of Arr `instance`, unless it changed or awaits a rescan.
-    /// Returns its item when no Arr owns it anymore.
+    /// Forgets exactly `owner` of Arr `instance`, unless it changed since it was read or began
+    /// to await a rescan. Returns its item when no Arr owns it anymore.
     pub async fn forget_owner(
         &self,
         instance: Uuid,
         owner: &ArrOwner,
     ) -> Result<Option<ItemId>, Error> {
         let sql = "DELETE FROM arr_owners WHERE instance_id = $1 AND item_id = $2 \
-                   AND file_id IS NOT DISTINCT FROM $3 AND path = $4 AND remap_pending = FALSE";
+                   AND file_id IS NOT DISTINCT FROM $3 AND path = $4 AND remap_pending = $5";
         let unowned = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             lock_owned!(self, tx, &[owner.item.0]);
@@ -703,6 +701,7 @@ impl Db {
                 .bind(owner.item.0)
                 .bind(owner.file_id)
                 .bind(&owner.path)
+                .bind(owner.remap_pending)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();

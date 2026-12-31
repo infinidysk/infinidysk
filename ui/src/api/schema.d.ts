@@ -2494,9 +2494,9 @@ export interface components {
              * Format: int64
              * @description Bytes from it, which count as traffic of the account.
              */
-            bytes: number;
+            max_bytes: number;
             /** @description Requests to the service's file host. */
-            reads: number;
+            max_reads: number;
         };
         /** @description What one check of access did and found. */
         AccessReport: {
@@ -3332,8 +3332,8 @@ export interface components {
              * @description When the listing under way began.
              */
             listing_since?: number | null;
-            /** @description Its name in the settings; empty once removed. */
-            name: string;
+            /** @description Its name in the settings; absent once it left them. */
+            name?: string | null;
             plan?: components["schemas"]["DebridPlan"] | null;
             /** @description Why it is not `ready`, and what to do about it, for a person. */
             reason?: string | null;
@@ -3352,7 +3352,8 @@ export interface components {
             state: components["schemas"]["DebridState"];
             /**
              * Format: int64
-             * @description Files that `GET /api/v1/health/hosted/files` lists.
+             * @description Files a person can do something about: lost, back again, or a read of them failed.
+             *     `GET /api/v1/health/hosted/files` also lists those that only wait for another check.
              */
             troubled_files: number;
             /**
@@ -3749,7 +3750,10 @@ export interface components {
             item: string;
             path: string;
         };
-        /** @description A reconciliation held back for being too large. */
+        /**
+         * @description A reconciliation held back for a person: too many files are gone, or the Arr lists files that
+         *     cannot be seen here.
+         */
         HeldReconcile: {
             /** Format: int64 */
             at_ms: number;
@@ -3808,8 +3812,8 @@ export interface components {
             listed_at?: number | null;
             /** Format: int64 */
             listing_since?: number | null;
-            /** @description Its name in the settings; empty once it is removed. */
-            name: string;
+            /** @description Its name in the settings; absent once it left them. */
+            name?: string | null;
             /**
              * Format: int64
              * @description Files nobody has looked at for longer than the routine checks plan.
@@ -3908,8 +3912,8 @@ export interface components {
         HostedFileHealth: {
             /** Format: uuid */
             account: string;
-            /** @description The account's name in the settings; empty once it is removed. */
-            account_name: string;
+            /** @description The account's name in the settings; absent once it left them. */
+            account_name?: string | null;
             action: components["schemas"]["HostedAction"];
             /**
              * Format: int64
@@ -5783,7 +5787,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2cb6b-6493-71b6-ac77-5658bc7f87c9
+             * @default 01a2cbe5-77d6-73c2-b310-d88ad292b123
              */
             id: string;
             /**
@@ -7286,7 +7290,7 @@ export interface components {
             /**
              * @description What a person should change at the app or with the logins, each as one or two
              *     sentences. That the client has no account or no choice about downloads is in the
-             *     settings.
+             *     settings, and whether its account works is with the debrid accounts.
              */
             warnings: string[];
         };

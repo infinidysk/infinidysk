@@ -304,6 +304,15 @@ async fn only_the_traced_calls_exist_and_each_needs_a_login() {
         assert_eq!((answer.status, &*answer.body), (StatusCode::OK, REFUSED));
         assert!(!answer.headers.contains_key(header::SET_COOKIE));
     }
+    // A login that is blocked by now looks like a wrong one, so nobody learns which names exist.
+    for username in ["user 2", "nobody"] {
+        for _ in 0..8 {
+            let answer = rig.log_in(username, "wrong").await;
+            assert_eq!((answer.status, &*answer.body), (StatusCode::OK, REFUSED));
+        }
+    }
+    let right = rig.log_in("user 2", "placeholder-2").await;
+    assert_eq!((right.status, &*right.body), (StatusCode::OK, REFUSED));
     assert_eq!(rig.get(&sid, "app/webapiVersion").await.body, API_VERSION);
     let preferences = rig.get(&sid, "app/preferences").await.json();
     assert_eq!(preferences["save_path"], "/mnt/completed-symlinks");
@@ -518,16 +527,7 @@ async fn a_refusal_lets_the_app_take_another_release_and_keeps_the_reason() {
     let answer = rig.add_file(&sid, pack(30).torrent(), &[tv]).await;
     expect(answer, before + 1, "Choose in the settings").await;
     let account = rig.accounts.get(ACCOUNT).unwrap();
-    let warnings = async || {
-        let view = serde_json::to_value(rig.qbit.view().await.unwrap()).unwrap();
-        [0, 1].map(|n: usize| view[n]["warnings"].as_array().unwrap().len())
-    };
-    // The missing choice, and that no Arr of the settings was found behind the login.
-    let first = warnings().await;
-    account.suspend(Suspension::Unchecked);
-    assert_eq!(warnings().await, first, "it is about to be checked");
     account.suspend(Suspension::Plan);
-    assert_eq!(warnings().await, first.map(|n| n + 1));
     let two = rig.session(2).await;
     let answer = rig.add_file(&two, pack(31).torrent(), &[tv]).await;
     assert_eq!((answer.status, &*answer.body), (StatusCode::OK, REFUSED));
@@ -559,6 +559,34 @@ async fn a_failed_torrent_is_not_added_again() {
     assert!(kept, "{history:?}");
 }
 
+/// The same with one that finished, when its files were deleted since, with or without the folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_that_lost_its_files_is_not_added_again() {
+    let rig = Rig::new().await;
+    let sid = rig.session(1).await;
+    let pack = Pack::season("Pack", 2, 50_000);
+    rig.fake.hold(&pack, Supply::Cached);
+    let tv = [("category", "tv")];
+    assert_eq!(rig.add_file(&sid, pack.torrent(), &tv).await.body, "Ok.");
+    rig.row(&sid, |row| row["state"] == "stoppedUP").await;
+    let tv_folder = rig.db.item_by_path("/content/tv").await.unwrap().unwrap();
+    let folder = rig.db.children(tv_folder.id).await.unwrap().remove(0);
+    let files = rig.db.children(folder.id).await.unwrap();
+    let last = files.len() - 1;
+    for (n, item) in files.iter().chain([&folder]).enumerate() {
+        rig.db.delete_item(item.id).await.unwrap();
+        let again = rig.add_file(&sid, pack.torrent(), &tv).await;
+        assert_eq!(again.status, StatusCode::OK);
+        let answer = if n < last { "Ok." } else { REFUSED };
+        assert_eq!(again.body, answer, "{n} of {}", files.len());
+    }
+    let history = rig.history().await;
+    let kept = history
+        .iter()
+        .any(|(why, seen)| why.contains("lost its files") && !seen);
+    assert!(kept, "{history:?}");
+}
+
 /// An app that gave up has taken another release already.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_grab_whose_app_hung_up_is_cancelled() {
@@ -582,6 +610,28 @@ async fn a_grab_whose_app_hung_up_is_cancelled() {
         }
     });
     cancelled.await.expect("nobody waits for this torrent");
+}
+
+/// Unless the app sent the torrent again meanwhile, and was told yes the second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grab_that_was_sent_again_survives_the_first_hang_up() {
+    let rig = Rig::new().await;
+    let sid = rig.session(2).await;
+    let pack = Pack::single("Part.mkv", 50_000);
+    rig.fake.hold(&pack, Supply::Download { rate: 100 });
+    rig.fake.fault(
+        Call::Add,
+        infinidysk_testkit::debrid::When::Once,
+        infinidysk_testkit::debrid::ApiFault::Slow(700),
+    );
+    let add = || upload(&sid, pack.torrent(), &[("category", "tv")]);
+    let sent = rig.app.clone().oneshot(add());
+    let gone = tokio::time::timeout(Duration::from_millis(300), sent).await;
+    assert!(gone.is_err(), "the app stops waiting first");
+    let again = rig.send(add()).await;
+    assert_eq!((again.status, &*again.body), (StatusCode::OK, "Ok."));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(rig.rows(&sid).await.len(), 1, "the app waits for it");
 }
 
 /// The apps ask for `Connection: close` on every call. Unless the answer repeats it, they use

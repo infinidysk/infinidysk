@@ -101,8 +101,25 @@ pub(super) const fn kind(arr: &Arr) -> Option<&'static str> {
     }
 }
 
-/// Why a hold waits while nothing here shows the new file of the Arr.
+/// Why a hold waits while nothing here shows the new file of the Arr, and while it cannot be
+/// read.
 const UNSEEN: &str = "no library folder shows the new file";
+const UNREADABLE: &str = "the new file cannot be read";
+
+/// What a person can do about a hold that waits because of `why`.
+fn advice(why: &str) -> Option<&'static str> {
+    match why {
+        UNSEEN => Some(
+            "infinidysk cannot see the new file, because its folder is not in your library \
+             folders. Add it in the settings.",
+        ),
+        UNREADABLE => Some(
+            "infinidysk cannot read the new file. Check that your library folder is mounted and \
+             readable.",
+        ),
+        _ => None,
+    }
+}
 
 impl Discovery {
     /// The library folders as the settings are now.
@@ -114,13 +131,13 @@ impl Discovery {
         }
     }
 
-    /// Whether hold `id` waits for a file that is in none of the library folders, as far as the
-    /// last look at it tells.
-    pub(crate) fn cannot_see(&self, id: Uuid) -> bool {
-        self.unseen
+    /// What a person can do about hold `id`, where the last look at it tells.
+    pub(crate) fn advice(&self, id: Uuid) -> Option<&'static str> {
+        self.advised
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(&id)
+            .get(&id)
+            .copied()
     }
 
     /// Whether Arr `arr` signs in as one of our torrent clients, so a torrent can replace
@@ -140,32 +157,19 @@ impl Discovery {
             && (self.has_torrent_client(arr.id) || db.has_torrent_work(arr.id).await?))
     }
 
-    /// Holds `files`, which `arr` replaced, and takes them from it. Leaves out those of
-    /// download `new`: an event that comes again must not take the new file. `media` is what
-    /// the event says; `whole` when that is all the files covered.
+    /// Holds `files`, which `arr` replaced, and takes them from it. `media` is what the event
+    /// says; `whole` when that is all the files covered.
     pub(super) async fn supersede(
         &self,
-        db: &Db,
         arr: &Arr,
         files: &[File],
-        new: Option<JobId>,
         media: Option<&Media>,
         whole: bool,
+        links: &Links<'_>,
     ) -> Result<(), Failure> {
+        let db = links.db;
         for file in files {
-            let which = super::webhook::which(file.id, &file.path);
-            for (owner, job) in db.owners_named(arr.id, &which).await? {
-                if job.is_some() && job == new {
-                    continue;
-                }
-                // A path can hold a newer file by the time an event without an id arrives.
-                if let (None, Some(id), Some(kind)) = (file.id, owner.file_id, kind(arr))
-                    && arr_library::file_path(&self.http, arr, kind, id)
-                        .await?
-                        .is_some()
-                {
-                    continue;
-                }
+            for (owner, job) in self.let_go(arr, file, links).await? {
                 let served = if whole && let Some(media) = media {
                     media.ids.clone()
                 } else {
@@ -328,8 +332,8 @@ impl Discovery {
         links: &Links<'_>,
     ) -> Result<bool, Failure> {
         let db = links.db;
-        let unseen = || self.unseen.lock().unwrap_or_else(PoisonError::into_inner);
-        unseen().remove(&hold.id);
+        let advised = || self.advised.lock().unwrap_or_else(PoisonError::into_inner);
+        advised().remove(&hold.id);
         // Without an episode or movie to ask for, only the links tell that the Arr has the file
         // after all.
         if hold.media.is_empty()
@@ -359,8 +363,8 @@ impl Discovery {
                 Cover::Old => old += 1,
                 Cover::Nothing | Cover::Gone => return Ok(false),
                 Cover::Unproved(why) => {
-                    if why == UNSEEN {
-                        unseen().insert(hold.id);
+                    if let Some(advice) = advice(why) {
+                        advised().insert(hold.id, advice);
                     }
                     tracing::debug!(arr = %arr.name, item = %hold.item, reason = why, "a held file waits for its replacement");
                     return Ok(false);
@@ -445,7 +449,7 @@ impl Discovery {
             }
             // It may lead to the held file as well.
             (Pointer::Unreadable, _) => {
-                return Ok(Cover::Unproved("the new file cannot be read"));
+                return Ok(Cover::Unproved(UNREADABLE));
             }
             // No link shows more than the records: there is no library folder here, or the Arr
             // copied the file.

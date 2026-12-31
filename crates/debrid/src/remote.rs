@@ -441,10 +441,16 @@ fn folded(name: &str) -> String {
 /// Whether a name a service gives a download can be the file `name`: the same letters and
 /// digits in the same order. A service may replace the characters between them.
 pub(crate) fn compatible(name: &str, other: &str) -> bool {
-    let letters =
-        |s: &str| -> String { folded(s).chars().filter(|c| c.is_alphanumeric()).collect() };
     let name = letters(name);
     !name.is_empty() && name == letters(other)
+}
+
+/// The folded letters and digits of `name`.
+pub(crate) fn letters(name: &str) -> String {
+    folded(name)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
 }
 
 #[cfg(test)]

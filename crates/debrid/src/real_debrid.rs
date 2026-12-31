@@ -1,7 +1,7 @@
 //! Real-Debrid, from <https://api.real-debrid.com/> and from what public clients found out
 //! about it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use infinidysk_core::InfoHash;
@@ -19,7 +19,7 @@ use crate::listing::{Entries, Listed, whole};
 use crate::net::{Fault, header};
 use crate::remote::{
     FileRef, FileState, Lookup, Profile, Remote, RemoteFile, RemoteFileId, RemoteId, RemoteState,
-    Says, compatible, split_path,
+    Says, compatible, letters, split_path,
 };
 
 pub(crate) const ORIGIN: &str = "https://api.real-debrid.com/rest/1.0/";
@@ -356,10 +356,7 @@ pub(crate) async fn select(
              audio. Select only video and audio files.",
         );
     }
-    if chosen
-        .iter()
-        .any(|file| has_twin(file, chosen.iter().copied()))
-    {
+    if !twins(&chosen).is_empty() {
         return refused(
             "Two selected files have the same name and size, and Real-Debrid gives no way to \
              tell them apart.",
@@ -386,11 +383,17 @@ pub(crate) async fn select(
     call(api, path, request).await.map(drop)
 }
 
-/// Whether another of `files` could have the same link name and size as `file`.
-fn has_twin<'a>(file: &RemoteFile, files: impl IntoIterator<Item = &'a RemoteFile>) -> bool {
-    files.into_iter().any(|other| {
-        other.id != file.id && other.size == file.size && compatible(base(other), base(file))
-    })
+/// Those of `files` that could have the same link name and size as another one.
+fn twins<'a>(files: &[&'a RemoteFile]) -> HashSet<&'a RemoteFileId> {
+    let mut alike: HashMap<(u64, String), Vec<&RemoteFileId>> = HashMap::new();
+    for file in files {
+        let name = letters(base(file));
+        if !name.is_empty() {
+            alike.entry((file.size, name)).or_default().push(&file.id);
+        }
+    }
+    let twins = alike.into_values().filter(|ids| ids.len() > 1);
+    twins.flatten().collect()
 }
 
 fn base(file: &RemoteFile) -> &str {
@@ -508,8 +511,8 @@ pub(crate) async fn check(
         return Ok(only(FileState::Unknown));
     };
     let ours = selected[place];
-    let twin = |file: &RemoteFile| has_twin(file, selected.iter().copied());
-    if twin(ours) {
+    let twins = twins(&selected);
+    if twins.contains(&ours.id) {
         return Ok(only(FileState::Unknown));
     }
     let mut living = Vec::new();
@@ -537,7 +540,7 @@ pub(crate) async fn check(
         let file = selected.iter().find(|f| f.id == file.file);
         Some(match file.filter(|_| listed == Ok(FileState::Present)) {
             None => listed,
-            Some(file) if twin(file) => Ok(FileState::Unknown),
+            Some(file) if twins.contains(&file.id) => Ok(FileState::Unknown),
             Some(file) if living.iter().any(|found| found.is(file)) => Ok(FileState::Present),
             // Any of the dead links may be its own. Without one, every link lives and none is
             // this file.
@@ -597,7 +600,7 @@ pub(crate) async fn link(api: Api<'_>, file: &FileRef) -> Result<Url, Fault> {
     file.confirm_for_link(&remote)?;
     let (selected, place) = linked(&remote, &links, file).map_err(Fault::Final)?;
     let ours = selected[place];
-    if has_twin(ours, selected.iter().copied()) {
+    if twins(&selected).contains(&ours.id) {
         return Err(Error::Refused(
             "Another file of this torrent has the same name and size, and Real-Debrid gives no \
              way to tell them apart."

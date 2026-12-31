@@ -384,7 +384,7 @@ impl Gate {
         paused.is_none()
     }
 
-    /// The end of a pause that began since the caller entered.
+    /// Whether a pause holds everyone back now.
     pub(crate) fn is_paused(&self) -> bool {
         let now = Instant::now();
         self.lock().paused.is_some_and(|at| at > now)

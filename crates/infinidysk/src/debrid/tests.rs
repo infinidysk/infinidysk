@@ -587,10 +587,7 @@ async fn a_state_the_database_refuses_is_stored_later() {
     };
     let switch = |on: bool| move |s: &mut Settings| s.debrid.accounts[0].enabled = on;
     running.save(&mut settings, switch(false)).await.unwrap();
-    assert_eq!(
-        rig.row(MAIN).await.state_reason.as_deref(),
-        Some(SWITCHED_OFF)
-    );
+    assert_eq!(rig.row(MAIN).await.state_reason.as_deref(), Some(DISABLED));
     refuse().await;
     running.save(&mut settings, switch(true)).await.unwrap();
     running.until(MAIN, None).await;

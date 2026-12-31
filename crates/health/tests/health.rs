@@ -1529,8 +1529,9 @@ async fn carried_over_file_is_repaired_through_its_recorded_download() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn carried_over_file_without_a_download_is_replaced_by_search() {
+/// Repairs a file that was adopted from a library link, so its Arr's file id 7 is known and no
+/// download. `recorded` is where we know it. What became of it, and what was asked of the Arr.
+async fn repair_carried(recorded: &str) -> (infinidysk_db::HealthStatus, Vec<String>) {
     let (articles, len) = mkv("g");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (source, item, _) = import(&server, &articles, len).await;
@@ -1555,16 +1556,9 @@ async fn carried_over_file_without_a_download_is_replaced_by_search() {
     }
     let blobs: Vec<_> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
     db.insert(&items, &blobs).await.unwrap();
-    // Adopted from a library link: the Arr's file id, no download.
-    db.record_owner(
-        uuid::Uuid::nil(),
-        item.id,
-        Some(7),
-        "/tv/Show/S01E01.strm",
-        None,
-    )
-    .await
-    .unwrap();
+    db.record_owner(uuid::Uuid::nil(), item.id, Some(7), recorded, None)
+        .await
+        .unwrap();
     let (log, arr) = fake_sonarr().await;
     let (_settings_tx, settings) = watch::channel(Settings::default());
     let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
@@ -1572,9 +1566,16 @@ async fn carried_over_file_without_a_download_is_replaced_by_search() {
     assert!(health.request_repair(item.id).await.unwrap());
     assert!(health.step().await.unwrap());
     let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    let asked = log.0.lock().unwrap().clone();
+    (status, asked)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn carried_over_file_without_a_download_is_replaced_by_search() {
+    let (status, asked) = repair_carried("/tv/Show/S01E01.strm").await;
     assert_eq!(status.state, HealthState::Hidden);
     assert_eq!(
-        log.0.lock().unwrap().clone(),
+        asked,
         [
             "GET /api",
             "GET /api/v3/episodefile/7",
@@ -1585,6 +1586,20 @@ async fn carried_over_file_without_a_download_is_replaced_by_search() {
             "POST /api/v3/command",
         ]
     );
+}
+
+/// An Arr with a new database numbers its files anew. The file it has under the id we recorded
+/// is another one then, and nothing is wrong with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_never_deletes_another_file_by_an_id_that_moved() {
+    let (status, asked) = repair_carried("/tv/Show/S01E09.strm").await;
+    assert!(
+        asked.iter().all(|call| call.starts_with("GET ")),
+        "{asked:?}"
+    );
+    // An attempt that failed, so it ends with PAR2 or a person, not tried every hour for ever.
+    assert_eq!(status.state, HealthState::Repairing);
+    assert_eq!(status.repair_attempts, 1);
 }
 
 /// Answers like Lidarr or Chaptarr (`/api/v1`) or Whisparr v3 (`/api/v3`) for one file

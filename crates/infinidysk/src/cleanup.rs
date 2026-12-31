@@ -8,12 +8,13 @@ use std::time::Duration;
 use infinidysk_arr::Arr;
 use infinidysk_db::{Db, now_ms};
 use infinidysk_queue::Queue;
-use tokio::sync::watch;
+use tokio::sync::{RwLock, watch};
 use tokio::time::Instant;
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::arr::Discovery;
+use crate::config::ConfigStore;
 use crate::handoff::Writer;
 
 const FAILED_HISTORY_MS: i64 = 30 * DAY_MS;
@@ -25,6 +26,7 @@ const LAST_KEY: &str = "cleanup.last_run";
 /// Runs when due, then daily. Only NZB expiry also runs on settings saves.
 pub async fn run(
     db: Db,
+    config: Arc<RwLock<ConfigStore>>,
     mut history_days: watch::Receiver<Option<u32>>,
     discovery: Arc<Discovery>,
     arrs: watch::Receiver<Vec<Arr>>,
@@ -50,10 +52,12 @@ pub async fn run(
     loop {
         let wait = last + DAY_MS - now_ms();
         if wait <= 0 {
-            let writing = db.write_permit().await;
             // Sample once per run without taking the settings lock under a write permit.
+            let clients = config.read().await.settings().torrents.clients.clone();
+            let logins: Vec<Uuid> = clients.iter().map(|client| client.id).collect();
+            let writing = db.write_permit().await;
             let days = *history_days.borrow();
-            daily(&db, days).await;
+            daily(&db, &logins, days).await;
             drop(writing);
             let enabled = arrs.borrow().clone();
             // It takes a permit around each of its writes: an Arr can take long to answer.
@@ -110,7 +114,7 @@ pub async fn run(
     }
 }
 
-async fn daily(db: &Db, history_days: Option<u32>) {
+async fn daily(db: &Db, logins: &[Uuid], history_days: Option<u32>) {
     let now = now_ms();
     let completed_before = history_days.map(|days| now - i64::from(days) * DAY_MS);
     match db
@@ -120,6 +124,14 @@ async fn daily(db: &Db, history_days: Option<u32>) {
         Ok(0) => {}
         Ok(n) => info!(jobs = n, "removed expired download history entries"),
         Err(error) => warn!(reason = %error, "could not prune history"),
+    }
+    match db.withdraw_torrents_without_login(logins, now).await {
+        Ok(0) => {}
+        Ok(n) => info!(
+            torrents = n,
+            "torrents of removed logins are no longer offered"
+        ),
+        Err(error) => warn!(reason = %error, "could not end the offers of removed logins"),
     }
     match db
         .prune_torrents(completed_before, now - FAILED_HISTORY_MS)
@@ -169,7 +181,45 @@ impl RetryClock {
 
 #[cfg(test)]
 mod tests {
+    use infinidysk_core::JobId;
+    use infinidysk_db::torrents::{NewTorrentJob, TorrentOrigin, TorrentSubmission};
+
     use super::*;
+
+    #[tokio::test]
+    async fn the_daily_run_ends_the_offers_of_removed_logins() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let (kept, removed) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut ids = Vec::new();
+        for client in [kept, removed] {
+            let id = JobId::new();
+            ids.push(id);
+            let new = NewTorrentJob {
+                id,
+                created_at: 1,
+                origin: TorrentOrigin::Client,
+                client: Some(client),
+                arr_instance: None,
+                info_hash: "0123456789abcdef0123456789abcdef01234567".parse().unwrap(),
+                account: Uuid::now_v7(),
+                downloads: true,
+                category: "tv",
+                name: "Pack",
+                selection: None,
+                total_bytes: 0,
+                source: b"source",
+            };
+            let TorrentSubmission::Created(job) = db.submit_torrent(&new).await.unwrap() else {
+                panic!("a new job")
+            };
+            let failed = db.fail_torrent(&job.stamp(), "no", false, 2).await;
+            assert!(failed.unwrap());
+        }
+        daily(&db, &[kept], Some(1)).await;
+        let job = db.torrent_job(ids[0]).await.unwrap().unwrap();
+        assert!(job.client_visible && job.history_visible);
+        assert_eq!(db.torrent_job(ids[1]).await.unwrap(), None);
+    }
 
     #[test]
     fn wakes_for_other_work_do_not_postpone_a_retry() {
