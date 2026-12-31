@@ -24,6 +24,19 @@ pub enum Skip {
     LocalDownload,
     LegacyMetaFormat,
     IncompleteJob,
+    // Only for files at a debrid service.
+    OtherService,
+    NoAccount,
+    NoToken,
+    SeveralAccounts,
+    NoRemoteItem,
+    NoRemoteFile,
+    NotFinished,
+    InsideArchive,
+    Version2,
+    NoInfoHash,
+    NoSize,
+    InvalidNames,
 }
 
 impl Skip {
@@ -37,6 +50,18 @@ impl Skip {
             Self::LocalDownload => "entry uses local download action",
             Self::LegacyMetaFormat => "legacy protobuf .meta format",
             Self::IncompleteJob => "job is not completed",
+            Self::OtherService => "debrid service is not supported",
+            Self::NoAccount => "debrid account is no longer in Decypharr's settings",
+            Self::NoToken => "debrid account has no token in config.json",
+            Self::SeveralAccounts => "on several debrid accounts and none is marked as in use",
+            Self::NoRemoteItem => "no id of the item at the debrid service",
+            Self::NoRemoteFile => "no id of the file at the debrid service",
+            Self::NotFinished => "not finished at the debrid service",
+            Self::InsideArchive => "archive, or a file inside one, at the debrid service",
+            Self::Version2 => "torrent of version 2 only",
+            Self::NoInfoHash => "entry has no valid info hash",
+            Self::NoSize => "file has no valid size",
+            Self::InvalidNames => "the torrent's file names are not valid",
         }
     }
 }

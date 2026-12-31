@@ -134,11 +134,16 @@ pub struct Config {
     pub strm: Strm,
 }
 
-/// No `Debug`: may hold debrid credentials in JSON (ignored on deserialize).
+/// No `Debug`: holds the account's token.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Debrid {
+    /// The service; Decypharr falls back to `name`.
+    pub provider: String,
+    /// What entries call the account.
     pub name: String,
+    pub(super) api_key: String,
+    pub proxy: String,
     /// Deprecated per-debrid folder naming fallback.
     pub folder_naming: String,
 }
@@ -151,6 +156,10 @@ pub struct Arr {
     pub host: String,
     pub token: String,
     pub source: String,
+    /// Debrid only: the account its torrents went to.
+    pub selected_debrid: String,
+    /// Debrid only: whether that account could download for it.
+    pub download_uncached: Option<bool>,
 }
 
 /// No `Debug`: holds provider passwords.

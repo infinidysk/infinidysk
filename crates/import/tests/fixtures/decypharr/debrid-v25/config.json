@@ -1,0 +1,23 @@
+{
+  "session_secret": "placeholder-session-secret",
+  "app_url": "https://old.example",
+  "url_base": "/decypharr/",
+  "port": "8282",
+  "log_level": "info",
+  "debrids": [
+    {"provider": "realdebrid", "name": "realdebrid", "api_key": "placeholder-realdebrid-key"},
+    {"provider": "torbox", "name": "tb-main", "api_key": "placeholder-torbox-key", "download_uncached": true},
+    {"provider": "alldebrid", "name": "alldebrid", "api_key": "placeholder-alldebrid-key"}
+  ],
+  "arrs": [
+    {"name": "tv-1", "host": "http://sonarr:8989", "token": "placeholder-sonarr-token", "source": "auto"},
+    {"name": "movies-1", "host": "http://radarr:7878", "token": "placeholder-radarr-token", "selected_debrid": "realdebrid", "download_uncached": true},
+    {"name": "movies-2", "host": "http://radarr-2:7878", "token": "placeholder-radarr-2-token"}
+  ],
+  "mount": {"type": "dfs", "mount_path": "/mnt/decypharr"},
+  "download_folder": "/data/links",
+  "categories": ["tv-1", "movies-1"],
+  "folder_naming": "filename_no_ext",
+  "default_download_action": "symlink",
+  "strm": {"enabled": true, "path": "/export", "secret": "placeholder-strm-secret"}
+}

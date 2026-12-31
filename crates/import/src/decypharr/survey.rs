@@ -3,7 +3,7 @@
 //! Never writes to the source directory, never creates lock files, never follows symlinks
 //! inside the source directory, and never contacts Usenet providers or Arrs.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::File as FsFile;
 use std::io::Read as _;
@@ -16,8 +16,9 @@ use super::appendstore::{StoreIndex, read_value_from};
 use super::apply::{Candidate, Manifest};
 use super::codec::{self, DecodeError};
 use super::config::{ArrSummary, Config, FolderNaming, ProviderCatalogSummary, custom_url_base_of};
+use super::debrid::{self, DebridSurvey, Home, HostedFile, Logins, Shown};
 use super::meta::{self, Outcome, Skip};
-use super::proto::{self, EntryProto};
+use super::proto::{self, EntryItemProto, EntryProto, FileProto};
 use super::{
     Error, MAX_CONFIG_BYTES, MAX_META_BYTES, is_safe_component, read_regular_limited,
     verify_regular_dir,
@@ -33,6 +34,8 @@ pub struct LibraryLinks {
     pub links_unreadable: u64,
     pub matched_all_links: u64,
     pub matched_nzbs_links: u64,
+    /// Through any other folder of the old mount, such as `torrents/` or an account's.
+    pub matched_group_links: u64,
     pub other_mount_links: u64,
     pub matched_files: u64,
 }
@@ -92,25 +95,30 @@ pub struct Survey {
     pub estimated_probes: u64,
     pub skipped: BTreeMap<Skip, u64>,
     pub skipped_bytes: u64,
+    /// Files the import cannot join between the indexes, of either kind.
     pub failures: BTreeMap<&'static str, u64>,
+
+    pub debrid: DebridSurvey,
 
     pub library_links: Option<LibraryLinks>,
 }
 
 impl Survey {
     #[must_use]
-    pub const fn importable_files(&self) -> u64 {
-        self.offline_untrusted_tail + self.needs_probe
+    pub fn importable_files(&self) -> u64 {
+        self.offline_untrusted_tail + self.needs_probe + self.debrid.importable().files
     }
 
     #[must_use]
-    pub const fn importable_bytes(&self) -> u64 {
-        self.offline_untrusted_tail_bytes + self.needs_probe_bytes
+    pub fn importable_bytes(&self) -> u64 {
+        self.offline_untrusted_tail_bytes + self.needs_probe_bytes + self.debrid.importable().bytes
     }
 
+    /// Whether Decypharr keeps serving debrid files after the import, so that its mount
+    /// has to stay where it is.
     #[must_use]
-    pub const fn is_mixed_library(&self) -> bool {
-        self.debrid_accounts > 0 || self.entries_non_nzb > 0 || self.visible_files_non_nzb > 0
+    pub fn needs_source_mount(&self) -> bool {
+        self.debrid.needs_source()
     }
 
     #[must_use]
@@ -169,15 +177,80 @@ pub(super) async fn checking<T: Send + 'static>(
     work.await?
 }
 
-struct NzbEntryRecord {
+struct EntryRecord {
     entry: EntryProto,
     attr_folder: String,
 }
 
+impl EntryRecord {
+    /// The folder the mount shows the entry in.
+    fn folder(&self, naming: FolderNaming) -> String {
+        if self.attr_folder.is_empty() {
+            naming.folder_for(
+                &self.entry.name,
+                &self.entry.original_filename,
+                &self.entry.info_hash,
+            )
+        } else {
+            self.attr_folder.clone()
+        }
+    }
+}
+
 enum EntrySlot {
-    Nzb(Box<NzbEntryRecord>),
-    NonNzb,
+    Nzb(Box<EntryRecord>),
+    Debrid(Box<EntryRecord>),
     Conflict,
+}
+
+/// A row of `items.db` joined with its entry.
+enum Joined<'a> {
+    Deleted,
+    /// The two databases contradict each other.
+    Broken(&'static str),
+    File(&'a str, &'a FileProto),
+}
+
+/// Joins file `file_key` of `folder` with `entry`, which its row names. Neither database
+/// wins over the other: a file is used only when both agree on it.
+fn join<'a>(
+    folder: &str,
+    item: &'a EntryItemProto,
+    file_key: &'a str,
+    entry: &'a EntryProto,
+) -> Joined<'a> {
+    let row = &item.files[file_key];
+    if !item.name.is_empty() && item.name != folder {
+        return Joined::Broken("folder key disagrees with item name");
+    }
+    let filename = if row.name.is_empty() {
+        file_key
+    } else {
+        row.name.as_str()
+    };
+    let Some(file) = entry.files.get(filename) else {
+        return Joined::Broken("visible file missing from entry");
+    };
+    if file.deleted {
+        return Joined::Deleted;
+    }
+    let same_hash = |hash: &str| hash.eq_ignore_ascii_case(&entry.info_hash);
+    let broken = if !row.name.is_empty() && row.name != file_key {
+        "file key disagrees with file name"
+    } else if !file.name.is_empty() && file.name != filename {
+        "entry file key disagrees with file name"
+    } else if !is_safe_component(folder) || !is_safe_component(filename) {
+        "unsafe path component in items index"
+    } else if !same_hash(&row.info_hash) {
+        "entry info hash disagrees with index"
+    } else if !file.info_hash.is_empty() && !same_hash(&file.info_hash) {
+        "entry file info hash disagrees with entry"
+    } else if file.size > 0 && row.size > 0 && file.size != row.size {
+        "file size in items.db disagrees with entries.db"
+    } else {
+        return Joined::File(filename, file);
+    };
+    Joined::Broken(broken)
 }
 
 struct PendingFile {
@@ -221,21 +294,23 @@ pub(super) fn survey_blocking(
         }
     })?;
 
+    // An install without Usenet need not have one.
     let meta_dir = root_canon.join("usenet").join("meta");
-    let meta_canon = verify_regular_dir(&root_canon, &meta_dir).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            Error::NoMetaDir(dir.join("usenet").join("meta"))
-        } else {
-            Error::Io {
+    let meta_canon = match verify_regular_dir(&root_canon, &meta_dir) {
+        Ok(canon) => Some(canon),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(Error::Io {
                 path: dir.join("usenet").join("meta"),
-                source: e,
-            }
+                source,
+            });
         }
-    })?;
+    };
 
     let entries_store = StoreIndex::open(&root_canon, &db_canon.join("entries.db"), "entries")?;
     let items_store = StoreIndex::open(&root_canon, &db_canon.join("items.db"), "items")?;
     let folder_naming = config.folder_naming();
+    let logins = Logins::of(&config);
     let mut s = Survey {
         entries_db_version: entries_store.version,
         items_db_version: items_store.version,
@@ -274,7 +349,10 @@ pub(super) fn survey_blocking(
     }
 
     // Inventory `.meta` files on disk so we can classify v2 vs legacy and report unmatched ones.
-    let meta_files = scan_meta_dir(&meta_canon, &mut s);
+    let meta_files = meta_canon
+        .as_deref()
+        .map(|meta| scan_meta_dir(meta, &mut s))
+        .unwrap_or_default();
 
     // Visit live keys in deterministic order. Mark case-insensitive collisions between
     // library entries as `EntrySlot::Conflict` so neither wins silently.
@@ -300,6 +378,7 @@ pub(super) fn survey_blocking(
         })?;
         s.entries_total += 1;
         let lower = key.to_ascii_lowercase();
+        let attr_folder = live.attributes.get("name").cloned().unwrap_or_default();
         let slot = if entry.protocol.eq_ignore_ascii_case("nzb") {
             s.entries_nzb += 1;
             if entry.bad {
@@ -312,11 +391,11 @@ pub(super) fn survey_blocking(
             };
             *s.entries_by_action.entry(action).or_default() += 1;
             referenced_stems.insert(entry.info_hash.clone());
-            let attr_folder = live.attributes.get("name").cloned().unwrap_or_default();
-            EntrySlot::Nzb(Box::new(NzbEntryRecord { entry, attr_folder }))
+            EntrySlot::Nzb(Box::new(EntryRecord { entry, attr_folder }))
         } else {
             s.entries_non_nzb += 1;
-            EntrySlot::NonNzb
+            s.debrid.bad += u64::from(entry.bad);
+            EntrySlot::Debrid(Box::new(EntryRecord { entry, attr_folder }))
         };
         match entry_slots.entry(lower) {
             std::collections::hash_map::Entry::Occupied(mut e) => {
@@ -328,6 +407,10 @@ pub(super) fn survey_blocking(
         }
     }
 
+    if meta_canon.is_none() && s.entries_nzb > 0 {
+        return Err(Error::NoMetaDir(dir.join("usenet").join("meta")));
+    }
+
     // Walk `items.db` deterministically and group live NZB files by job ID so each `.meta`
     // file is decoded at most once and dropped immediately after classification.
     let mut item_keys: Vec<&String> = items_store.entries.keys().collect();
@@ -335,6 +418,9 @@ pub(super) fn survey_blocking(
 
     let mut items_reader = items_store.open_reader()?;
     let mut pending_by_job: BTreeMap<String, Vec<PendingFile>> = BTreeMap::new();
+    let mut hosted: BTreeMap<String, Vec<Shown>> = BTreeMap::new();
+    // Which entry a path of the mount shows. Only signed links reach the files behind it.
+    let mut shown_by: HashMap<(String, String), String> = HashMap::new();
     for item_key in item_keys {
         let live = &items_store.entries[item_key];
         let raw = read_value_from(&mut items_reader, live, "items")?;
@@ -347,115 +433,91 @@ pub(super) fn survey_blocking(
         })?;
         // Decypharr resolves library folders by the items.db key.
         let folder = item_key.as_str();
-        let folder_conflict = !item.name.is_empty() && item.name != folder;
 
         let mut file_keys: Vec<&String> = item.files.keys().collect();
         file_keys.sort();
 
         for file_key in file_keys {
-            let file_proto = &item.files[file_key];
-            if file_proto.deleted {
+            let row = &item.files[file_key];
+            let hash = row.info_hash.to_ascii_lowercase();
+            let slot = entry_slots.get(&hash);
+            if row.deleted {
                 s.visible_files_deleted += 1;
+                s.debrid.deleted += u64::from(matches!(slot, Some(EntrySlot::Debrid(_))));
                 continue;
             }
-            if file_proto.info_hash.is_empty() {
+            if hash.is_empty() {
                 s.visible_files_nzb += 1;
                 s.record_failure("visible file has empty info hash");
                 continue;
             }
-            let lower_hash = file_proto.info_hash.to_ascii_lowercase();
-            let rec = match entry_slots.get(&lower_hash) {
-                Some(EntrySlot::NonNzb) => {
-                    s.visible_files_non_nzb += 1;
-                    continue;
-                }
+            let (rec, debrid) = match slot {
+                Some(EntrySlot::Nzb(rec)) => (rec, false),
+                Some(EntrySlot::Debrid(rec)) => (rec, true),
                 Some(EntrySlot::Conflict) => {
                     s.record_failure("conflicting case-insensitive entry keys");
                     continue;
                 }
-                Some(EntrySlot::Nzb(rec)) => rec,
                 None => {
                     s.record_failure("visible file references missing entry");
                     continue;
                 }
             };
-
-            if folder_conflict {
-                s.visible_files_nzb += 1;
-                s.record_failure("folder key disagrees with item name");
-                continue;
-            }
-
-            let filename = if file_proto.name.is_empty() {
-                file_key.as_str()
-            } else {
-                file_proto.name.as_str()
-            };
-
-            // Require a matching file record in `entries.db` and respect deletion in either DB.
-            let Some(entry_file) = rec.entry.files.get(filename) else {
-                s.visible_files_nzb += 1;
-                s.record_failure("visible file missing from entry");
-                continue;
-            };
-            if entry_file.deleted {
+            let joined = join(folder, &item, file_key, &rec.entry);
+            if matches!(joined, Joined::Deleted) {
                 s.visible_files_deleted += 1;
+                s.debrid.deleted += u64::from(debrid);
                 continue;
             }
-
-            s.visible_files_nzb += 1;
-
-            if !file_proto.name.is_empty() && file_proto.name != *file_key {
-                s.record_failure("file key disagrees with file name");
-                continue;
-            }
-            if !entry_file.name.is_empty() && entry_file.name != filename {
-                s.record_failure("entry file key disagrees with file name");
-                continue;
-            }
-            if !is_safe_component(folder) || !is_safe_component(filename) {
-                s.record_failure("unsafe path component in items index");
-                continue;
-            }
-            if !rec
-                .entry
-                .info_hash
-                .eq_ignore_ascii_case(&file_proto.info_hash)
-            {
-                s.record_failure("entry info hash disagrees with index");
-                continue;
-            }
-            if !entry_file.info_hash.is_empty()
-                && !entry_file
-                    .info_hash
-                    .eq_ignore_ascii_case(&rec.entry.info_hash)
-            {
-                s.record_failure("entry file info hash disagrees with entry");
-                continue;
-            }
-            if entry_file.size > 0 && file_proto.size > 0 && entry_file.size != file_proto.size {
-                s.record_failure("file size in items.db disagrees with entries.db");
-                continue;
-            }
-
-            let expected_folder = if rec.attr_folder.is_empty() {
-                folder_naming.folder_for(
-                    &rec.entry.name,
-                    &rec.entry.original_filename,
-                    &rec.entry.info_hash,
-                )
+            if debrid {
+                s.visible_files_non_nzb += 1;
             } else {
-                rec.attr_folder.clone()
+                s.visible_files_nzb += 1;
+            }
+            let (filename, entry_file) = match joined {
+                Joined::File(filename, file) => (filename, file),
+                Joined::Broken(reason) => {
+                    s.record_failure(reason);
+                    s.debrid.inconsistent += u64::from(debrid);
+                    continue;
+                }
+                Joined::Deleted => continue,
             };
-            if expected_folder != folder {
+            if debrid && config.strm_active() {
+                shown_by.insert((folder.to_owned(), filename.to_owned()), hash.clone());
+            }
+
+            let expected = rec.folder(folder_naming) == folder;
+            if !expected {
                 s.folder_name_mismatches += 1;
             }
 
-            let file_size = if file_proto.size > 0 {
-                file_proto.size
+            let file_size = if row.size > 0 {
+                row.size
             } else {
                 entry_file.size
             };
+            let added = added(&rec.entry, row.added_on_unix, entry_file.added_on_unix);
+
+            if debrid {
+                let legacy = format!("__all__/{folder}/{filename}");
+                let files = hosted.entry(hash).or_default();
+                // An earlier folder setting can have left the same file in a second folder.
+                if let Some(known) = files.iter_mut().find(|f| f.name == filename) {
+                    known
+                        .legacy
+                        .insert(if expected { 0 } else { known.legacy.len() }, legacy);
+                } else {
+                    files.push(Shown {
+                        name: filename.to_owned(),
+                        size: file_size,
+                        added,
+                        file_id: entry_file.id.clone(),
+                        legacy: vec![legacy],
+                    });
+                }
+                continue;
+            }
 
             if rec.entry.action.eq_ignore_ascii_case("download") {
                 s.record_skip(Skip::LocalDownload, file_size);
@@ -464,7 +526,7 @@ pub(super) fn survey_blocking(
                 }
                 continue;
             }
-            if file_proto.has_byte_range || entry_file.has_byte_range {
+            if row.has_byte_range || entry_file.has_byte_range {
                 s.record_skip(Skip::UnexpectedByteRange, file_size);
                 if let Some(m) = &mut manifest {
                     m.skip(folder, filename, Skip::UnexpectedByteRange.reason());
@@ -481,15 +543,7 @@ pub(super) fn survey_blocking(
                     filename: filename.to_owned(),
                     size: file_size,
                     category: rec.entry.category.clone(),
-                    added: [
-                        file_proto.added_on_unix,
-                        entry_file.added_on_unix,
-                        rec.entry.added_on_unix,
-                        rec.entry.created_at_unix,
-                    ]
-                    .into_iter()
-                    .find(|&t| t > 0)
-                    .unwrap_or_default(),
+                    added,
                 });
         }
     }
@@ -503,7 +557,7 @@ pub(super) fn survey_blocking(
         referenced_stems.insert(job_id.clone());
         classify_job(
             &root_canon,
-            &meta_canon,
+            &meta_dir,
             &job_id,
             &files,
             &mut s,
@@ -515,6 +569,20 @@ pub(super) fn survey_blocking(
             let _ = progress.send((done, Some(total_jobs)));
         }
     }
+
+    let debrid = DebridEntries {
+        config: &config,
+        slots: &entry_slots,
+        naming: folder_naming,
+        logins: &logins,
+    };
+    debrid.classify(
+        hosted,
+        &shown_by,
+        &mut s.debrid,
+        &mut importable_paths,
+        manifest.as_deref_mut(),
+    );
 
     s.unmatched_meta_files = u64::try_from(
         meta_files
@@ -534,6 +602,132 @@ pub(super) fn survey_blocking(
         m.config = config;
     }
     Ok(s)
+}
+
+/// When a file was added, in Unix seconds; 0 when no record says.
+fn added(entry: &EntryProto, row: i64, file: i64) -> i64 {
+    [row, file, entry.added_on_unix, entry.created_at_unix]
+        .into_iter()
+        .find(|&t| t > 0)
+        .unwrap_or_default()
+}
+
+/// The entries of debrid services, with what decides about them.
+struct DebridEntries<'a> {
+    config: &'a Config,
+    slots: &'a HashMap<String, EntrySlot>,
+    naming: FolderNaming,
+    logins: &'a Logins,
+}
+
+impl DebridEntries<'_> {
+    fn classify(
+        &self,
+        mut shown: BTreeMap<String, Vec<Shown>>,
+        shown_by: &HashMap<(String, String), String>,
+        s: &mut DebridSurvey,
+        importable: &mut HashSet<(String, String)>,
+        mut manifest: Option<&mut Manifest>,
+    ) {
+        for debrid in &self.config.debrids {
+            *s.accounts.entry(Home::of(debrid)).or_default() += 1;
+            s.accounts_without_token += u64::from(debrid.api_key.trim().is_empty());
+        }
+        let mut categories = BTreeSet::new();
+        for (hash, slot) in self.slots {
+            let EntrySlot::Debrid(rec) = slot else {
+                continue;
+            };
+            if !rec.entry.category.is_empty() {
+                categories.insert(rec.entry.category.clone());
+            }
+            if self.config.strm_active() {
+                let hidden = self.behind(hash, rec, shown_by);
+                if !hidden.is_empty() {
+                    shown.entry(hash.clone()).or_default().extend(hidden);
+                }
+            }
+        }
+        let clients = self.logins.clients(self.config, &categories);
+        s.clients = clients.len() as u64;
+
+        for (hash, files) in shown {
+            let Some(EntrySlot::Debrid(rec)) = self.slots.get(&hash) else {
+                continue;
+            };
+            let total = files.iter().map(|f| u64::try_from(f.size).unwrap_or(0));
+            let (count, total) = (files.len() as u64, total.sum::<u64>());
+            let plan = debrid::plan(&rec.entry, rec.folder(self.naming), files, self.logins);
+            let known = s.shown.entry(plan.home).or_default();
+            known.jobs += 1;
+            known.files += count;
+            known.bytes = known.bytes.saturating_add(total);
+            s.several_accounts += u64::from(plan.several_accounts);
+            for (file, skip) in &plan.skipped {
+                *s.skipped.entry(*skip).or_default() += 1;
+                if let (Some(m), Some(path)) = (&mut manifest, file.legacy.first()) {
+                    m.skip_path(path.clone(), skip.reason());
+                }
+            }
+            let Some(job) = plan.job else { continue };
+            s.private += u64::from(plan.private);
+            let imported = s.imported.entry(plan.home).or_default();
+            imported.jobs += 1;
+            for file in &job.files {
+                imported.add_file(file.size);
+                let mut in_mount = false;
+                for path in &file.shown.legacy {
+                    if let Some((folder, name)) = split_two(path.strip_prefix("__all__/")) {
+                        in_mount = true;
+                        importable.insert((folder.to_owned(), name.to_owned()));
+                    }
+                }
+                s.stream_only += u64::from(!in_mount);
+            }
+            if let Some(m) = &mut manifest {
+                m.hosted.push(job);
+            }
+        }
+        if let Some(m) = manifest {
+            // What the mount showed keeps its folder name before what it hid.
+            m.hosted.sort_by_key(|job| {
+                let shown = |f: &HostedFile| f.shown.legacy[0].starts_with("__all__/");
+                !job.files.iter().any(shown)
+            });
+            m.accounts.clone_from(&self.logins.accounts);
+            m.clients = clients;
+        }
+    }
+
+    /// Files of an entry that the mount hides, because a newer entry has the same folder
+    /// and file name. Decypharr still writes and serves signed links to them.
+    fn behind(
+        &self,
+        hash: &str,
+        rec: &EntryRecord,
+        shown_by: &HashMap<(String, String), String>,
+    ) -> Vec<Shown> {
+        let folder = rec.folder(self.naming);
+        let mut names: Vec<&String> = rec.entry.files.keys().collect();
+        names.sort();
+        let mut hidden = Vec::new();
+        for name in names {
+            let file = &rec.entry.files[name];
+            let taken = shown_by.get(&(folder.clone(), name.clone()));
+            if file.deleted || file.id.is_empty() || taken.is_none_or(|by| by == hash) {
+                continue;
+            }
+            hidden.push(Shown {
+                name: name.clone(),
+                size: file.size,
+                added: added(&rec.entry, 0, file.added_on_unix),
+                file_id: file.id.clone(),
+                // No path of the old mount leads here, but every link needs one.
+                legacy: vec![format!("stream/{}/{}", rec.entry.info_hash, file.id)],
+            });
+        }
+        hidden
+    }
 }
 
 pub(super) fn read_config(root_canon: &Path, path: &Path) -> Result<Config, Error> {
@@ -967,15 +1161,16 @@ fn scan_library_dirs(
                         out.other_mount_links += 1;
                         continue;
                     };
-                    if let Some((folder, file)) = split_two(rel.strip_prefix("__all__/"))
+                    // Every folder at the top of the mount shows entries by the same names.
+                    let (group, below) = rel.split_once('/').unwrap_or((rel, ""));
+                    if let Some((folder, file)) = split_two(Some(below))
                         && importable.contains(&(folder.to_owned(), file.to_owned()))
                     {
-                        out.matched_all_links += 1;
-                        matched_set.insert((folder.to_owned(), file.to_owned()));
-                    } else if let Some((folder, file)) = split_two(rel.strip_prefix("nzbs/"))
-                        && importable.contains(&(folder.to_owned(), file.to_owned()))
-                    {
-                        out.matched_nzbs_links += 1;
+                        match group {
+                            "__all__" => out.matched_all_links += 1,
+                            "nzbs" => out.matched_nzbs_links += 1,
+                            _ => out.matched_group_links += 1,
+                        }
                         matched_set.insert((folder.to_owned(), file.to_owned()));
                     } else {
                         out.other_mount_links += 1;
@@ -1103,6 +1298,15 @@ impl fmt::Display for Survey {
             format_decimal_bytes(self.needs_probe_bytes),
             self.estimated_probes
         )?;
+        if self.debrid.total().files > 0 {
+            let at_service = self.debrid.importable();
+            writeln!(
+                f,
+                "    at a debrid service: {} ({})",
+                at_service.files,
+                format_decimal_bytes(at_service.bytes)
+            )?;
+        }
 
         if !self.skipped.is_empty() {
             let total_skipped: u64 = self.skipped.values().sum();
@@ -1123,6 +1327,7 @@ impl fmt::Display for Survey {
             }
         }
 
+        write!(f, "{}", self.debrid)?;
         writeln!(
             f,
             "  providers: {} ({} primary, {} backup; {} catalog matched, {} custom with catalog backbone, {} custom without backbone)",
@@ -1153,13 +1358,14 @@ impl fmt::Display for Survey {
         if let Some(links) = &self.library_links {
             writeln!(
                 f,
-                "  library links ({} roots scanned, {} unreadable roots, {} unreadable folders, {} unreadable links): {} __all__/ links, {} nzbs/ links ({} distinct importable files), {} other links under old mount",
+                "  library links ({} roots scanned, {} unreadable roots, {} unreadable folders, {} unreadable links): {} __all__/ links, {} nzbs/ links, {} links through other folders ({} distinct importable files), {} other links under old mount",
                 links.roots_scanned,
                 links.roots_unreadable,
                 links.dirs_unreadable,
                 links.links_unreadable,
                 links.matched_all_links,
                 links.matched_nzbs_links,
+                links.matched_group_links,
                 links.matched_files,
                 links.other_mount_links
             )?;
@@ -1177,9 +1383,19 @@ impl fmt::Display for Survey {
 
         // Actionable notes and migration caveats.
         let mut notes: Vec<&str> = Vec::new();
-        if self.is_mixed_library() {
+        if self.needs_source_mount() {
             notes.push(
-                "mixed library detected (debrid present): keep Decypharr on its existing mount path and use a separate infinidysk mount path",
+                "some debrid files stay with Decypharr: keep it on its existing mount path and use a separate infinidysk mount path",
+            );
+        }
+        if self.debrid.importable().files > 0 {
+            notes.push(
+                "debrid files are imported without asking the service: nothing is added, selected or deleted there, and files start as unchecked",
+            );
+        }
+        if self.debrid.private > 0 {
+            notes.push(
+                "some torrents have only trackers with a passkey, as private ones do: their files are imported, but infinidysk does not forward those trackers",
             );
         }
         if self.has_direct_mount_mode() {
@@ -1337,7 +1553,7 @@ mod tests {
         let report = result.unwrap();
         assert_eq!(report.entries_total, 1);
         assert_eq!(report.entries_nzb, 1);
-        assert!(!report.is_mixed_library());
+        assert!(!report.needs_source_mount());
         std::assert_matches!(
             corrupt,
             Err(Error::Database {

@@ -96,7 +96,7 @@ async fn golden_v25_and_v272_fixtures_survey_identically_and_never_mutate_source
         );
         assert!(!report.strm_enabled, "{version}");
         assert_eq!(report.debrid_accounts, 1, "{version}");
-        assert!(report.is_mixed_library(), "{version}");
+        assert!(report.needs_source_mount(), "{version}");
         assert!(!report.has_direct_mount_mode(), "{version}");
 
         assert_eq!(report.entries_total, 9, "{version}");

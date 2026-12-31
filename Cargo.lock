@@ -1866,6 +1866,7 @@ dependencies = [
  "infinidysk-archive",
  "infinidysk-core",
  "infinidysk-db",
+ "infinidysk-debrid",
  "infinidysk-nntp",
  "infinidysk-queue",
  "infinidysk-stream",

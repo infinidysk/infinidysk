@@ -1,14 +1,16 @@
-//! One-time importer of a Decypharr Usenet library, deleted together with Decypharr
-//! support.
+//! One-time importer of a Decypharr library, deleted together with Decypharr support: its
+//! Usenet files, and those a TorBox or Real-Debrid account serves.
 //!
 //! Reads a stopped install or consistent snapshot without writing to it, creating lock
-//! files, following symlinks inside the source folder, or contacting Arrs. Only apply can probe Usenet providers.
+//! files, following symlinks inside the source folder, or contacting Arrs or debrid
+//! services. Only apply can probe Usenet providers.
 
 mod appendstore;
 mod apply;
 mod codec;
 mod config;
 mod convert;
+mod debrid;
 mod meta;
 mod proto;
 mod strm;
@@ -21,8 +23,9 @@ use std::path::{Component, Path, PathBuf};
 
 pub use self::apply::{Install, prepare};
 pub use self::codec::{Encryption, NzbFileMeta, NzbSegmentMeta};
-pub use self::config::{ArrSummary, Config, FolderNaming, ProviderCatalogSummary};
+pub use self::config::{ArrSummary, Config, Debrid, FolderNaming, ProviderCatalogSummary};
 pub use self::convert::{ConversionError, convert};
+pub use self::debrid::{Counts, DebridSurvey, Home};
 pub use self::meta::{Outcome, Skip};
 pub use self::survey::{LibraryLinks, Survey, survey, survey_with_library_dirs};
 
@@ -47,6 +50,8 @@ pub enum Error {
     Changed,
     #[error("the destination content folder is missing")]
     NoContent,
+    #[error("a category has too many folders of one name")]
+    NoFolder,
     #[error("no Decypharr config.json at {0}")]
     NoConfig(PathBuf),
     // Never quote serde_json's error text: config.json contains provider passwords and tokens.
