@@ -108,7 +108,7 @@ pub async fn get_hosted_health(
     Ok(Json(admin.checks.overview().await?))
 }
 
-#[derive(Deserialize, IntoParams)]
+#[derive(Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct HostedFilesQuery {
     /// Files of this account only.
@@ -195,6 +195,14 @@ pub async fn get_hosted_files(
         })
         .collect();
     Ok(Json(HostedFilePage { files, total }))
+}
+
+/// The accounts, and the first page of the files in trouble, for a support pack.
+pub(crate) async fn in_trouble(admin: &Arc<Admin>) -> Result<serde_json::Value, Fail> {
+    let page = Query(HostedFilesQuery::default());
+    let Json(page) = get_hosted_files(State(Arc::clone(admin)), page).await?;
+    let overview = admin.checks.overview().await?;
+    Ok(serde_json::json!({ "overview": overview, "in_trouble": page }))
 }
 
 /// Whether `id` is a file at all; the check itself says whether it is hosted.

@@ -604,6 +604,7 @@ async fn an_account_is_added_tested_reconnected_and_removed_over_the_api() {
     }
     assert!(all.contains("\"plan\"") && zip.by_name("status/debrid.json").is_ok());
     assert!(zip.by_name("status/torrents.json").is_ok());
+    assert!(zip.by_name("status/hosted-health.json").is_ok());
     for secret in [torbox.token().as_str(), &password, "tv-login"] {
         assert!(!all.contains(secret), "{secret} is in the support pack");
     }
@@ -1569,6 +1570,24 @@ async fn the_health_of_hosted_files_is_told_over_the_api() {
     ] {
         assert!(metrics.contains(&line), "{line} in {metrics:#?}");
     }
+
+    let pack = json!({"include_traces": false});
+    let pack = server.send("POST", "support-pack", pack).await;
+    let pack = std::io::Cursor::new(pack.bytes().await.unwrap());
+    let mut zip = zip::ZipArchive::new(pack).unwrap();
+    let mut text = String::new();
+    let mut entry = zip.by_name("status/hosted-health.json").unwrap();
+    entry.read_to_string(&mut text).unwrap();
+    let told: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(told["overview"]["accounts"][0]["files"]["suspected"], 1);
+    let trouble = &told["in_trouble"];
+    assert_eq!(trouble["total"], 1, "{text}");
+    let told = &trouble["files"][0]["health"];
+    assert_eq!(told["state"], "suspected", "{text}");
+    assert!(
+        told["missed_at"].is_i64() && !text.contains(&torbox.token()),
+        "{text}"
+    );
 
     // While the account serves nothing, that is told once. The list keeps what it knows of
     // each file.
