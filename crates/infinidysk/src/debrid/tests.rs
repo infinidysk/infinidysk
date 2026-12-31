@@ -179,6 +179,26 @@ impl Running {
         panic!("the account never got there: {:?}", self.view(id).await);
     }
 
+    /// Lets `by` pass and waits until the look that is due then has stored what it found. A
+    /// clock that jumps before that would jump over the time of the next look.
+    async fn next_look(&self, fake: &FakeDebrid, by: Duration) {
+        let asked = fake.calls(Call::User);
+        skip(by).await;
+        self.looked(fake, asked).await;
+    }
+
+    /// Waits until the service got a question after the first `asked`, and no look is under way.
+    async fn looked(&self, fake: &FakeDebrid, asked: usize) {
+        for _ in 0..1500 {
+            // This and the loop hold one each, and a look holds one until it ends.
+            if fake.calls(Call::User) > asked && Arc::strong_count(&self.debrid) == 2 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no look at the account came to an end");
+    }
+
     fn account(&self, id: Uuid) -> Account {
         self.debrid.accounts().get(id).unwrap()
     }
@@ -283,11 +303,7 @@ async fn a_dead_service_delays_nothing_and_is_reported_once() {
     skip(ANSWER).await;
     running.viewed(MAIN, |v| v.unanswered.is_some()).await;
     for _ in 0..3 {
-        let asked = rig.torbox.calls(Call::User);
-        skip(UNANSWERED).await;
-        while rig.torbox.calls(Call::User) == asked {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        running.next_look(&rig.torbox, UNANSWERED).await;
     }
     assert_eq!(running.view(MAIN).await.state, DebridState::Ready);
     assert_eq!(rig.log.count("could not check a debrid account"), 1);
@@ -323,18 +339,16 @@ async fn a_revoked_token_suspends_until_the_same_user_answers() {
     drop(running);
 
     // The suspension holds from the first moment after a restart, before anyone asks.
+    let asked = rig.torbox.calls(Call::User);
     let running = rig.start(&settings, false).await;
     assert_eq!(
         running.account(MAIN).suspension(),
         Some(Suspension::Unauthorized)
     );
     // Looks that fail again change nothing and say nothing.
+    running.looked(&rig.torbox, asked).await;
     for _ in 0..3 {
-        let asked = rig.torbox.calls(Call::User);
-        skip(SUSPENDED).await;
-        while rig.torbox.calls(Call::User) == asked {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        running.next_look(&rig.torbox, SUSPENDED).await;
     }
     assert_eq!(rig.log.count("a debrid account is suspended"), 1);
 

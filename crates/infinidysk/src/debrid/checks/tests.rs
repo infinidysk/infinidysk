@@ -82,6 +82,14 @@ impl Log {
             .matches(text)
             .count()
     }
+
+    /// The warnings of our own code. The database driver has some about a slow computer.
+    fn warnings(&self) -> Vec<String> {
+        let log = self.0.lock().unwrap().clone();
+        let ours = |line: &&str| line.contains(" WARN infinidysk");
+        let log = String::from_utf8_lossy(&log);
+        log.lines().filter(ours).map(str::to_owned).collect()
+    }
 }
 
 async fn stores() -> Vec<(Db, Store)> {
@@ -540,7 +548,7 @@ async fn a_list_that_shifts_while_it_is_read_loses_nothing() {
             rig.fake.hide_from_list(&rig.remote(ids[0]).await, true);
             rig.settle().await;
             assert_eq!(rig.states(&ids).await, [S::Available; 2]);
-            assert_eq!(rig.log.count("WARN"), 0);
+            assert_eq!(rig.log.warnings(), Vec::<String>::new());
             rig.assert_harmless();
             rig.close().await;
         }
