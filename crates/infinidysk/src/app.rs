@@ -809,6 +809,7 @@ pub async fn serve_with_primary(
             Arc::clone(&discovery),
             arr_tx.subscribe(),
             Arc::clone(&handoff),
+            Arc::clone(&queue),
         ),
     );
     let library = Arc::new(

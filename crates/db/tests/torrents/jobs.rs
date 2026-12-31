@@ -767,3 +767,65 @@ async fn a_change_that_was_just_sent_is_not_sent_again() {
         f.close().await;
     }
 }
+
+/// What the worker records about a remote item outside the normal steps.
+#[tokio::test]
+async fn a_lost_item_is_forgotten_and_a_late_one_is_kept_for_the_next_job() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let account = Uuid::now_v7();
+        let job = created(db, &torrent(None, account, 1, 100)).await;
+        let change = TorrentChange::Add { known: &[] };
+        let taken = db.begin_torrent_change(&job.stamp(), change, 200).await;
+        let TorrentClaim::Taken(stamp) = taken.expect("claim") else {
+            panic!("nobody else holds it")
+        };
+        assert!(
+            !db.settle_ended_torrent(job.id, 200, Some("7"))
+                .await
+                .expect("query"),
+            "the job goes on"
+        );
+        let step = TorrentStep {
+            remote_id: Some("7"),
+            ..TorrentStep::to(TorrentWork::Downloading)
+        };
+        let stamp = db.advance_torrent(&stamp, &step, 300).await.expect("query");
+        db.restart_torrent_clocks(400).await.expect("query");
+        assert_eq!(super::job(db, job.id).await.progress_at, Some(400));
+        assert!(
+            db.lose_torrent(&stamp.expect("it did not move"), "gone", 500)
+                .await
+                .expect("query")
+        );
+        let lost = super::job(db, job.id).await;
+        assert_eq!((lost.state, lost.remote_id), (TorrentState::Failed, None));
+        assert_eq!(lost.last_error.as_deref(), Some("gone"));
+        let again = db
+            .retry_torrent(job.id, 600)
+            .await
+            .expect("query")
+            .expect("it failed");
+        assert_eq!(again.state, TorrentState::Submitted, "it asks anew");
+
+        // The reply to an add arrives after the job was cancelled.
+        let taken = db.begin_torrent_change(&again.stamp(), change, 700).await;
+        assert!(matches!(taken.expect("claim"), TorrentClaim::Taken(_)));
+        db.remove_torrents(&[job.id], 800).await.expect("query");
+        assert!(
+            !db.settle_ended_torrent(job.id, 200, Some("8"))
+                .await
+                .expect("query"),
+            "another change"
+        );
+        assert!(
+            db.settle_ended_torrent(job.id, 700, Some("9"))
+                .await
+                .expect("query")
+        );
+        let ended = super::job(db, job.id).await;
+        assert_eq!((ended.state, ended.intent), (TorrentState::Cancelled, None));
+        assert!(db.remote_is_ours(account, "9").await.expect("query"));
+        f.close().await;
+    }
+}

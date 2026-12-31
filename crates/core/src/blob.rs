@@ -50,6 +50,8 @@ pub enum Kind {
     Nzb = 2,
     TorrentManifest = 3,
     TorrentSource = 4,
+    /// What a torrent job is about to publish.
+    TorrentReservation = 5,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +97,7 @@ impl<'a> Blob<'a> {
             2 => Kind::Nzb,
             3 => Kind::TorrentManifest,
             4 => Kind::TorrentSource,
+            5 => Kind::TorrentReservation,
             other => return Err(Error::UnknownKind(other)),
         };
         Ok(Self {

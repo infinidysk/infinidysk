@@ -2,7 +2,6 @@
 #![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 
 use std::fmt::Write as _;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,9 +9,13 @@ use std::time::Duration;
 use infinidysk_core::{FileMeta, ItemId, blob, media};
 use infinidysk_db::{Db, Handoff, JobStatus};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+use infinidysk_queue::handoff::{Answer, Placed};
 use infinidysk_queue::import::{self, Inspection};
 use infinidysk_queue::service::SubmissionName;
-use infinidysk_queue::{HandoffJob, HandoffWriter, Queue, Submission, Written};
+use infinidysk_queue::{
+    Existing, HandoffError, HandoffJob, HandoffPlan, HandoffWriter, PlannedFile, Queue, Submission,
+    Written,
+};
 use infinidysk_stream::Fault;
 use infinidysk_testkit::{Article, LoopbackServer, placed, post};
 use simd_yenc::crc32;
@@ -1562,43 +1565,56 @@ async fn an_nzb_missing_a_middle_segment_fails_without_downloading_the_rest() {
 struct Handoffs(AtomicBool, AtomicUsize);
 
 impl HandoffWriter for Handoffs {
-    fn taken<'a>(
-        &'a self,
-        _: &'a str,
-        folder: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+    fn taken<'a>(&'a self, _: &'a str, folder: &'a str) -> Answer<'a, bool> {
         Box::pin(std::future::ready(Ok(folder == "job")))
     }
 
-    fn write<'a>(
-        &'a self,
-        job: HandoffJob<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<Written, String>> + Send + 'a>> {
-        Box::pin(async move {
-            if self.0.swap(false, Ordering::Relaxed) {
-                return Err("disk full".to_owned());
-            }
-            let storage = format!("/strm/{}/{}", job.category, job.folder);
-            let files = job
-                .files
-                .iter()
-                .map(|f| Handoff {
+    fn copies(&self, _: &[media::Kind], _: &str) -> bool {
+        false
+    }
+
+    fn plan<'a>(&'a self, job: HandoffJob<'a>) -> Answer<'a, HandoffPlan> {
+        let storage = format!("/strm/{}/{}", job.category, job.folder);
+        let files = job
+            .files
+            .iter()
+            .map(|f| PlannedFile {
+                handoff: Handoff {
                     path: format!("{storage}/{}", f.path.join("/")),
                     item: f.item,
                     job: Some(job.job),
                     size: None,
-                })
-                .collect();
+                },
+                bytes: Vec::new(),
+            })
+            .collect();
+        Box::pin(std::future::ready(Ok(HandoffPlan {
+            storage,
+            files,
+            ..HandoffPlan::default()
+        })))
+    }
+
+    fn write(&self, plan: HandoffPlan, existing: Existing) -> Answer<'_, Written, HandoffError> {
+        assert_eq!(existing, Existing::Replace, "as NZB jobs always did");
+        let failed = self.0.swap(false, Ordering::Relaxed);
+        Box::pin(std::future::ready(if failed {
+            Err(HandoffError::Failed("disk full".to_owned()))
+        } else {
             Ok(Written {
-                storage,
-                files,
+                storage: plan.storage,
+                files: plan.files.into_iter().map(|f| f.handoff).collect(),
                 ..Written::default()
             })
-        })
+        }))
     }
 
     fn discard(&self, _: &Written) {
         self.1.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn withdraw(&self, _: String, _: Vec<Placed>) -> Answer<'_, ()> {
+        unreachable!("only torrent jobs withdraw")
     }
 }
 
@@ -1802,18 +1818,19 @@ async fn an_import_leaves_a_folder_a_torrent_reserved_alone() {
 struct PanicsOnce(AtomicBool);
 
 impl HandoffWriter for PanicsOnce {
-    fn taken<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+    fn taken<'a>(&'a self, _: &'a str, _: &'a str) -> Answer<'a, bool> {
         Box::pin(std::future::ready(Ok(false)))
     }
 
-    fn write<'a>(
-        &'a self,
-        _: HandoffJob<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<Written, String>> + Send + 'a>> {
+    fn copies(&self, _: &[media::Kind], _: &str) -> bool {
+        false
+    }
+
+    fn plan<'a>(&'a self, _: HandoffJob<'a>) -> Answer<'a, HandoffPlan> {
+        Box::pin(std::future::ready(Ok(HandoffPlan::default())))
+    }
+
+    fn write(&self, _: HandoffPlan, _: Existing) -> Answer<'_, Written, HandoffError> {
         let panics = self.0.swap(false, Ordering::Relaxed);
         Box::pin(async move {
             assert!(!panics, "injected handoff panic");
@@ -1822,6 +1839,10 @@ impl HandoffWriter for PanicsOnce {
     }
 
     fn discard(&self, _: &Written) {}
+
+    fn withdraw(&self, _: String, _: Vec<Placed>) -> Answer<'_, ()> {
+        unreachable!("only torrent jobs withdraw")
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
