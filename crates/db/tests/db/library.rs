@@ -1,5 +1,5 @@
 use infinidysk_core::{ItemId, ItemKind, JobId};
-use infinidysk_db::{Conversion, ConversionOwner, Db, Item, UnownedDelete};
+use infinidysk_db::{Conversion, ConversionOwner, Db, Item, OwnedFile, UnownedDelete};
 use uuid::Uuid;
 
 pub(super) async fn shared_link(db: &Db) {
@@ -29,6 +29,40 @@ pub(super) async fn shared_link(db: &Db) {
             .expect("check conflicting link")
     );
     assert_eq!(db.owners(b).await.expect("owners"), []);
+    // A migrated co-owner may change file IDs, but cannot take another
+    // item's ID or inherit the original owner's download job.
+    db.record_owner(b, file.id, Some(2), path, None)
+        .await
+        .expect("old file id");
+    db.move_owner(b, file.id, Some(2), path, path, true)
+        .await
+        .expect("pending move");
+    db.record_owner(b, other.id, Some(3), "/library/b.strm", None)
+        .await
+        .expect("occupied file id");
+    for (id, confirmed, pending) in [(3, true, true), (4, false, true), (4, true, false)] {
+        assert!(
+            !db.record_link_owner(b, &file, Some(id), path, None, confirmed)
+                .await
+                .expect("check co-owned link")
+        );
+        assert_eq!(
+            db.item_remap_pending(file.id).await.expect("pending"),
+            pending
+        );
+        assert_eq!(
+            db.owner_file(b, file.id).await.expect("file id"),
+            Some(if pending { 2 } else { 4 })
+        );
+    }
+    assert_eq!(
+        db.owner_file(b, other.id).await.expect("other file id"),
+        Some(3)
+    );
+    assert_eq!(db.owner_jobs(file.id).await.expect("jobs"), [(a, job)]);
+    db.forget_owners(b, &OwnedFile::Under("/library".into()))
+        .await
+        .expect("remove co-owner, retaining its hold");
     let owner = db
         .owners(a)
         .await

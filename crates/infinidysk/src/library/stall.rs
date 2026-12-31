@@ -2482,7 +2482,7 @@ async fn refusing_sonarr(f: &Fixture, id: uuid::Uuid) {
 }
 
 /// The link was published, but the original Arr still owed a rescan.
-async fn seed_pending_remap(f: &Fixture, instance: uuid::Uuid) -> Conversion {
+async fn seed_pending_remap(f: &Fixture, instance: uuid::Uuid, file_id: i64) -> Conversion {
     let (source, original) = seed_old_strm(f).await;
     let item = super::parse_strm(&original).unwrap().item;
     std::fs::remove_file(&source).unwrap();
@@ -2497,7 +2497,7 @@ async fn seed_pending_remap(f: &Fixture, instance: uuid::Uuid) -> Conversion {
     let to = target.display().to_string();
     let owner = super::Owned {
         instance,
-        file_id: Some(5),
+        file_id: Some(file_id),
         from: from.clone(),
         to: to.clone(),
         media: Some(super::Media::Series(3)),
@@ -2518,10 +2518,10 @@ async fn seed_pending_remap(f: &Fixture, instance: uuid::Uuid) -> Conversion {
         owners: serde_json::to_string(&[owner]).unwrap(),
         reason: Some("rescan missed the file".into()),
     };
-    f.db.record_owner(instance, item, Some(5), &from, None)
+    f.db.record_owner(instance, item, Some(file_id), &from, None)
         .await
         .unwrap();
-    f.db.move_owner(instance, item, Some(5), &from, &to, true)
+    f.db.move_owner(instance, item, Some(file_id), &from, &to, true)
         .await
         .unwrap();
     f.db.put_conversion(&row).await.unwrap();
@@ -2532,7 +2532,7 @@ async fn seed_pending_remap(f: &Fixture, instance: uuid::Uuid) -> Conversion {
 async fn a_migrated_library_waits_only_on_its_own_moves_and_verifies_completed_links() {
     let f = Fixture::new().await;
     let (instance, current) = f.holyarrs().await;
-    let row = seed_pending_remap(&f, instance).await;
+    let row = seed_pending_remap(&f, instance, 5).await;
     let unfinished = Conversion {
         source: f.tv.join("pending.strm").display().to_string(),
         target: f.tv.join("pending.mkv").display().to_string(),
@@ -2575,7 +2575,7 @@ async fn a_new_holyarrs_instance_does_not_inherit_a_removed_instances_rescan() {
     let f = Fixture::new().await;
     f.link(&f.movies.join("other.mkv"));
     let removed = uuid::Uuid::now_v7();
-    let row = seed_pending_remap(&f, removed).await;
+    let row = seed_pending_remap(&f, removed, 5).await;
     let (instance, current) = f.holyarrs().await;
     current.send("a.mkv").unwrap();
     let arrs = crate::app::arr_instances(&f.library.settings().await.arr_instances);
@@ -2594,10 +2594,19 @@ async fn a_new_holyarrs_instance_does_not_inherit_a_removed_instances_rescan() {
 
 #[tokio::test]
 async fn confirming_a_migrated_link_preserves_the_other_owners_job() {
+    check_shared_move(5).await;
+}
+
+#[tokio::test]
+async fn confirming_a_migrated_link_with_a_new_file_id_settles_the_shared_move() {
+    check_shared_move(4).await;
+}
+
+async fn check_shared_move(previous: i64) {
     let f = Fixture::new().await;
     f.link(&f.movies.join("other.mkv"));
     let (instance, current) = f.holyarrs().await;
-    let row = seed_pending_remap(&f, instance).await;
+    let row = seed_pending_remap(&f, instance, previous).await;
     let arrs = crate::app::arr_instances(&f.library.settings().await.arr_instances);
     let other = uuid::Uuid::now_v7();
     let job = infinidysk_core::JobId::new();
@@ -2626,7 +2635,7 @@ async fn a_nonconverting_peer_keeps_its_remap_while_sonarr_settles() {
     let f = Fixture::new().await;
     let first = uuid::Uuid::from_u128(1);
     let second = uuid::Uuid::from_u128(2);
-    let mut row = seed_pending_remap(&f, first).await;
+    let mut row = seed_pending_remap(&f, first, 5).await;
     let mut owners: Vec<super::Owned> = serde_json::from_str(&row.owners).unwrap();
     owners.push(super::Owned {
         instance: second,
@@ -2703,7 +2712,7 @@ async fn a_nonconverting_peer_keeps_its_remap_while_sonarr_settles() {
 async fn a_failed_reverse_move_preserves_the_earlier_pending_remap() {
     let f = Fixture::new().await;
     let instance = uuid::Uuid::now_v7();
-    let row = seed_pending_remap(&f, instance).await;
+    let row = seed_pending_remap(&f, instance, 5).await;
     let item = row.item;
     let (from, to) = (row.source.clone(), row.target.clone());
     let (source, target) = (PathBuf::from(&from), PathBuf::from(&to));
