@@ -44,9 +44,9 @@ async function readAgain(page: Page, path: string, status: number) {
 }
 
 /** Lets a read that worked fail from now on. Returns how to let it work again. */
-async function failRefresh(page: Page, path: string) {
+async function failRefresh(page: Page, path: string, error = FAULT) {
   const at = (url: URL) => url.pathname === path;
-  await page.route(at, (route) => route.fulfill({ status: 500, json: { error: FAULT } }));
+  await page.route(at, (route) => route.fulfill({ status: 500, json: { error } }));
   await readAgain(page, path, 500);
   return () => page.unroute(at);
 }
@@ -177,9 +177,10 @@ test("the history still follows its filter when the queue above it cannot be rea
   await expect(page.getByText(job("failed").name)).toBeVisible();
   await expect(page.getByText(job("completed").name)).toHaveCount(0);
 
-  // The page has one notice for both reads, and its button asks for both.
-  const restoreHistory = await failRefresh(page, "/api/v1/history");
+  // The page has one notice for both reads, with both reasons, and its button asks for both.
+  const restoreHistory = await failRefresh(page, "/api/v1/history", "so does another one");
   await expect(page.getByText(FAULT)).toHaveCount(1);
+  await expect(page.getByText(`${FAULT} · so does another one`, { exact: true })).toBeVisible();
   await restore();
   await restoreHistory();
   await page.getByRole("button", { name: msg("common.try_again") }).click();

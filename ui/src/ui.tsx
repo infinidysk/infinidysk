@@ -139,7 +139,7 @@ export function TryAgain({ query, size = "xs" }: { query: Reads; size?: "xs" | "
 }
 
 type ReadProps = {
-  /** Reads that fill the same place go together: the notice then has the oldest time, and one retry for all of them. */
+  /** Reads that fill the same place go together: the notice then has the oldest time, every reason, and one retry for all of them. */
   query: Reads;
   /** The first read of a sheet or a dialog, which covers the notice of the page: it also speaks while the server is away. */
   modal?: boolean;
@@ -184,7 +184,10 @@ export function NotRefreshed({ query, modal, className }: ReadProps) {
   const kept = each(query).filter(({ data }) => data !== undefined);
   const failed = useReadFailed(kept, modal);
   if (!failed) return null;
-  const old = (lost ? kept : kept.filter((read) => read.error)).reduce((a, b) => (b.dataUpdatedAt < a.dataUpdatedAt ? b : a));
+  const old = lost ? kept : kept.filter((read) => read.error);
+  const errors = old.flatMap(({ error }) => error ?? []);
+  // Server messages are English whatever the UI language; messages built in the browser are translated.
+  const english = errors.every((error) => error instanceof HttpError && error.server);
   return (
     <div role="status" className={cn("flex flex-wrap items-center gap-x-3 gap-y-1 text-xs", className)}>
       <p className="flex min-w-0 items-start gap-1.5">
@@ -192,11 +195,14 @@ export function NotRefreshed({ query, modal, className }: ReadProps) {
         <span className="min-w-0 wrap-anywhere">
           <Trans
             i18nKey={!lost ? "common.not_refreshed" : online ? "common.not_refreshed_away" : "common.not_refreshed_offline"}
-            values={{ time: lastTime(old.dataUpdatedAt), error: old.error?.message }}
+            values={{
+              time: lastTime(Math.min(...old.map((read) => read.dataUpdatedAt))),
+              // Separate details, joined as everywhere else (DESIGN.md › Copywriting).
+              error: [...new Set(errors.map((error) => error.message))].join(" · "),
+            }}
             components={{
               since: <span className="font-medium" />,
-              // Server messages are English whatever the UI language; messages built in the browser are translated.
-              reason: <span className="text-muted-foreground" lang={!lost && old.error instanceof HttpError && old.error.server ? "en" : undefined} />,
+              reason: <span className="text-muted-foreground" lang={!lost && english ? "en" : undefined} />,
             }}
           />
         </span>
