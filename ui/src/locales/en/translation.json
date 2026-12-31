@@ -441,8 +441,8 @@
     "add": "Add account",
     "advice": {
       "disabled": "These files cannot be played until the account is enabled again.",
-      "quota": "Files may still play. New torrents wait.",
-      "quota_until": "Files may still play. New torrents resume {{time}}."
+      "quota": "Files may still play. New torrents may have to wait.",
+      "quota_until": "Files may still play. infinidysk tries again {{time}}."
     },
     "edit": "Edit {{name}}",
     "empty": {
@@ -456,7 +456,7 @@
       "open": "Open now",
       "received": "Received from the service",
       "requests": "Requests",
-      "served": "Sent to players",
+      "served": "Used",
       "since": "Traffic and requests count from the last start or token change.",
       "title": "Usage"
     },
@@ -3636,8 +3636,8 @@
       "file_requests_other": "{{count, number}} for files",
       "received": "Received",
       "removed": "Removed account",
-      "sent_line": "{{size}} sent to players, waited {{time}}",
-      "served": "Sent to players",
+      "sent_line": "{{size}} used, waited {{time}}",
+      "served": "Used",
       "settings": "Debrid settings",
       "title": "Debrid accounts",
       "unused": "Unused",
