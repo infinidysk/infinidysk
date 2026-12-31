@@ -2,6 +2,9 @@
 //! that uses the simulated services.
 #![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 
+#[path = "../../vfs/tests/common/hosted.rs"]
+mod hosted;
+
 use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -12,7 +15,7 @@ use infinidysk::config::{
     ConfigStore, DebridAccount, DebridService, Error, MASK, Secret, Settings, TorrentClient,
 };
 use infinidysk_db::Db;
-use infinidysk_testkit::debrid::{ApiFault, Call, FakeDebrid, When};
+use infinidysk_testkit::debrid::{ApiFault, Call, FakeDebrid, Speed, When};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -302,11 +305,21 @@ fn home() -> PathBuf {
 
 impl Server {
     async fn start(home: &std::path::Path, torbox: &str, real_debrid: &str) -> Self {
+        let database = format!("sqlite:{}", home.join("infinidysk.sqlite").display());
+        Self::start_on(home, database, torbox, real_debrid).await
+    }
+
+    async fn start_on(
+        home: &std::path::Path,
+        database_url: String,
+        torbox: &str,
+        real_debrid: &str,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let boot = Boot {
             listen: addr,
-            database_url: format!("sqlite:{}", home.join("infinidysk.sqlite").display()),
+            database_url,
             database_source: infinidysk::database::Source::Env,
             uid: 0,
             gid: 0,
@@ -321,6 +334,8 @@ impl Server {
         let vars = [
             ("INFINIDYSK__AUTH__API_KEY", "adminkey".to_owned()),
             ("INFINIDYSK__MOUNT__FUSE", "false".to_owned()),
+            ("INFINIDYSK__WEBDAV__USER", "dav".to_owned()),
+            ("INFINIDYSK__WEBDAV__PASSWORD", "placeholder-dav".to_owned()),
             (
                 infinidysk::debrid::SIMULATOR,
                 format!("torbox={torbox},real_debrid={real_debrid}"),
@@ -368,6 +383,14 @@ impl Server {
         let revision = self.get("settings").await["revision"].clone();
         let body = json!({ "revision": revision, "changes": changes });
         self.call("PATCH", "settings", body).await
+    }
+
+    /// Opens the hosted file over `WebDAV`.
+    async fn play(&self) -> reqwest::Response {
+        let url = format!("http://{}/content/tv/pack/0.mkv", self.addr);
+        let request = self.http.get(url);
+        let request = request.basic_auth("dav", Some("placeholder-dav"));
+        request.send().await.unwrap()
     }
 
     async fn accounts(&self) -> Value {
@@ -604,5 +627,92 @@ async fn an_install_without_accounts_asks_no_service_anything() {
     assert_eq!(server.accounts().await, json!([]));
     server.stop().await;
     assert!(torbox.log().is_empty() && real_debrid.log().is_empty());
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// Reads a response to its end, or to where it breaks.
+async fn read(response: &mut reqwest::Response, got: &mut Vec<u8>) -> Result<(), reqwest::Error> {
+    while let Some(chunk) = response.chunk().await? {
+        got.extend_from_slice(&chunk);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_hosted_file_plays_only_while_its_account_serves() {
+    const SIZE: u64 = 40 * hosted::MB;
+    let library = hosted::Library::torbox(&[SIZE]).await;
+    let torbox = &library.fake;
+    let speed = |per_connection| Speed {
+        per_connection,
+        ..Speed::default()
+    };
+    // Two seconds for the whole file, so that it still plays when the account goes.
+    torbox.host().set_speed(speed(Some(20 * hosted::MB)));
+    library.db.close().await;
+    let home = home();
+    let start = async || {
+        // Nothing listens on the discard port.
+        let dead = "http://127.0.0.1:9";
+        Server::start_on(&home, library.url.clone(), &torbox.url(), dead).await
+    };
+    let server = start().await;
+    assert_eq!(server.play().await.status(), 503, "there is no account yet");
+
+    let id = hosted::ACCOUNT;
+    let account = |enabled: bool| {
+        json!({"debrid": {"accounts": [{
+            "id": id, "name": "main", "service": "torbox", "token": torbox.token(),
+            "enabled": enabled,
+        }]}})
+    };
+    let (status, saved) = server.patch(account(true)).await;
+    assert_eq!(status, 200, "{saved}");
+    assert_eq!(server.accounts().await[0]["files"], 2);
+    let mut playing = server.play().await;
+    assert_eq!(playing.status(), 200);
+    let mut got = playing.chunk().await.unwrap().unwrap().to_vec();
+
+    // Switched off: the running read ends and no new one starts.
+    let (status, _) = server.patch(account(false)).await;
+    assert_eq!(status, 200);
+    let cut = read(&mut playing, &mut got).await;
+    assert!(cut.is_err(), "the response ended as if it were whole");
+    assert!((got.len() as u64) < SIZE, "{}", got.len());
+    assert!(library.is_right(0, 0, &got));
+    assert_eq!(server.play().await.status(), 503);
+
+    // Switched on again it waits for the service to name the same user.
+    torbox.fault(Call::User, When::Always, ApiFault::Status(502));
+    let (status, _) = server.patch(account(true)).await;
+    assert_eq!(status, 200);
+    assert_eq!(server.play().await.status(), 503);
+    torbox.clear_faults();
+    torbox.host().set_speed(Speed::default());
+    let reconnect = format!("debrid/accounts/{id}/reconnect");
+    let (status, view) = server.call("POST", &reconnect, Value::Null).await;
+    assert_eq!((status, &view["state"]), (200, &json!("ready")));
+    let mut got = Vec::new();
+    let mut playing = server.play().await;
+    assert_eq!(playing.status(), 200);
+    read(&mut playing, &mut got).await.unwrap();
+    assert_eq!(got.len() as u64, SIZE);
+    assert!(library.is_right(0, 0, &got));
+
+    // A stored suspension holds from the first request after a restart.
+    torbox.revoke_token();
+    let (status, _) = server.call("POST", &reconnect, Value::Null).await;
+    assert_eq!(status, 409);
+    server.stop().await;
+    let token = torbox.token();
+    torbox.log_in(&token, 1);
+    torbox.fault(Call::User, When::Always, ApiFault::Status(502));
+    let server = start().await;
+    assert_eq!(server.play().await.status(), 503);
+    torbox.clear_faults();
+    let (status, _) = server.call("POST", &reconnect, Value::Null).await;
+    assert_eq!(status, 200);
+    assert_eq!(server.play().await.status(), 200);
+    server.stop().await;
     let _ = std::fs::remove_dir_all(home);
 }

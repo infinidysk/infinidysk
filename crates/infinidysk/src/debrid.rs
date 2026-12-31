@@ -583,8 +583,7 @@ impl Debrid {
                 }
             }
             if entry.next_look <= now {
-                // Moved on before the look, so that a look that is lost is repeated and the
-                // stored time never lets the account's jobs run while it is suspended.
+                // Moved on before the look, so that a look that is lost is repeated.
                 entry.next_look = now + SUSPENDED;
                 if let Some(outage) = entry.lasting() {
                     let retry = Some(unix_ms(entry.next_look));
@@ -709,14 +708,19 @@ impl Debrid {
             self.suspend(entry, AccountState::Plan, why.clone()).await;
             return Look::Suspended(why);
         }
-        entry.next_look = Instant::now() + LOOK;
-        entry.held = false;
         if account.suspension().is_some() {
             account.resume();
+            if account.suspension().is_some() {
+                // Only a change of the settings suspends it for good, and that look is next.
+                return Look::Outdated;
+            }
         } else if !asked {
             // It served all along. Leave a quota the job worker noted alone.
+            entry.next_look = Instant::now() + LOOK;
             return Look::Serves;
         }
+        entry.next_look = Instant::now() + LOOK;
+        entry.held = false;
         self.announce();
         self.resumed(id).await;
         if let Some((state, _)) = outage {
