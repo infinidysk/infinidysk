@@ -232,7 +232,9 @@ impl Logins {
                         logins.accounts.push(DebridAccount {
                             id,
                             service,
-                            name: non_empty(&debrid.name).unwrap_or(home.title()).to_owned(),
+                            name: non_empty(&debrid.name)
+                                .unwrap_or_else(|| home.title())
+                                .to_owned(),
                             token: token.to_owned(),
                         });
                     }
@@ -249,7 +251,7 @@ impl Logins {
         self.by_name
             .get(name)
             .copied()
-            .unwrap_or((Home::named(name), Err(Skip::NoAccount)))
+            .unwrap_or_else(|| (Home::named(name), Err(Skip::NoAccount)))
     }
 
     /// The Arrs that used the qBittorrent interface. That interface identified an Arr by
@@ -334,10 +336,9 @@ pub(super) struct Plan {
 /// What the import makes of `entry`, whose files `shown` old links can name.
 pub(super) fn plan(entry: &EntryProto, folder: String, shown: Vec<Shown>, logins: &Logins) -> Plan {
     let placed = placement(entry);
-    let name = placed.as_ref().map_or_else(
-        |_| entry.active_provider.as_str(),
-        |(name, _)| name.as_str(),
-    );
+    let name = placed
+        .as_ref()
+        .map_or(entry.active_provider.as_str(), |(name, _)| name.as_str());
     let (home, account) = logins.get(name);
     let magnet = Magnet::parse(&entry.magnet).ok();
     let mut plan = Plan {

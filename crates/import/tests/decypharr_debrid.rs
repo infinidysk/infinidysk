@@ -21,16 +21,18 @@ use infinidysk_debrid::{
     AccountConfig, Accounts, Endpoints, FileRef, FileState, ReadLimits, Service,
 };
 use infinidysk_import::DebridService;
-use infinidysk_import::decypharr::{Counts, Home, Install, Skip, prepare, survey};
+use infinidysk_import::decypharr::{
+    Counts, Home, Install, Skip, prepare, survey, survey_with_library_dirs,
+};
 use infinidysk_nntp::Client;
 use infinidysk_stream::Budget;
-use infinidysk_testkit::debrid::{Call, FakeDebrid, Pack, PackFile, Shape, Stage, Supply};
+use infinidysk_testkit::debrid::FakeDebrid;
 use infinidysk_vfs::{Delivery, Origin as Reader, Vfs};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use uuid::Uuid;
 
-use decypharr_store::{MOUNT, Origin, Store, Torrent, Version};
+use decypharr_store::{MOUNT, Origin, Services, Store, Torrent, Version, snapshot};
 
 const DAY: i64 = 86_400_000;
 const START: i64 = 1_790_000_000_000;
@@ -39,24 +41,6 @@ fn fixture(version: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/decypharr")
         .join(format!("debrid-{version}"))
-}
-
-/// The hash of every file below `dir`.
-fn snapshot(dir: &Path) -> BTreeMap<PathBuf, [u8; 32]> {
-    let mut files = BTreeMap::new();
-    let mut dirs = vec![dir.to_owned()];
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else {
-                let hash = Sha256::digest(fs::read(&path).unwrap()).into();
-                files.insert(path, hash);
-            }
-        }
-    }
-    files
 }
 
 fn hash(n: u8) -> InfoHash {
@@ -145,6 +129,29 @@ async fn the_survey_counts_debrid_files_by_service_and_reason() {
             assert!(!text.contains(secret), "{version} shows {secret}: {text}");
         }
     }
+}
+
+#[tokio::test]
+async fn the_survey_finds_library_links_through_every_folder_of_the_old_mount() {
+    let library = TempDir::new();
+    for (name, target) in [
+        ("1.mkv", "__all__/202/1.mkv"),
+        ("2.mkv", "torrents/202/1.mkv"),
+        ("3.mkv", "tb-main/203/3.mkv"),
+        // AllDebrid, and a folder that does not exist.
+        ("4.mkv", "__all__/205/205.mkv"),
+        ("5.mkv", "torrents/299/1.mkv"),
+    ] {
+        let target = Path::new(MOUNT).join(target);
+        std::os::unix::fs::symlink(target, library.path().join(name)).unwrap();
+    }
+    let dirs = [library.path().to_owned()];
+    let report = survey_with_library_dirs(&fixture("v272"), &dirs, |_| {})
+        .await
+        .unwrap();
+    let links = report.library_links.unwrap();
+    assert_eq!((links.matched_all_links, links.matched_group_links), (1, 2));
+    assert_eq!((links.matched_files, links.other_mount_links), (2, 2));
 }
 
 async fn apply(install: &Install, db: &Db) -> infinidysk_import::Imported {
@@ -347,6 +354,43 @@ async fn debrid_files_become_finished_jobs_on_postgres() {
     }
 }
 
+#[tokio::test]
+async fn a_run_that_was_cut_short_is_finished_by_the_next_one() {
+    let source = TempDir::new();
+    let config = decypharr_store::config("placeholder-one", "placeholder-two", MOUNT);
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let mut store = Store::new(Version::V272);
+    let files = [("0".to_owned(), "1.mkv".to_owned(), 5)];
+    let mut kept = Vec::new();
+    // Jobs are written whole, so an interruption leaves some of them.
+    for (n, name) in ["1", "2", "3"].into_iter().enumerate() {
+        store.add(&Torrent {
+            hash: &hash(u8::try_from(n).unwrap() + 1).to_string(),
+            name,
+            category: "tv",
+            origin: Origin::Grabbed,
+            service: "torbox",
+            remote_id: &n.to_string(),
+            files: &files,
+        });
+        store.write(source.path(), &config);
+        let install = prepare(source.path(), |_| {}).await.unwrap();
+        apply(&install, &db).await;
+        let entries = sorted(&db).await;
+        assert!(kept.iter().all(|entry| entries.contains(entry)), "{n}");
+        kept = entries;
+    }
+    let mut folders = Vec::new();
+    for n in 1..=3 {
+        let [job] = &db.torrent_generations(None, hash(n)).await.unwrap()[..] else {
+            panic!("one job for each torrent")
+        };
+        let folder = db.item(job.download_dir.unwrap()).await.unwrap();
+        folders.push(folder.unwrap().path);
+    }
+    assert_eq!(folders, ["/content/tv/1", "/content/tv/2", "/content/tv/3"]);
+}
+
 /// A new database on the test server.
 struct Postgres {
     admin: String,
@@ -381,160 +425,25 @@ impl Postgres {
     }
 }
 
-/// Both services, each with a few torrents, and the old library that names them.
-struct Services {
-    torbox: FakeDebrid,
-    real_debrid: FakeDebrid,
-    source: TempDir,
-    /// Old path, content, and the file's index in it.
-    played: Vec<(String, Pack, u32)>,
-    /// The path and account name of the item to lose, and its id.
-    lost: (String, String),
-}
-
-impl Services {
-    /// `other_hash`: `TorBox` shows one torrent under another hash than the one that was added.
-    async fn start(version: Version, other_hash: bool) -> Self {
-        let torbox = FakeDebrid::torbox().await.unwrap();
-        let real_debrid = FakeDebrid::real_debrid().await.unwrap();
-        let mut store = Store::new(version);
-        let mut played = Vec::new();
-        let mut lost = None;
-        let video = |f: &&PackFile| f.path.last().unwrap().ends_with(".mkv");
-        let cases = [
-            (
-                &torbox,
-                "torbox",
-                Pack::season("301", 2, 3_000_000),
-                Origin::Grabbed,
-                "tv",
-            ),
-            (
-                &torbox,
-                "torbox",
-                Pack::season("302", 2, 2_000_000),
-                Origin::Synced,
-                "",
-            ),
-            (
-                &torbox,
-                "torbox",
-                Pack::single("303.mkv", 1_500_000),
-                Origin::Grabbed,
-                "movies",
-            ),
-            (
-                &real_debrid,
-                "realdebrid",
-                Pack::single("305.mkv", 1_500_000),
-                Origin::Synced,
-                "movies",
-            ),
-            (
-                &real_debrid,
-                "realdebrid",
-                Pack::season("306", 2, 2_000_000),
-                Origin::Grabbed,
-                "tv",
-            ),
-            (
-                &real_debrid,
-                "realdebrid",
-                Pack::single("307.mkv", 700_000),
-                Origin::Grabbed,
-                "movies",
-            ),
-        ];
-        for (fake, service, pack, origin, category) in cases {
-            if other_hash && pack.name() == "303.mkv" {
-                fake.hold(&pack, Supply::Cached);
-                fake.shape(&pack, Shape::OtherHash);
-            }
-            let torbox = service == "torbox";
-            let kept: Vec<&PackFile> = pack.visible().filter(|f| torbox || video(f)).collect();
-            let indexes: Vec<u32> = kept.iter().map(|f| f.index).collect();
-            let id = fake.users_item_with(&pack, Stage::Ready, &indexes);
-            // Numbered from 0 at `TorBox`, where a folder is always on top, and from 1 at
-            // Real-Debrid, which leaves it out.
-            let files: Vec<(String, String, u64)> = pack
-                .visible()
-                .zip(u32::from(!torbox)..)
-                .filter(|(f, _)| indexes.contains(&f.index))
-                .map(|(f, number)| {
-                    let top = if torbox {
-                        format!("{}/", pack.name())
-                    } else {
-                        String::new()
-                    };
-                    (number.to_string(), format!("{top}{}", f.joined()), f.size)
-                })
-                .collect();
-            let names = store.add(&Torrent {
-                hash: pack.hash(),
-                name: pack.name(),
-                category,
-                origin,
-                service,
-                remote_id: &id,
-                files: &files,
-            });
-            for name in names {
-                // Decypharr kept the last file of a name.
-                let same = |f: &&&PackFile| f.path.last() == Some(&name);
-                let file = kept.iter().rfind(same).unwrap();
-                let path = format!("__all__/{}/{name}", pack.name());
-                if pack.name() == "307.mkv" {
-                    lost = Some((path.clone(), id.clone()));
-                }
-                played.push((path, pack.clone(), file.index));
-            }
-        }
-        let source = TempDir::new();
-        let config = decypharr_store::config(&torbox.token(), &real_debrid.token(), MOUNT);
-        store.write(source.path(), &config);
-        Self {
-            torbox,
-            real_debrid,
-            source,
-            played,
-            lost: lost.unwrap(),
-        }
-    }
-
-    fn requests(&self) -> usize {
-        self.torbox.log().len() + self.real_debrid.log().len()
-    }
-
-    /// The accounts the import found, at the simulated services.
-    fn accounts(&self, install: &Install) -> Accounts {
-        let url = |fake: &FakeDebrid, path| format!("{}/{path}", fake.url()).parse().unwrap();
-        let endpoints =
-            Endpoints::simulated(url(&self.torbox, ""), url(&self.real_debrid, "rest/1.0/"));
-        let accounts = Accounts::new(ReadLimits::BALANCED, endpoints).unwrap();
-        let configs = install.debrid_accounts().iter().map(|a| AccountConfig {
-            id: a.id,
-            service: match a.service {
-                DebridService::TorBox => Service::TorBox,
-                DebridService::RealDebrid => Service::RealDebrid,
-            },
-            token: a.token.clone(),
-            enabled: true,
-        });
-        accounts.apply(configs.collect());
-        accounts
-    }
-
-    /// Nothing was added, selected, deleted or changed at either service.
-    fn untouched(&self) {
-        for fake in [&self.torbox, &self.real_debrid] {
-            for call in [Call::Add, Call::Select, Call::Control] {
-                assert_eq!(fake.calls(call), 0, "{call:?}");
-            }
-            assert!(fake.submissions().is_empty() && fake.downloads_started().is_empty());
-            assert!(fake.created().is_empty() && fake.deleted().is_empty());
-            assert!(fake.touched().is_empty());
-        }
-    }
+/// The accounts the import found, at the simulated services.
+fn accounts(services: &Services, install: &Install) -> Accounts {
+    let url = |fake: &FakeDebrid, path| format!("{}/{path}", fake.url()).parse().unwrap();
+    let endpoints = Endpoints::simulated(
+        url(&services.torbox, ""),
+        url(&services.real_debrid, "rest/1.0/"),
+    );
+    let accounts = Accounts::new(ReadLimits::BALANCED, endpoints).unwrap();
+    let configs = install.debrid_accounts().iter().map(|a| AccountConfig {
+        id: a.id,
+        service: match a.service {
+            DebridService::TorBox => Service::TorBox,
+            DebridService::RealDebrid => Service::RealDebrid,
+        },
+        token: a.token.clone(),
+        enabled: true,
+    });
+    accounts.apply(configs.collect());
+    accounts
 }
 
 /// The remote file that a record names, for a check of the account.
@@ -576,18 +485,22 @@ async fn list(db: &Db, accounts: &Accounts, id: Uuid, now: i64) -> u64 {
 
 async fn check_playback(version: Version, other_hash: bool, db: &Db) {
     let services = Services::start(version, other_hash).await;
-    let before = snapshot(services.source.path());
+    let source = TempDir::new();
+    let (torbox, real_debrid) = (services.torbox.token(), services.real_debrid.token());
+    let config = decypharr_store::config(&torbox, &real_debrid, MOUNT);
+    services.store.write(source.path(), &config);
+    let before = snapshot(source.path());
     let asked = services.requests();
-    let install = prepare(services.source.path(), |_| {}).await.unwrap();
+    let install = prepare(source.path(), |_| {}).await.unwrap();
     assert!(!install.survey.needs_source_mount(), "{}", install.survey);
     let result = apply(&install, db).await;
     assert_eq!(result.files, services.played.len() as u64);
     assert_eq!(result.skipped_count, 0);
     assert_eq!(services.requests(), asked, "the import asked a service");
-    assert_eq!(before, snapshot(services.source.path()));
+    assert_eq!(before, snapshot(source.path()));
 
     // Every path of the old mount serves its file.
-    let accounts = Arc::new(services.accounts(&install));
+    let accounts = Arc::new(accounts(&services, &install));
     let client = Arc::new(Client::new([]));
     let vfs = Vfs::new(db.clone(), client, Budget::new(64 << 20), 8 << 20, MOUNT)
         .with_accounts(Arc::clone(&accounts));

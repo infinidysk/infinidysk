@@ -5,12 +5,16 @@
 #![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crc::{CRC_32_ISCSI, Crc};
+use infinidysk_core::media::is_video;
+use infinidysk_testkit::debrid::{Call, FakeDebrid, Pack, PackFile, Shape, Stage, Supply};
 use prost::Message;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 pub const MOUNT: &str = "/mnt/decypharr";
 pub const SECRET: &str = "placeholder-strm-secret";
@@ -140,7 +144,7 @@ impl Store {
     /// Adds an entry and returns the names of its files. The mount shows them below a folder
     /// named like the torrent.
     pub fn add(&mut self, torrent: &Torrent<'_>) -> Vec<String> {
-        let added_on = 1_790_000_000 + self.entries.len() as i64 * 60;
+        let added_on = 1_790_000_000 + i64::try_from(self.entries.len()).unwrap() * 60;
         let (mut files, mut held) = (HashMap::new(), HashMap::new());
         for (n, (id, path, size)) in torrent.files.iter().enumerate() {
             // Two files of one name leave only the later one, as in Decypharr.
@@ -203,12 +207,10 @@ impl Store {
         let id = &self.entries[hash].files[name].id;
         let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
         mac.update(format!("{hash}/{id}").as_bytes());
-        let hex: String = mac
-            .finalize()
-            .into_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let mut hex = String::new();
+        for byte in mac.finalize().into_bytes() {
+            write!(hex, "{byte:02x}").unwrap();
+        }
         format!("/stream/{hash}/{id}/{name}?s={hex}")
     }
 
@@ -281,4 +283,157 @@ fn record(key: &str, attributes: &[(&str, &str)], value: &[u8]) -> Vec<u8> {
     let mut out = len(&body).to_vec();
     out.extend(body);
     out
+}
+
+/// The hash of every file below `dir`.
+pub fn snapshot(dir: &Path) -> BTreeMap<PathBuf, [u8; 32]> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let hash = Sha256::digest(fs::read(&path).unwrap()).into();
+                files.insert(path, hash);
+            }
+        }
+    }
+    files
+}
+
+/// Both services, each with a few torrents, and the old library that names them.
+pub struct Services {
+    pub torbox: FakeDebrid,
+    pub real_debrid: FakeDebrid,
+    pub store: Store,
+    /// Old path, content, and the file's index in it.
+    pub played: Vec<(String, Pack, u32)>,
+    /// The path and account name of the item to lose, and its id.
+    pub lost: (String, String),
+}
+
+impl Services {
+    /// `other_hash`: `TorBox` shows one torrent under another hash than the one that was added.
+    pub async fn start(version: Version, other_hash: bool) -> Self {
+        let torbox = FakeDebrid::torbox().await.unwrap();
+        let real_debrid = FakeDebrid::real_debrid().await.unwrap();
+        let mut store = Store::new(version);
+        let mut played = Vec::new();
+        let mut lost = None;
+        let video = |f: &&PackFile| is_video(f.path.last().unwrap());
+        let cases = [
+            (
+                &torbox,
+                "torbox",
+                Pack::season("301", 2, 3_000_000),
+                Origin::Grabbed,
+                "tv",
+            ),
+            (
+                &torbox,
+                "torbox",
+                Pack::season("302", 2, 2_000_000),
+                Origin::Synced,
+                "",
+            ),
+            (
+                &torbox,
+                "torbox",
+                Pack::single("303.mkv", 1_500_000),
+                Origin::Grabbed,
+                "movies",
+            ),
+            (
+                &real_debrid,
+                "realdebrid",
+                Pack::single("305.mkv", 1_500_000),
+                Origin::Synced,
+                "movies",
+            ),
+            (
+                &real_debrid,
+                "realdebrid",
+                Pack::season("306", 2, 2_000_000),
+                Origin::Grabbed,
+                "tv",
+            ),
+            (
+                &real_debrid,
+                "realdebrid",
+                Pack::single("307.mkv", 700_000),
+                Origin::Grabbed,
+                "movies",
+            ),
+        ];
+        for (fake, service, pack, origin, category) in cases {
+            if other_hash && pack.name() == "303.mkv" {
+                fake.hold(&pack, Supply::Cached);
+                fake.shape(&pack, Shape::OtherHash);
+            }
+            let torbox = service == "torbox";
+            let kept: Vec<&PackFile> = pack.visible().filter(|f| torbox || video(f)).collect();
+            let indexes: Vec<u32> = kept.iter().map(|f| f.index).collect();
+            let id = fake.users_item_with(&pack, Stage::Ready, &indexes);
+            // Numbered from 0 at `TorBox`, where a folder is always on top, and from 1 at
+            // Real-Debrid, which leaves it out.
+            let files: Vec<(String, String, u64)> = pack
+                .visible()
+                .zip(u32::from(!torbox)..)
+                .filter(|(f, _)| indexes.contains(&f.index))
+                .map(|(f, number)| {
+                    let top = if torbox {
+                        format!("{}/", pack.name())
+                    } else {
+                        String::new()
+                    };
+                    (number.to_string(), format!("{top}{}", f.joined()), f.size)
+                })
+                .collect();
+            let names = store.add(&Torrent {
+                hash: pack.hash(),
+                name: pack.name(),
+                category,
+                origin,
+                service,
+                remote_id: &id,
+                files: &files,
+            });
+            for name in names {
+                // Decypharr kept the last file of a name.
+                let same = |f: &&&PackFile| f.path.last() == Some(&name);
+                let file = kept.iter().rfind(same).unwrap();
+                let path = format!("__all__/{}/{name}", pack.name());
+                if pack.name() == "307.mkv" {
+                    lost = Some((path.clone(), id.clone()));
+                }
+                played.push((path, pack.clone(), file.index));
+            }
+        }
+        Self {
+            torbox,
+            real_debrid,
+            store,
+            played,
+            lost: lost.unwrap(),
+        }
+    }
+
+    pub fn requests(&self) -> usize {
+        self.torbox.log().len() + self.real_debrid.log().len()
+    }
+
+    /// Nothing was added, selected, deleted or changed at either service.
+    pub fn untouched(&self) {
+        for fake in [&self.torbox, &self.real_debrid] {
+            for call in [Call::Add, Call::Select, Call::Control] {
+                assert_eq!(fake.calls(call), 0, "{call:?}");
+            }
+            assert!(fake.submissions().is_empty(), "something was sent to add");
+            let changed = [fake.downloads_started(), fake.created(), fake.deleted()].concat();
+            assert_eq!(changed, [""; 0]);
+            assert_eq!(fake.touched(), []);
+        }
+    }
 }

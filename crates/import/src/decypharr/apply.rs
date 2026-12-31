@@ -387,13 +387,8 @@ impl Install {
         for job in &self.manifest.hosted {
             let files = job.files.len();
             result.files += files as u64;
-            // A job is written as one, so any of its files stands for it.
-            if job
-                .files
-                .iter()
-                .flat_map(|f| &f.shown.legacy)
-                .any(|path| existing.contains(path))
-            {
+            // An earlier attempt wrote it, whole.
+            if !existing.is_empty() && db.torrent_job(job_id(job)).await?.is_some() {
                 continue;
             }
             let category = destination_category(&job.category);
@@ -460,6 +455,12 @@ async fn folder(
     Ok(dir)
 }
 
+/// The same entry is the same job in every attempt.
+fn job_id(job: &HostedJob) -> JobId {
+    const NAMESPACE: Uuid = uuid::uuid!("5f0a7c0e-6c0b-4f5a-8a43-0f7f5a2d9be4");
+    JobId(Uuid::new_v5(&NAMESPACE, job.key.as_bytes()))
+}
+
 /// The rows of `job` in a new folder `name` of `category`.
 fn torrent(
     job: &HostedJob,
@@ -467,8 +468,6 @@ fn torrent(
     name: &str,
     category: String,
 ) -> Result<ImportedTorrent, Error> {
-    // Persistent: the same entry is the same job in every attempt.
-    const NAMESPACE: Uuid = uuid::uuid!("5f0a7c0e-6c0b-4f5a-8a43-0f7f5a2d9be4");
     let created_at = millis(job.created).unwrap_or_else(now_ms);
     let mut folder = Item::child(category_dir, name, ItemKind::Directory)?;
     folder.created_at = created_at;
@@ -485,7 +484,7 @@ fn torrent(
         });
     }
     Ok(ImportedTorrent {
-        id: JobId(Uuid::new_v5(&NAMESPACE, job.key.as_bytes())),
+        id: job_id(job),
         info_hash: job.hash,
         account: job.account,
         remote_id: job.remote_id.clone(),

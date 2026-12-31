@@ -1969,7 +1969,7 @@ pub async fn rollback_imported(
                 vpaths
                     .iter()
                     .find(|p| p.starts_with("__all__/"))
-                    .or(vpaths.first())
+                    .or_else(|| vpaths.first())
             } else {
                 None
             };

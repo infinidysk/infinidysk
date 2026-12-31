@@ -1,5 +1,5 @@
 //! One-time importer of a Decypharr library, deleted together with Decypharr support: its
-//! Usenet files, and those a TorBox or Real-Debrid account serves.
+//! Usenet files, and those a `TorBox` or Real-Debrid account serves.
 //!
 //! Reads a stopped install or consistent snapshot without writing to it, creating lock
 //! files, following symlinks inside the source folder, or contacting Arrs or debrid

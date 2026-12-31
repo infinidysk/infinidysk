@@ -356,8 +356,7 @@ pub(super) fn survey_blocking(
     // Inventory `.meta` files on disk so we can classify v2 vs legacy and report unmatched ones.
     let meta_files = meta_canon
         .as_deref()
-        .map(|meta| scan_meta_dir(meta, &mut s))
-        .unwrap_or_default();
+        .map_or_else(HashSet::new, |meta| scan_meta_dir(meta, &mut s));
 
     // Visit live keys in deterministic order. Mark case-insensitive collisions between
     // library entries as `EntrySlot::Conflict` so neither wins silently.
