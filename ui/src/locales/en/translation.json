@@ -4157,7 +4157,11 @@
     "dropped_one": "{{count, number}} event from the middle of the read was dropped; totals cover only what was kept.",
     "dropped_other": "{{count, number}} events from the middle of the read were dropped; totals cover only what was kept.",
     "hosted": {
-      "split": "Reads waited {{total}}: {{link}} for a link from the debrid service, {{latency}} for the first byte of a file (latency), {{transfer}} for the transfer and {{other}} for anything else, such as a pause before another try."
+      "column": "Request",
+      "not_sent": "Not sent",
+      "row": "Request {{request}} timings",
+      "split": "Reads waited {{total}}: {{link}} for a link from the debrid service, {{latency}} for the first byte of a file (latency), {{transfer}} for the transfer and {{other}} for anything else, such as a pause before another try.",
+      "title": "Requests for the file"
     },
     "legend": {
       "served": "Served",
@@ -4168,6 +4172,7 @@
       "failed": "failed ({{reason}})",
       "failed_server": "failed (<server>{{reason}}</server>)",
       "not_found": "not found",
+      "parked": "stopped while the reader paused",
       "retrieved": "retrieved",
       "unfinished": "unfinished"
     },
@@ -4276,6 +4281,7 @@
         "disk": "disk {{time}}",
         "latency": "latency {{time}}",
         "link": "link {{time}}",
+        "link_renewed": "renewed link {{time}}",
         "other": "other {{time}}",
         "permit": "permit {{time}}",
         "pipeline": "pipeline {{time}}",

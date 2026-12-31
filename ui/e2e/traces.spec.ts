@@ -93,7 +93,7 @@ test("read-ahead marks a sampling gap that shares its interval with samples", as
   }
 });
 
-test("a torrent file splits its waiting time", async ({ signedIn: page }) => {
+test("a torrent file lists its requests and splits its waiting time", async ({ signedIn: page }) => {
   const header = {
     read: { path: "/test", size: 9_000_000, served: 9_000_000, delivery: "fuse" },
     providers: ["Usenet provider"],
@@ -123,7 +123,24 @@ test("a torrent file splits its waiting time", async ({ signedIn: page }) => {
   await page.goto("/system/traces/1");
   const split = { total: "4000 ms", link: "2000 ms", latency: "1000 ms", transfer: "500 ms", other: "500 ms" };
   await expect(page.getByText(msg("traces.hosted.split", split))).toBeVisible();
+  await expect(page.getByRole("heading", { name: msg("traces.hosted.title") })).toBeVisible();
   await expect(page.getByText(msg("traces.stat.served"), { exact: true })).toHaveCount(0);
-  await expect(page.getByRole("heading", { name: msg("traces.segments.title") })).toHaveCount(0);
+
+  const first = page.getByRole("listitem").filter({ has: page.getByRole("button", { name: msg("traces.hosted.row", { request: 1 }) }) });
+  await first.getByRole("button").click();
+  for (const text of [
+    msg("traces.waterfall.phase.link_renewed", { time: "2000 ms" }),
+    msg("traces.waterfall.phase.transfer", { time: "1500 ms" }),
+    msg("traces.waterfall.stalled", { time: "4000 ms" }),
+    "failed (link_refused)",
+    msg("traces.outcome.retrieved"),
+  ]) {
+    await expect(first.getByText(text, { exact: true })).toBeVisible();
+  }
+  await expect(first.getByText(msg("traces.outcome.unfinished"))).toHaveCount(0);
+  const second = page.getByRole("listitem").filter({ has: page.getByRole("button", { name: msg("traces.hosted.row", { request: 2 }) }) });
+  await second.getByRole("button").click();
+  await expect(second).toContainText("failed (quota)");
+  await expect(page.getByText("Usenet provider")).toHaveCount(0);
   expect(await overflow(page)).toBe(0);
 });
