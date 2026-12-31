@@ -1120,10 +1120,11 @@ async fn a_hold_knows_that_it_cannot_see_the_new_file() {
             .await
             .unwrap()
             .remove(0);
-        assert!(rig.discovery.cannot_see(hold.id));
+        let advice = || rig.discovery.advice(hold.id).unwrap_or_default();
+        assert!(advice().contains("not in your library folders"));
         let library = rig.map_library().await;
         rig.settle(arr).await;
-        assert!(!rig.discovery.cannot_see(hold.id), "it is not there yet");
+        assert!(advice().contains("mounted and readable"));
         std::fs::write(library.join("2.mkv"), "a real file").unwrap();
         rig.settle(arr).await;
         assert_eq!(rig.holds().await, []);

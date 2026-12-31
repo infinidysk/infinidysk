@@ -20,9 +20,6 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const PAGE: usize = 50;
 const PAGE_MAX: usize = 1000;
 
-const UNSEEN: &str = "infinidysk cannot see the new file, because its folder is not in your \
-    library folders. Add it in the settings.";
-
 /// Why a file is kept although its Arr may not use it any more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -114,7 +111,7 @@ pub(super) async fn get_kept(
             arr_name: arrs.find(|a| a.id == hold.instance).map(|a| a.name.clone()),
             reason: reason(&hold),
             since: hold.created_at,
-            note: admin.arr.cannot_see(hold.id).then_some(UNSEEN),
+            note: admin.arr.advice(hold.id),
         });
     }
     Ok(Json(KeptPage {
