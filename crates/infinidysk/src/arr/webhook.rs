@@ -644,9 +644,10 @@ impl Discovery {
     }
 
     /// Follows a file that `arr` moved from `previous` to where `file` says. Without a record
-    /// that both fit, the link at the new path decides for those that one of them fits. If it
-    /// cannot be seen or read, a record at `previous` moves without its id, which is most
-    /// likely from an earlier numbering, and one that only the id fits stays as it is.
+    /// that both fit, the link at the new path decides for those that one of them fits. While
+    /// it cannot be read they stay as they are, and the daily look decides. Where no library
+    /// folder shows it, a record at `previous` moves without its id, which is most likely from
+    /// an earlier numbering, and one that only the id fits stays as it is.
     async fn renamed(
         &self,
         arr: &Arr,
@@ -686,7 +687,7 @@ impl Discovery {
                 db.link_owner(arr.id, owner.item, id, &file.path, None)
                     .await?;
             } else if owner.path == previous {
-                if matches!(now, Pointer::Unmapped | Pointer::Unreadable) {
+                if now == Pointer::Unmapped {
                     let _writing = db.write_permit().await;
                     db.refit_owner(arr.id, &owner, None, &file.path).await?;
                 }
