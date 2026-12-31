@@ -381,6 +381,7 @@ async fn evidence(
                 "deleted": service.deleted(),
                 "touched": service.touched(),
                 "downloads_started": service.downloads_started(),
+                "peak_calls": service.peak_calls(),
                 "links_made": host.links_made(),
                 "bytes_sent": sent,
                 "credentials_sent_to_files": requests.iter().any(|r| r.credentials),

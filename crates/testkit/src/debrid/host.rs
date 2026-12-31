@@ -196,6 +196,7 @@ impl FileHost {
         change(&mut lock(&self.shared.options));
     }
 
+    /// Changes the speed from the next response on.
     pub fn set_speed(&self, speed: Speed) {
         self.configure(|options| options.speed = speed);
     }
@@ -415,7 +416,9 @@ impl Wanted {
             "" => None,
             last => Some(last.parse::<u64>().ok()?),
         };
-        Some(Self::From(first.parse().ok()?, end))
+        let first = first.parse().ok()?;
+        end.is_none_or(|end| first <= end)
+            .then_some(Self::From(first, end))
     }
 
     /// The bytes meant in a file of `size` bytes. `None` when it has none of them.

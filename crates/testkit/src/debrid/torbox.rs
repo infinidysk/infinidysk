@@ -783,7 +783,8 @@ fn link(api: &Api, account: &Account, ask: &Ask, now: Duration) -> Result<Reply,
     // MODEL: every call makes a new link.
     let mut url = api.host.link(file.served(&item.hash));
     if append_name {
-        url = format!("{url}?filename={}", file.name());
+        let name = url::form_urlencoded::byte_serialize(file.name().as_bytes());
+        url = format!("{url}?filename={}", name.collect::<String>());
     }
     if redirect {
         return Ok(Reply::new(307, None).with("location", &url));

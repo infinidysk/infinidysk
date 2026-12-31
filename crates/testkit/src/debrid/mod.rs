@@ -28,7 +28,8 @@
 //! - [`FakeDebrid::advance`] skips time for downloads, links, caches and limits. File bytes
 //!   always take real time, at the [`Speed`] a test sets.
 //! - [`FakeDebrid::log`], [`FileHost::requests`] and the counters are the evidence. They
-//!   hold no token, link, tracker or magnet.
+//!   hold no token, link, tracker or magnet. A [`Submission`] keeps what a client sent, but
+//!   does not print it.
 //!
 //! Known simplifications: one account per service, HTTP/1.1 only, and one server behind
 //! all host names. An endpoint or filter that is documented but not modelled answers 501.
@@ -247,6 +248,7 @@ impl FakeDebrid {
             faults: faults::Script::default(),
             log: Mutex::default(),
             submissions: Mutex::default(),
+            calls: Arc::default(),
             host: Arc::clone(&host.shared),
         });
         let app = Router::new()
@@ -431,6 +433,12 @@ impl FakeDebrid {
     #[must_use]
     pub fn calls(&self, call: Call) -> usize {
         self.log().iter().filter(|entry| entry.call == call).count()
+    }
+
+    /// The most API calls that waited for a reply at once.
+    #[must_use]
+    pub fn peak_calls(&self) -> usize {
+        self.api.calls.peak()
     }
 
     /// What clients sent to add torrents, whether the add worked or not.

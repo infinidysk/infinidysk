@@ -174,6 +174,14 @@ async fn slow_and_failed_downloads_never_become_ready() {
         assert_eq!(item["download_state"], state);
         assert_eq!(item["files"], Value::Null);
     }
+    // Nobody told the service about this one. Its torrent file says what is in it.
+    let unknown = Pack::single("placeholder-file.mkv", 700);
+    let (_, body) = client.create(&[("file", unknown.torrent())]).await.unwrap();
+    let item = client.item(&body["data"]["torrent_id"].to_string()).await;
+    assert_eq!(
+        (&item["download_state"], &item["size"]),
+        (&json!("stalled (no seeds)"), &json!(700))
+    );
 }
 
 #[tokio::test]
@@ -606,10 +614,14 @@ async fn requests_that_are_wrong_fail_as_documented() {
         422,
         "the token is a parameter here"
     );
-    let path = format!("{bare}&token={}&file_id=0&redirect=true", service.token());
+    let path = format!(
+        "{bare}&token={}&redirect=true&append_name=true",
+        service.token()
+    );
     let response = client.request(Method::GET, &path).send().await.unwrap();
     assert_eq!(response.status(), 307);
     let to = response.headers()["location"].to_str().unwrap().to_owned();
+    assert!(to.ends_with("?filename=episode-01.mkv"));
     assert_eq!(client.read(&to, 0..5).await.status, 206);
 
     let url = format!("{}/v1/api/user/me", service.url());

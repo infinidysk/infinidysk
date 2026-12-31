@@ -85,6 +85,15 @@ async fn ranges_follow_the_http_rules_on_a_huge_file() {
     let past = client.read_as(&url, "bytes=20000000000-").await.unwrap();
     assert_eq!(past.status, 416);
     assert_eq!(past.header("content-range"), "bytes */20000000000");
+    // A range that ends before it starts is no range (RFC 9110, 14.1.1).
+    let backwards = client
+        .http
+        .get(&url)
+        .header("range", "bytes=5-2")
+        .send()
+        .await;
+    assert_eq!(backwards.unwrap().status(), 200);
+    wait_for("the body ends", || service.host().open_transfers() == 0).await;
 
     let head = client.http.head(&url).send().await.unwrap();
     assert_eq!(head.status(), 200);
@@ -258,6 +267,20 @@ async fn links_expire_and_renewed_links_can_be_refused() {
     service.host().expire_links();
     assert_eq!(client.read(&renewed, 0..5).await.status, 403);
     assert_eq!(service.host().links_made(), 3);
+
+    // The stricter model: an expired link ends the responses that still run.
+    let url = client.url(&id, 0).await;
+    service.host().set_speed(slow);
+    service
+        .host()
+        .configure(|options| options.cuts_expired = true);
+    let running = client.read(&url, 0..20 * MB);
+    let expiry = async {
+        wait_for("the read starts", || service.host().open_transfers() == 1).await;
+        service.host().expire_links();
+    };
+    let (read, ()) = tokio::join!(running, expiry);
+    assert!(!read.complete && pack.matches(0, 0, &read.bytes));
 }
 
 #[tokio::test]
@@ -467,9 +490,10 @@ async fn swapped_bytes_look_right_until_somebody_checks_them() {
         let pack = Pack::season("placeholder-pack", 2, 5_000);
         service.hold(&pack, Supply::Cached);
         let client = Client::new(&service);
-        let before = client.item(&client.add(&pack).await).await;
+        let id = client.add(&pack).await;
+        let before = client.item(&id).await;
         service.shape(&pack, Shape::BytesSwapped);
-        let after = client.item(&service.items()[0].id).await;
+        let after = client.item(&id).await;
         let shown = |item: &serde_json::Value| -> Vec<serde_json::Value> {
             let files = item["files"].as_array().unwrap();
             files
@@ -478,9 +502,11 @@ async fn swapped_bytes_look_right_until_somebody_checks_them() {
                 .collect()
         };
         assert_eq!(shown(&before), shown(&after));
-        let id = client.add(&pack).await;
-        let read = client.read(&client.url(&id, 0).await, 0..5_000).await;
-        let other = pack.visible().nth(1).unwrap().index;
-        assert!(pack.matches(other, 0, &read.bytes));
+        // The item from before the change and one from after it.
+        for id in [id, client.add(&pack).await] {
+            let read = client.read(&client.url(&id, 0).await, 0..5_000).await;
+            let other = pack.visible().nth(1).unwrap().index;
+            assert!(pack.matches(other, 0, &read.bytes));
+        }
     }
 }

@@ -24,7 +24,8 @@ pub enum Supply {
     /// The download fails after `at` bytes. `state` is the word the service then shows,
     /// for example `error`, `dead` or `virus` at Real-Debrid.
     Fails { rate: u64, at: u64, state: String },
-    /// A magnet never gets its file list.
+    /// Nobody has it: a magnet never gets its file list, and a torrent file never gets
+    /// any seeds.
     NoMetadata,
 }
 
@@ -224,10 +225,9 @@ impl Item {
         if let Some(fixed) = &self.fixed {
             return fixed.clone();
         }
-        let resolved = match (&self.supply, &self.pack) {
-            (Supply::NoMetadata, _) | (_, None) => false,
-            _ => self.magnet.is_none() || now >= self.added + timings.resolve,
-        };
+        // A torrent file brings its file list along. A magnet has to find it first.
+        let found = now >= self.added + timings.resolve && self.supply != Supply::NoMetadata;
+        let resolved = self.pack.is_some() && (self.magnet.is_none() || found);
         if !resolved && now >= self.added.saturating_add(timings.give_up) {
             return Phase::Failed {
                 done: 0,
@@ -292,7 +292,12 @@ impl Item {
                     }
                 }
             }
-            Supply::Cached | Supply::NoMetadata => Phase::Ready,
+            Supply::NoMetadata => Phase::Downloading {
+                done: 0,
+                speed: 0,
+                seeds: 0,
+            },
+            Supply::Cached => Phase::Ready,
         }
     }
 
@@ -319,6 +324,11 @@ impl Item {
         if self.fixed.take().is_some() {
             self.supply = Supply::Cached;
         }
+        self.relink();
+    }
+
+    /// Gives every selected file its link again.
+    fn relink(&mut self) {
         // MODEL: the ids inside links, that they last as long as the item, and that they
         // follow the order of the selected files.
         self.links = self
@@ -630,7 +640,9 @@ impl Account {
         for item in self.items.iter_mut().filter(|item| item.hash == hash) {
             item.shapes.push(shape);
             item.reshape_files(shape, real_debrid);
-            item.reshape_links(shape);
+            if !item.links.is_empty() {
+                item.relink();
+            }
         }
         self.outdate();
     }

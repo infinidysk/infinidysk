@@ -20,7 +20,7 @@ use super::account::Account;
 use super::clock::{Clock, seconds};
 use super::faults::{ApiFault, Call, Script};
 use super::host::Host;
-use super::serve::Wire;
+use super::serve::{Gauge, Wire};
 use super::{Options, Service, content, real_debrid, torbox};
 
 /// Parameters the log keeps. Everything else could be a secret.
@@ -102,6 +102,8 @@ pub(super) struct Api {
     pub(super) faults: Script<Call, ApiFault>,
     pub(super) log: Mutex<Vec<ApiRequest>>,
     pub(super) submissions: Mutex<Vec<Submission>>,
+    /// Calls that wait for their reply.
+    pub(super) calls: Arc<Gauge>,
     pub(super) host: Arc<Host>,
 }
 
@@ -318,6 +320,7 @@ pub(super) async fn serve(
     } else {
         "http"
     };
+    let _inside = api.calls.enter();
     let ask = Ask::read(request, scheme).await;
     let call = match api.options.service {
         Service::TorBox => torbox::call(&ask),
