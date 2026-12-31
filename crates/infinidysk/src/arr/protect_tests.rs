@@ -1063,6 +1063,69 @@ async fn a_confirmed_loss_spares_what_the_library_links_to() {
     }
 }
 
+/// A series is taken out of the Arr with its files left, and added again: a new id and path. While
+/// its new place cannot be seen here, nobody can tell that it is the file we miss.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_added_anew_out_of_sight_waits_for_a_person() {
+    for torrents in [false, true] {
+        for seen in ["all", "part away", "another root", "no folders"] {
+            for rig in Rig::all(Profile::Sonarr).await {
+                let arr = &rig.arr;
+                rig.know(arr, true, torrents);
+                let library = rig.full_library(arr).await;
+                let part = (library.join("part"), library.with_extension("part"));
+                std::fs::create_dir(&part.0).unwrap();
+                let one = rig.usenet("one", 1).await;
+                Rig::link(&library, "part/1.mkv", &one, 1);
+                let dropped = "/mnt/completed-symlinks/tv/one/1.mkv";
+                arr.import(&one.download, dropped, 1, "/tv/part/1.mkv", &[1]);
+                assert!(rig.reconcile(arr).await);
+                assert_eq!(rig.owners(arr, &one).await, [Some(1)]);
+
+                move_file(arr, |name| library.join(name), 1, "part/b.mkv");
+                let mut held = arr.lib().files[&1].clone();
+                arr.remove(1);
+                arr.lib().history.clear();
+                match seen {
+                    "part away" => std::fs::rename(&part.0, &part.1).unwrap(),
+                    "another root" => held.path = "/other/b.mkv".to_owned(),
+                    "no folders" => rig.unmap_library().await,
+                    _ => {}
+                }
+                arr.lib().files.insert(5000, held);
+                assert!(rig.reconcile(arr).await);
+                let case = format!("torrents {torrents}, {seen}");
+                let waiting = rig.discovery.held().await;
+                if seen == "no folders" {
+                    assert!(!rig.exists(&one, 1).await, "{case}: as ever");
+                    assert!(waiting.is_empty(), "{case}");
+                    rig.close().await;
+                    continue;
+                }
+                assert!(rig.exists(&one, 1).await, "{case}: in use");
+                assert_eq!(waiting.len(), usize::from(seen != "all"), "{case}");
+                if let Some(waiting) = waiting.first() {
+                    let confirm = rig.discovery.confirm_held(arr.arr.id, waiting.at_ms);
+                    let answer = confirm.await;
+                    if seen == "another root" {
+                        assert_eq!(answer, Ok(Some(1)), "{case}: only they can know");
+                        assert!(!rig.exists(&one, 1).await, "{case}");
+                        rig.close().await;
+                        continue;
+                    }
+                    assert!(answer.unwrap_err().contains("cannot be found"), "{case}");
+                    std::fs::rename(&part.1, &part.0).unwrap();
+                    assert!(rig.reconcile(arr).await);
+                    assert!(rig.discovery.held().await.is_empty());
+                }
+                assert!(rig.exists(&one, 1).await, "{case}");
+                assert_eq!(rig.owners(arr, &one).await, [Some(5000)], "{case}");
+                rig.close().await;
+            }
+        }
+    }
+}
+
 /// An empty library folder says nothing about an Arr that has no file in it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_library_folder_stops_only_the_arrs_that_use_it() {
