@@ -1209,7 +1209,8 @@ impl Health {
             Some(_) => Vec::new(),
             None => self.db.owner_jobs(item.id).await?,
         };
-        let recorded = self.db.owner_instances(item.id).await?;
+        let owners = self.db.item_owners(item.id).await?;
+        let recorded: Vec<uuid::Uuid> = owners.iter().map(|(arr, _)| *arr).collect();
         let (mut instances, unrepairable): (Vec<Arr>, Vec<Arr>) = self
             .arr
             .borrow()
@@ -1234,7 +1235,8 @@ impl Health {
                 own.or_else(|| recorded_jobs.first())
                     .map(|&(_, job)| (job, dir_name.to_owned()))
             });
-            let recorded_file = self.db.owner_file(instance.id, item.id).await?;
+            let own = owners.iter().find(|(arr, _)| *arr == instance.id);
+            let recorded_file = own.and_then(|(_, own)| own.file_id);
             let found = match &job {
                 Some((job, _)) => {
                     let job_id = job.to_string();
@@ -1243,11 +1245,20 @@ impl Health {
                 None => Ok(None),
             };
             // Without the download in its history, the file id we recorded names the media.
+            let by_id = matches!(found, Ok(None));
             let found = match (found, recorded_file) {
                 (Ok(None), Some(file)) => arr::owner_of_file(&self.http, &instance, file).await,
                 (found, _) => found,
             };
             match found {
+                // An Arr with a new or restored database numbers its files anew. Then a repair
+                // by that id would delete another file.
+                Ok(Some(owner)) if by_id && own.is_none_or(|(_, o)| o.path != owner.file().1) => {
+                    failures.push(format!(
+                        "{}: it lists another file under the id this one had",
+                        instance.name
+                    ));
+                }
                 Ok(Some(owner)) => {
                     let (job, job_name) = job.unzip();
                     return Ok(Lookup::Found {
