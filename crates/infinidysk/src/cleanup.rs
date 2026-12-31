@@ -62,9 +62,9 @@ pub async fn run(
             retry_at.restart();
             drop(writing);
             let writing = db.write_permit().await;
-            // No import may write or take over a path between the look and the removal.
-            let publishing = queue.hold_publishing().await;
             handoff.sweep(&db).await;
+            // No torrent may take over a path between the look and the removal.
+            let publishing = queue.hold_publishing().await;
             if let Err(error) = queue.sweep_torrent_handoffs(&publishing).await {
                 warn!(reason = %error, "could not sweep the handed-off files of torrents");
             }
