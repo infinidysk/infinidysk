@@ -7286,7 +7286,7 @@ export interface components {
             /**
              * @description What a person should change at the app or with the logins, each as one or two
              *     sentences. That the client has no account or no choice about downloads is in the
-             *     settings.
+             *     settings, and whether its account works is with the debrid accounts.
              */
             warnings: string[];
         };
