@@ -43,10 +43,7 @@ pub(crate) fn filter<T: Member>(outputs: Vec<T>, blocklist: &[String]) -> Vec<T>
     outputs
         .into_iter()
         .filter(|output| {
-            let (file, dirs) = output
-                .path()
-                .split_last()
-                .expect("paths are never empty");
+            let (file, dirs) = output.path().split_last().expect("paths are never empty");
             if names::is_blocked(file, blocklist) {
                 return false;
             }
@@ -160,10 +157,7 @@ async fn deobfuscate<T: Member>(outputs: &mut [T], release: &str) {
     let mut episodes: HashMap<String, HashSet<Vec<u16>>> = HashMap::new();
     for output in outputs.iter() {
         tokio::task::consume_budget().await;
-        let (file, dirs) = output
-            .path()
-            .split_last()
-            .expect("paths are never empty");
+        let (file, dirs) = output.path().split_last().expect("paths are never empty");
         if names::is_video(file)
             && let Some(episode) = names::episode(file)
         {
@@ -176,10 +170,7 @@ async fn deobfuscate<T: Member>(outputs: &mut [T], release: &str) {
     let mut renames: Vec<(Vec<String>, String, String)> = Vec::new();
     for output in outputs.iter() {
         tokio::task::consume_budget().await;
-        let (file, dirs) = output
-            .path()
-            .split_last()
-            .expect("paths are never empty");
+        let (file, dirs) = output.path().split_last().expect("paths are never empty");
         let Some((stem, _)) = file.rsplit_once('.') else {
             continue;
         };

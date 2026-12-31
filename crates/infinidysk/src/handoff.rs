@@ -7,14 +7,18 @@ use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use infinidysk_core::{BlobId, FileMeta, ItemId, media};
 use infinidysk_db::{Db, Handoff};
-use infinidysk_queue::{HandoffJob, HandoffWriter, Written};
+pub use infinidysk_queue::handoff::MAX_SUBTITLE_BYTES;
+use infinidysk_queue::handoff::{Answer, Placed, fingerprint};
+use infinidysk_queue::{
+    Existing, HandoffContent, HandoffError, HandoffJob, HandoffPlan, HandoffWriter, PlannedFile,
+    Written,
+};
 use infinidysk_vfs::Vfs;
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;
@@ -23,11 +27,10 @@ use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use crate::config::{ImportStrategy, Settings};
-use crate::confined::{self, Entry, Root};
+use crate::confined::{self, Entry, Publish, Root};
 
 /// Release subtitles written beside the STRMs; Arrs import them with the video.
 const SUBTITLES: [&str; 7] = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"];
-pub const MAX_SUBTITLE_BYTES: u64 = 10_000_000;
 /// Anything larger is not one of our STRMs.
 pub const MAX_STRM_BYTES: u64 = 8192;
 /// Progress sampling window for completed STRM directory calls.
@@ -135,24 +138,29 @@ impl Writer {
             .clone()
     }
 
-    async fn hand_off(&self, job: HandoffJob<'_>) -> Result<Written, String> {
-        let c = self.config();
-        let needs_mount = job
-            .kinds
+    /// Whether a job whose Arrs import `kinds` is handed off as STRM files. Audio and book
+    /// Arrs need the mount.
+    fn writes_strms(c: &Config, kinds: &[media::Kind]) -> bool {
+        let needs_mount = kinds
             .iter()
             .any(|k| matches!(k, media::Kind::Audio | media::Kind::Book));
-        if c.strategy == ImportStrategy::Symlinks || needs_mount {
-            return Ok(Written {
+        c.strategy == ImportStrategy::Strm && !needs_mount
+    }
+
+    async fn prepare(&self, job: HandoffJob<'_>) -> Result<HandoffPlan, String> {
+        let c = self.config();
+        if !Self::writes_strms(&c, job.kinds) {
+            return Ok(HandoffPlan {
                 storage: format!(
                     "{}/completed-symlinks/{}/{}",
                     c.mount_dir, job.category, job.folder
                 ),
-                ..Written::default()
+                ..HandoffPlan::default()
             });
         }
         let storage = format!("{}/{}/{}", c.strm_dir, job.category, job.folder);
         let paths: Vec<&[String]> = job.files.iter().map(|f| f.path).collect();
-        let mut writes: Vec<(PathBuf, Vec<u8>, Handoff)> = Vec::new();
+        let mut files = Vec::new();
         for (file, strm) in job.files.iter().zip(strm_names(&paths)) {
             let Some((name, dirs)) = file.path.split_last() else {
                 continue;
@@ -163,7 +171,12 @@ impl Writer {
                 let url = c.strm_url(file.item, ext);
                 (dir.join(strm), url.into_bytes(), None)
             } else if is_subtitle(name) {
-                match self.read(file.meta, job.repair_source).await {
+                let read = match file.content {
+                    HandoffContent::Usenet(meta) => self.read(meta, job.repair_source).await,
+                    HandoffContent::Hosted(Some(bytes)) => Ok(bytes.to_vec()),
+                    HandoffContent::Hosted(None) => continue,
+                };
+                match read {
                     Ok(bytes) => {
                         let size = bytes.len() as u64;
                         (dir.join(name), bytes, Some(size))
@@ -182,44 +195,78 @@ impl Writer {
                 job: Some(job.job),
                 size,
             };
-            writes.push((target, bytes, handoff));
+            files.push(PlannedFile { handoff, bytes });
         }
-        let (owner, root) = (self.owner, strm_root(&c));
-        let (undo_root, written_root) = (root.clone(), root.display().to_string());
-        bounded(
+        Ok(HandoffPlan {
+            storage,
+            root: strm_root(&c).display().to_string(),
+            files,
+        })
+    }
+
+    async fn place(&self, plan: HandoffPlan, existing: Existing) -> Result<Written, HandoffError> {
+        let HandoffPlan {
+            storage,
+            root,
+            files,
+        } = plan;
+        if root.is_empty() {
+            return Ok(Written {
+                storage,
+                ..Written::default()
+            });
+        }
+        let (owner, dir) = (self.owner, PathBuf::from(&root));
+        let undo_root = dir.clone();
+        let placed = bounded(
             &self.busy,
             FS_TIMEOUT,
             move |progress| {
-                let root = make_dir(&root, owner)
-                    .and_then(|()| Root::open(&root))
-                    .map_err(|e| format!("{}: {e}", root.display()))?;
-                let mut done: Vec<Handoff> = Vec::with_capacity(writes.len());
-                for (target, bytes, handoff) in writes {
-                    if let Err(error) = root.write(&target, &bytes, owner) {
-                        for f in &done {
-                            remove(&root, Path::new(&f.path));
+                let to = make_dir(&dir, owner)
+                    .and_then(|()| Root::open(&dir))
+                    .map_err(|e| format!("{}: {e}", dir.display()))?;
+                let mut done: Vec<Handoff> = Vec::with_capacity(files.len());
+                for PlannedFile { handoff, bytes } in files {
+                    let target = Path::new(&handoff.path);
+                    let written = match existing {
+                        Existing::Replace => to.write(target, &bytes, owner).map(|()| true),
+                        Existing::Keep => keep_or_create(&to, target, &bytes, owner),
+                    };
+                    match written {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(Err(HandoffError::Occupied(handoff.path))),
+                        Err(error) => {
+                            if existing == Existing::Replace {
+                                for f in &done {
+                                    remove(&to, Path::new(&f.path));
+                                }
+                            }
+                            return Err(format!("{}: {error}", target.display()));
                         }
-                        return Err(format!("{}: {error}", target.display()));
                     }
                     done.push(handoff);
                     progress.fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(Written {
+                Ok(Ok(Written {
                     storage,
-                    root: written_root,
+                    root,
                     files: done,
-                })
+                }))
             },
-            // The job went back to the queue while these were written.
-            move |late: Written| {
-                if let Ok(root) = Root::open(&undo_root) {
+            // The job went back to the queue while these were written. A torrent job has
+            // them on record, and its next attempt may count on them already.
+            move |late: Result<Written, HandoffError>| {
+                if existing == Existing::Replace
+                    && let (Ok(late), Ok(root)) = (late, Root::open(&undo_root))
+                {
                     for f in &late.files {
                         remove(&root, Path::new(&f.path));
                     }
                 }
             },
         )
-        .await
+        .await;
+        placed.map_err(HandoffError::Failed)?
     }
 
     pub const fn owner(&self) -> (u32, u32) {
@@ -298,11 +345,7 @@ impl Writer {
 }
 
 impl HandoffWriter for Writer {
-    fn taken<'a>(
-        &'a self,
-        category: &'a str,
-        folder: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+    fn taken<'a>(&'a self, category: &'a str, folder: &'a str) -> Answer<'a, bool> {
         let c = self.config();
         if c.strategy != ImportStrategy::Strm {
             return Box::pin(std::future::ready(Ok(false)));
@@ -321,11 +364,16 @@ impl HandoffWriter for Writer {
         ))
     }
 
-    fn write<'a>(
-        &'a self,
-        job: HandoffJob<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<Written, String>> + Send + 'a>> {
-        Box::pin(self.hand_off(job))
+    fn copies(&self, kinds: &[media::Kind], name: &str) -> bool {
+        is_subtitle(name) && Self::writes_strms(&self.config(), kinds)
+    }
+
+    fn plan<'a>(&'a self, job: HandoffJob<'a>) -> Answer<'a, HandoffPlan> {
+        Box::pin(self.prepare(job))
+    }
+
+    fn write(&self, plan: HandoffPlan, existing: Existing) -> Answer<'_, Written, HandoffError> {
+        Box::pin(self.place(plan, existing))
     }
 
     fn discard(&self, written: &Written) {
@@ -338,6 +386,72 @@ impl HandoffWriter for Writer {
             }
         }
     }
+
+    fn withdraw(&self, root: String, outputs: Vec<Placed>) -> Answer<'_, ()> {
+        if outputs.is_empty() {
+            return Box::pin(std::future::ready(Ok(())));
+        }
+        Box::pin(bounded(
+            &self.busy,
+            FS_TIMEOUT,
+            move |progress| {
+                let root = match Root::open(Path::new(&root)) {
+                    Ok(root) => root,
+                    Err(error) => return Err(format!("{root}: {error}")),
+                };
+                for output in &outputs {
+                    let path = Path::new(&output.path);
+                    let removed = match holds(&root, path, |b| fingerprint(b) == output.print) {
+                        // Also when the file never got there: its folders may have.
+                        Ok(Some(true) | None) => root.remove(path, 1),
+                        Ok(Some(false)) => Ok(()),
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = removed
+                        && error.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(format!("{}: {error}", output.path));
+                    }
+                    progress.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            },
+            |()| {},
+        ))
+    }
+}
+
+/// Whether the regular file at `path` has the content `is` accepts; `None` when nothing is
+/// there. No output is larger than [`MAX_SUBTITLE_BYTES`], so a larger file is not one.
+fn holds(root: &Root, path: &Path, is: impl Fn(&[u8]) -> bool) -> io::Result<Option<bool>> {
+    match root.entry(path) {
+        Ok(None) => return Ok(None),
+        Ok(Some(Entry::File(len))) if len <= MAX_SUBTITLE_BYTES => {}
+        Ok(Some(_)) => return Ok(Some(false)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    match root.read(path, MAX_SUBTITLE_BYTES) {
+        Ok(bytes) => Ok(Some(is(&bytes))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(Some(false)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Creates `path` with `bytes`, never replacing anything. `false` when something else is
+/// there; the same content counts as created.
+fn keep_or_create(root: &Root, path: &Path, bytes: &[u8], owner: (u32, u32)) -> io::Result<bool> {
+    match root.write_with(path, bytes, owner, None, Publish::Create) {
+        Ok(()) => return Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    if holds(root, path, |there| there == bytes)? != Some(true) {
+        return Ok(false);
+    }
+    // It may be from an attempt that ended before its folder was synced.
+    root.sync(path).map(|()| true)
 }
 
 pub fn is_subtitle(name: &str) -> bool {
@@ -521,6 +635,13 @@ mod tests {
 
     use super::*;
 
+    /// Plans and writes a job's handoff, as the queue does.
+    async fn hand_off(writer: &Writer, job: HandoffJob<'_>) -> Result<Written, String> {
+        let plan = writer.plan(job).await?;
+        let written = writer.write(plan, Existing::Replace).await;
+        written.map_err(|e| e.to_string())
+    }
+
     #[test]
     fn new_strm_files_and_folders_follow_the_umask() {
         use std::os::unix::fs::MetadataExt as _;
@@ -664,13 +785,13 @@ mod tests {
                 .map(|((path, meta), item)| HandoffFile {
                     item,
                     path: path.as_slice(),
-                    meta,
+                    content: HandoffContent::Usenet(meta),
                 })
                 .collect(),
         };
 
         assert!(!writer.taken("tv", "job").await.unwrap());
-        let written = writer.hand_off(job()).await.unwrap();
+        let written = hand_off(&writer, job()).await.unwrap();
         let root = dir.join("tv/job");
         assert_eq!(written.storage, root.display().to_string());
         assert!(writer.taken("tv", "job").await.unwrap());
@@ -722,13 +843,13 @@ mod tests {
         assert!(writer.read(&repaired, Some(stale)).await.is_err());
         let mut retry = job();
         retry.repair_source = Some(source);
-        retry.files[1].meta = &repaired;
-        let written = writer.hand_off(retry).await.unwrap();
+        retry.files[1].content = HandoffContent::Usenet(&repaired);
+        let written = hand_off(&writer, retry).await.unwrap();
         assert_eq!(fs::read(root.join("s1/a.en.srt")).unwrap(), subtitle);
         writer.discard(&written);
 
         // Only what still holds what we wrote goes; the job behind these rows is gone.
-        let written = writer.hand_off(job()).await.unwrap();
+        let written = hand_off(&writer, job()).await.unwrap();
         fs::write(root.join("s1/a.en.srt"), "edited").unwrap();
         db.record_handoffs(&written.files).await.unwrap();
         writer.sweep(&db).await;
@@ -740,10 +861,102 @@ mod tests {
             kinds: &[media::Kind::Audio],
             ..job()
         };
-        let written = writer.hand_off(audio).await.unwrap();
+        let written = hand_off(&writer, audio).await.unwrap();
         assert_eq!(written.storage, "/mnt/completed-symlinks/tv/job");
         assert!(written.files.is_empty(), "audio Arrs need the mount");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A torrent job may write its outputs again after a restart. It never replaces a file
+    /// that is not its own, and takes back only what still holds what it wrote.
+    #[tokio::test]
+    async fn a_hosted_handoff_counts_its_own_files_and_leaves_others_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let strm_dir = tmp.path().join("strm");
+        let db = Db::connect(&format!(
+            "sqlite:{}",
+            tmp.path().join("db.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        let vfs = Arc::new(Vfs::new(
+            db,
+            Arc::new(Client::new([])),
+            Budget::new(1 << 20),
+            0,
+            "/mnt",
+        ));
+        let mut settings = Settings::default();
+        settings.imports.strategy = ImportStrategy::Strm;
+        settings.imports.strm_dir = strm_dir.display().to_string();
+        settings.imports.strm_key.0 = "key".into();
+        settings.network.public_url = "https://media.example".into();
+        let writer = Writer::new(vfs, (1000, 1000), &settings);
+
+        let path = |p: &str| p.split('/').map(str::to_owned).collect::<Vec<_>>();
+        let paths = ["a.mkv", "subs/a.srt", "subs/b.srt", "a.txt"].map(path);
+        let ids = [ItemId::new(), ItemId::new(), ItemId::new(), ItemId::new()];
+        let job = JobId::new();
+        let request = || HandoffJob {
+            job,
+            repair_source: None,
+            category: "tv",
+            folder: "job",
+            kinds: &[media::Kind::Video],
+            files: paths
+                .iter()
+                .zip(ids)
+                .zip([None, Some(&b"hello"[..]), None, None])
+                .map(|((path, item), bytes)| HandoffFile {
+                    item,
+                    path,
+                    content: HandoffContent::Hosted(bytes),
+                })
+                .collect(),
+        };
+        assert!(writer.copies(&[media::Kind::Video], "a.SRT"));
+        assert!(!writer.copies(&[media::Kind::Video], "a.mkv"));
+        assert!(!writer.copies(&[media::Kind::Audio], "a.srt"), "symlinks");
+
+        let plan = writer.plan(request()).await.unwrap();
+        assert!(!strm_dir.exists(), "a plan writes nothing");
+        let outputs: Vec<_> = plan.files.iter().map(PlannedFile::placed).collect();
+        let root = plan.root.clone();
+        let (strm, srt) = (
+            strm_dir.join("tv/job/a.strm"),
+            strm_dir.join("tv/job/subs/a.srt"),
+        );
+        let named: Vec<_> = outputs.iter().map(|o| PathBuf::from(&o.path)).collect();
+        assert_eq!(named, [strm.clone(), srt.clone()], "b.srt has no bytes");
+
+        // The second write finds all of it in place.
+        let first = writer.write(plan, Existing::Keep).await.unwrap();
+        let made = fs::metadata(&strm).unwrap().modified().unwrap();
+        let plan = writer.plan(request()).await.unwrap();
+        let second = writer.write(plan, Existing::Keep).await.unwrap();
+        assert_eq!(first.files, second.files);
+        assert_eq!(fs::metadata(&strm).unwrap().modified().unwrap(), made);
+        assert_eq!(fs::read(&srt).unwrap(), b"hello");
+
+        // Somebody else's file is neither replaced nor removed.
+        fs::write(&srt, "edited").unwrap();
+        let plan = writer.plan(request()).await.unwrap();
+        let refused = writer.write(plan, Existing::Keep).await.unwrap_err();
+        assert!(
+            matches!(&refused, HandoffError::Occupied(p) if *p == srt.display().to_string()),
+            "{refused}"
+        );
+        assert!(strm.exists(), "the job has it on record");
+        writer
+            .withdraw(root.clone(), outputs.clone())
+            .await
+            .unwrap();
+        assert!(!strm.exists());
+        assert_eq!(fs::read(&srt).unwrap(), b"edited");
+
+        fs::remove_file(&srt).unwrap();
+        writer.withdraw(root, outputs).await.unwrap();
+        assert!(!strm_dir.join("tv/job").exists(), "no empty folder stays");
     }
 
     #[tokio::test]
@@ -836,8 +1049,9 @@ mod tests {
             proof: None,
         });
         let item = ItemId::new();
-        let written = writer
-            .hand_off(HandoffJob {
+        let written = hand_off(
+            &writer,
+            HandoffJob {
                 job: JobId::new(),
                 repair_source: None,
                 category: "tv",
@@ -846,11 +1060,12 @@ mod tests {
                 files: vec![HandoffFile {
                     item,
                     path: &video,
-                    meta: &meta,
+                    content: HandoffContent::Usenet(&meta),
                 }],
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await
+        .unwrap();
         let strm = strm_dir.join("tv/job/a.strm");
         assert!(strm.exists());
         let mut moved = settings.clone();

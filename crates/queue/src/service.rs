@@ -4,15 +4,14 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::AssertUnwindSafe;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
-use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media, name::fold};
+use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob, name::fold};
 use infinidysk_db::{
-    Change, Db, FirstCheck, Handoff, HistoryEntry, Item, JobStatus, QueueEntry, Rejection, now_ms,
+    Change, Db, FirstCheck, HistoryEntry, Item, JobStatus, QueueEntry, Rejection, now_ms,
     repair::Committed,
 };
 use infinidysk_nntp::Client;
@@ -21,6 +20,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::handoff::{Existing, HandoffContent, HandoffFile, HandoffJob, HandoffWriter};
 use crate::import::{
     self, FailureKind, Imported, Inspection, Inspector, Level, Output, Progress, Snapshot, Step,
     Verifier,
@@ -98,53 +98,6 @@ impl SubmissionName {
         }
         names::report_name(job.file_name)
     }
-}
-
-/// Writes what an Arr imports a finished job from, outside the tree
-/// (`infinidysk-lab:docs/strm-support-proposal.md` §4.2).
-pub trait HandoffWriter: Send + Sync {
-    /// Whether `<category>/<folder>` is already in use where jobs are handed off; an error
-    /// keeps the job queued.
-    fn taken<'a>(
-        &'a self,
-        category: &'a str,
-        folder: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>>;
-    /// Writes the handoff of a job about to complete; an error keeps the job queued.
-    fn write<'a>(
-        &'a self,
-        job: HandoffJob<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<Written, String>> + Send + 'a>>;
-    /// Removes what [`write`](Self::write) wrote for a job that did not complete.
-    fn discard(&self, written: &Written);
-}
-
-/// A job to hand off, in `/content/<category>/<folder>`.
-pub struct HandoffJob<'a> {
-    pub job: JobId,
-    /// The exact NZB and generation used to read committed omissions during import.
-    pub repair_source: Option<(BlobId, i64)>,
-    pub category: &'a str,
-    pub folder: &'a str,
-    /// Media kinds the Arrs owning the category import.
-    pub kinds: &'a [media::Kind],
-    pub files: Vec<HandoffFile<'a>>,
-}
-
-pub struct HandoffFile<'a> {
-    pub item: ItemId,
-    /// Path components below the job folder.
-    pub path: &'a [String],
-    pub meta: &'a FileMeta,
-}
-
-/// A job's handoff: the SAB `storage` path, and the files written for it.
-#[derive(Debug, Default)]
-pub struct Written {
-    pub storage: String,
-    /// The folder `files` were written below, kept for removing them later.
-    pub root: String,
-    pub files: Vec<Handoff>,
 }
 
 pub struct Queue {
@@ -1161,11 +1114,13 @@ impl Queue {
                     .map(|file| HandoffFile {
                         item: file.item,
                         path: &file.output.path,
-                        meta: &file.output.meta,
+                        content: HandoffContent::Usenet(&file.output.meta),
                     })
                     .collect(),
             };
-            Some(writer.write(request).await.map_err(Error::Handoff)?)
+            let plan = writer.plan(request).await.map_err(Error::Handoff)?;
+            let written = writer.write(plan, Existing::Replace).await;
+            Some(written.map_err(|e| Error::Handoff(e.to_string()))?)
         } else {
             None
         };
