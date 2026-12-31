@@ -185,6 +185,15 @@ impl TorrentJob {
         }
     }
 
+    /// Whether its submission was refused: the write that ended it also ended its offer. A
+    /// client that lets go of a failed job does so in a later write.
+    #[must_use]
+    pub fn is_refused(&self) -> bool {
+        self.state == TorrentState::Failed
+            && !self.client_visible
+            && self.finished_at == Some(self.updated_at)
+    }
+
     /// Whether its folder, items and handoffs are committed.
     #[must_use]
     pub const fn is_published(&self) -> bool {

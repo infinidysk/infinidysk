@@ -1924,6 +1924,142 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/torrents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One page of torrent jobs. */
+        get: operations["get_torrents"];
+        put?: never;
+        /**
+         * Adds magnet links and torrent files, and says for each what became of it.
+         * @description Waits up to 20 seconds for the service. A torrent whose result is not known by then is
+         *     `added`, and a later failure shows in its job. Files are listed after links.
+         */
+        post: operations["post_torrents"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/torrents/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Takes jobs off the list, also for the app that sent them.
+         * @description One that is not published yet is cancelled. Published files stay;
+         *     `DELETE /api/v1/files/{id}` removes those. Nothing is deleted at the service.
+         */
+        post: operations["post_delete"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/torrents/paused": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Whether all torrent work is held. */
+        get: operations["get_torrents_paused"];
+        /**
+         * Holds or releases all torrent work here. The NZB queue has its own pause, and downloads
+         *     that run at a service go on there.
+         */
+        put: operations["put_torrents_paused"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/torrents/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One torrent job with the files of its torrent. */
+        get: operations["get_torrent"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/torrents/{id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Holds one unfinished job. A download that runs at the service goes on there. */
+        post: operations["post_pause"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/torrents/{id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Lets a held job go on. */
+        post: operations["post_resume"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/torrents/{id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts a failed job again where it can go on, with its account, files and permission.
+         * @description A refused submission starts anew. Its app went on to another release already, so it does
+         *     not see the job.
+         */
+        post: operations["post_torrent_retry"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/traces": {
         parameters: {
             query?: never;
@@ -2291,6 +2427,19 @@ export interface components {
             /** @description Files not attempted because a write failed; send them again to retry. */
             unfinished: string[];
         };
+        /** @enum {string} */
+        AddOutcome: "added" | "existing" | "refused" | "invalid";
+        /** @description What became of one torrent of the request. */
+        AddResult: {
+            error?: string | null;
+            /** Format: uuid */
+            job?: string | null;
+            /** @description The torrent's name, or the file name. Absent for a magnet link without one. */
+            name?: string | null;
+            outcome: components["schemas"]["AddOutcome"];
+        };
+        /** @enum {string} */
+        AddedBy: "person" | "client" | "library";
         /**
          * @description Only the fields shown under Advanced settings. Never send a second settings
          *     document with credentials or generated keys.
@@ -3304,6 +3453,7 @@ export interface components {
             /** @description An encrypted archive member, decrypted on read. */
             encrypted: boolean;
             health?: components["schemas"]["HealthCheckView"] | null;
+            hosted?: components["schemas"]["HostedFile"] | null;
             /**
              * Format: uuid
              * @description The `/content` item behind this entry.
@@ -3325,6 +3475,7 @@ export interface components {
              * @description Files only.
              */
             size?: number | null;
+            source?: components["schemas"]["FileSource"] | null;
             state?: components["schemas"]["ItemHealth"] | null;
             storage?: components["schemas"]["Storage"] | null;
             /** @description Link target. */
@@ -3338,6 +3489,11 @@ export interface components {
              */
             total: number;
         };
+        /**
+         * @description Where the bytes of a file come from.
+         * @enum {string}
+         */
+        FileSource: "usenet" | "torrent";
         FolderCheck: {
             arr_path: string;
             /** @description Arr root folders inside it, as `<Arr>: <root>`. */
@@ -3460,6 +3616,30 @@ export interface components {
         };
         /** @enum {string} */
         HistoryStatus: "completed" | "failed";
+        /**
+         * @description The debrid side of a torrent file. `GET /api/v1/debrid/accounts` says more about its
+         *     account.
+         */
+        HostedFile: {
+            /**
+             * Format: uuid
+             * @description The account that serves it.
+             */
+            account: string;
+            /** @description The account's name in the settings; absent once it left them. */
+            account_name?: string | null;
+            /**
+             * @description The file plays only while this is `ready`. A spent allowance is `ready` here,
+             *     because files still play then.
+             */
+            account_state: components["schemas"]["DebridState"];
+            /**
+             * Format: uuid
+             * @description The torrent job that published it.
+             */
+            job: string;
+            service: components["schemas"]["DebridService"];
+        };
         ImportReport: {
             /** @description What the import carried over and left behind. */
             report?: string | null;
@@ -3638,6 +3818,7 @@ export interface components {
              * @description Unix milliseconds.
              */
             created_at: number;
+            /** @description The NZB's file name; the name again for a torrent. */
             file_name: string;
             /** Format: uuid */
             id: string;
@@ -4523,6 +4704,30 @@ export interface components {
             /** @description Keeps the current username when absent. */
             username?: string | null;
         };
+        /** @description Torrents to add. */
+        NewTorrents: {
+            /**
+             * Format: uuid
+             * @description The debrid account to use: its id in the settings.
+             */
+            account: string;
+            /** @description One of the configured categories; the manual category when absent. */
+            category?: string | null;
+            /**
+             * @description Whether the service may download what it does not hold. Without it, a torrent that
+             *     is not ready there is refused.
+             */
+            downloads?: boolean | null;
+            /** @description A magnet link. May repeat, and one field may hold several, one on each line. */
+            magnet: string[];
+            /**
+             * @description With exactly one torrent file: the places of the wanted files, separated by commas.
+             *     Without it, infinidysk takes what the category needs.
+             */
+            selection?: string | null;
+            /** @description A torrent file of at most 10 MB. May repeat. */
+            torrent: string[];
+        };
         NotificationDestination: {
             /** @description Allow a self-hosted destination on the LAN or loopback, including plain HTTP. Plain HTTP sends tokens unencrypted; use HTTPS on any network you do not fully trust. */
             allow_private: boolean;
@@ -5172,7 +5377,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2caaa-10fc-71a4-91fe-8f9dc26245f0
+             * @default 01a2caee-beb0-7065-a2ed-a448e5e6b192
              */
             id: string;
             /**
@@ -5695,6 +5900,10 @@ export interface components {
             /** @description Mount paths that stop working; library links pointing at them break. */
             links: string[];
             path: string;
+        };
+        Removed: {
+            /** @description How many of the jobs there were. */
+            removed: number;
         };
         /** @description A detach in this server run. Decimal bytes. */
         RepairBucketDetach: {
@@ -6631,6 +6840,120 @@ export interface components {
             password?: components["schemas"]["Secret"];
             username: string;
         };
+        TorrentDetails: components["schemas"]["TorrentJobView"] & {
+            /** @description How many files the torrent has. */
+            file_count: number;
+            /**
+             * @description The files of the torrent, at most 1000, in its order, or by path when only the service
+             *     told them. Empty while it has not.
+             */
+            files: components["schemas"]["TorrentFileView"][];
+            /** @description What is worth knowing about it that is no failure. */
+            notes: string[];
+        };
+        /** @description A file of a torrent. */
+        TorrentFileView: {
+            /**
+             * Format: int32
+             * @description Its place in the torrent, for `selection` of `POST /api/v1/torrents`.
+             */
+            index: number;
+            /**
+             * Format: uuid
+             * @description The library file it was published as, while that exists.
+             */
+            item_id?: string | null;
+            /** @description Its path in the torrent, without the torrent's own name. */
+            path: string;
+            /** Format: int64 */
+            size_bytes: number;
+        };
+        TorrentIds: {
+            /** @description At most 1000. */
+            ids: string[];
+        };
+        /** @description One torrent job. `GET /api/v1/files/{id}` tells about the files it published. */
+        TorrentJobView: {
+            /**
+             * Format: uuid
+             * @description The debrid account it goes to. Absent when its login had none.
+             */
+            account?: string | null;
+            /** @description The account's name in the settings; absent once it left them. */
+            account_name?: string | null;
+            added_by: components["schemas"]["AddedBy"];
+            /**
+             * Format: int32
+             * @description Attempts since the job last got further.
+             */
+            attempts: number;
+            category: string;
+            /** @description Files read so far before publishing, and how many will be. */
+            checked_files: number;
+            /** @description The torrent login it came through: its name in the settings, absent once that is gone. */
+            client?: string | null;
+            /**
+             * Format: int64
+             * @description Unix milliseconds.
+             */
+            created_at: number;
+            /** Format: int64 */
+            done_bytes: number;
+            /** @description Whether the service may download what it does not hold. */
+            downloads: boolean;
+            files_to_check: number;
+            /**
+             * Format: int64
+             * @description Unix milliseconds. Absent while it is not finished.
+             */
+            finished_at?: number | null;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** @description Its folder under `/content`, while it exists. */
+            path?: string | null;
+            /** @description Held until resumed. A download that runs at the service goes on there. */
+            paused: boolean;
+            /** @description Why it waits, failed or was refused. */
+            reason?: string | null;
+            /**
+             * @description The submission was refused, so nothing was started and its app went on to another
+             *     release at once. The app shows no reason; `reason` is the only record of it.
+             */
+            refused: boolean;
+            /**
+             * Format: int64
+             * @description When it is tried again, Unix milliseconds. Absent when it does not wait for a time.
+             */
+            retry_at?: number | null;
+            /**
+             * Format: int32
+             * @description Seeds the service is connected to.
+             */
+            seeds: number;
+            service?: components["schemas"]["DebridService"] | null;
+            /**
+             * Format: int64
+             * @description Of the download at the service, in bytes per second.
+             */
+            speed_bps: number;
+            state: components["schemas"]["TorrentState"];
+            /**
+             * Format: int64
+             * @description 0 while the size is not known.
+             */
+            total_bytes: number;
+        };
+        TorrentPage: {
+            torrents: components["schemas"]["TorrentJobView"][];
+            /**
+             * Format: int64
+             * @description Matching jobs across all pages.
+             */
+            total: number;
+        };
+        /** @enum {string} */
+        TorrentState: "submitted" | "adding" | "resolving" | "downloading" | "verifying" | "publishing" | "completed" | "failed" | "cancelled";
         Torrents: {
             /**
              * @description At most 64 logins for the qBittorrent-compatible API, one for each app.
@@ -10568,6 +10891,268 @@ export interface operations {
                 };
             };
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_torrents: {
+        parameters: {
+            query?: {
+                /** @description Default `active`. */
+                list?: "active" | "finished";
+                state?: "submitted" | "adding" | "resolving" | "downloading" | "verifying" | "publishing" | "completed" | "failed" | "cancelled";
+                /** @description Only refused submissions, or none of them. They are `failed` as well. */
+                refused?: boolean;
+                /** @description Case-insensitive part of the name. */
+                search?: string;
+                category?: string;
+                /** @description Jobs of this debrid account only. */
+                account?: string;
+                /** @description Jobs of this torrent login only. */
+                client?: string;
+                /** @description Default 500, at most 10000. */
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TorrentPage"];
+                };
+            };
+        };
+    };
+    post_torrents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["NewTorrents"];
+            };
+        };
+        responses: {
+            /** @description One result for each torrent, in the order they were sent */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddResult"][];
+                };
+            };
+            /** @description Nothing to add, more than 50 torrents, an unknown account or category, or a selection without exactly one torrent file */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TorrentIds"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Removed"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_torrents_paused: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Paused"];
+                };
+            };
+        };
+    };
+    put_torrents_paused: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Paused"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Paused"];
+                };
+            };
+        };
+    };
+    get_torrent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TorrentDetails"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_pause: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No unfinished job has this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_resume: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No unfinished job has this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_torrent_retry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The job did not fail, or its account is gone */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

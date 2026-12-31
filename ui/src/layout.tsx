@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Component, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Link, NavLink, Outlet, useLocation } from "react-router";
+import { Link, Outlet, useLocation } from "react-router";
 import { toast } from "sonner";
 import {
   Activity,
@@ -43,6 +43,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, body } from "./api/client";
 import { authKey, useAuth, Wordmark } from "./auth";
+import { useActiveTorrents, useDebridOnly } from "./debrid-accounts";
 import { buildChannel, num, rate } from "./format";
 import { browserLanguage, languages, type MessageKey, setLanguage, storedLanguage } from "./i18n";
 import { LibraryBanner } from "./library";
@@ -74,7 +75,7 @@ function useLiveUpdates() {
     const refresh = liveRefresh(client);
     const connect = () => {
       source = new EventSource("/api/v1/events");
-      for (const name of ["queue", "history", "health", "resync"]) {
+      for (const name of ["queue", "history", "health", "torrents", "resync"]) {
         source.addEventListener(name, () => refresh.change(name));
       }
       source.addEventListener("live", (e) => client.setQueryData(["live"], JSON.parse((e as MessageEvent<string>).data)));
@@ -234,6 +235,7 @@ function Now() {
     staleTime: Infinity,
   });
   const live = query.data;
+  const debridOnly = useDebridOnly();
   if (query.isPending) return <div className="h-11.5" />;
   if (!live) return null;
   const busy = live.providers.reduce((n, p) => n + p.active, 0);
@@ -253,13 +255,16 @@ function Now() {
           </span>
           <span className="ml-auto whitespace-nowrap tabular-nums">{rate(live.read_bps)}</span>
         </span>
-        <span className="flex flex-wrap items-baseline gap-x-2">
-          <span className="text-muted-foreground pl-3 whitespace-nowrap">{t("layout.now.connections")}</span>
-          <span className="ml-auto whitespace-nowrap tabular-nums">
-            {num(busy)} / {num(max)}
-            {warm > 0 && <span className="text-muted-foreground"> · {t("layout.now.warm", { count: warm })}</span>}
+        {/* Usenet connections: a debrid-only install has none to count. */}
+        {!debridOnly && (
+          <span className="flex flex-wrap items-baseline gap-x-2">
+            <span className="text-muted-foreground pl-3 whitespace-nowrap">{t("layout.now.connections")}</span>
+            <span className="ml-auto whitespace-nowrap tabular-nums">
+              {num(busy)} / {num(max)}
+              {warm > 0 && <span className="text-muted-foreground"> · {t("layout.now.warm", { count: warm })}</span>}
+            </span>
           </span>
-        </span>
+        )}
       </Link>
     </>
   );
@@ -376,6 +381,7 @@ type NavCount = { count: number; label: string; warning?: boolean };
 function useNavCounts(): Record<string, NavCount[]> {
   const { t } = useTranslation();
   const queue = useQuery({ queryKey: ["queue"], queryFn: () => body(api.GET("/api/v1/queue")) }).data;
+  const torrents = useActiveTorrents();
   const summary = useQuery({
     queryKey: ["health", "summary"],
     queryFn: () => body(api.GET("/api/v1/health/summary")),
@@ -388,7 +394,8 @@ function useNavCounts(): Record<string, NavCount[]> {
   const actionNeeded = summary?.find((s) => s.state === "action_needed")?.files ?? 0;
   const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.filter((issue) => issue.kind === "download").length, 0) ?? 0;
   const queueCounts: NavCount[] = [];
-  if (queue?.length) queueCounts.push({ count: queue.length, label: t("layout.count.in_queue", { count: queue.length }) });
+  const jobs = (queue?.length ?? 0) + torrents;
+  if (jobs > 0) queueCounts.push({ count: jobs, label: t("layout.count.in_queue", { count: jobs }) });
   if (arrIssues) queueCounts.push({ count: arrIssues, label: t("layout.count.arr_issues", { count: arrIssues }), warning: true });
   const healthCounts: NavCount[] = [];
   if (actionNeeded) healthCounts.push({ count: actionNeeded, label: t("layout.count.action_needed", { count: actionNeeded }), warning: true });
@@ -398,43 +405,44 @@ function useNavCounts(): Record<string, NavCount[]> {
 export function Nav() {
   const { t } = useTranslation();
   const counts = useNavCounts();
+  const debridOnly = useDebridOnly();
+  const { pathname } = useLocation();
   return (
     <nav aria-label={t("layout.main_nav")} className="flex flex-col gap-0.5">
-      {pages.map(({ to, label, icon: Icon }) => (
-        <NavLink
-          key={to}
-          to={to}
-          className={({ isActive }) =>
-            cn(
+      {pages.map(({ to, label, icon: Icon }) => {
+        const active = pathname === to || pathname.startsWith(`${to}/`);
+        return (
+          <Link
+            key={to}
+            // Without Usenet, the first list of the Queue would always be empty.
+            to={to === "/queue" && debridOnly ? "/queue/torrents" : to}
+            aria-current={active ? "page" : undefined}
+            className={cn(
               "flex h-8 items-center gap-2.5 rounded-md px-2 transition-colors",
-              isActive
+              active
                 ? "bg-sidebar-accent text-sidebar-accent-foreground"
                 : "text-sidebar-foreground/80 hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
-            )
-          }
-        >
-          {({ isActive }) => (
-            <>
-              <Icon className={cn("size-4", isActive && "text-primary")} />
-              <span className="flex-1">{t(label)}</span>
-              {counts[to]?.map((c) => (
-                <span key={c.label} className="contents">
-                  <span
-                    aria-hidden
-                    className={cn(
-                      "min-w-5 rounded-full px-1.5 text-center text-xs leading-5 tabular-nums",
-                      c.warning ? "bg-warning/10 text-warning-text" : "bg-foreground/10 text-muted-foreground",
-                    )}
-                  >
-                    {num(c.count)}
-                  </span>
-                  <span className="sr-only">, {c.label}</span>
+            )}
+          >
+            <Icon className={cn("size-4", active && "text-primary")} />
+            <span className="flex-1">{t(label)}</span>
+            {counts[to]?.map((c) => (
+              <span key={c.label} className="contents">
+                <span
+                  aria-hidden
+                  className={cn(
+                    "min-w-5 rounded-full px-1.5 text-center text-xs leading-5 tabular-nums",
+                    c.warning ? "bg-warning/10 text-warning-text" : "bg-foreground/10 text-muted-foreground",
+                  )}
+                >
+                  {num(c.count)}
                 </span>
-              ))}
-            </>
-          )}
-        </NavLink>
-      ))}
+                <span className="sr-only">, {c.label}</span>
+              </span>
+            ))}
+          </Link>
+        );
+      })}
     </nav>
   );
 }

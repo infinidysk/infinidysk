@@ -5,7 +5,9 @@ import { memo, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { api, body, type Schemas } from "../api/client";
-import { ago, bucketTime, bytes, date, fixed, longDuration, millis, num, pct, rate, share, stamp } from "../format";
+import { accountStates, accountTones, serviceNames } from "../debrid";
+import { useDebridAccounts } from "../debrid-accounts";
+import { ago, bucketTime, bytes, date, fixed, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
 import type { MessageKey } from "../i18n";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -98,7 +100,8 @@ export function Stats() {
   const history = useHistory(span);
   const error = live.data?.writer_error ?? history.data?.writer_error;
   const h = history.data;
-  const quiet = h && h.totals.requests === 0 && h.top_reads.length === 0 && h.apps.length === 0;
+  // The lists are read from the store, which is a moment behind the totals.
+  const quiet = h && h.totals.requests === 0 && h.totals.reads === 0 && h.top_reads.length === 0 && h.apps.length === 0;
 
   return (
     <>
@@ -125,6 +128,7 @@ export function Stats() {
               <Apps history={history.data} span={span} />
             </>
           )}
+          <Debrid />
           <Catalogue history={history.data} />
           <Lifetime history={history.data} />
           <RepairBucket />
@@ -691,6 +695,82 @@ const Lifetime = memo(function Lifetime({ history: h }: { history: History }) {
  * The repair bucket's own transfers and referenced storage. They never enter the provider
  * statistics and do not follow the time window: the counters start with the connection.
  */
+/** Traffic of the debrid accounts. Never added to that of the providers: the two are paid and limited apart. */
+function Debrid() {
+  const { t } = useTranslation();
+  const accounts = useDebridAccounts(10_000);
+  const list = accounts.data?.filter((a) => a.state !== "removed") ?? [];
+  if (list.length === 0) return null;
+  return (
+    <Card
+      title={t("stats.debrid.title")}
+      description={t("stats.debrid.description")}
+      action={
+        <Button variant="ghost" size="sm" asChild>
+          <Link to="/settings/debrid">
+            <Settings />
+            {t("stats.debrid.settings")}
+          </Link>
+        </Button>
+      }
+    >
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>{t("explorer.hosted.account")}</TableHead>
+            <TableHead className="text-right">{t("stats.debrid.received")}</TableHead>
+            <TableHead className="hidden text-right sm:table-cell">{t("stats.debrid.served")}</TableHead>
+            <TableHead className="hidden text-right md:table-cell">
+              <span className="inline-flex items-center gap-1">
+                {t("stats.debrid.unused")}
+                <InfoTip label={t("stats.debrid.unused_about")}>{t("stats.debrid.unused_tip")}</InfoTip>
+              </span>
+            </TableHead>
+            <TableHead className="hidden text-right md:table-cell">{t("stats.requests")}</TableHead>
+            <TableHead className="hidden text-right lg:table-cell">
+              <span className="inline-flex items-center gap-1">
+                {t("stats.debrid.waits")}
+                <InfoTip label={t("stats.debrid.waits_about")}>{t("stats.debrid.waits_tip")}</InfoTip>
+              </span>
+            </TableHead>
+            <TableHead className="text-right">{t("debrid.facts.open")}</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {list.map((a) => (
+            <TableRow key={a.id}>
+              <TableCell className="w-full max-w-0">
+                <Status tone={accountTones[a.state]} className="max-w-full min-w-0">
+                  <span className="truncate font-medium" title={a.name}>
+                    {a.name}
+                  </span>
+                  <span className="sr-only">{t(accountStates[a.state])}</span>
+                </Status>
+                {a.name !== serviceNames[a.service] && <div className="text-muted-foreground pl-4 text-xs">{serviceNames[a.service]}</div>}
+              </TableCell>
+              <TableCell className="text-right tabular-nums">{bytes(a.usage.fetched_bytes)}</TableCell>
+              <TableCell className="hidden text-right tabular-nums sm:table-cell">{bytes(a.usage.served_bytes)}</TableCell>
+              <TableCell className="hidden text-right tabular-nums md:table-cell">
+                {bytes(a.usage.abandoned_bytes)}
+                {a.usage.fetched_bytes > 0 && <div className="text-muted-foreground text-xs">{share(a.usage.abandoned_bytes, a.usage.fetched_bytes)}</div>}
+              </TableCell>
+              <TableCell className="hidden text-right tabular-nums md:table-cell">
+                {num(a.usage.api_requests + a.usage.file_requests)}
+                <div className="text-muted-foreground text-xs">{t("stats.debrid.file_requests", { count: a.usage.file_requests })}</div>
+              </TableCell>
+              <TableCell className="hidden text-right tabular-nums lg:table-cell">
+                {seconds(a.usage.waited_ms)}
+                <div className="text-muted-foreground text-xs">{t("stats.debrid.wait_count", { count: a.usage.waits })}</div>
+              </TableCell>
+              <TableCell className="text-right tabular-nums">{num(a.usage.open_reads)}</TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </Card>
+  );
+}
+
 function RepairBucket() {
   const { t } = useTranslation();
   const client = useQueryClient();

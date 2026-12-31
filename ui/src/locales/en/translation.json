@@ -430,6 +430,96 @@
       "test": "Test connection"
     }
   },
+  "debrid": {
+    "add": "Add account",
+    "advice": {
+      "disabled": "These files cannot be played until the account is enabled again.",
+      "quota": "Files still play. New torrents wait.",
+      "quota_until": "Files still play. New torrents go on {{time}}."
+    },
+    "edit": "Edit {{name}}",
+    "empty": {
+      "description": "Add a TorBox or Real-Debrid account to play torrents from it. Usenet is not needed for that.",
+      "title": "No debrid accounts yet"
+    },
+    "facts": {
+      "checked": "Last confirmed",
+      "files": "Files",
+      "open": "Open now",
+      "received": "Received from the service",
+      "requests": "Requests",
+      "served": "Sent to players",
+      "since": "Traffic and requests count from the last start or token change.",
+      "title": "Usage"
+    },
+    "files_one": "{{count, number}} file",
+    "files_other": "{{count, number}} files",
+    "files_troubled_one": "{{count, number}} file with problems",
+    "files_troubled_other": "{{count, number}} files with problems",
+    "locked": "Debrid accounts are set by environment variables and cannot be changed here.",
+    "next": {
+      "description": "To let Sonarr and Radarr send torrents to this account, give each of them a login on the <settings_link>Download client</settings_link> page."
+    },
+    "next_try": "Next automatic try {{time}}",
+    "no_proxy": "The provider proxy is on, but it is for Usenet only. Debrid services see the IP address of this server.",
+    "plan": {
+      "cooldown": "The service starts no new downloads for now. That ends {{time}}.",
+      "expired": "expired {{date}}",
+      "largest": "Takes torrents up to {{size}}.",
+      "name": "Plan: {{name}}",
+      "until": "until {{date}}"
+    },
+    "reconnect": "Reconnect",
+    "remove": {
+      "clients_one": "{{count, number}} torrent login loses its account and refuses torrents until you pick another one.",
+      "clients_other": "{{count, number}} torrent logins lose their account and refuse torrents until you pick another one.",
+      "files_one": "{{count, number}} file stops working at once.",
+      "files_other": "{{count, number}} files stop working at once.",
+      "files_unknown": "All files of this account stop working at once.",
+      "kept": "Nothing is deleted at {{service}}. If you add the same account again, its files work again.",
+      "label": "Remove {{name}}",
+      "no_files": "No file uses this account.",
+      "title": "Remove {{name}}?"
+    },
+    "removed": {
+      "add": "Add the account again",
+      "files_one": "{{count, number}} file cannot be played because its {{service}} account was removed. Add the same account again to bring it back.",
+      "files_other": "{{count, number}} files cannot be played because their {{service}} account was removed. Add the same account again to bring them back."
+    },
+    "sheet": {
+      "description_add": "infinidysk asks the service whose token this is, then saves it.",
+      "description_edit": "A new token has to belong to the same user. Add another user as a new account.",
+      "description_locked": "Set by environment variables.",
+      "enabled_files_one": "Off: its {{count, number}} file stops playing at once and its torrents wait. Nothing is removed.",
+      "enabled_files_other": "Off: its {{count, number}} files stop playing at once and its torrents wait. Nothing is removed.",
+      "enabled_hint": "Off: its files cannot be played and its torrents wait. Nothing is removed.",
+      "known_one": "infinidysk knows this account from before. Its {{count, number}} file works again once you save.",
+      "known_other": "infinidysk knows this account from before. Its {{count, number}} files work again once you save.",
+      "name": "Name",
+      "removed": "This account was removed while this editor was open. Close the editor; to use the account again, add it as a new one.",
+      "service": "Service",
+      "stale": "Settings changed while this editor was open. Close it and reopen the account to use the latest settings.",
+      "submit_add": "Add account",
+      "title_add": "Add debrid account",
+      "title_edit": "Edit {{name}}",
+      "token": "API token",
+      "token_hint_add": "Full access to your account there. infinidysk never shows or logs it.",
+      "token_hint_edit": "Leave it empty to keep the saved token.",
+      "token_page": "Get the token from {{service}}",
+      "token_works": "The token works"
+    },
+    "state": {
+      "checking": "Not confirmed yet",
+      "disabled": "Disabled",
+      "plan": "No access with this plan",
+      "quota": "Allowance used up",
+      "ready": "Connected",
+      "removed": "Removed",
+      "unauthorized": "Token rejected"
+    },
+    "unanswered": "The last check got no answer: <server>{{error}}</server>. infinidysk tries again by itself.",
+    "view": "View {{name}}"
+  },
   "explorer": {
     "action": {
       "details": "Details",
@@ -491,6 +581,7 @@
       "segments_parts_one": "{{segments, number}} in {{count, number}} part",
       "segments_parts_other": "{{segments, number}} in {{count, number}} parts",
       "size": "Size",
+      "source": "Source",
       "title": "File details"
     },
     "empty": {
@@ -513,6 +604,7 @@
       "kind_file": "Plain file",
       "kind_folder": "Folder",
       "kind_multipart": "Archive or multipart",
+      "kind_torrent": "Torrent file",
       "last_24h": "Last 24 hours",
       "last_30d": "Last 30 days",
       "last_7d": "Last 7 days",
@@ -520,6 +612,16 @@
       "not_encrypted": "Not encrypted",
       "repair": "Repair",
       "repair_none": "None"
+    },
+    "hosted": {
+      "account": "Account",
+      "account_removed": "Removed account",
+      "down": "This file cannot be played because {{name}} serves nothing right now.",
+      "down_disabled": "This file cannot be played because {{name}} is disabled. Enable the account to play it again.",
+      "down_removed": "This file cannot be played because its {{service}} account was removed. Add the same account again to play it.",
+      "source": "Torrent at {{service}}",
+      "source_unknown": "Torrent at a debrid service",
+      "unavailable": "Unavailable"
     },
     "list": {
       "matching_one": "{{count, number}} match",
@@ -1674,7 +1776,14 @@
       "action_needed_other": "{{count, number}} files need action",
       "arr_issues_one": "{{count, number}} download needs you in the Arr before it can import",
       "arr_issues_other": "{{count, number}} downloads need you in the Arr before they can import",
-      "no_provider": "No providers yet. Add a Usenet provider to start importing and streaming.",
+      "debrid_checking_one": "{{name}} did not answer yet, so {{count, number}} file cannot be played",
+      "debrid_checking_other": "{{name}} did not answer yet, so {{count, number}} files cannot be played",
+      "debrid_plan_one": "The plan of {{name}} gives no access. {{count, number}} file cannot be played",
+      "debrid_plan_other": "The plan of {{name}} gives no access. {{count, number}} files cannot be played",
+      "debrid_removed_one": "{{count, number}} file cannot be played because its {{service}} account was removed",
+      "debrid_removed_other": "{{count, number}} files cannot be played because their {{service}} account was removed",
+      "debrid_unauthorized_one": "The token of {{name}} was rejected. {{count, number}} file cannot be played",
+      "debrid_unauthorized_other": "The token of {{name}} was rejected. {{count, number}} files cannot be played",
       "not_mounted": "Not mounted",
       "not_mounted_reason": "Not mounted: <reason>{{reason}}</reason>",
       "provider_paused": "{{name}} is paused for {{seconds}} s after errors",
@@ -1728,16 +1837,20 @@
       "empty": "Nothing is being read. Files opened through the mount or WebDAV show up here.",
       "fetch_errors": "Fetch errors",
       "fetch_errors_hint": "failed requests / min",
+      "from_debrid": "From debrid",
       "open_files": "Open files",
       "opened": "opened {{ago}}",
       "position": "Position",
       "rate": "Rate",
       "requests": "Requests / s",
+      "since_start": "since the last start",
       "source_articles_one": "{{count, number}} article, {{size}}",
       "source_articles_other": "{{count, number}} articles, {{size}}",
       "throughput": "Read throughput",
       "title": "Right now",
       "unknown_provider": "Unknown provider",
+      "waited": "Waited",
+      "waited_hint": "for debrid data, since the last start",
       "warm_one": "{{count, number}} warm",
       "warm_other": "{{count, number}} warm",
       "warm_about": "About warm connections",
@@ -1784,6 +1897,12 @@
       "description": "GitHub stars help increase our CodeRabbit review rate limits and make the project easier to discover.",
       "dismiss": "Dismiss GitHub star notice",
       "title": "Enjoying infinidysk?"
+    },
+    "start": {
+      "debrid": "Connect debrid",
+      "description": "infinidysk plays from Usenet, from torrents in a TorBox or Real-Debrid account, or from both. One of them is enough to start.",
+      "title": "Choose where your files come from",
+      "usenet": "Set up Usenet"
     },
     "title": "Overview",
     "totals": {
@@ -2325,7 +2444,7 @@
       "stays_primary": "{{name}} stays in Primary."
     },
     "empty": {
-      "description": "Add a Usenet provider to start importing and streaming.",
+      "description": "Add a Usenet provider to import and stream from Usenet.",
       "title": "No providers yet"
     },
     "intro": "Providers on one level share the load; the next level only fetches articles the levels above it miss.",
@@ -2714,6 +2833,13 @@
       "retrying": "Retrying {{time}}",
       "waiting": "Waiting"
     },
+    "tabs": {
+      "label": "Queue by source",
+      "running_one": "{{count, number}} running",
+      "running_other": "{{count, number}} running",
+      "torrents": "Torrents",
+      "usenet": "Usenet"
+    },
     "title": "Queue",
     "toast": {
       "finished_seen_not_saved": "Finished imports are hidden until you leave Queue. Allow this site to store data or free up browser storage to keep them hidden.",
@@ -2817,9 +2943,14 @@
         "discard": "Your unsaved changes to Database will be lost.",
         "title": "Database"
       },
+      "debrid": {
+        "description": "TorBox and Real-Debrid accounts whose torrents infinidysk plays",
+        "discard": "Your unsaved changes to Debrid will be lost.",
+        "title": "Debrid"
+      },
       "download_client": {
         "discard": "Your unsaved changes to Download client will be lost.",
-        "overview": "How Arrs and streaming clients send NZBs to infinidysk through its SABnzbd-compatible API",
+        "summary": "How Arrs and streaming clients send NZBs and torrents to infinidysk",
         "title": "Download client"
       },
       "experiments": {
@@ -2893,7 +3024,8 @@
     },
     "group": {
       "automation": "Automation",
-      "platform": "Platform",
+      "delivery": "Delivery",
+      "sources": "Sources",
       "system": "System"
     },
     "health": {
@@ -3198,7 +3330,7 @@
       "categories_remove": "Remove category {{name}}",
       "categories_scope": "Categories",
       "clear_key": "Clear saved key",
-      "connection": "Connection",
+      "connection": "SABnzbd connection",
       "copy_host": "Copy host",
       "copy_port": "Copy port",
       "copy_url_base": "Copy URL base",
@@ -3247,8 +3379,10 @@
       "shortcut_ctrl": "Ctrl K",
       "within": {
         "arr": "In each instance",
+        "debrid": "In each debrid account",
         "notification": "In each service",
-        "provider": "In each provider"
+        "provider": "In each provider",
+        "torrent_client": "In each torrent login"
       },
       "words": {
         "access": "login, authentication, security, users, Swagger",
@@ -3264,8 +3398,9 @@
         "concurrency": "parallel, simultaneous, concurrent, maximum downloads, workers, threads",
         "daily_window": "schedule, time of day, night",
         "database_move": "Postgres, migrate, move, SQLite",
+        "debrid": "TorBox, Real-Debrid, torrents, magnet, cached, API token, premium",
         "disk_cache": "SSD, folder",
-        "download_client": "SABnzbd, Sonarr, Radarr",
+        "download_client": "SABnzbd, qBittorrent, torrents, Sonarr, Radarr",
         "download_limit": "bandwidth, throttle, slow down",
         "health_sample": "percent, segments, articles",
         "history": "retention, cleanup, delete old entries",
@@ -3371,6 +3506,23 @@
       "uploaded": "Uploaded",
       "uploaded_hint": "Acknowledged by the bucket",
       "waiting": "Waiting to upload"
+    },
+    "debrid": {
+      "description": "Traffic since the last start or token change, apart from Usenet providers and the time window",
+      "file_requests_one": "{{count, number}} for files",
+      "file_requests_other": "{{count, number}} for files",
+      "received": "Received",
+      "served": "Sent to players",
+      "settings": "Debrid settings",
+      "title": "Debrid accounts",
+      "unused": "Unused",
+      "unused_about": "About unused data",
+      "unused_tip": "Read ahead and then not needed, for example after a seek. It counts toward the traffic of your account.",
+      "wait_count_one": "{{count, number}} time",
+      "wait_count_other": "{{count, number}} times",
+      "waits": "Waited",
+      "waits_about": "About waiting",
+      "waits_tip": "How long reads waited for data from the service in total, and how often. Many short waits are normal."
     },
     "description": {
       "all": "Providers, workloads, rescues and reads, all time",
@@ -3634,12 +3786,12 @@
       "unavailable_reason": "Unavailable: <reason>{{reason}}</reason>"
     },
     "support": {
-      "description": "A ZIP of recent logs, settings, provider and queue status to attach to a bug report. It is built when you download it and not kept on the server.",
+      "contents": "A ZIP of recent logs, settings, and the status of providers, debrid accounts and queues, to attach to a bug report. It is built when you download it and not kept on the server.",
       "download": "Download support pack",
       "no_traces": "No read traces are kept. Start one under Read traces on this page, reproduce the problem, then come back.",
       "note": "Note",
       "note_hint": "Optional. What went wrong and roughly when; saved as NOTE.txt in the pack.",
-      "privacy": "Passwords, API keys, provider usernames and public IP addresses are removed. File and release names, paths and host names stay, so share the pack only with people you trust.",
+      "privacy_note": "Passwords, API keys, debrid tokens, usernames of providers and torrent logins, and public IP addresses are removed. File and release names, paths and host names stay, so share the pack only with people you trust.",
       "traces": "Include read traces",
       "traces_kept_one": "{{count, number}} trace is kept. They show how playback read a file, segment by segment.",
       "traces_kept_other": "{{count, number}} traces are kept. They show how playback read a file, segment by segment."
@@ -3651,6 +3803,182 @@
       "name": "infinidysk {{version}}",
       "release_notes": "View release notes",
       "whats_new": "What's new in {{version}}"
+    }
+  },
+  "torrent_clients": {
+    "account_link": "Open Debrid settings",
+    "add": "Add login",
+    "connection": "qBittorrent connection",
+    "copy_password": "Copy the password of {{name}}",
+    "copy_username": "Copy the username of {{name}}",
+    "description": "infinidysk takes torrents the way qBittorrent does and hands them to your debrid account. It connects to no peers.",
+    "edit": "Edit the login of {{name}}",
+    "how": {
+      "finished": "After an accepted torrent that fails later, they wait: someone has to remove it in the Arr.",
+      "label": "How it works: torrents from Sonarr and Radarr",
+      "no_seeding": "infinidysk does not seed. It refuses a torrent when the Arr asks for a seed ratio or seed time.",
+      "one_each": "Make one login for each Arr. infinidysk tells the Arrs apart by it, so two Arrs on one login take each other’s downloads.",
+      "refusal": "After a refused torrent, Sonarr and Radarr try the next release within seconds. They do not show why it was refused."
+    },
+    "locked": "Torrent logins are set by environment variables and cannot be changed here.",
+    "logins": "Torrent logins",
+    "no_account": {
+      "action": "Set up debrid",
+      "description": "Torrents need a TorBox or Real-Debrid account. Add one first, then make a login for each Arr here.",
+      "title": "No debrid account yet"
+    },
+    "none": "No logins yet. Add one for each Arr, then add infinidysk there as a qBittorrent download client.",
+    "password": "Password",
+    "policy": {
+      "downloads": "Allow downloads",
+      "real_debrid": {
+        "downloads_blurb": "Adds the torrent to your account, and Real-Debrid downloads what it does not have yet. That uses a download slot and can take hours. If it fails, someone has to remove it in the Arr.",
+        "strict": "Already in this account",
+        "strict_blurb": "Takes a torrent only when a finished copy is in your account already. Everything else is refused, and the Arr tries its next release within seconds."
+      },
+      "torbox": {
+        "downloads_blurb": "TorBox also downloads what it does not have yet. That uses a download slot of your plan and can take hours. If it fails, someone has to remove it in the Arr.",
+        "strict": "Cached only",
+        "strict_blurb": "Takes a torrent only when TorBox has it ready. Everything else is refused, and the Arr tries its next release within seconds."
+      }
+    },
+    "refuses": {
+      "no_account": "Refuses every torrent: pick a debrid account for this login",
+      "no_choice": "Refuses every torrent: choose whether the service may download"
+    },
+    "remove": {
+      "label": "Remove the login of {{name}}",
+      "message": "The Arr can no longer send torrents here or see its running ones. Files that are already in your library stay.",
+      "title": "Remove the login of {{name}}?"
+    },
+    "sheet": {
+      "account": "Debrid account",
+      "account_hint": "A change applies to new torrents only.",
+      "account_none": "Add a debrid account first. Until then every torrent from this app is refused.",
+      "account_placeholder": "Pick an account",
+      "choose_again": "You picked another account, so choose again.",
+      "description": "One login for one Arr. Enter it there as a qBittorrent download client.",
+      "description_locked": "Set by environment variables.",
+      "login": "Login",
+      "name": "App name",
+      "no_choice": "Until you choose, every torrent from this app is refused.",
+      "password_keep": "Keep the saved one",
+      "password_kept": "The saved password stays. Copy it from the list.",
+      "password_new": "Leave it empty for a random one. You can copy it from the list afterwards.",
+      "password_random": "Random",
+      "password_renew": "Make a new one",
+      "password_renewed": "A new random password is made when you save. The old one stops working, so change it in the Arr too.",
+      "password_replaced": "The old password stops working once you save. Change it in the Arr too.",
+      "policy": "What {{service}} may do",
+      "real_debrid_strict": "This refuses nearly every torrent. Real-Debrid does not say what it has ready for other users, so only what you added yourself counts.",
+      "removed": "This login was removed while this editor was open. Close the editor; to use the login again, add it as a new one.",
+      "stale": "Settings changed while this editor was open. Close it and reopen the login to use the latest settings.",
+      "submit_add": "Add login",
+      "suggested": "Recommended",
+      "title_add": "Add torrent login",
+      "title_edit": "Edit the login of {{name}}",
+      "torrents": "Its torrents"
+    },
+    "title": "Torrents from Sonarr and Radarr",
+    "username": "Username",
+    "view": "View the login of {{name}}"
+  },
+  "torrents": {
+    "account_removed": "removed account",
+    "action": {
+      "details": "Details"
+    },
+    "add": {
+      "asking": "Asking {{service}}…",
+      "back": "Add more",
+      "button": "Add torrents",
+      "choose_files": "Choose files",
+      "description": "Paste magnet links, choose torrent files, or both.",
+      "done_one": "Added {{count, number}} torrent",
+      "done_other": "Added {{count, number}} torrents",
+      "files": "Torrent files",
+      "link": "Magnet link {{index, number}}",
+      "links": "Magnet links",
+      "links_hint": "One on each line.",
+      "outcome": {
+        "added": "Added",
+        "existing": "Already in the list",
+        "invalid": "Not added",
+        "refused": "Refused"
+      },
+      "policy": {
+        "real_debrid_downloads": "Adds the torrent to your account, and Real-Debrid downloads what it does not have yet. That uses a download slot and can take hours.",
+        "real_debrid_strict": "Adds a torrent only when a finished copy is in your account already. Real-Debrid does not say what else it has ready.",
+        "torbox_downloads": "TorBox also downloads what it does not have yet. That uses a download slot of your plan and can take hours.",
+        "torbox_strict": "Adds a torrent only when TorBox has it ready. Uses no download slot."
+      },
+      "remove_file": "Remove {{name}}",
+      "results": "Some of them need a look.",
+      "title": "Add torrents",
+      "too_many_one": "Add at most {{count, number}} torrent at once.",
+      "too_many_other": "Add at most {{count, number}} torrents at once."
+    },
+    "checking_one": "Checking file {{done, number}} of {{count, number}}",
+    "checking_other": "Checking files, {{done, number}} of {{count, number}} done",
+    "description": "Torrents on their way into the library, then finished and refused ones, newest first",
+    "details": {
+      "added": "Added",
+      "files": "Files",
+      "files_left_out": "Files without a link were left out or are no longer in the library.",
+      "files_more_one": "And {{count, number}} more file.",
+      "files_more_other": "And {{count, number}} more files.",
+      "files_none": "Its files never became known.",
+      "files_unknown": "The service has not told which files are in it yet.",
+      "finished": "Finished",
+      "folder": "Folder",
+      "policy": "Downloads",
+      "refused_client": "Nothing was started. Sonarr and Radarr try another release after a refusal, and do not show this reason.",
+      "refused_policy": "This login may not start downloads. You can change that on the <settings_link>Download client</settings_link> page.",
+      "seeds": "Seeds",
+      "title": "Torrent"
+    },
+    "empty": {
+      "description": "Torrents from Sonarr and Radarr show up here, also refused ones with the reason. You can add torrents yourself too.",
+      "title": "No torrents yet"
+    },
+    "filter": {
+      "active": "In progress"
+    },
+    "from": {
+      "hand": "Added by hand",
+      "library": "From an earlier library",
+      "removed_login": "Removed login"
+    },
+    "no_account": "Torrents need a debrid account, and none is set up. Add one under <settings_link>Debrid</settings_link>.",
+    "no_results": "No torrent has this status.",
+    "no_speed": "no data right now",
+    "pause_all": "Pause torrents",
+    "paused": {
+      "description": "New torrents wait here and none is added to the library. Downloads that run at a debrid service go on there. Usenet imports are not affected.",
+      "title": "Torrents are paused"
+    },
+    "progress": "Download progress",
+    "remove": {
+      "finished": "It leaves this list, and the Arr no longer sees it. Files in your library stay.",
+      "running": "infinidysk stops working on it, and the Arr no longer sees it. A download that already runs at {{service}} goes on there until you remove it there.",
+      "title": "Remove this torrent?"
+    },
+    "resume_all": "Resume torrents",
+    "service": "the service",
+    "state": {
+      "adding": "Adding to the account",
+      "cancelled": "Cancelled",
+      "completed": "Completed",
+      "downloading": "Downloading",
+      "failed": "Failed",
+      "publishing": "Adding to the library",
+      "refused": "Refused",
+      "resolving": "Waiting for the service",
+      "submitted": "Waiting to start",
+      "verifying": "Checking files"
+    },
+    "toast": {
+      "retried": "Trying the torrent again"
     }
   },
   "traces": {

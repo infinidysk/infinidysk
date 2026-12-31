@@ -405,6 +405,8 @@ jobs:
           env-vars: CARGO_PROFILE_DEV_DEBUG
           save-if: false
       - run: cargo build --locked --bin infinidysk
+      # The debrid services of the tests. No real one is ever reached.
+      - run: cargo build --locked -p infinidysk-testkit --example fake-debrid
       - name: Install the browser
         run: npx playwright install --with-deps --only-shell chromium
         working-directory: ui

@@ -86,11 +86,13 @@ import {
   useDiscardGuard,
 } from "../ui";
 import { ArrInstances } from "./arr";
+import { DebridAccounts } from "./debrid";
 import { bucketGate, bucketVisibility } from "../par2-bucket";
 import { BucketSettings, bucketOffMessage, tested, useBucketCheck, useBucketEstimate } from "./par2-bucket";
 import { Notifications } from "./notifications";
 import { PerformanceSettings } from "./performance";
 import { Providers } from "./providers";
+import { TorrentClients } from "./torrent-clients";
 
 const strategies: { value: Schemas["ImportStrategy"]; title: MessageKey; blurb: MessageKey; switchTo: MessageKey }[] = [
   {
@@ -141,6 +143,7 @@ function changed(draft: Record<string, unknown>, base: Record<string, unknown>):
 /** The discard dialog of each category, one whole message each, because a category name is not inserted into a sentence. */
 const categoryDiscards: Record<Slug, MessageKey> = {
   providers: "settings.category.providers.discard",
+  debrid: "settings.category.debrid.discard",
   webdav: "settings.category.webdav.discard",
   mount: "settings.category.mount.discard",
   performance: "settings.category.performance.discard",
@@ -521,6 +524,33 @@ function TextRow({ label, value, hint }: { label: string; value: string; hint?: 
     <Field layout="row" label={label} hint={hint}>
       <p className="md:pt-1.5">{value}</p>
     </Field>
+  );
+}
+
+/** The address a download client is set up with, one field for each field an Arr has. */
+function ConnectionFields({ id, address, urlBase, hint }: { id: string; address: URL; urlBase: string; hint: ReactNode }) {
+  const { t } = useTranslation();
+  const secure = address.protocol === "https:";
+  return (
+    <>
+      <CopyField id={`${id}-host`} label={t("settings.sab.host")} copyLabel={t("settings.sab.copy_host")} value={address.hostname} long hint={hint} />
+      <CopyField
+        id={`${id}-port`}
+        label={t("settings.sab.port")}
+        copyLabel={t("settings.sab.copy_port")}
+        value={address.port || (secure ? "443" : "80")}
+      />
+      {secure ? (
+        <TextRow label={t("settings.sab.ssl")} value={t("settings.sab.ssl_yes")} hint={t("settings.sab.ssl_yes_hint")} />
+      ) : (
+        <TextRow label={t("settings.sab.ssl")} value={t("settings.sab.ssl_no")} hint={t("settings.sab.ssl_no_hint")} />
+      )}
+      {urlBase ? (
+        <CopyField id={`${id}-url-base`} label={t("settings.sab.url_base")} copyLabel={t("settings.sab.copy_url_base")} value={urlBase} />
+      ) : (
+        <TextRow label={t("settings.sab.url_base")} value={t("settings.sab.url_base_none")} hint={t("settings.sab.url_base_none_hint")} />
+      )}
+    </>
   );
 }
 
@@ -1015,6 +1045,7 @@ export function Settings() {
         <CategoryNav current={category} view={view} />
         <div className="min-w-0">
           {category.slug === "providers" && <Providers title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
+          {category.slug === "debrid" && <DebridAccounts title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
           {category.slug === "arr" && <ArrInstances title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
           {category.slug === "notifications" && (
             <Notifications
@@ -1028,39 +1059,7 @@ export function Settings() {
             {category.slug === "download-client" && (
               <Section category={category}>
                 <SettingsPanel title={t("settings.sab.connection")}>
-                  <CopyField
-                    id="sab-host"
-                    label={t("settings.sab.host")}
-                    copyLabel={t("settings.sab.copy_host")}
-                    value={address.hostname}
-                    long
-                    hint={addressHint}
-                  />
-                  <CopyField
-                    id="sab-port"
-                    label={t("settings.sab.port")}
-                    copyLabel={t("settings.sab.copy_port")}
-                    value={address.port || (address.protocol === "https:" ? "443" : "80")}
-                  />
-                  {address.protocol === "https:" ? (
-                    <TextRow label={t("settings.sab.ssl")} value={t("settings.sab.ssl_yes")} hint={t("settings.sab.ssl_yes_hint")} />
-                  ) : (
-                    <TextRow label={t("settings.sab.ssl")} value={t("settings.sab.ssl_no")} hint={t("settings.sab.ssl_no_hint")} />
-                  )}
-                  {urlBase ? (
-                    <CopyField
-                      id="sab-url-base"
-                      label={t("settings.sab.url_base")}
-                      copyLabel={t("settings.sab.copy_url_base")}
-                      value={urlBase}
-                    />
-                  ) : (
-                    <TextRow
-                      label={t("settings.sab.url_base")}
-                      value={t("settings.sab.url_base_none")}
-                      hint={t("settings.sab.url_base_none_hint")}
-                    />
-                  )}
+                  <ConnectionFields id="sab" address={address} urlBase={urlBase} hint={addressHint} />
                 </SettingsPanel>
                 <SettingsPanel title={t("settings.sab.arr_access")}>
                   <SecretField
@@ -2146,6 +2145,15 @@ export function Settings() {
               </Section>
             )}
           </form>
+          {/* Saves on its own, so it is not in the form. */}
+          {category.slug === "download-client" && (
+            <div className="mt-8">
+              <TorrentClients
+                address={address}
+                connection={(urlBase) => <ConnectionFields id="qbit" address={address} urlBase={urlBase} hint={addressHint} />}
+              />
+            </div>
+          )}
         </div>
       </div>
       <PreviewDialog request={preview} onClose={() => setPreview(null)} />

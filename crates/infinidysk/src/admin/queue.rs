@@ -174,7 +174,7 @@ pub(super) async fn post_queue(
 
 #[derive(Serialize, Deserialize, ToSchema)]
 pub(super) struct Paused {
-    paused: bool,
+    pub(super) paused: bool,
 }
 
 /// Whether new imports are held.
