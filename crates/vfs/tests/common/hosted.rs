@@ -75,8 +75,9 @@ impl Library {
         let (mut items, mut files, mut hosted) = (vec![folder.clone()], Vec::new(), Vec::new());
         let layout = Metainfo::parse(pack.torrent()).unwrap().files;
         for (file, id) in layout.iter().zip(match_files(&remote, &layout).unwrap()) {
-            // The first part is the torrent's name.
-            let (name, folders) = file.path[1..].split_last().unwrap();
+            // The first part is the torrent's name, also of one without folders.
+            let (name, folders) = file.path.split_last().unwrap();
+            let folders = folders.get(1..).unwrap_or_default();
             let mut parent = folder.clone();
             for name in folders {
                 parent = Item::child(&parent, name, ItemKind::Directory).unwrap();

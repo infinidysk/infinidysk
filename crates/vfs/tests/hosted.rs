@@ -15,8 +15,8 @@ use common::{ACCOUNT, Library, MB, config};
 use infinidysk_core::{ItemId, ItemKind};
 use infinidysk_db::torrents::{FaultKind, Presence, TorrentFile};
 use infinidysk_db::{Item, now_ms};
-use infinidysk_debrid::{Error as Debrid, Suspension};
-use infinidysk_testkit::debrid::{ApiFault, Call, HostFault, Target, When};
+use infinidysk_debrid::{Error as Debrid, ReadLimits, Suspension};
+use infinidysk_testkit::debrid::{ApiFault, Call, HostFault, Options, Pack, Target, When};
 use infinidysk_vfs::{Delivery, Error, Handle, Hosted, Node, Origin, Reader, Vfs};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 
@@ -120,6 +120,17 @@ async fn every_path_to_a_hosted_file_serves_its_bytes() {
             .unwrap()
             .unwrap();
         assert_eq!(read(&mut other, &library, 1, 0..100).await.unwrap(), 100);
+    }
+}
+
+#[tokio::test]
+async fn a_torrent_of_one_file_without_a_folder_opens() {
+    for options in [Options::torbox(), Options::real_debrid()] {
+        let pack = Pack::single("placeholder-video.mkv", MB);
+        let library = Library::new(options, ReadLimits::BALANCED, pack).await;
+        let vfs = library.vfs("/mnt");
+        let mut file = open(&library, &vfs, 0).await.unwrap();
+        assert_eq!(read(&mut file, &library, 0, 0..MB).await.unwrap(), MB);
     }
 }
 
