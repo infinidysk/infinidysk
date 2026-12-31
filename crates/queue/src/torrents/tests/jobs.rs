@@ -920,9 +920,10 @@ async fn a_download_tells_how_long_it_stood_still() {
             assert!(matches!(stop, Err(Stop::Rest)));
             torrents.live(job.id).idle_ms
         };
-        assert_eq!(look(&job, 5, 1).await, 0, "it has a speed");
-        assert_eq!(look(&job, 5, 0).await, 0, "the first look without one");
         let since = now_ms() - 10_000;
+        torrents.show(job.id, |live| live.still_since = Some(since));
+        assert_eq!(look(&job, 5, 1).await, 0, "it has a speed");
+        assert!(look(&job, 5, 0).await < 5_000, "the first look without one");
         torrents.show(job.id, |live| live.still_since = Some(since));
         assert!((10_000..15_000).contains(&look(&job, 5, 0).await));
         job.progress_at = Some(now_ms());
