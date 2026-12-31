@@ -1555,8 +1555,8 @@ async fn files_that_only_the_service_told_keep_the_folders_that_tell_them_apart(
     options.timings.appear = Duration::ZERO;
     let real_debrid = FakeDebrid::start(options).await.unwrap();
     let discs = Pack::builder("discs")
-        .file("Disc 1/placeholder.S01E01.mkv", hosted::MB)
-        .file("Disc 2/placeholder.S01E01.mkv", hosted::MB + 1)
+        .file("Season 01/Disc 1/placeholder.S01E01.mkv", hosted::MB)
+        .file("Season 01/Disc 2/placeholder.S01E01.mkv", hosted::MB + 1)
         .build();
     real_debrid.hold(&discs, Supply::Cached);
     let home = home();
@@ -1574,11 +1574,21 @@ async fn files_that_only_the_service_told_keep_the_folders_that_tell_them_apart(
         ("magnet", discs.magnet()),
     ];
     let (_, results) = server.add(&fields, &[]).await;
-    let job = results[0]["job"].as_str().unwrap().to_owned();
-    let job = server.job(&job, is("completed")).await;
-    let paths: Vec<&Value> = (0..2).map(|i| &job["files"][i]["path"]).collect();
+    let added = results[0]["job"].as_str().unwrap();
+    let paths = |job: &Value| [0, 1].map(|i| job["files"][i]["path"].clone());
+    // The service never names the torrent, so a folder that both share is one of its own.
     assert_eq!(
-        paths,
+        paths(&server.job(added, is("completed")).await),
+        [
+            "Season 01/Disc 1/placeholder.S01E01.mkv",
+            "Season 01/Disc 2/placeholder.S01E01.mkv"
+        ]
+    );
+    // Without the account nobody knows that any more.
+    let (status, _) = server.patch(json!({"debrid": {"accounts": []}})).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        paths(&server.get(&format!("torrents/{added}")).await),
         [
             "Disc 1/placeholder.S01E01.mkv",
             "Disc 2/placeholder.S01E01.mkv"

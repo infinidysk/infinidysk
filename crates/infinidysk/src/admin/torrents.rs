@@ -174,6 +174,12 @@ impl Around {
         Ok(Self { settings, accounts })
     }
 
+    /// The account of `job`, while it is in the settings.
+    fn account(&self, job: &TorrentJob) -> Option<&crate::config::DebridAccount> {
+        let mut accounts = self.settings.debrid.accounts.iter();
+        accounts.find(|account| account.id == job.account)
+    }
+
     /// What keeps an unfinished job from getting any further, whatever it last said itself,
     /// and when that is looked at again.
     fn hold(&self, admin: &Admin, job: &TorrentJob) -> Option<(String, Option<i64>)> {
@@ -219,8 +225,7 @@ impl Around {
             Some((reason, at)) => (Some(reason), at),
             None => (job.last_error.clone(), job.retry_at),
         };
-        let mut accounts = self.settings.debrid.accounts.iter();
-        let account = accounts.find(|a| a.id == job.account);
+        let account = self.account(&job);
         let mut clients = self.settings.torrents.clients.iter();
         let client = clients.find(|c| Some(c.id) == job.client);
         let downloading = job.state == Stored::Downloading;
@@ -409,18 +414,19 @@ async fn details(admin: &Admin, id: Uuid) -> Result<TorrentDetails, Fail> {
         .into_iter()
         .map(|file| (file.path, file.item.0))
         .collect();
+    let around = Around::read(admin, std::slice::from_ref(&job)).await?;
+    let service = around.account(&job).map(|account| account.service);
     let (named, files) = layout.map_or_default(|mut layout| {
-        // A service lists them in any order, and one of them leaves out the torrent's name.
-        // Then only a folder that every file shares can stand for it.
+        // A service lists them in any order, and Real-Debrid leaves out the torrent's name.
+        // Without the account, a folder that every file shares is taken for it.
         let named = layout.indexed || {
             layout.files.sort_by(|a, b| a.path.cmp(&b.path));
             let mut tops = layout.files.iter().map(|file| file.path.first());
             let first = tops.next();
-            tops.all(|top| Some(top) == first)
+            service != Some(DebridService::RealDebrid) && tops.all(|top| Some(top) == first)
         };
         (named, layout.files)
     });
-    let around = Around::read(admin, std::slice::from_ref(&job)).await?;
     let path = match job.download_dir {
         Some(dir) => db.torrent_folders(&[dir]).await?.remove(&dir),
         None => None,
