@@ -1698,7 +1698,9 @@
       "health_action_needed": "Also when a debrid service no longer serves a torrent file.",
       "health_recovered": "Also when a debrid service has a lost torrent file again.",
       "provider_recovered": "Also when a debrid account works again.",
-      "provider_unavailable": "Also when a debrid account cannot be used."
+      "provider_unavailable": "Also when a debrid account cannot be used.",
+      "queue_import_completed": "Also when a torrent is ready.",
+      "queue_import_failed": "Also when a torrent fails after it was accepted. A refused torrent sends nothing."
     },
     "events_one": "{{count, number}} event",
     "events_other": "{{count, number}} events",
