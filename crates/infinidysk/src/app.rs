@@ -15,6 +15,7 @@ use anyhow::Context as _;
 use axum::extract::Request;
 use infinidysk_core::ItemId;
 use infinidysk_db::Db;
+use infinidysk_debrid::Accounts;
 use infinidysk_health::{
     Arr, Health, Profile, Settings as HealthSettings, UnownedAction, Unverified,
 };
@@ -38,6 +39,7 @@ use crate::admin::{self, Admin};
 use crate::arr::{Discovery, Probe};
 use crate::auth::{self, Auth};
 use crate::config::{self, ConfigStore, Settings, Tuning};
+use crate::debrid::{self, Debrid};
 use crate::metrics::{Metrics, Sources};
 use crate::notifications::Notifications;
 use crate::quota::Quotas;
@@ -197,6 +199,7 @@ pub fn validate_deployment() -> anyhow::Result<()> {
     let vars: Vec<(String, String)> = std::env::vars().collect();
     let overrides = config::parse_overrides(vars.iter().cloned())?;
     crate::auth::InitialAdmin::from_vars(&vars)?;
+    debrid::endpoints(&vars)?;
     let url = config::supplied_text(
         "INFINIDYSK_DATABASE_URL",
         std::env::var("INFINIDYSK_DATABASE_URL").ok(),
@@ -444,7 +447,8 @@ pub struct DatabaseUnreachable(String);
 /// 3. `start_providers`: provider usage and its task, the NNTP client, the saved repair
 ///    articles, the task that keeps idle connections warm.
 /// 4. The database statistics task.
-/// 5. The segment cache.
+/// 5. The segment cache, then the debrid accounts and the task that looks after them. A
+///    stored suspension holds from here on. No service is waited for.
 /// 6. The queue, restored, with its rules and categories. It does not run yet.
 /// 7. The virtual filesystem and the handoff writer.
 /// 8. The queue worker.
@@ -475,7 +479,7 @@ pub struct DatabaseUnreachable(String);
 /// 2. Fire `cancel`, `WebDAV` shutdown and the write cutoff, because the server can also
 ///    end without `cancel`.
 /// 3. Wait for the repair task, at most `DRAIN`; abort it after that.
-/// 4. Abort the queue worker, health checks, Arr discovery, cleanup, the library,
+/// 4. Abort the queue worker, the debrid task, health checks, Arr discovery, cleanup, the library,
 ///    maintenance, the update check, the warm task and the statistics task. An abort
 ///    asks; nothing waits for these tasks to end.
 /// 5. Stop the PostgreSQL migration worker and wait for it.
@@ -526,6 +530,7 @@ pub async fn serve_with_primary(
     #[cfg(debug_assertions)]
     crate::update::hooks::start().await?;
     let vars: Vec<(String, String)> = vars.into_iter().collect();
+    debrid::endpoints(&vars)?;
     let Opened {
         overrides,
         initial_admin,
@@ -539,6 +544,7 @@ pub async fn serve_with_primary(
         ControlFlow::Continue(opened) => opened,
         ControlFlow::Break(exit) => return Ok(exit),
     };
+    debrid::warn_simulator(&vars);
     crate::release_notes::record_version(&db)
         .await
         .context("recording the running version")?;
@@ -567,6 +573,19 @@ pub async fn serve_with_primary(
     let cache = build_cache(&tuning, &client, !pin_rows.is_empty()).await;
     let notifications = Arc::new(Notifications::new(cancel.clone()));
     notifications.configure(&settings.notification_destinations);
+    // Before the queue, the filesystem and the mount: all of them use its accounts.
+    let debrid = Arc::new(
+        // Boxed to keep the future of `serve` small.
+        Box::pin(Debrid::start(
+            db.clone(),
+            &settings,
+            store.owns_debrid_accounts(),
+            debrid::endpoints(&vars)?,
+        ))
+        .await
+        .context("setting up debrid accounts")?,
+    );
+    let debrid_task = spawn_named("debrid", Arc::clone(&debrid).run());
     let queue_events = Arc::clone(&notifications);
     let queue = Arc::new(
         Queue::new(db.clone(), Arc::clone(&client))
@@ -591,7 +610,15 @@ pub async fn serve_with_primary(
     let (arr_tx, arr_rx) = watch::channel(arr_instances(&settings.arr_instances));
     let (health_tx, health_rx) = watch::channel(health_settings(&settings.health));
     let (fault_tx, fault_rx) = mpsc::unbounded_channel::<FaultReport>();
-    let vfs = build_vfs(&db, &client, &cache, &tuning, &settings, fault_tx);
+    let vfs = build_vfs(
+        &db,
+        &client,
+        &cache,
+        &tuning,
+        &settings,
+        debrid.accounts(),
+        fault_tx,
+    );
     let pins = crate::pins::Pins::restore(&cache, &vfs, pin_rows).await;
     crate::metrics::warn_memory_budget(&tuning, settings.performance.preset);
     let handoff = Arc::new(crate::handoff::Writer::new(
@@ -906,6 +933,7 @@ pub async fn serve_with_primary(
         config: Arc::clone(&config),
         queue: Arc::clone(&queue),
         client: Arc::clone(&client),
+        debrid,
         vfs: Arc::clone(&vfs),
         health,
         repairs,
@@ -993,6 +1021,7 @@ pub async fn serve_with_primary(
     }
     pin_task.abort();
     worker.abort();
+    debrid_task.abort();
     health_task.abort();
     discovery_task.abort();
     cleanup_task.abort();
@@ -1328,6 +1357,7 @@ fn build_vfs(
     cache: &Arc<Cache>,
     tuning: &Tuning,
     settings: &Settings,
+    accounts: &Arc<Accounts>,
     fault_tx: mpsc::UnboundedSender<FaultReport>,
 ) -> Arc<Vfs> {
     let vfs = Vfs::new(
@@ -1341,6 +1371,7 @@ fn build_vfs(
     )
     .with_meta_cache_bytes(settings.performance.preset.meta_cache_bytes())
     .with_cache(Arc::clone(cache))
+    .with_accounts(Arc::clone(accounts))
     .with_report(Arc::new(move |id, version, index, fault| {
         // Fails only at shutdown, when nobody records damage anymore.
         let _ = fault_tx.send((id, version, index, fault));

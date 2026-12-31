@@ -101,8 +101,10 @@ pub(super) async fn get_settings(State(admin): State<Arc<Admin>>) -> Json<Settin
 }
 
 /// Replaces settings. Older documents that omit `notification_destinations`,
-/// `webdav.client_delete`, `queue.history_retention_days` or `queue.nzb_user_agent` keep the
-/// saved values. Send `[]` to clear destinations or `null` for indefinite completed download history.
+/// `webdav.client_delete`, `queue.history_retention_days`, `queue.nzb_user_agent`,
+/// `debrid.accounts` or `torrents.clients` keep the saved values. Send `[]` to clear a list or
+/// `null` for indefinite completed download history. A new debrid token is checked with its
+/// service first, and an account of a user infinidysk knew before gets its earlier `id`.
 #[utoipa::path(put, path = "/api/v1/settings", tag = "settings", request_body = Settings,
     responses(
         (status = 200, body = SettingsView),
@@ -117,18 +119,24 @@ pub(super) async fn put_settings(
         return Err(Fail::Bad("Expected a valid settings object".into()));
     };
     let keep_destinations = !tree.contains_key("notification_destinations");
-    let keep_client_delete = tree
-        .get("webdav")
-        .is_none_or(|webdav| webdav.get("client_delete").is_none());
-    let keep_history = tree
-        .get("queue")
-        .is_none_or(|queue| queue.get("history_retention_days").is_none());
-    let keep_user_agent = tree
-        .get("queue")
-        .is_none_or(|queue| queue.get("nzb_user_agent").is_none());
+    let omits = |section: &str, key: &str| {
+        tree.get(section)
+            .is_none_or(|section| section.get(key).is_none())
+    };
+    let keep_client_delete = omits("webdav", "client_delete");
+    let keep_history = omits("queue", "history_retention_days");
+    let keep_user_agent = omits("queue", "nzb_user_agent");
+    let keep_accounts = omits("debrid", "accounts");
+    let keep_clients = omits("torrents", "clients");
     let mut settings = config::decode_settings(serde_json::Value::Object(tree))?;
     let mut expected = None;
-    if keep_destinations || keep_history || keep_user_agent || keep_client_delete {
+    if keep_destinations
+        || keep_history
+        || keep_user_agent
+        || keep_client_delete
+        || keep_accounts
+        || keep_clients
+    {
         let store = admin.config.read().await;
         if keep_destinations {
             // Masked secrets are restored on save for entries that keep their IDs.
@@ -143,6 +151,12 @@ pub(super) async fn put_settings(
         }
         if keep_client_delete {
             settings.webdav.client_delete = store.settings().webdav.client_delete;
+        }
+        if keep_accounts {
+            settings.debrid.clone_from(&store.settings().debrid);
+        }
+        if keep_clients {
+            settings.torrents.clone_from(&store.settings().torrents);
         }
         // A concurrent save may have changed an omitted value.
         expected = Some(store.revision());
@@ -163,7 +177,9 @@ pub(super) struct SettingsPatch {
     changes: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Changes only the given settings, if none changed since `revision` was read.
+/// Changes only the given settings, if none changed since `revision` was read. A new debrid
+/// token is checked with its service first, and an account of a user infinidysk knew before
+/// gets its earlier `id`.
 #[utoipa::path(patch, path = "/api/v1/settings", tag = "settings", request_body = SettingsPatch,
     responses(
         (status = 200, body = SettingsView),
@@ -240,8 +256,34 @@ fn keep_list_secrets(
             }
         }
     }
-    for (list, secret) in [("providers", "password"), ("arr_instances", "api_key")] {
-        let Some(Value::Array(entries)) = changes.get_mut(list) else {
+    let ids = |ids: &mut dyn Iterator<Item = Uuid>| ids.collect::<Vec<Uuid>>();
+    for (list, secret, saved) in [
+        (
+            "providers",
+            "password",
+            ids(&mut current.providers.iter().map(|p| p.id)),
+        ),
+        (
+            "arr_instances",
+            "api_key",
+            ids(&mut current.arr_instances.iter().map(|a| a.id)),
+        ),
+        (
+            "debrid.accounts",
+            "token",
+            ids(&mut current.debrid.accounts.iter().map(|a| a.id)),
+        ),
+        (
+            "torrents.clients",
+            "password",
+            ids(&mut current.torrents.clients.iter().map(|c| c.id)),
+        ),
+    ] {
+        let at = match list.split_once('.') {
+            Some((section, key)) => changes.get_mut(section).and_then(|s| s.get_mut(key)),
+            None => changes.get_mut(list),
+        };
+        let Some(Value::Array(entries)) = at else {
             continue;
         };
         for (index, entry) in entries.iter_mut().enumerate() {
@@ -253,11 +295,7 @@ fn keep_list_secrets(
                 .and_then(Value::as_str)
                 .and_then(|id| Uuid::parse_str(id).ok())
                 .ok_or_else(|| bad(format!("{list}[{index}].id"), "expected a UUID"))?;
-            let stays = if list == "providers" {
-                current.providers.iter().any(|p| p.id == id)
-            } else {
-                current.arr_instances.iter().any(|a| a.id == id)
-            };
+            let stays = saved.contains(&id);
             match entry.get(secret) {
                 None if stays => {
                     entry.insert(secret.to_owned(), Value::String(config::MASK.to_owned()));
@@ -304,8 +342,8 @@ fn check_candidate_endpoints(settings: &Settings) -> Result<(), Fail> {
 
 async fn write_settings(
     admin: Arc<Admin>,
-    settings: Settings,
-    expected: Option<Uuid>,
+    mut settings: Settings,
+    mut expected: Option<Uuid>,
 ) -> Result<Json<SettingsView>, Fail> {
     // The probe can hang on a dead share, so it runs before the settings lock.
     let wanted = |current: &config::Imports, next: &config::Imports| {
@@ -316,14 +354,15 @@ async fn write_settings(
             .then(|| dir.to_owned())
     };
     check_candidate_endpoints(&settings)?;
-    let (probed, saved_bucket, revision) = {
+    let (probed, saved, revision) = {
         let store = admin.config.read().await;
         (
             wanted(&store.settings().imports, &settings.imports),
-            store.settings().par2_bucket.clone(),
+            store.settings().clone(),
             store.revision(),
         )
     };
+    let saved_bucket = saved.par2_bucket.clone();
     if let Some(dir) = &probed
         && let Err(reason) = admin.live.probe_strm_dir(dir).await
     {
@@ -332,6 +371,16 @@ async fn write_settings(
             format!("Cannot write STRM files in {dir:?}: {reason}"),
         ));
     }
+    // A new debrid token is taken only for the user its service names. That asks the
+    // service here, before any lock, and holds only for the settings just read.
+    let confirmed = admin.debrid.confirm(&saved, &mut settings).await?;
+    if !confirmed.is_empty() {
+        if expected.is_some_and(|expected| expected != revision) {
+            return Err(Fail::Conflict(STALE.to_owned()));
+        }
+        expected = Some(revision);
+    }
+    let changing_accounts = settings.debrid != saved.masked().debrid;
     // A bucket change does its network I/O here, before any lock, and then commits only
     // if no other save came between.
     let bucket = admin.repairs.bucket();
@@ -376,6 +425,7 @@ async fn write_settings(
         // The save is committed: apply it even if a missing key cannot be generated, so
         // running services (notification workers among them) match what is stored.
         let generated = store.generate_missing_secrets().await;
+        admin.debrid.apply(store.settings(), confirmed).await;
         let applied = admin.live.apply(store.settings()).await;
         drop(pins);
         let view = view(&admin, &store);
@@ -392,8 +442,8 @@ async fn write_settings(
         Ok(Json(view))
     };
     // After the first durable write a disconnected caller must not leave the
-    // old bucket running with settings that have already changed.
-    if changing_bucket {
+    // old bucket or a revoked account running with settings that have already changed.
+    if changing_bucket || changing_accounts {
         tokio::spawn(save).await.map_err(|_| Fail::Internal)?
     } else {
         save.await
@@ -405,9 +455,10 @@ pub(super) struct RevealedKey {
     value: String,
 }
 
-/// A stored key in plain text, so it can be copied. Passwords are never revealed.
+/// A stored key in plain text, so it can be copied. The passwords of torrent clients are
+/// logins to infinidysk and can be copied too; no other password is revealed.
 #[utoipa::path(get, path = "/api/v1/settings/keys/{name}", tag = "settings",
-    params(("name" = String, Path, description = "`sab.api_key`, `sab.unread_api_key`, `auth.api_key`, `webdav.download_key` or `imports.strm_key`")),
+    params(("name" = String, Path, description = "`sab.api_key`, `sab.unread_api_key`, `auth.api_key`, `webdav.download_key`, `imports.strm_key` or `torrents.clients.{id}.password`")),
     responses((status = 200, body = RevealedKey), (status = 404, body = ApiError)))]
 pub(super) async fn get_key(
     State(admin): State<Arc<Admin>>,
@@ -420,9 +471,18 @@ pub(super) async fn get_key(
         "auth.api_key" => settings.auth.api_key,
         "webdav.download_key" => settings.webdav.download_key,
         "imports.strm_key" => settings.imports.strm_key,
-        _ => return Err(Fail::NotFound),
+        _ => client_password(&settings.torrents, &name).ok_or(Fail::NotFound)?,
     };
     Ok(Json(RevealedKey { value: key.0 }))
+}
+
+/// The password that `torrents.clients.{id}.password` names.
+fn client_password(torrents: &config::Torrents, name: &str) -> Option<config::Secret> {
+    let id = name
+        .strip_prefix("torrents.clients.")?
+        .strip_suffix(".password")?;
+    let client = torrents.clients.iter().find(|c| c.id.to_string() == id)?;
+    Some(client.password.clone())
 }
 
 #[derive(Serialize, ToSchema)]

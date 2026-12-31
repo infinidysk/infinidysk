@@ -2,8 +2,8 @@
 
 use super::{begin, completed, created, fixtures, hash, job, published, torrent};
 use infinidysk_db::torrents::{
-    AccountBinding, AccountState, TorrentChange, TorrentClaim, TorrentIntent, TorrentList,
-    TorrentQuery, TorrentState, TorrentStep, TorrentSubmission, TorrentWork,
+    AccountBinding, AccountState, TORRENT_LEASE_MS, TorrentChange, TorrentClaim, TorrentIntent,
+    TorrentList, TorrentQuery, TorrentState, TorrentStep, TorrentSubmission, TorrentWork,
 };
 use infinidysk_db::{Change, Handoff};
 use uuid::Uuid;
@@ -151,6 +151,13 @@ async fn a_write_with_an_old_stamp_changes_nothing_and_says_so() {
         }
         assert_eq!(job(db, old.id).await, before);
 
+        // Waking the account leaves the change that was just sent its lease.
+        let wake = |account| db.wake_account_torrents(account);
+        let sent = before.intent.expect("just sent").1;
+        assert_eq!(before.retry_at, Some(sent + TORRENT_LEASE_MS));
+        assert_eq!(wake(before.account).await.expect("wake"), 0);
+        assert_eq!(job(db, old.id).await, before);
+
         // A wait keeps the unanswered change; its answer ends both.
         assert!(
             db.delay_torrent(&stamp, 900, "timeout", 300)
@@ -161,6 +168,16 @@ async fn a_write_with_an_old_stamp_changes_nothing_and_says_so() {
         assert_eq!((waiting.attempts, waiting.retry_at), (1, Some(900)));
         assert_eq!(waiting.last_error.as_deref(), Some("timeout"));
         assert!(waiting.intent.is_some());
+        // An account that serves again ends the waits of its own jobs and nothing else.
+        assert_eq!(wake(Uuid::now_v7()).await.expect("wake"), 0);
+        assert_eq!(job(db, old.id).await, waiting);
+        assert_eq!(wake(waiting.account).await.expect("wake"), 1);
+        assert_eq!(wake(waiting.account).await.expect("wake"), 0);
+        let woken = super::TorrentJob {
+            retry_at: None,
+            ..waiting
+        };
+        assert_eq!(job(db, old.id).await, woken);
         let step = TorrentStep {
             remote_id: Some("r1"),
             name: Some("Näme"),

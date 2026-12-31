@@ -459,6 +459,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/debrid/accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every debrid account: its state, plan, use and files, and accounts that are gone from
+         *     the settings while files still belong to them. Asks no service.
+         */
+        get: operations["get_debrid_accounts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/debrid/accounts/{id}/reconnect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Checks a suspended account again now. When the same user answers it serves again and
+         *     its torrents go on. Readers that ended stay ended.
+         */
+        post: operations["post_debrid_reconnect"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/debrid/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Asks the service whose token this is and says whether a save would take it. Saves
+         *     nothing.
+         */
+        post: operations["post_debrid_test"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/events": {
         parameters: {
             query?: never;
@@ -1795,15 +1855,21 @@ export interface paths {
         get: operations["get_settings"];
         /**
          * Replaces settings. Older documents that omit `notification_destinations`,
-         *     `webdav.client_delete`, `queue.history_retention_days` or `queue.nzb_user_agent` keep the
-         *     saved values. Send `[]` to clear destinations or `null` for indefinite completed download history.
+         *     `webdav.client_delete`, `queue.history_retention_days`, `queue.nzb_user_agent`,
+         *     `debrid.accounts` or `torrents.clients` keep the saved values. Send `[]` to clear a list or
+         *     `null` for indefinite completed download history. A new debrid token is checked with its
+         *     service first, and an account of a user infinidysk knew before gets its earlier `id`.
          */
         put: operations["put_settings"];
         post?: never;
         delete?: never;
         options?: never;
         head?: never;
-        /** Changes only the given settings, if none changed since `revision` was read. */
+        /**
+         * Changes only the given settings, if none changed since `revision` was read. A new debrid
+         *     token is checked with its service first, and an account of a user infinidysk knew before
+         *     gets its earlier `id`.
+         */
         patch: operations["patch_settings"];
         trace?: never;
     };
@@ -1814,7 +1880,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** A stored key in plain text, so it can be copied. Passwords are never revealed. */
+        /**
+         * A stored key in plain text, so it can be copied. The passwords of torrent clients are
+         *     logins to infinidysk and can be copied too; no other password is revealed.
+         */
         get: operations["get_key"];
         put?: never;
         post?: never;
@@ -2896,6 +2965,162 @@ export interface components {
             sqlite_path?: string | null;
             /** @description `user@host:port/database` of the PostgreSQL database in use or being copied to. */
             target?: string | null;
+        };
+        Debrid: {
+            /**
+             * @description At most 16 accounts, each of another provider user.
+             * @default []
+             */
+            accounts: components["schemas"]["DebridAccount"][];
+        };
+        /**
+         * @description One login at a debrid service. Its files name `id`, so the id belongs to one provider
+         *     user for good: another user is another account.
+         */
+        DebridAccount: {
+            enabled?: boolean;
+            /**
+             * Format: uuid
+             * @description A save that adds a user infinidysk knew before replaces it with that user's earlier
+             *     id, so the files of that user work again.
+             */
+            id?: string;
+            name: string;
+            service: components["schemas"]["DebridService"];
+            /** @description The API token. A save asks the service whose it is before it takes a new one. */
+            token?: components["schemas"]["Secret"];
+        };
+        DebridAccountView: {
+            /**
+             * Format: int64
+             * @description When the service last answered a look at the account.
+             */
+            checked_at?: number | null;
+            /**
+             * Format: int64
+             * @description Files this account serves. All of them are unavailable unless it is `ready` or
+             *     `quota`.
+             */
+            files: number;
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: int64
+             * @description When the last complete listing of the account's content ended.
+             */
+            listed_at?: number | null;
+            /**
+             * Format: int64
+             * @description When the listing under way began.
+             */
+            listing_since?: number | null;
+            /** @description Its name in the settings; empty once removed. */
+            name: string;
+            plan?: components["schemas"]["DebridPlan"] | null;
+            /** @description Why it is not `ready`, for a person. */
+            reason?: string | null;
+            /**
+             * Format: int64
+             * @description When infinidysk tries again by itself: the next look at a suspended or unconfirmed
+             *     account, or the end of a quota.
+             */
+            retry_at?: number | null;
+            service: components["schemas"]["DebridService"];
+            /**
+             * Format: int64
+             * @description Since when it is in this state, when that is known.
+             */
+            since?: number | null;
+            state: components["schemas"]["DebridState"];
+            /**
+             * Format: int64
+             * @description Files with an open fault, or that the service may no longer hold.
+             */
+            troubled_files: number;
+            /**
+             * @description Why the last look at the account got no answer, until one does. That alone suspends
+             *     nothing.
+             */
+            unanswered?: string | null;
+            usage: components["schemas"]["DebridUsage"];
+            /**
+             * Format: int64
+             * @description When the service last confirmed the user.
+             */
+            verified_at?: number | null;
+        };
+        /** @description What a plan allows, as the service says. Absent parts are unknown. */
+        DebridPlan: {
+            /**
+             * Format: int64
+             * @description The service starts no new downloads before this time.
+             */
+            cooldown_until?: number | null;
+            /** Format: int64 */
+            expires_at?: number | null;
+            /**
+             * Format: int64
+             * @description The largest torrent it takes.
+             */
+            max_torrent_bytes?: number | null;
+            /** @description The plan as the service calls it. */
+            name: string;
+            /** @description Whether it is a paid plan that is still running. */
+            paid: boolean;
+        };
+        /** @enum {string} */
+        DebridService: "torbox" | "real_debrid";
+        /** @enum {string} */
+        DebridState: "ready" | "checking" | "unauthorized" | "plan" | "quota" | "disabled" | "removed";
+        DebridTest: {
+            /** @description Why this token cannot be saved; absent when it can. */
+            error?: string | null;
+            /**
+             * @description infinidysk knew this user before. Saving the token brings that account and its files
+             *     back.
+             */
+            known: boolean;
+            plan?: components["schemas"]["DebridPlan"] | null;
+        };
+        DebridTestRequest: {
+            /**
+             * Format: uuid
+             * @description The saved account that is to get this token, if any.
+             */
+            id?: string | null;
+            service: components["schemas"]["DebridService"];
+            /** @description The token to test. The mask stands for the saved token of the account `id`. */
+            token: components["schemas"]["Secret"];
+        };
+        /** @description What the account did since infinidysk started or its token changed. */
+        DebridUsage: {
+            /**
+             * Format: int64
+             * @description Received and thrown away unread.
+             */
+            abandoned_bytes: number;
+            /** Format: int64 */
+            api_requests: number;
+            /**
+             * Format: int64
+             * @description Received from the service's file hosts.
+             */
+            fetched_bytes: number;
+            /** Format: int64 */
+            file_requests: number;
+            open_reads: number;
+            /**
+             * Format: int64
+             * @description Given to players and checks.
+             */
+            served_bytes: number;
+            /** Format: int64 */
+            waited_ms: number;
+            /**
+             * Format: int64
+             * @description Reads that had to wait for bytes, and for how long in total.
+             */
+            waits: number;
         };
         DefectView: {
             /**
@@ -4945,7 +5170,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a28bfe-b325-777c-b0e7-fb3372e42d09
+             * @default 01a2caaa-10fc-71a4-91fe-8f9dc26245f0
              */
             id: string;
             /**
@@ -5917,6 +6142,12 @@ export interface components {
              */
             auth: components["schemas"]["Auth"];
             /**
+             * @default {
+             *       "accounts": []
+             *     }
+             */
+            debrid: components["schemas"]["Debrid"];
+            /**
              * @description Experiments switched on, by name; they apply after a restart.
              * @default []
              */
@@ -6073,6 +6304,12 @@ export interface components {
              *     }
              */
             sab: components["schemas"]["Sab"];
+            /**
+             * @default {
+             *       "clients": []
+             *     }
+             */
+            torrents: components["schemas"]["Torrents"];
             /**
              * @default {
              *       "check": true
@@ -6368,6 +6605,32 @@ export interface components {
             reads: number;
             /** Format: int64 */
             served: number;
+        };
+        /** @description The login of one app that adds torrents, and what it may do. */
+        TorrentClient: {
+            /**
+             * Format: uuid
+             * @description The debrid account its torrents go to. Without one every torrent is refused.
+             */
+            account?: string | null;
+            /**
+             * @description Whether the service may download what it does not hold ready. `null` until someone
+             *     chooses, and again once `account` changes: every torrent is refused until then.
+             */
+            downloads?: boolean | null;
+            /** Format: uuid */
+            id?: string;
+            name: string;
+            /** @description Saving an empty password makes a random one. */
+            password?: components["schemas"]["Secret"];
+            username: string;
+        };
+        Torrents: {
+            /**
+             * @description At most 64 logins for the qBittorrent-compatible API, one for each app.
+             * @default []
+             */
+            clients: components["schemas"]["TorrentClient"][];
         };
         Totals: {
             /** Format: int64 */
@@ -7650,6 +7913,103 @@ export interface operations {
                 };
             };
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_debrid_accounts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DebridAccountView"][];
+                };
+            };
+        };
+    };
+    post_debrid_reconnect: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DebridAccountView"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Switched off, or the service refuses the account */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The service did not answer */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_debrid_test: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DebridTestRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DebridTest"];
+                };
+            };
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10136,7 +10496,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description `sab.api_key`, `sab.unread_api_key`, `auth.api_key`, `webdav.download_key` or `imports.strm_key` */
+                /** @description `sab.api_key`, `sab.unread_api_key`, `auth.api_key`, `webdav.download_key`, `imports.strm_key` or `torrents.clients.{id}.password` */
                 name: string;
             };
             cookie?: never;

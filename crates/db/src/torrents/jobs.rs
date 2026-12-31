@@ -646,6 +646,26 @@ impl Db {
         Ok(changed > 0)
     }
 
+    /// Ends the waits of an account's unfinished jobs once it serves again; returns how many
+    /// waited. A change that was just sent keeps its [`TORRENT_LEASE_MS`], or it could be
+    /// sent twice.
+    pub async fn wake_account_torrents(&self, account: Uuid) -> Result<u64, Error> {
+        let woken = on!(self, pool => sqlx::query(
+            "UPDATE torrent_jobs SET retry_at = NULL \
+             WHERE account_id = $1 AND state < 6 AND retry_at IS NOT NULL \
+             AND (intent IS NULL OR retry_at <> intent_at + $2)",
+        )
+        .bind(account)
+        .bind(TORRENT_LEASE_MS)
+        .execute(pool)
+        .await?
+        .rows_affected());
+        if woken > 0 {
+            self.notify(Change::Torrents);
+        }
+        Ok(woken)
+    }
+
     /// Settles the change job `id` sent at `sent_at` after the job ended: what a late reply
     /// or a search found, with the remote item an add made. Recording that item lets a later
     /// job of the same torrent use it. `false` when the job goes on, or that change was
