@@ -1063,8 +1063,9 @@ async fn a_confirmed_loss_spares_what_the_library_links_to() {
     }
 }
 
-/// A series is taken out of the Arr with its files left, and added again: a new id and path. While
-/// its new place cannot be seen here, nobody can tell that it is the file we miss.
+/// A series is taken out of the Arr with its files left, and added again: a new path, and an id
+/// that we know another file by. While its new place cannot be seen here, nobody can tell that it
+/// is the file we miss.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_added_anew_out_of_sight_waits_for_a_person() {
     for torrents in [false, true] {
@@ -1092,7 +1093,8 @@ async fn a_file_added_anew_out_of_sight_waits_for_a_person() {
                     "no folders" => rig.unmap_library().await,
                     _ => {}
                 }
-                arr.lib().files.insert(5000, held);
+                let other = arr.lib().files.insert(1040, held).unwrap();
+                arr.lib().files.insert(5000, other);
                 assert!(rig.reconcile(arr).await);
                 let case = format!("torrents {torrents}, {seen}");
                 let waiting = rig.discovery.held().await;
@@ -1119,7 +1121,7 @@ async fn a_file_added_anew_out_of_sight_waits_for_a_person() {
                     assert!(rig.discovery.held().await.is_empty());
                 }
                 assert!(rig.exists(&one, 1).await, "{case}");
-                assert_eq!(rig.owners(arr, &one).await, [Some(5000)], "{case}");
+                assert_eq!(rig.owners(arr, &one).await, [Some(1040)], "{case}");
                 rig.close().await;
             }
         }
@@ -1661,8 +1663,8 @@ async fn a_stored_import_keeps_its_own_file() {
 /// names the path that the second took, and the newest can have moved on from there.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_stored_upgrades_to_one_path_keep_the_newest() {
-    let cases = [(false, false), (true, false), (true, true)];
-    for (torrents, (renames, seen)) in [false, true]
+    let cases = ["there", "moved", "moved, path taken", "moved, new id"];
+    for (torrents, now) in [false, true]
         .into_iter()
         .flat_map(|torrents| cases.map(|case| (torrents, case)))
     {
@@ -1679,14 +1681,18 @@ async fn two_stored_upgrades_to_one_path_keep_the_newest() {
             upgrade_in_place(arr, &new, 2, 3);
             assert!(rig.reconcile(arr).await);
             assert_eq!(rig.owners(arr, &new).await, [Some(3)]);
-            if renames {
+            if now != "there" {
                 arr.lib().files.get_mut(&3).unwrap().path = "/tv/moved.mkv".to_owned();
             }
-            if seen {
-                // Another item of ours is at the path by now.
+            if now.contains(',') {
                 let library = rig.map_library().await;
-                Rig::link(&library, "1.mkv", &rig.usenet("next", 1).await, 1);
                 Rig::link(&library, "moved.mkv", &new, 1);
+                if now.ends_with("taken") {
+                    Rig::link(&library, "1.mkv", &rig.usenet("next", 1).await, 1);
+                } else {
+                    let held = arr.lib().files.remove(&3).unwrap();
+                    arr.lib().files.insert(4, held);
+                }
             }
             for (job, id) in [(&mid, 2), (&new, 3)] {
                 let event = json!({
@@ -1697,7 +1703,13 @@ async fn two_stored_upgrades_to_one_path_keep_the_newest() {
                 });
                 rig.deliver(arr, &event).await;
             }
-            assert!(rig.exists(&new, 1).await, "{torrents} {renames} {seen}");
+            assert!(rig.exists(&new, 1).await, "{torrents} {now}");
+            if now.ends_with("new id") {
+                assert!(rig.reconcile(arr).await);
+                assert_eq!(rig.owners(arr, &new).await, [Some(4)], "{torrents}");
+                rig.close().await;
+                continue;
+            }
             assert_eq!(rig.owners(arr, &new).await, [Some(3)]);
             assert!(!rig.exists(&old, 1).await && !rig.exists(&mid, 1).await);
             assert_eq!(rig.holds().await, []);
@@ -1799,7 +1811,8 @@ async fn events_wait_from_the_first_login_on() {
 }
 
 /// Without a torrent client the meaning of an event depends on no look at the Arrs, so events
-/// do not wait for one that hangs. Many are applied in one turn, as the settings are then.
+/// do not wait for one that hangs. Many are applied in one turn, as the settings are then, also
+/// while those are saved.
 #[tokio::test(flavor = "multi_thread")]
 async fn events_of_a_usenet_install_do_not_wait_for_the_first_look() {
     for rig in Rig::all(Profile::Sonarr).await {
@@ -1815,7 +1828,16 @@ async fn events_of_a_usenet_install_do_not_wait_for_the_first_look() {
             }
         }
         let (_instances, arrs) = watch::channel(vec![arr.arr.clone()]);
+        let save = async || {
+            for _ in 0..50 {
+                let saving = rig.discovery.config.write().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                drop(saving);
+                rig.discovery.wake.notify_one();
+            }
+        };
         let done = async {
+            tokio::join!(save(), save());
             while !rig.db.arr_event_instances().await.unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
