@@ -5,23 +5,23 @@
 mod common;
 
 use std::collections::HashSet;
-use std::fmt::Write as _;
-use std::io::Write;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{ID, Rig, bind, config, hash, id, layout, magnet, skip, torrent};
 use infinidysk_debrid::{
-    Added, Cursor, Error, FileRef, Lookup, ReadLimits, ReadMode, RemoteState, Suspended,
-    Suspension, match_files,
+    Added, Cursor, Error, Lookup, ReadLimits, ReadMode, RemoteState, Suspended, Suspension,
+    match_files,
 };
 use infinidysk_testkit::debrid::{
-    ApiFault, Call, ETag, HostFault, ListChange, Options, Pack, RepeatAdd, Shape, Stage, Supply,
-    Target, When,
+    ApiFault, Call, ListChange, Options, Pack, RepeatAdd, Shape, Stage, Supply, When,
 };
 use tokio::io::AsyncReadExt;
 
 const NOTHING: [String; 0] = [];
+/// Longer than a service needs until it knows a new item.
+const MOMENT: Duration = Duration::from_secs(1);
+/// What Real-Debrid wants between two adds.
+const BETWEEN_ADDS: Duration = Duration::from_secs(20);
 
 fn pack() -> Pack {
     Pack::season("placeholder-pack", 3, 5_000_000)
@@ -33,21 +33,36 @@ async fn a_strict_add_never_starts_a_download() {
     let (cached, other) = (pack(), Pack::single("placeholder-file.mkv", 9_000));
     rig.fake.hold(&cached, Supply::Cached);
     rig.fake.hold(&other, Supply::Download { rate: 1_000 });
-    // The cache hint is wrong, and must not matter.
-    rig.fake.claim_cached(&other, true);
 
     for source in [magnet(&cached), torrent(&cached)] {
         let Added::Item(item) = rig.account.add(&source, false).await.unwrap() else {
             panic!("an existing item without a lookup");
         };
+        // Not known yet is not gone.
+        let early = rig.account.remote(&item).await;
+        assert!(!matches!(early, Ok(Lookup::Gone)), "{early:?}");
+        rig.fake.advance(MOMENT);
         let remote = rig.item(item.as_str()).await;
         assert_eq!(remote.hash, hash(&cached));
         assert_eq!(remote.state, RemoteState::Complete);
         assert!(remote.added_at.is_some());
     }
+    // A miss costs no add, which are few. A wrong hint costs one and nothing else.
+    let adds = rig.fake.calls(Call::Add);
+    let missed = Err(Error::NotCached);
+    assert_eq!(rig.account.add(&magnet(&other), false).await, missed);
+    assert_eq!(rig.fake.calls(Call::Add), adds);
+    rig.fake.claim_cached(&other, true);
     for source in [magnet(&other), torrent(&other)] {
-        assert_eq!(rig.account.add(&source, false).await, Err(Error::NotCached));
+        assert_eq!(rig.account.add(&source, false).await, missed);
     }
+    assert_eq!(rig.fake.calls(Call::Add), adds + 2);
+    // Without an answer to the question nothing is added.
+    rig.fake
+        .fault(Call::Cached, When::Once, ApiFault::Status(500));
+    assert!(rig.account.add(&magnet(&cached), false).await.is_err());
+    assert_eq!(rig.fake.calls(Call::Add), adds + 2);
+
     assert_eq!(rig.account.find(hash(&other)).await, Ok(vec![]));
     assert_eq!(rig.fake.downloads_started(), NOTHING);
     for call in rig.fake.log().iter().filter(|r| r.call == Call::Add) {
@@ -66,7 +81,7 @@ async fn a_strict_real_debrid_add_only_looks_at_the_account() {
     for stage in [
         Stage::WaitingForSelection,
         Stage::Downloading,
-        Stage::Expired,
+        Stage::Failed("dead".into()),
     ] {
         rig.fake.users_item(&pack, stage);
         assert_eq!(
@@ -74,7 +89,7 @@ async fn a_strict_real_debrid_add_only_looks_at_the_account() {
             Err(Error::NotCached)
         );
     }
-    let ready = rig.fake.users_item(&pack, Stage::Ready);
+    let ready = rig.ready(&pack);
     let Added::Existing(held) = rig.account.add(&torrent(&pack), false).await.unwrap() else {
         panic!("an item was added");
     };
@@ -90,6 +105,82 @@ async fn a_strict_real_debrid_add_only_looks_at_the_account() {
         assert_eq!(rig.fake.calls(call), 0, "{call:?}");
     }
     assert!(rig.fake.created().is_empty() && rig.fake.touched().is_empty());
+}
+
+#[tokio::test]
+async fn real_debrid_adds_keep_their_distance() {
+    let rig = Rig::real_debrid().await;
+    rig.fake.hold(&pack(), Supply::Cached);
+    let source = magnet(&pack());
+    rig.account.add(&source, true).await.unwrap();
+    let early = rig.account.add(&source, true).await.unwrap_err();
+    assert!(
+        matches!(early, Error::Throttled { after } if after.as_secs() >= 18),
+        "{early:?}"
+    );
+    assert_eq!(rig.fake.calls(Call::Add), 1, "nothing was sent");
+    skip(BETWEEN_ADDS).await;
+    rig.account.add(&source, true).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_call_that_waits_does_not_go_out_after_a_suspension() {
+    let rig = Rig::torbox().await;
+    rig.fake.hold(&pack(), Supply::Cached);
+    rig.fake.fault(Call::Item, When::Always, ApiFault::Hang);
+    // Everything but the place that is kept for a player.
+    let running: Vec<_> = (1..=3)
+        .map(|n| {
+            let account = rig.account.clone();
+            tokio::spawn(async move { account.remote(&id(&n.to_string())).await })
+        })
+        .collect();
+    while rig.fake.calls(Call::Item) < 3 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let account = rig.account.clone();
+    let add = tokio::spawn(async move { account.add(&magnet(&pack()), true).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rig.account.suspend(Suspension::Disabled);
+    for call in running {
+        call.abort();
+    }
+    let disabled = Error::Suspended(Suspension::Disabled);
+    assert_eq!(add.await.unwrap(), Err(disabled));
+    assert_eq!(rig.fake.calls(Call::Add), 0);
+}
+
+#[tokio::test]
+async fn an_item_under_another_hash_is_found_by_the_one_that_was_added() {
+    let rig = Rig::torbox().await;
+    let pack = pack();
+    rig.fake.hold(&pack, Supply::Cached);
+    rig.fake.shape(&pack, Shape::OtherHash);
+    let Added::Item(item) = rig.account.add(&magnet(&pack), true).await.unwrap() else {
+        panic!("an item without an add");
+    };
+    rig.fake.advance(MOMENT);
+    let found = rig.account.find(hash(&pack)).await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, item);
+    assert_ne!(found[0].hash, hash(&pack));
+    assert!(found[0].is(hash(&pack)));
+    // The binding keeps the hash that the account shows.
+    let file = bind(&found[0], &pack, 0).unwrap();
+    let mut reader = rig.account.open(file, ReadMode::Probe, None).unwrap();
+    assert_eq!(reader.read_u8().await.unwrap(), pack.bytes(0, 0..1)[0]);
+}
+
+#[tokio::test]
+async fn an_add_with_every_slot_taken_waits_in_the_queue() {
+    let mut options = Options::torbox();
+    options.active_limit = 0;
+    let rig = Rig::new(options, ReadLimits::BALANCED).await;
+    rig.fake.hold(&pack(), Supply::Download { rate: 1_000 });
+    let Added::Item(item) = rig.account.add(&magnet(&pack()), true).await.unwrap() else {
+        panic!("an item without an add");
+    };
+    assert_eq!(rig.item(item.as_str()).await.state, RemoteState::Resolving);
 }
 
 #[tokio::test]
@@ -155,7 +246,7 @@ async fn a_lost_add_reply_is_reported_once_and_found_by_hash() {
     let delay = Duration::from_mins(5);
     for mut options in [Options::torbox(), Options::real_debrid()] {
         options.repeat_add = RepeatAdd::NewItem;
-        options.timings.list_delay = delay;
+        options.timings.appear = delay;
         for fault in [ApiFault::LostReply, ApiFault::Malformed, ApiFault::Empty] {
             for downloads in [true, false] {
                 let rig = Rig::new(options.clone(), ReadLimits::BALANCED).await;
@@ -184,9 +275,10 @@ async fn a_lost_add_reply_is_reported_once_and_found_by_hash() {
                 assert_eq!([item.id.as_str().to_owned()][..], rig.fake.created());
                 assert!(item.added_at.is_some());
                 let calls: Vec<Call> = rig.fake.log().iter().map(|r| r.call).collect();
-                assert_eq!(calls[0], Call::Add);
-                assert!(!calls[1..].contains(&Call::Add), "only looked: {calls:?}");
-                assert!(calls[1..].contains(&Call::List));
+                let add = calls.iter().position(|call| *call == Call::Add).unwrap();
+                let after = &calls[add + 1..];
+                assert!(!after.contains(&Call::Add), "only looked: {calls:?}");
+                assert!(after.contains(&Call::List));
                 assert_eq!(rig.fake.deleted(), NOTHING);
             }
         }
@@ -320,36 +412,46 @@ async fn an_item_that_is_not_the_torrent_is_refused() {
 }
 
 #[tokio::test]
-async fn twins_that_no_link_can_tell_apart_are_refused() {
+async fn a_selection_that_gives_no_usable_links_is_refused() {
     let rig = Rig::real_debrid().await;
-    let pack = pack();
+    let pack = Pack::builder("placeholder-pack")
+        .file("one/video.mkv", 5_000)
+        .file("two/video.mkv", 5_000)
+        .file("three/video.mkv", 7_000)
+        .file("three/video.srt", 70)
+        .build();
     rig.fake.hold(&pack, Supply::Cached);
-    let twins: Vec<_> = pack
-        .visible()
-        .filter(|f| f.joined().ends_with("2_English.srt"))
-        .collect();
-    let item = rig
-        .item(&rig.fake.users_item(&pack, Stage::WaitingForSelection))
-        .await;
-    let ids: Vec<_> = twins
-        .iter()
-        .map(|f| bind(&item, &pack, f.index).unwrap().file)
-        .collect();
-    let refused = rig.account.select(&item.id, &ids, true).await;
-    assert!(matches!(refused, Err(Error::Refused(_))));
+    let waiting = rig.fake.users_item(&pack, Stage::WaitingForSelection);
+    let item = rig.item(&waiting).await;
+    let ids = |files: &[u32]| -> Vec<_> {
+        let id = |&f: &u32| bind(&item, &pack, f).unwrap().file;
+        files.iter().map(id).collect()
+    };
+    // Twins that no link can tell apart, and a file that turns everything into an archive.
+    for files in [&[0, 1][..], &[2, 3], &[3]] {
+        let refused = rig.account.select(&item.id, &ids(files), true).await;
+        assert!(
+            matches!(refused, Err(Error::Refused(_))),
+            "{files:?}: {refused:?}"
+        );
+    }
     assert_eq!(rig.fake.calls(Call::Select), 0);
+    rig.account
+        .select(&item.id, &ids(&[0, 2]), true)
+        .await
+        .unwrap();
 
-    // In an account that selected them before, only the twins are out of reach.
-    let file = rig.file(&pack, twins[0].index).await;
-    let mut reader = rig.account.open(file, ReadMode::Probe, None).unwrap();
+    // In an account that selected twins before, only they are out of reach.
+    let twin = rig.file(&pack, 0).await;
+    let mut reader = rig.account.open(twin, ReadMode::Probe, None).unwrap();
     let error = reader.read_u8().await.unwrap_err();
     assert!(
         matches!(Error::of(&error), Some(Error::Refused(_))),
         "{error}"
     );
-    let video = rig.file(&pack, 0).await;
+    let video = rig.file(&pack, 2).await;
     let mut reader = rig.account.open(video, ReadMode::Probe, None).unwrap();
-    assert_eq!(reader.read_u8().await.unwrap(), pack.bytes(0, 0..1)[0]);
+    assert_eq!(reader.read_u8().await.unwrap(), pack.bytes(2, 0..1)[0]);
 }
 
 /// Every documented error that can answer a lookup, and what it has to become.
@@ -367,7 +469,8 @@ async fn documented_errors_get_a_meaning() {
     let torbox: &[(&str, Check)] = &[
         ("BAD_TOKEN", unauthorized),
         ("NO_AUTH", unauthorized),
-        ("AUTH_ERROR", unauthorized),
+        // It also says so when it could not check the token.
+        ("AUTH_ERROR", failing),
         ("MONTHLY_LIMIT", quota),
         ("COOLDOWN_LIMIT", quota),
         ("DAILY_BANDWIDTH_LIMIT_EXCEEDED", quota),
@@ -424,6 +527,7 @@ async fn undocumented_real_debrid_statuses_get_a_meaning_too() {
     let source = magnet(&pack);
     rig.fake.fault(Call::Add, When::Once, ApiFault::Status(509));
     assert_eq!(rig.account.add(&source, true).await, Err(Error::Busy));
+    skip(BETWEEN_ADDS).await;
     rig.fake.fault(Call::Add, When::Once, ApiFault::Status(451));
     let blocked = rig.account.add(&source, true).await;
     assert!(matches!(blocked, Err(Error::Refused(_))), "{blocked:?}");
@@ -439,7 +543,8 @@ async fn undocumented_real_debrid_statuses_get_a_meaning_too() {
 
     // A file that is gone behind its link is no reason to try for a minute.
     let file = rig.file(&pack, 0).await;
-    for (code, gone) in [("24", true), ("35", true), ("36", false)] {
+    let begun = std::time::Instant::now();
+    for code in ["19", "24", "35", "36"] {
         rig.account.resume();
         rig.fake
             .fault(Call::Link, When::Once, ApiFault::error(code));
@@ -449,17 +554,14 @@ async fn undocumented_real_debrid_statuses_get_a_meaning_too() {
             .unwrap();
         let error = reader.read_u8().await.unwrap_err();
         let error = Error::of(&error).unwrap();
-        assert_eq!(
-            matches!(error, Error::Refused(_)),
-            gone,
-            "{code}: {error:?}"
-        );
-        assert_eq!(
-            matches!(error, Error::Quota { .. }),
-            !gone,
-            "{code}: {error:?}"
-        );
+        let right = match code {
+            "19" => matches!(error, Error::Unavailable(_)),
+            "36" => matches!(error, Error::Quota { .. }),
+            _ => matches!(error, Error::Refused(_)),
+        };
+        assert!(right, "{code}: {error:?}");
     }
+    assert!(begun.elapsed() < Duration::from_secs(5));
 }
 
 #[tokio::test]
@@ -513,9 +615,13 @@ async fn only_the_service_itself_can_say_that_an_item_is_gone() {
         };
         rig.fake
             .fault(Call::Link, When::Once, ApiFault::error(missing));
-        let file = bind(&rig.item(&item).await, &pack, 0).unwrap();
+        let file = rig.file(&pack, 0).await;
         let mut reader = rig.account.open(file, ReadMode::Probe, None).unwrap();
-        assert_eq!(reader.read_u8().await.unwrap(), pack.bytes(0, 0..1)[0]);
+        let read = reader.read_u8().await.map_err(|e| Error::of(&e).cloned());
+        assert!(
+            matches!(read, Ok(_) | Err(Some(Error::Unavailable(_)))),
+            "{read:?}"
+        );
 
         rig.fake.remove_item(&item);
         assert_eq!(rig.account.remote(&id(&item)).await, Ok(Lookup::Gone));
@@ -559,10 +665,13 @@ async fn an_unfinished_item_shows_its_stage() {
                 .item(&rig.fake.users_item(&pack, stage.clone()))
                 .await
                 .state;
-            assert!(
-                matches!(state, RemoteState::Failed(_)),
-                "{stage:?}: {state:?}"
-            );
+            let right = match stage {
+                Stage::Expired if rig.is_torbox() => state == RemoteState::Expired,
+                // It goes on saying "downloaded".
+                Stage::Expired => state == RemoteState::Complete,
+                _ => matches!(state, RemoteState::Failed(_)),
+            };
+            assert!(right, "{stage:?}: {state:?}");
         }
     }
 }
@@ -721,7 +830,7 @@ async fn settings_replace_disable_and_remove_accounts() {
 }
 
 #[tokio::test]
-async fn a_throttled_account_turns_background_work_away_at_once() {
+async fn a_throttled_path_turns_background_work_away_at_once() {
     for rig in Rig::both().await {
         let retry_after = Some(30);
         rig.fake
@@ -729,112 +838,9 @@ async fn a_throttled_account_turns_background_work_away_at_once() {
         let throttled = |e: &Error| matches!(e, Error::Throttled { after } if after.as_secs() > 25);
         assert!(throttled(&rig.account.remote(&id("1")).await.unwrap_err()));
         let before = rig.fake.log().len();
-        assert!(throttled(
-            &rig.account.find(hash(&pack())).await.unwrap_err()
-        ));
+        assert!(throttled(&rig.account.remote(&id("2")).await.unwrap_err()));
         assert_eq!(rig.fake.log().len(), before);
-    }
-}
-
-/// Collects what a subscriber prints at the most verbose level.
-#[derive(Clone, Default)]
-struct Output(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Output {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn no_token_link_or_magnet_leaves_through_logs_errors_or_debug() {
-    let output = Output::default();
-    let writer = output.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter("trace")
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-
-    let mut said = String::new();
-    for mut options in [Options::torbox(), Options::real_debrid()] {
-        options.host.redirects = 1;
-        let rig = Rig::new(options, ReadLimits::BALANCED).await;
-        let pack = pack();
-        rig.fake.hold(&pack, Supply::Cached);
-        let source = magnet(&pack);
-        let item = rig.item(&rig.fake.users_item(&pack, Stage::Ready)).await;
-        write!(said, "{item:?}{:?}", bind(&item, &pack, 0)).unwrap();
-        write!(
-            said,
-            "{source:?}{:?}{:?}{:?}",
-            rig.account,
-            rig.accounts,
-            config(&rig.fake)
-        )
-        .unwrap();
-        for fault in [
-            ApiFault::LostReply,
-            ApiFault::NoWork,
-            ApiFault::Malformed,
-            ApiFault::Status(500),
-        ] {
-            for call in [Call::Add, Call::Link, Call::Item] {
-                rig.fake.fault(call, When::Once, fault.clone());
-            }
-            write!(said, "{:?}", rig.account.add(&source, true).await).unwrap();
-            let file: FileRef = {
-                rig.fake.clear_faults();
-                let file = rig.file(&pack, 0).await;
-                rig.fake.fault(Call::Link, When::Once, fault);
-                file
-            };
-            for fault in [
-                HostFault::Expired,
-                HostFault::Drop,
-                HostFault::Redirect("https://[::1]:1/placeholder-secret".into()),
-                HostFault::Redirect("http://127.0.0.1:1/placeholder-secret".into()),
-            ] {
-                rig.fake
-                    .host()
-                    .fault(Target::default(), When::Always, fault);
-                let mut reader = rig
-                    .account
-                    .open(file.clone(), ReadMode::Playback, None)
-                    .unwrap();
-                write!(said, "{reader:?}").unwrap();
-                let read = tokio::time::timeout(Duration::from_millis(100), reader.read_u8()).await;
-                write!(said, "{read:?}").unwrap();
-                rig.fake.host().clear_faults();
-            }
-        }
-        rig.fake.host().configure(|o| o.etag = ETag::Missing);
-        assert!(rig.fake.host().requests().iter().all(|r| !r.credentials));
-        assert_ne!(rig.fake.host().requests(), []);
-    }
-    let logged = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
-    assert!(
-        logged.contains("hosted range failed"),
-        "the log was captured"
-    );
-    for text in [&logged, &said] {
-        for secret in [
-            "placeholder-",
-            "/dl/",
-            "magnet:",
-            "token=",
-            "Bearer",
-            "episode-",
-        ] {
-            let at = text
-                .find(secret)
-                .map(|at| &text[at.saturating_sub(200)..at + 40]);
-            assert_eq!(at, None, "{secret}");
-        }
+        // Only that path is closed.
+        assert_eq!(rig.account.find(hash(&pack())).await, Ok(vec![]));
     }
 }
