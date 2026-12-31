@@ -96,6 +96,17 @@ fn missing(owners: &[ArrOwner], files: &[LibraryFile], taken: &HashSet<i64>) -> 
         .collect()
 }
 
+/// Owners whose file id the Arr lists at another path: it renamed the file, or it has a new or
+/// restored database and numbered its files anew.
+fn shifted(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<ArrOwner> {
+    let paths: HashMap<i64, &str> = files.iter().map(|f| (f.id, f.path.as_str())).collect();
+    let elsewhere = |o: &&ArrOwner| {
+        let listed = o.file_id.and_then(|id| paths.get(&id));
+        listed.is_some_and(|path| *path != o.path)
+    };
+    owners.iter().filter(elsewhere).cloned().collect()
+}
+
 /// Owners whose file id is gone or cleared while their path holds a library file, with
 /// that file's id: an Arr rescan or in-place override assigns a new id to the same file.
 fn moved(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<(usize, i64)> {
@@ -434,12 +445,13 @@ impl Discovery {
         let taken = self.taken(db, arr, &files, protects).await?;
         let mut linked = None;
         if protects {
-            let gone = missing(&owners, &files, &taken);
-            linked = self.linked(db, arr, &files, &gone).await?;
+            let mut doubtful = missing(&owners, &files, &taken);
+            doubtful.extend(shifted(&owners, &files));
+            linked = self.linked(db, arr, &files, &doubtful).await?;
             let Some(linked) = &linked else {
                 return Ok(false);
             };
-            self.put_right(db, arr, &mut owners, &gone, linked)
+            self.put_right(db, arr, &mut owners, &doubtful, linked)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -556,31 +568,43 @@ impl Discovery {
         Ok((unreadable == 0).then(|| linked.collect()))
     }
 
-    /// Records the library files that lead to `gone` owners, whose own file id and path the
-    /// Arr no longer lists: the Arr found the file again under another name, or our record
-    /// was wrong.
+    /// Records the library files that lead to `doubtful` owners, whose own file id and path the
+    /// Arr no longer lists together: it moved the file, found it again, or our record was
+    /// wrong. An owner whose file id is by its link the file of another one loses it to that
+    /// one. An owner about which no link tells anything stays as it is.
     async fn put_right(
         &self,
         db: &Db,
         arr: &Arr,
         owners: &mut [ArrOwner],
-        gone: &[ArrOwner],
+        doubtful: &[ArrOwner],
         linked: &Linked,
     ) -> Result<(), infinidysk_db::Error> {
-        for owner in owners.iter_mut().filter(|owner| gone.contains(owner)) {
-            let Some(file) = linked.get(&owner.item) else {
-                continue;
+        let doubtful: HashSet<ItemId> = doubtful.iter().map(|owner| owner.item).collect();
+        let by_id: HashMap<i64, ItemId> = linked.iter().map(|(item, f)| (f.id, *item)).collect();
+        let mut found = 0;
+        for owner in owners.iter_mut().filter(|o| doubtful.contains(&o.item)) {
+            let other = owner.file_id.and_then(|id| by_id.get(&id));
+            let (item, file) = match (linked.get(&owner.item), other) {
+                (Some(file), _) => (owner.item, file),
+                (None, Some(other)) => (*other, &linked[other]),
+                (None, None) => continue,
             };
             // An import of this file that waits to be confirmed says whose it is.
             let _writing = db.write_permit().await;
-            if !self.is_disputed(arr.id, file.id)
+            let linked = !self.is_disputed(arr.id, file.id)
                 && db
-                    .link_owner(arr.id, owner.item, file.id, &file.path, None)
-                    .await?
-            {
-                tracing::info!(arr = %arr.name, item = %owner.item, "found a file of the Arr again by its library link");
+                    .link_owner(arr.id, item, file.id, &file.path, None)
+                    .await?;
+            found += usize::from(linked);
+            if item == owner.item {
+                (owner.file_id, owner.path) = (Some(file.id), file.path.clone());
+            } else if linked {
+                owner.file_id = None;
             }
-            (owner.file_id, owner.path) = (Some(file.id), file.path.clone());
+        }
+        if found > 0 {
+            tracing::info!(arr = %arr.name, files = found, "found files of the Arr again by their library links");
         }
         Ok(())
     }
@@ -764,7 +788,7 @@ impl Discovery {
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         let _writing = db.write_permit().await;
-                        db.forget_owners(arr.id, &OwnedFile::Path(old.path.clone()))
+                        db.forget_owners(arr.id, &OwnedFile::Path(old.path.clone()), None)
                             .await
                             .map_err(|e| e.to_string())?;
                     }
@@ -1099,7 +1123,10 @@ async fn forget(db: &Db, arr: &Arr, gone: &[ArrOwner]) -> Result<usize, infinidy
 
 /// Whether the library folder holding `local` lists at least one entry. Only then
 /// does a missing path mean the pointer was removed.
-async fn root_populated(dirs: &[crate::config::LibraryDir], local: &std::path::Path) -> bool {
+pub(super) async fn root_populated(
+    dirs: &[crate::config::LibraryDir],
+    local: &std::path::Path,
+) -> bool {
     let Some(root) = dirs.iter().find(|d| local.starts_with(&d.path)) else {
         return false;
     };

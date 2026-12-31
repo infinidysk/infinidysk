@@ -20,7 +20,7 @@ use infinidysk_db::{ArrOwner, Db, HELD_BY_REPAIR, OwnedFile, ReplacementHold, Su
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use super::reconcile::{Linked, made_by};
+use super::reconcile::{Linked, made_by, root_populated};
 use super::webhook::Failure;
 use super::{Discovery, MISSING, UPGRADE, downloads};
 use crate::config::Settings;
@@ -66,6 +66,17 @@ impl Links<'_> {
         });
         read.await.map_err(|e| Failure::Retry(e.to_string()))
     }
+
+    /// Whether nothing is at `path`, in a library folder that is there.
+    pub(super) async fn is_gone(&self, path: &str) -> bool {
+        let dirs = &self.settings.imports.library_dirs;
+        let Some(local) = library::local(dirs, path) else {
+            return false;
+        };
+        let found = tokio::fs::symlink_metadata(&local).await;
+        found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && root_populated(dirs, &local).await
+    }
 }
 
 /// How one episode or movie is covered now.
@@ -101,8 +112,25 @@ pub(super) const fn kind(arr: &Arr) -> Option<&'static str> {
     }
 }
 
-/// Why a hold waits while nothing here shows the new file of the Arr.
+/// Why a hold waits while nothing here shows the new file of the Arr, and while it cannot be
+/// read.
 const UNSEEN: &str = "no library folder shows the new file";
+const UNREADABLE: &str = "the new file cannot be read";
+
+/// What a person can do about a hold that waits because of `why`.
+fn advice(why: &str) -> Option<&'static str> {
+    match why {
+        UNSEEN => Some(
+            "infinidysk cannot see the new file, because its folder is not in your library \
+             folders. Add it in the settings.",
+        ),
+        UNREADABLE => Some(
+            "infinidysk cannot read the new file. Check that your library folder is mounted and \
+             readable.",
+        ),
+        _ => None,
+    }
+}
 
 impl Discovery {
     /// The library folders as the settings are now.
@@ -114,13 +142,13 @@ impl Discovery {
         }
     }
 
-    /// Whether hold `id` waits for a file that is in none of the library folders, as far as the
-    /// last look at it tells.
-    pub(crate) fn cannot_see(&self, id: Uuid) -> bool {
-        self.unseen
+    /// What a person can do about hold `id`, where the last look at it tells.
+    pub(crate) fn advice(&self, id: Uuid) -> Option<&'static str> {
+        self.advised
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(&id)
+            .get(&id)
+            .copied()
     }
 
     /// Whether Arr `arr` signs in as one of our torrent clients, so a torrent can replace
@@ -153,6 +181,7 @@ impl Discovery {
         whole: bool,
     ) -> Result<(), Failure> {
         for file in files {
+            self.unmix(db, arr, file.id, &file.path).await?;
             let which = super::webhook::which(file.id, &file.path);
             for (owner, job) in db.owners_named(arr.id, &which).await? {
                 if job.is_some() && job == new {
@@ -328,8 +357,8 @@ impl Discovery {
         links: &Links<'_>,
     ) -> Result<bool, Failure> {
         let db = links.db;
-        let unseen = || self.unseen.lock().unwrap_or_else(PoisonError::into_inner);
-        unseen().remove(&hold.id);
+        let advised = || self.advised.lock().unwrap_or_else(PoisonError::into_inner);
+        advised().remove(&hold.id);
         // Without an episode or movie to ask for, only the links tell that the Arr has the file
         // after all.
         if hold.media.is_empty()
@@ -359,8 +388,8 @@ impl Discovery {
                 Cover::Old => old += 1,
                 Cover::Nothing | Cover::Gone => return Ok(false),
                 Cover::Unproved(why) => {
-                    if why == UNSEEN {
-                        unseen().insert(hold.id);
+                    if let Some(advice) = advice(why) {
+                        advised().insert(hold.id, advice);
                     }
                     tracing::debug!(arr = %arr.name, item = %hold.item, reason = why, "a held file waits for its replacement");
                     return Ok(false);
@@ -445,7 +474,7 @@ impl Discovery {
             }
             // It may lead to the held file as well.
             (Pointer::Unreadable, _) => {
-                return Ok(Cover::Unproved("the new file cannot be read"));
+                return Ok(Cover::Unproved(UNREADABLE));
             }
             // No link shows more than the records: there is no library folder here, or the Arr
             // copied the file.

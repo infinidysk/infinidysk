@@ -383,9 +383,8 @@ impl Rig {
         for look in self.discovery.unproved.lock().unwrap().values_mut() {
             look.due_now();
         }
-        self.discovery
-            .step(&self.db, arr.arr.id, Some(&arr.arr))
-            .await
+        let step = self.discovery.step(&self.db, arr.arr.id, Some(&arr.arr));
+        step.await != webhook::Step::Failed
     }
 
     /// The Arr's library file `name` leads to file `n` of `job`, in the folder `library`.
@@ -395,12 +394,28 @@ impl Rig {
         std::os::unix::fs::symlink(to, library.join(name)).unwrap();
     }
 
-    async fn unmap_library(&self) {
+    async fn save(&self, change: impl FnOnce(&mut crate::config::Settings)) {
         let mut store = self.discovery.config.write().await;
         let mut settings = store.settings().clone();
-        settings.imports.library_dirs.clear();
+        change(&mut settings);
         store.save(settings).await.unwrap();
         drop(store);
+    }
+
+    async fn unmap_library(&self) {
+        self.save(|settings| settings.imports.library_dirs.clear())
+            .await;
+    }
+
+    /// A folder for the Arr's library, with plain files where [`filler`] put its files, so that
+    /// nothing in it is unreadable.
+    async fn full_library(&self, arr: &FakeArr) -> PathBuf {
+        filler(self, arr).await;
+        let library = self.map_library().await;
+        for id in 1001..=1040 {
+            std::fs::write(library.join(format!("{id}.mkv")), "").unwrap();
+        }
+        library
     }
 
     /// Makes the Arr's `/tv` a folder here.
@@ -872,12 +887,8 @@ async fn a_wrong_owner_never_takes_the_file_in_use() {
     for mapped in [false, true] {
         for rig in Rig::all(Profile::Sonarr).await {
             let arr = &rig.arr;
-            filler(&rig, arr).await;
             rig.know(arr, true, false);
-            let library = mapped.then_some(rig.map_library().await);
-            for id in 1001..=1040 {
-                std::fs::write(rig.dir.path().join(format!("library/{id}.mkv")), "").unwrap();
-            }
+            let library = mapped.then_some(rig.full_library(arr).await);
             if !mapped {
                 rig.unmap_library().await;
             }
@@ -950,11 +961,7 @@ async fn a_wrong_owner_never_takes_the_file_in_use() {
 async fn a_file_listed_anew_is_found_by_its_link() {
     for rig in Rig::all(Profile::Sonarr).await {
         let arr = &rig.arr;
-        filler(&rig, arr).await;
-        let library = rig.map_library().await;
-        for id in 1001..=1040 {
-            std::fs::write(library.join(format!("{id}.mkv")), "").unwrap();
-        }
+        let library = rig.full_library(arr).await;
         assert!(rig.reconcile(arr).await);
         let (found, gone) = (rig.usenet("found", 1).await, rig.usenet("gone", 1).await);
         for (job, file) in [(&found, 1), (&gone, 2)] {
@@ -1046,6 +1053,198 @@ async fn a_held_file_stays_while_the_link_leads_to_it() {
     }
 }
 
+/// An Arr with a new database numbers its files anew. An event about one file then names the id
+/// we know another by, and that one is still in the library.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_never_takes_a_file_by_an_id_that_moved() {
+    // The files change ids. What the Arr does to episode 1, whether the daily look comes first,
+    // and whether the link of the other file can be read.
+    let cases = [
+        ("upgrade", false, true),
+        ("upgrade", true, true),
+        ("manual", false, true),
+        ("manual", false, false),
+        ("rename", false, true),
+    ];
+    for torrents in [false, true] {
+        for (what, looked, readable) in cases {
+            for rig in Rig::all(Profile::Sonarr).await {
+                let arr = &rig.arr;
+                rig.know(arr, true, torrents);
+                let library = rig.full_library(arr).await;
+                let (one, two) = (rig.usenet("one", 1).await, rig.usenet("two", 1).await);
+                for (job, n) in [(&one, 1), (&two, 2)] {
+                    Rig::link(&library, &format!("{n}.mkv"), job, 1);
+                    rig.import(arr, job, 1, n, &[n], &[]).await;
+                }
+                // Now the others have owners as well, see `filler`.
+                assert!(rig.reconcile(arr).await);
+                {
+                    let mut lib = arr.lib();
+                    let (a, b) = (lib.files[&1].clone(), lib.files[&2].clone());
+                    lib.files.insert(1, b);
+                    lib.files.insert(2, a);
+                    lib.history.clear();
+                }
+                if looked {
+                    assert!(rig.reconcile(arr).await);
+                    let right = if torrents {
+                        [Some(2), Some(1)]
+                    } else {
+                        [Some(1), Some(2)]
+                    };
+                    let ids = [rig.owners(arr, &one).await, rig.owners(arr, &two).await];
+                    assert_eq!(ids.concat(), right, "only an Arr with torrents: {torrents}");
+                }
+                if !readable {
+                    // As a folder that is not mounted.
+                    std::fs::rename(&library, library.with_extension("away")).unwrap();
+                }
+                let held = arr.lib().files[&2].clone();
+                match what {
+                    "upgrade" => {
+                        let new = rig.usenet("new", 1).await;
+                        std::fs::remove_file(library.join("1.mkv")).unwrap();
+                        Rig::link(&library, "3.mkv", &new, 1);
+                        rig.import(arr, &new, 1, 3, &[1], &[2]).await;
+                        assert_eq!(rig.owners(arr, &new).await, [Some(3)]);
+                    }
+                    "manual" => {
+                        let _ = std::fs::remove_file(library.join("1.mkv"));
+                        arr.remove(2);
+                        rig.deliver(arr, &deleted(arr, 2, &held, "manual")).await;
+                    }
+                    _ => {
+                        std::fs::rename(library.join("1.mkv"), library.join("moved.mkv")).unwrap();
+                        arr.lib().files.get_mut(&2).unwrap().path = "/tv/moved.mkv".into();
+                        let renamed = json!({
+                            "eventType": "Rename",
+                            "renamedEpisodeFiles": [
+                                { "id": 2, "path": "/tv/moved.mkv", "previousPath": "/tv/1.mkv" },
+                            ],
+                        });
+                        rig.deliver(arr, &renamed).await;
+                        std::fs::remove_file(library.join("moved.mkv")).unwrap();
+                        let held = arr.lib().files[&2].clone();
+                        arr.remove(2);
+                        rig.deliver(arr, &deleted(arr, 2, &held, "manual")).await;
+                    }
+                }
+                let case = format!("torrents {torrents}, {what}, looked {looked}");
+                assert!(rig.exists(&two, 1).await, "{case}: in use");
+                if !readable {
+                    std::fs::rename(library.with_extension("away"), &library).unwrap();
+                    std::fs::remove_file(library.join("1.mkv")).unwrap();
+                }
+                assert!(rig.reconcile(arr).await);
+                assert!(rig.exists(&two, 1).await, "{case}: after the daily look");
+                if torrents {
+                    // The links put the ids right. Without torrents they stay as released.
+                    assert_eq!(rig.owners(arr, &two).await, [Some(1)], "{case}");
+                    assert!(!rig.exists(&one, 1).await, "{case}: its Arr let it go");
+                    assert_eq!(rig.holds().await, []);
+                }
+                rig.close().await;
+            }
+        }
+    }
+}
+
+/// A rename whose event was lost is no new numbering: the same file under another name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missed_rename_is_followed() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        let library = rig.full_library(arr).await;
+        // One leads there, the other is a copy the Arr made.
+        let (linked, copied) = (rig.usenet("linked", 1).await, rig.usenet("copied", 1).await);
+        Rig::link(&library, "1.mkv", &linked, 1);
+        std::fs::write(library.join("2.mkv"), "a copy").unwrap();
+        for (job, n) in [(&linked, 1), (&copied, 2)] {
+            rig.import(arr, job, 1, n, &[n], &[]).await;
+            let name = format!("new {n}.mkv");
+            std::fs::rename(library.join(format!("{n}.mkv")), library.join(&name)).unwrap();
+            arr.lib().files.get_mut(&n).unwrap().path = format!("/tv/{name}");
+        }
+        assert!(rig.reconcile(arr).await);
+        let owners = rig.db.owners(arr.arr.id).await.unwrap();
+        let of = |job: &Job| {
+            let owner = owners.iter().find(|o| o.item == job.files[0]).unwrap();
+            (owner.file_id, owner.path.clone())
+        };
+        assert_eq!(of(&linked), (Some(1), "/tv/new 1.mkv".to_owned()));
+        assert_eq!(of(&copied), (Some(2), "/tv/2.mkv".to_owned()));
+        assert_eq!(rig.holds().await, []);
+        // An event about the new name still means the file, although our record has the old one.
+        let held = arr.lib().files[&2].clone();
+        arr.remove(2);
+        rig.deliver(arr, &deleted(arr, 2, &held, "manual")).await;
+        assert!(!rig.exists(&copied, 1).await);
+        assert!(rig.exists(&linked, 1).await);
+        rig.close().await;
+    }
+}
+
+/// An import that is worked off after the daily look recorded its file: Radarr names what it
+/// replaced by the path alone, and both had the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_import_keeps_its_own_file() {
+    for torrents in [false, true] {
+        for rig in Rig::all(Profile::Radarr).await {
+            let arr = &rig.arr;
+            rig.know(arr, true, torrents);
+            let (old, new) = (rig.usenet("old", 1).await, rig.usenet("new", 1).await);
+            rig.import(arr, &old, 1, 1, &[1], &[]).await;
+            upgrade_in_place(arr, &new, 1, 2);
+            assert!(rig.reconcile(arr).await);
+            assert_eq!(rig.owners(arr, &new).await, [Some(2)]);
+            let event = json!({
+                "eventType": "Download", "downloadId": new.download, "isUpgrade": true,
+                "movie": { "id": 1 }, "deletedFiles": [{ "path": "/tv/1.mkv" }],
+                "movieFile": { "id": 2, "path": "/tv/1.mkv",
+                    "sourcePath": "/mnt/completed-symlinks/tv/new/1.mkv" },
+            });
+            rig.deliver(arr, &event).await;
+            assert!(rig.exists(&new, 1).await, "{torrents}");
+            assert_eq!(rig.owners(arr, &new).await, [Some(2)]);
+            assert!(!rig.exists(&old, 1).await, "{torrents}: replaced");
+            rig.close().await;
+        }
+    }
+}
+
+/// Without a torrent client the meaning of an event depends on no look at the Arrs, so events
+/// do not wait for one that hangs. Many are applied in one turn, as the settings are then.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_of_a_usenet_install_do_not_wait_for_the_first_look() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        rig.know(arr, true, false);
+        let pack = rig.usenet("pack", 150).await;
+        for n in 1..=150 {
+            let file = i64::try_from(n).unwrap();
+            for event in Rig::import_events(arr, &pack, n, file, &[file], &[]) {
+                let body = event.to_string();
+                let pushed = rig.db.push_arr_event(arr.arr.id, body.as_bytes()).await;
+                pushed.unwrap();
+            }
+        }
+        let (_instances, arrs) = watch::channel(vec![arr.arr.clone()]);
+        let done = async {
+            while !rig.db.arr_event_instances().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            () = rig.discovery.apply_events(arrs) => unreachable!("it runs on"),
+            done = tokio::time::timeout(Duration::from_secs(20), done) => done.unwrap(),
+        }
+        assert!(!rig.discovery.has_looked());
+        assert!(rig.owners(arr, &pack).await.iter().all(Option::is_some));
+        rig.close().await;
+    }
+}
+
 /// A repair holds a file its Arr still has. A new numbering of the episodes takes neither.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forgotten_episode_does_not_take_the_file_a_repair_holds() {
@@ -1105,10 +1304,11 @@ async fn a_hold_knows_that_it_cannot_see_the_new_file() {
             .await
             .unwrap()
             .remove(0);
-        assert!(rig.discovery.cannot_see(hold.id));
+        let advice = || rig.discovery.advice(hold.id).unwrap_or_default();
+        assert!(advice().contains("not in your library folders"));
         let library = rig.map_library().await;
         rig.settle(arr).await;
-        assert!(!rig.discovery.cannot_see(hold.id), "it is not there yet");
+        assert!(advice().contains("mounted and readable"));
         std::fs::write(library.join("2.mkv"), "a real file").unwrap();
         rig.settle(arr).await;
         assert_eq!(rig.holds().await, []);
@@ -1178,6 +1378,13 @@ async fn an_arr_that_is_down_holds_up_its_own_events_alone() {
             }
         }
         down.lib().down = true;
+        rig.save(|settings| {
+            settings.torrents.clients = vec![crate::config::TorrentClient {
+                account: None,
+                ..crate::qbit::tests::client(1, None)
+            }];
+        })
+        .await;
         let (_instances, arrs) = watch::channel(vec![down.arr.clone(), up.arr.clone()]);
         let waiting = async || rig.db.arr_event_instances().await.unwrap();
         let done = async {
@@ -1592,6 +1799,32 @@ async fn a_stuck_torrent_is_reported_and_never_touched() {
         .await;
         assert_eq!(stuck(&entries).await, 1);
         assert_eq!(stuck(&[entry(hash(1), "another")]).await, 0);
+        // The Arr keeps one that failed as a warning without a message, and never lets go of it.
+        let broken = infinidysk_arr::queue::Entry {
+            status: "warning".into(),
+            state: "downloading".into(),
+            messages: Vec::new(),
+            ..entry(hash(3), "torrents")
+        };
+        let failed = rig.torrent(Some(arr), "lost pack", 3).await;
+        assert_eq!(
+            stuck(std::slice::from_ref(&broken)).await,
+            0,
+            "it may resume"
+        );
+        let stamp = rig.db.torrent_job(failed).await.unwrap().unwrap().stamp();
+        let reason = "The service lost it.";
+        let ended = rig.db.fail_torrent(&stamp, reason, false, now_ms()).await;
+        assert!(ended.unwrap());
+        let shown = rig
+            .discovery
+            .stuck_torrents(&rig.db, &arr.arr, &names, &[broken])
+            .await;
+        let issue = ArrQueueIssue::Download {
+            title: "pack".into(),
+            messages: vec![reason.into()],
+        };
+        assert_eq!(shown, [issue]);
         let acted = rig
             .discovery
             .settle(&rig.db, &arr.arr, &names, entries.to_vec(), None)

@@ -35,7 +35,7 @@ pub struct TorrentClientStatus {
     last_refused_at: Option<i64>,
     /// What a person should change at the app or with the logins, each as one or two
     /// sentences. That the client has no account or no choice about downloads is in the
-    /// settings.
+    /// settings, and whether its account works is with the debrid accounts.
     warnings: Vec<String>,
 }
 
@@ -81,16 +81,6 @@ impl Qbit {
                     && users.is_empty()
                     && last_call_at.is_some_and(|at| now - at < RECENT_MS);
                 let mut warnings = warnings(&users);
-                let fault = client
-                    .account
-                    .and_then(|id| self.torrents.account_fault(id));
-                if fault.is_some() {
-                    warnings.push(
-                        "Its debrid account does not work now, so every torrent is refused. Look \
-                         at Debrid accounts."
-                            .to_owned(),
-                    );
-                }
                 warnings.extend(self.shared_by(&client));
                 if lost {
                     warnings.push(

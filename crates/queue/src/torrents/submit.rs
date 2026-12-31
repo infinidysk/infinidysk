@@ -251,7 +251,7 @@ impl Torrents {
 
     /// Why debrid account `id` gets no torrents now; `None` when it does, or is about to be
     /// checked.
-    pub fn account_fault(&self, id: Uuid) -> Option<String> {
+    fn account_fault(&self, id: Uuid) -> Option<String> {
         let Some(account) = self.accounts.get(id) else {
             return Some("The chosen debrid account is not in the settings.".to_owned());
         };

@@ -344,6 +344,21 @@ async fn an_arr_with_a_torrent_client_gets_its_own_webhook_secret() {
         (send(&new, &key).await, send(&new, &secret).await),
         (401, 200)
     );
+
+    // A new secret takes the place of those of Arrs that are gone.
+    let secrets = &rig.discovery.hook_secrets;
+    let has = |arr: &FakeArr| secrets.has(arr.arr.id);
+    assert!(has(&mixed) && has(&new));
+    let only = [new.arr.id].into();
+    secrets.ensure(&rig.db, new.arr.id, &only).await.unwrap();
+    assert!(has(&mixed), "nothing was written");
+    let next = Uuid::now_v7();
+    secrets.ensure(&rig.db, next, &only).await.unwrap();
+    assert!(!has(&mixed) && has(&new) && secrets.has(next));
+    let stored = rig.db.config().await.unwrap();
+    let stored = stored.iter().find(|(key, _)| key == "arr.webhook_secrets");
+    let gone = mixed.arr.id.to_string();
+    assert!(stored.is_some_and(|(_, secrets)| !secrets.contains(&gone)));
 }
 
 /// An app that names no category gets the default folder, with the media its Arr imports.

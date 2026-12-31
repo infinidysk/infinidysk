@@ -304,6 +304,15 @@ async fn only_the_traced_calls_exist_and_each_needs_a_login() {
         assert_eq!((answer.status, &*answer.body), (StatusCode::OK, REFUSED));
         assert!(!answer.headers.contains_key(header::SET_COOKIE));
     }
+    // A login that is blocked by now looks like a wrong one, so nobody learns which names exist.
+    for username in ["user 2", "nobody"] {
+        for _ in 0..8 {
+            let answer = rig.log_in(username, "wrong").await;
+            assert_eq!((answer.status, &*answer.body), (StatusCode::OK, REFUSED));
+        }
+    }
+    let right = rig.log_in("user 2", "placeholder-2").await;
+    assert_eq!((right.status, &*right.body), (StatusCode::OK, REFUSED));
     assert_eq!(rig.get(&sid, "app/webapiVersion").await.body, API_VERSION);
     let preferences = rig.get(&sid, "app/preferences").await.json();
     assert_eq!(preferences["save_path"], "/mnt/completed-symlinks");
@@ -518,16 +527,7 @@ async fn a_refusal_lets_the_app_take_another_release_and_keeps_the_reason() {
     let answer = rig.add_file(&sid, pack(30).torrent(), &[tv]).await;
     expect(answer, before + 1, "Choose in the settings").await;
     let account = rig.accounts.get(ACCOUNT).unwrap();
-    let warnings = async || {
-        let view = serde_json::to_value(rig.qbit.view().await.unwrap()).unwrap();
-        [0, 1].map(|n: usize| view[n]["warnings"].as_array().unwrap().len())
-    };
-    // The missing choice, and that no Arr of the settings was found behind the login.
-    let first = warnings().await;
-    account.suspend(Suspension::Unchecked);
-    assert_eq!(warnings().await, first, "it is about to be checked");
     account.suspend(Suspension::Plan);
-    assert_eq!(warnings().await, first.map(|n| n + 1));
     let two = rig.session(2).await;
     let answer = rig.add_file(&two, pack(31).torrent(), &[tv]).await;
     assert_eq!((answer.status, &*answer.body), (StatusCode::OK, REFUSED));
