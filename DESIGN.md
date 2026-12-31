@@ -408,7 +408,7 @@ Fonts: **Geist Variable** for UI text and **Geist Mono Variable** for technical 
 - From `lg` (1024px): a 224px sidebar (`w-56 bg-sidebar border-r`), sticky at full height. It is the page's `<header>`, as the top bar is below `lg`, so the brand, status and version are in a landmark at every width. Top to bottom: the 48px brand row (`border-b px-4`; the wordmark is lowercase `infinidysk` with `dysk` in `text-primary`, as on the docs site), primary nav (scrolls when the window is short), and a footer (`border-t p-2`) with the live status block, the account menu and the version link. On an unreleased build the version link shows the build name (`edge-20261203.1530`) in mono, with an outline badge for its channel (`Edge`, `Nightly`) after the wordmark.
 - Below `lg`: a sticky 48px top bar (`bg-sidebar border-b z-30`) with the brand and a menu button; the menu opens inline below it with the same nav, status, account and version, and scrolls within the viewport.
 - The live maintenance row shows the job title above a wrapping step label, with a non-shrinking count or percentage at the right. Neither label is truncated.
-- Main column: `mx-auto w-full max-w-6xl px-4 py-6 lg:px-8 lg:py-8`. App-wide banners (library conversion) render at the top of main; each page renders inside an error boundary keyed by route.
+- Main column: `mx-auto w-full max-w-6xl px-4 py-6 lg:px-8 lg:py-8`. App-wide banners render at the top of main, for a condition that affects every page: the lost connection first, then a new build and the library conversion; each page renders inside an error boundary keyed by route.
 
 ### Page anatomy
 
@@ -515,7 +515,8 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | Metric | `MetricCard`, `ChartMetric` | Metric tiles (`Tiles` in `pages/overview.tsx`) |
 | Form field | `FormItemLayout` | `Field` (stacked, `layout="row"` in settings panels, or `layout="horizontal"` in sheets), `Toggle` (switch row) |
 | Callout | `Admonition` | `Alert` |
-| Error block | `ErrorDisplay` | `Failure` |
+| Error block | `ErrorDisplay` | For a read, `ReadFailure`: `Failure` in place of data that never loaded, `NotRefreshed` above data that a refresh could not renew (Live data) |
+| Whole server away | `Banner` | `ConnectionNotice`, `Unreachable` (`ui/src/connection-notice.tsx`) |
 | Loading | `ShimmeringLoader`, `Skeleton` | `Loading`, `Skeleton` |
 | Empty state | `EmptyStatePresentational` | `Empty` |
 | State label | Badge states, `StatusCode` | `Status`, `CheckStatus` |
@@ -655,7 +656,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 
 - `Loading` (three `h-9` skeleton bars, `aria-busy`) for a first load. Shape skeletons like what they replace (rows, tiles, chart height) so nothing jumps when data lands (Supabase Empty States: mind layout shift): Overview renders its cards with titles, tile-grid skeletons and a plot-height skeleton.
 - No skeleton matches a list of any length. On a page that stacks several (Health), what follows a list stays hidden until that list has its first answer (`[&>[aria-busy]~*]:hidden` on the page), so the page fills from the top and nothing moves. All of them still load at the same time. A header action and a sidebar block keep their place while they load: disabled, or an empty box of their height.
-- Refetches keep the previous data on screen (`placeholderData: keepPreviousData`) and may dim it (`opacity-80`); never swap back to a skeleton.
+- Refetches keep the previous data on screen (`placeholderData: keepPreviousData`), also when they fail (Live data), and may dim it (`opacity-80`); never swap back to a skeleton.
 - Spinners (`Loader2 animate-spin`) only in buttons and inline status, never full page.
 - Progress: an `h-1.5 rounded-full bg-muted` track with a `bg-primary` fill, `role="progressbar"` with `aria-valuenow`, and the numbers as text beside it.
 - Unknown totals and upgrade finalization omit the percentage and `aria-valuenow`; a one-third-width fill uses `motion-safe:animate-pulse` to show activity and stays still with reduced motion. A completed counted stage shows “Finishing…” instead of estimating time remaining.
@@ -841,9 +842,10 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 - Primary nav: the sidebar lists the pages in a fixed order (Overview, Queue, Explorer, Health, Stats, System, Settings), icon and label, one route each. Overview answers "is it working right now" (what needs attention, live reads, recent activity); Stats holds the per-provider, per-workload and per-app breakdowns. Active `bg-sidebar-accent text-sidebar-accent-foreground` with a `text-primary` icon; inactive `text-sidebar-foreground/80`, hover `bg-sidebar-accent/60`. Page names are title case and one or two words.
 - Counters beside nav items show work waiting for the user (jobs in the queue, files that need action). An item can carry a neutral and a needs-action counter side by side (Queue: jobs, then downloads that need you in the Arr).
 - An install with neither a Usenet provider nor a debrid account shows a dashed block on Overview with both ways to start, side by side as `outline` buttons (Set up Usenet, Connect debrid). Either one is enough: with a source set up, nothing on any page asks for the other. Settings › Download client names the way for torrents in one plain line with a link.
-- Overview opens with a needs-attention list when something does (a debrid account that serves nothing, once for the account and never once per file, files that need action, downloads that need you in an Arr, providers with an open circuit, a paused queue, the mount down): one row per problem with a `Status` and a link to where it is fixed. It renders nothing when all is well.
+- Overview opens with a needs-attention list when something does (a debrid account that serves nothing, once for the account and never once per file, files that need action, downloads that need you in an Arr, providers with an open circuit, a paused queue, the mount down): one row per problem with a `Status` and a link to where it is fixed. It renders nothing when all is well, and a neutral row with "Try again" for a check that did not load: no answer is not good news.
 - Overview activity plots average download speed per bucket as bars stacked by workload, Playback at the bottom. The header shows what was downloaded and served, each with its fastest 2 s rate; the legend above the plot gives each workload's total and toggles it. Errors draw in a lane under the bars.
 - The live status block (files open, read rate, connections) links to Overview; the version block links to System, which holds the version card and the support pack. When an update is available it gets a `warning-text` border and an "Update available" line with `CircleArrowUp` in `text-warning-text` (light `warning` is below 3:1 on the sidebar, and an icon needs a label beside it). The link has no `aria-label`: its name is the text it shows, plus an `sr-only` "System".
+- Without samples the live status block says "Reconnecting…" and the time of the last update instead of its values (Live data).
 - The live status block puts each value beside its label, or under it whole when it does not fit; a value never breaks mid-phrase.
 - Sub-navigation changes the URL (Supabase NavMenu): settings categories are `/settings/:category`; search and filters worth sharing live in the query string (`/explorer?search=`). Segmented controls only switch view state.
 - `/settings/:category#<control ID>` goes to one setting, for every row of the settings index: it opens the closed group and focuses the control, even when the page loads late, unless the user goes on first. `useSettingLink` is the one owner of that focus.
@@ -869,6 +871,28 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 - A toast is never the only feedback for something the user must fix.
 - Clear a stale error when the user retries or changes what it was about.
 - Error text says what failed and what to do (Copywriting). For technical server errors, show a plain summary first and the raw message below in `font-mono text-xs` with `break-all` or `whitespace-pre-wrap`.
+
+### Live data
+
+A number on screen is a promise. It is current, or the page says how old it is.
+
+The server sends a `live` sample every 2 s. `ui/src/connection.ts` is the one place that judges their age. Never show a rate, a live dot, a countdown or a time left without asking it: while `useOutdated` is true they give way to "–", a neutral dot, or nothing. This is about what the server measured. A time that the page counts from a fixed moment ("opened 8 minutes ago", "removable in 3 days") stays true without it. Every reader takes the sample from `useLive`, where an older one never replaces a newer one, whichever way it came.
+
+| State | When | What shows |
+|---|---|---|
+| `live` | Samples arrive | The values |
+| `stale` | None for 6 s | "Reconnecting…" (`Unplug`, `text-warning-text`) in the live status block, with the time of the last update, and in the top bar below `lg`. On Overview the live dot turns neutral, "Right now" becomes "Last known" with that time, values are muted, and a rate or a count per minute reads "–" |
+| `lost` | After 10 s the server does not answer a request either | The page notice as well (`ConnectionNotice`): what is wrong, how old the values are, what to check, and "Try now" |
+| `polling` | The server answers, but its samples do not get through | The values, renewed every 10 s, and "Refreshes every 10 s" with an `InfoTip` in the status block. No notice, because nothing on screen is wrong |
+
+- All of it goes away by itself, and what failed meanwhile loads again, whichever way the server comes back (`whenBack`, `reloadFailed`). A tab that wakes up is `stale` until the next sample or answer, also when it was `polling`, and shows the notice only when its own request fails as well.
+- An app that has loaded is never replaced, so what the user typed stays. The one exception is signing out, which resets the sign-in state instead of refreshing it. Only a page that waits for its first answer shows the whole-screen `Unreachable`. It stays while the page tries again, and the page opens by itself.
+- A restart that this tab started is no outage: `waitForRestart` keeps the notice and `NotRefreshed` away, and the dialog shows the progress.
+- **A failed refresh keeps the data.** `NotRefreshed` above it says since when it is old, why, and offers "Try again". `Failure` takes the place of data only when there is none. Choose by `query.data`, never by `isError` or `isSuccess`, also where one query waits for another (`enabled`). `ReadFailure` makes the choice. Reads that fill the same place go into it together: one notice with the oldest time, every reason, and one retry for all of them.
+- **Say so before the data decides anything.** An empty state or a hidden section may be an old answer, so the notice comes before that branch, and a section that hides while it has nothing to show asks `useReadFailed` first. On Overview a check that failed keeps its row in the attention list, with the time of its last answer.
+- **A sheet or a dialog covers the page notice.** The first read of one that shows what the server said passes `modal`, and then also speaks while the server is away. The other reads in it stay quiet, so it is said once.
+- **A change happens now or fails now.** Requests do not wait for the browser to say that it is online (`networkMode: "always"`): the server may run on the same device, and a change that waited would run later, when nobody expects it. What the server answers to a change is the new state, so it goes on screen before the read that follows.
+- **Unknown is not zero.** A read that failed never looks like 0, an empty list or "all is well". A dialog that asks for a restart says that it does not know what is streaming, not that nothing is.
 
 ### Charts and metrics
 
@@ -1204,6 +1228,7 @@ Report one finding per issue with `file:line`, the rule (section › heading), a
 - [ ] Modality: the right dialog for the job; typed confirmation for irreversible bulk deletes; titles and buttons repeat the verb.
 - [ ] Navigation: a URL per view, browser titles, skip link, back links on detail routes.
 - [ ] Feedback matches its scope.
+- [ ] Live values follow `useOutdated`; `isError` and `isSuccess` never decide over data that is there; a failed refresh is said before an empty state or a hidden section, and in a sheet or dialog; no failed read looks like zero or "all is well".
 
 **Copy**
 

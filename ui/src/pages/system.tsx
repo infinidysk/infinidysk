@@ -6,6 +6,7 @@ import { Link, useSearchParams } from "react-router";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import { ago, buildChannel, bytes, clock, fixed, stamp } from "../format";
 import type { MessageKey } from "../i18n";
+import { useLive } from "../live-sample";
 import { jobTitles } from "../maintenance";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -15,8 +16,8 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { Empty, Failure, Field, InfoTip, Loading, PageHeader, Panel, Status, Toggle } from "../ui";
-import { UpdateMethod, UpdateNotice } from "../update";
+import { Empty, Failure, Field, InfoTip, Loading, NotRefreshed, PageHeader, Panel, ReadFailure, Status, Toggle } from "../ui";
+import { UpdateMethod, UpdateNotice, useUpdate } from "../update";
 import { ReleaseNotesDialog, WhatsNewReopenDialog } from "../whats-new";
 import { ImportReportDialog } from "./overview";
 import { PinList } from "../pins";
@@ -48,12 +49,8 @@ export function System() {
     queryFn: () => body(api.GET("/api/v1/status")),
     refetchInterval: 10_000,
   });
-  // Kept fresh by the `live` server-sent event.
-  const live = useQuery({
-    queryKey: ["live"],
-    queryFn: () => body(api.GET("/api/v1/live")),
-    staleTime: Infinity,
-  });
+  const update = useUpdate();
+  const live = useLive();
 
   return (
     <>
@@ -69,11 +66,13 @@ export function System() {
         <SupportPack />
       </PageHeader>
       <UpdateNotice />
+      <NotRefreshed query={[status, update]} className="mb-3" />
+      {!update.data && <ReadFailure query={update} className="mb-3" />}
       {/* A lone last card spans the row instead of leaving a hole. */}
       <div className="mb-6 grid gap-4 lg:grid-cols-2 lg:[&>:last-child:nth-child(odd)]:col-span-2">
         {status.isPending ? (
           <Loading />
-        ) : status.isError ? (
+        ) : !status.data ? (
           <Failure error={status.error} />
         ) : (
           <>
@@ -215,7 +214,7 @@ function SupportPack() {
           <Toggle
             id="support-traces"
             label={t("system.support.traces")}
-            hint={count > 0 ? t("system.support.traces_kept", { count }) : t("system.support.no_traces")}
+            hint={count > 0 ? t("system.support.traces_kept", { count }) : kept.data && t("system.support.no_traces")}
             checked={traces && count > 0}
             disabled={count === 0}
             onChange={setTraces}
@@ -224,6 +223,7 @@ function SupportPack() {
             <Info className="mt-px size-3.5 shrink-0" />
             {t("system.support.privacy_note")}
           </p>
+          <ReadFailure query={kept} modal />
           {pack.isError && <Failure error={pack.error} />}
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setOpen(false)}>
@@ -666,9 +666,10 @@ function Logs() {
           ))}
         </ToggleGroup>
       </div>
+      <NotRefreshed query={logs} className="mb-3" />
       {logs.isPending ? (
         <Loading />
-      ) : logs.isError ? (
+      ) : !logs.data ? (
         <Failure error={logs.error} />
       ) : shown.length === 0 ? (
         <Empty title={t("system.logs.empty_title")}>{search ? t("system.logs.no_match") : t("system.logs.empty")}</Empty>

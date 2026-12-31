@@ -7,12 +7,14 @@ import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "./api/client";
 import { ago, bytes, stamp } from "./format";
 import type { MessageKey } from "./i18n";
+import { useLive } from "./live-sample";
 import { waitForRestart } from "./settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Failure, InfoTip } from "./ui";
+import { useOutdated } from "./connection";
+import { Failure, InfoTip, NotRefreshed } from "./ui";
 
 type View = Schemas["UpdateView"];
 type Job = Schemas["UpdateJob"];
@@ -365,9 +367,11 @@ function InstallDialog({
   const { t } = useTranslation();
   const version = release(job.version);
   // Kept fresh by the `live` server-sent event.
-  const live = useQuery({ queryKey: ["live"], queryFn: () => body(api.GET("/api/v1/live")), staleTime: Infinity }).data;
+  const live = useLive().data;
   const current = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }).data?.version;
-  const view = useUpdate().data;
+  const update = useUpdate();
+  const view = update.data;
+  const outdated = useOutdated();
   // Only a schema change needs to know where the backup comes from.
   const database = useQuery({
     queryKey: ["database"],
@@ -393,7 +397,7 @@ function InstallDialog({
           <DialogTitle>{t("update.dialog.title", { version })}</DialogTitle>
           <DialogDescription>
             {t("update.dialog.restart")}{" "}
-            {!live
+            {!live || outdated
               ? t("update.dialog.activity_unknown")
               : reads + imports === 0
                 ? t("update.dialog.idle")
@@ -405,6 +409,7 @@ function InstallDialog({
                     .join(" ")}
           </DialogDescription>
         </DialogHeader>
+        <NotRefreshed query={update} modal />
         {job.schema_changed ? (
           <Alert>
             <TriangleAlert className="text-warning-text" />

@@ -1,7 +1,8 @@
 import { type ComponentProps, createContext, type ReactNode, type Ref, useContext, useEffect, useId, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import type { UseQueryResult } from "@tanstack/react-query";
 import { useLocation } from "react-router";
-import { ChevronLeft, ChevronRight, CircleAlert, Ellipsis, Glasses, Info, Loader2, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, CircleAlert, Ellipsis, Glasses, Info, Loader2, Plus, RefreshCw, RotateCcw, Trash2, TriangleAlert } from "lucide-react";
 import { RadioGroup } from "radix-ui";
 import { cn } from "@/lib/utils";
 import { FieldContext } from "@/lib/field";
@@ -34,6 +35,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { HttpError, type Schemas } from "./api/client";
+import { useConnection, useExpectedRestart, useOnline } from "./connection";
+import { lastTime } from "./format";
 import type { MessageKey } from "./i18n";
 import { StaleSettings, useSettings } from "./settings";
 
@@ -94,6 +97,118 @@ export function Failure({ error, className }: { error: Error; className?: string
         {error.message}
       </AlertDescription>
     </Alert>
+  );
+}
+
+/** The `ref` of a button that can go away while it has the focus. The focus then moves to the page instead of getting lost. */
+export const keepFocus = (button: HTMLElement | null) => () => {
+  if (button !== document.activeElement) return;
+  requestAnimationFrame(() => {
+    if (document.activeElement === document.body) document.getElementById("main")?.focus({ preventScroll: true });
+  });
+};
+
+/** One read, or several that fill the same place and share one notice. */
+type Reads = UseQueryResult<unknown> | UseQueryResult<unknown>[];
+const each = (reads: Reads) => (Array.isArray(reads) ? reads : [reads]);
+
+/** "Try again" for reads that failed. It keeps the focus while they run, and hands it on when it goes away. */
+export function TryAgain({ query, size = "xs" }: { query: Reads; size?: "xs" | "sm" }) {
+  const { t } = useTranslation();
+  // Since the click, not while anything loads: a read that asks every few seconds would make the button flicker.
+  const [trying, setTrying] = useState(false);
+  return (
+    <Button
+      ref={keepFocus}
+      type="button"
+      size={size}
+      variant="outline"
+      aria-disabled={trying || undefined}
+      className="aria-disabled:opacity-50"
+      onClick={() => {
+        if (trying) return;
+        setTrying(true);
+        // Not one that never ran, because nothing needs it. One that runs already is joined.
+        const wanted = each(query).filter((read) => read.isFetched);
+        void Promise.all(wanted.map((read) => read.refetch({ cancelRefetch: false }))).then(() => setTrying(false));
+      }}
+    >
+      {trying ? <Loader2 className="animate-spin" /> : <RefreshCw />} {t("common.try_again")}
+    </Button>
+  );
+}
+
+type ReadProps = {
+  /** Reads that fill the same place go together: the notice then has the oldest time, every reason, and one retry for all of them. */
+  query: Reads;
+  /** The first read of a sheet or a dialog, which covers the notice of the page: it also speaks while the server is away. */
+  modal?: boolean;
+  className?: string;
+};
+
+/**
+ * Whether `ReadFailure` has something to say. A section that hides while it has nothing to show stays then: "nothing"
+ * may be an old answer.
+ */
+export function useReadFailed(query: Reads, modal = false) {
+  const { state } = useConnection();
+  // The restart that this tab started says so itself.
+  const restarting = useExpectedRestart();
+  return each(query).some(({ data, error }) => {
+    if (data === undefined) return error !== null;
+    return !restarting && (state === "lost" ? modal : error !== null);
+  });
+}
+
+/** For reads that failed: the error where there is no data, or `NotRefreshed` above the data they keep. */
+export function ReadFailure({ query, modal, className }: ReadProps) {
+  const missing = new Map(each(query).flatMap(({ data, error }) => (data === undefined && error ? [[error.message, error]] : [])));
+  return (
+    <>
+      {[...missing].map(([message, error]) => (
+        <Failure key={message} error={error} className={className} />
+      ))}
+      <NotRefreshed query={query} modal={modal} className={className} />
+    </>
+  );
+}
+
+/**
+ * Above data that a refresh could not renew: since when it is old, why, and another try. The data stays. Renders nothing
+ * while the data is current, and nothing while the whole server is away, which `ConnectionNotice` says once for the page.
+ * Put it before anything that depends on the data, such as an empty state.
+ */
+export function NotRefreshed({ query, modal, className }: ReadProps) {
+  const lost = useConnection().state === "lost";
+  const online = useOnline();
+  const kept = each(query).filter(({ data }) => data !== undefined);
+  const failed = useReadFailed(kept, modal);
+  if (!failed) return null;
+  const old = lost ? kept : kept.filter((read) => read.error);
+  const errors = old.flatMap(({ error }) => error ?? []);
+  // Server messages are English whatever the UI language; messages built in the browser are translated.
+  const english = errors.every((error) => error instanceof HttpError && error.server);
+  return (
+    <div role="status" className={cn("flex flex-wrap items-center gap-x-3 gap-y-1 text-xs", className)}>
+      <p className="flex min-w-0 items-start gap-1.5">
+        <TriangleAlert className="text-warning-text mt-px size-3.5 shrink-0" aria-hidden />
+        <span className="min-w-0 wrap-anywhere">
+          <Trans
+            i18nKey={!lost ? "common.not_refreshed" : online ? "common.not_refreshed_away" : "common.not_refreshed_offline"}
+            values={{
+              time: lastTime(Math.min(...old.map((read) => read.dataUpdatedAt))),
+              // Separate details, joined as everywhere else (DESIGN.md › Copywriting).
+              error: [...new Set(errors.map((error) => error.message))].join(" · "),
+            }}
+            components={{
+              since: <span className="font-medium" />,
+              reason: <span className="text-muted-foreground" lang={!lost && english ? "en" : undefined} />,
+            }}
+          />
+        </span>
+      </p>
+      <TryAgain query={query} />
+    </div>
   );
 }
 
@@ -411,7 +526,8 @@ export function EditorSheet({
   const shown = stale && error instanceof StaleSettings ? null : error;
   const closeOnly = readOnly || !!stale;
   // The page shows this too, but the sheet covers it.
-  const refreshError = useSettings().error;
+  const settings = useSettings();
+  const failed = useReadFailed(settings, true);
   // A control loses focus when a save or a change elsewhere disables it. Give it back, or move on to Close.
   const focused = useRef<HTMLElement | null>(null);
   const close = useRef<HTMLButtonElement>(null);
@@ -441,9 +557,9 @@ export function EditorSheet({
               {description && <SheetDescription>{description}</SheetDescription>}
             </SheetHeader>
             <div className="flex-1 space-y-6 overflow-y-auto p-4">{children}</div>
-            {refreshError && (
+            {failed && (
               <div className="border-t p-4">
-                <Failure error={refreshError} />
+                <ReadFailure query={settings} modal />
               </div>
             )}
             {shown || stale ? (

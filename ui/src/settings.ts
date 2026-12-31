@@ -2,6 +2,7 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, body, HttpError, type Schemas } from "./api/client";
 import i18n from "./i18n";
+import { expectRestart } from "./connection";
 
 export type Settings = Schemas["Settings"];
 
@@ -205,12 +206,22 @@ const POLL_REQUEST_MS = 10_000;
 
 export type Restarted = "restarted" | "signed-out";
 
+/** `pollForRestart`, during which the page does not call the silence of the server a problem. */
+export async function waitForRestart(...args: Parameters<typeof pollForRestart>): Promise<Restarted> {
+  const over = expectRestart();
+  try {
+    return await pollForRestart(...args);
+  } finally {
+    over();
+  }
+}
+
 /**
  * Polls until a new process answers. `before` is `started_ms` from before the request;
  * `attempt` is the id the restore or undo request returned. Uses only server values: the
  * browser clock is never compared with a server time.
  */
-export async function waitForRestart(
+async function pollForRestart(
   before: number,
   opts: {
     attempt?: string;

@@ -1,4 +1,4 @@
-import type { InvalidateQueryFilters, QueryClient } from "@tanstack/react-query";
+import type { InvalidateQueryFilters, Query, QueryClient } from "@tanstack/react-query";
 
 /** Least time between the end of one refresh of a list and the start of the next. */
 export const REFRESH_GAP_MS = 2000;
@@ -114,4 +114,16 @@ export function liveRefresh(client: QueryClient, timer: Timer = browserTimer, ga
       Object.values(limiters).forEach((l) => l.dispose());
     },
   };
+}
+
+/**
+ * Loads again what failed while the server was away, now and not at its next poll. A read that is still on its way may
+ * yet bring the failure of the outage. Then it gets one more try.
+ */
+export function reloadFailed(client: QueryClient) {
+  const again = ({ queryKey }: Query) => void client.refetchQueries({ queryKey, exact: true, type: "active" });
+  for (const query of client.getQueryCache().findAll({ type: "active" })) {
+    if (query.state.fetchStatus === "fetching") query.promise?.catch(() => again(query));
+    else if (query.state.status === "error") again(query);
+  }
 }

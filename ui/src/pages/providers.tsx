@@ -69,9 +69,10 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useOutdated } from "../connection";
 import { ago, bytes, duration, gigabytes, mbps, monthDay } from "../format";
 import type { MessageKey } from "../i18n";
-import { Empty, Failure, Field, IconButton, InfoTip, Loading, SettingsSection, Status, type Tone } from "../ui";
+import { Empty, Failure, Field, IconButton, InfoTip, Loading, ReadFailure, SettingsSection, Status, type Tone } from "../ui";
 import { active, speedConnections, speedDepth } from "../speed-test";
 import { ProviderProxy } from "./provider-proxy";
 import { blankProvider, ProviderSheet } from "./provider-sheet";
@@ -147,6 +148,7 @@ export function Providers({ title, description }: { title: string; description: 
     queryFn: () => body(api.GET("/api/v1/providers/status")),
     refetchInterval: 5_000,
   });
+  const outdated = useOutdated();
   const queryClient = useQueryClient();
   // A test spends quota and leases connections: read both again once the job it ran in ends.
   const job = tests.data?.job;
@@ -330,7 +332,7 @@ export function Providers({ title, description }: { title: string; description: 
           <AlertDescription>{t("providers.locked")}</AlertDescription>
         </Alert>
       )}
-      {catalog.isError && <Failure error={catalog.error} />}
+      <ReadFailure query={[catalog, status, usage]} />
       {save.isError && editing === null && <Failure error={save.error} />}
 
       {providers.length === 0 ? (
@@ -385,6 +387,7 @@ export function Providers({ title, description }: { title: string; description: 
                         speed={speeds[p.id]}
                         usage={usage.data?.providers[p.id]}
                         status={status.data?.find((s) => s.id === p.id)}
+                        old={outdated || status.isError}
                         disabled={locked}
                         saving={save.isPending}
                       >
@@ -727,12 +730,12 @@ const connectionHints: Record<ConnectionStatus["state"], MessageKey> = {
 };
 
 /** The status, and its meaning in an `InfoTip`, which opens on tap and focus too. */
-function ConnectionState({ name, status }: { name: string; status: ConnectionStatus }) {
+function ConnectionState({ name, status, old }: { name: string; status: ConnectionStatus; old: boolean }) {
   const { t } = useTranslation();
-  const tone = connectionTones[status.state];
+  const tone = old ? "muted" : connectionTones[status.state];
   const label = t(connectionLabels[status.state]);
   const hint = t(connectionHints[status.state]);
-  const left = status.open_for_ms ?? status.retry_in_ms;
+  const left = old ? null : (status.open_for_ms ?? status.retry_in_ms);
   const wait = left != null ? ` · ${duration(Math.ceil(left / 1000))}` : "";
   return (
     <span className="inline-flex items-center gap-1.5 text-xs">
@@ -800,6 +803,7 @@ function Row({
   speed,
   usage,
   status,
+  old,
   disabled,
   saving,
   children,
@@ -814,6 +818,8 @@ function Row({
   usage: Usage | undefined;
   /** Absent for disabled providers. */
   status: ConnectionStatus | undefined;
+  /** `status` could not be renewed, so its countdown ran out and its dot is no live one. */
+  old: boolean;
   /** Locked settings: no handle at all. */
   disabled: boolean;
   /** A save is pending: the handle stays (it may hold focus after a keyboard drop) but cannot drag, so no move saves on a stale revision. */
@@ -870,7 +876,7 @@ function Row({
               {backbone}
             </Badge>
           )}
-          {provider.enabled && status && <ConnectionState name={provider.name} status={status} />}
+          {provider.enabled && status && <ConnectionState name={provider.name} status={status} old={old} />}
         </div>
         <div className="text-muted-foreground font-mono text-xs wrap-anywhere sm:truncate">
           {provider.username && `${provider.username}@`}

@@ -118,6 +118,7 @@ export function Torrents() {
   useEffect(() => {
     if (settled) setOffset((current) => pageWithin(current, total));
   }, [settled, total]);
+  const arrs = useQuery({ queryKey: ["arr-status"], queryFn: () => body(api.GET("/api/v1/arr/status")), refetchInterval: 10_000 });
   const paused = useQuery({ queryKey: [...TORRENTS, "paused"], queryFn: () => body(api.GET("/api/v1/torrents/paused")) });
 
   // Both share the place of their error, so the one that starts takes away what is left of the other.
@@ -198,7 +199,7 @@ export function Torrents() {
         </Alert>
       )}
       {failure && <Failure error={failure} className="mb-6" />}
-      <ArrIssues />
+      <ArrIssues instances={arrs.data?.instances ?? []} />
       {loading && !filtered ? (
         <Loading />
       ) : !error && nothing && !filtered && offset === 0 ? (

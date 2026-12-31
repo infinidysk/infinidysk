@@ -19,6 +19,7 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import { useAuth } from "../auth";
+import { useOutdated } from "../connection";
 import { num, pct } from "../format";
 import type { MessageKey } from "../i18n";
 import {
@@ -35,6 +36,7 @@ import {
 } from "../settings";
 import { LibraryPanel, PreviewDialog, type PreviewKind, previewKind, type PreviewRequest } from "../library";
 import { BackupsPanel } from "../backups";
+import { useLive } from "../live-sample";
 import { MaintenancePanel } from "../maintenance";
 import { DatabasePanel } from "../database";
 import { categories, categoryDescriptions, categoryTitles, experimentId, groupLabels, type Slug } from "../settings-index";
@@ -74,9 +76,11 @@ import {
   inlineLink,
   Loading,
   Locked,
+  NotRefreshed,
   NumberInput,
   OptionCards,
   PageHeader,
+  ReadFailure,
   SettingGroup,
   SettingsSection,
   SettingsPanel,
@@ -707,9 +711,12 @@ function RestartBanner({ required }: { required: boolean }) {
   }, [required]);
   const restart = useRestart();
   // Kept fresh by the `live` server-sent event.
-  const live = useQuery({ queryKey: ["live"], queryFn: () => body(api.GET("/api/v1/live")), staleTime: Infinity }).data;
-  const reads = live?.reads.length ?? 0;
-  const imports = live?.imports.length ?? 0;
+  const live = useLive().data;
+  const outdated = useOutdated();
+  // Without a current answer nobody knows what a restart would interrupt.
+  const known = live !== undefined && !outdated;
+  const reads = known ? live.reads.length : 0;
+  const imports = known ? live.imports.length : 0;
   const run = () =>
     restart.mutate(undefined, {
       onSuccess: () => {
@@ -739,7 +746,8 @@ function RestartBanner({ required }: { required: boolean }) {
               {/* Whole sentences, each its own message, shown one after another. */}
               {[
                 t("settings.restart.affected"),
-                reads + imports === 0 && t("settings.restart.idle"),
+                !known && t("update.dialog.activity_unknown"),
+                known && reads + imports === 0 && t("settings.restart.idle"),
                 reads > 0 && t("settings.restart.streams", { count: reads }),
                 imports > 0 && t("settings.restart.imports", { count: imports }),
               ]
@@ -830,11 +838,12 @@ export function Settings() {
   const debridOnly = useDebridOnly();
   const save = usePatchSettings();
   const auth = useAuth();
-  const status = useQuery({
+  const statusRead = useQuery({
     queryKey: ["status"],
     queryFn: () => body(api.GET("/api/v1/status")),
     enabled: slug === "mount" || slug === "access",
-  }).data;
+  });
+  const status = statusRead.data;
   const [draft, setDraft] = useState<Doc | null>(null);
   const bucketCheck = useBucketCheck();
   const bucketTest = useRef<HTMLButtonElement>(null);
@@ -1112,7 +1121,7 @@ export function Settings() {
   return (
     <>
       <PageHeader title={t("settings.title")} description={t("settings.description")} tab={[t(categoryTitles[category.slug]), t("settings.title")]} />
-      {settings.isError && <Failure error={settings.error} />}
+      <NotRefreshed query={settings} className="mb-6" />
       <RestartBanner required={view.restart_required} />
       <div className="grid gap-6 md:grid-cols-[12rem_1fr] md:gap-10">
         <CategoryNav current={category} view={view} />
@@ -1838,6 +1847,7 @@ export function Settings() {
             {category.slug === "mount" && (
               <Section category={category}>
                 <SettingsPanel>
+                  <ReadFailure query={statusRead} />
                   {status && (
                     <div className="space-y-0.5">
                       <Status tone={!status.mount.enabled ? "muted" : status.mount.mounted ? "success" : "warning"}>
