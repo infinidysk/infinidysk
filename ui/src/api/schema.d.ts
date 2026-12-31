@@ -3808,6 +3808,8 @@ export interface components {
              */
             job: string;
             service: components["schemas"]["DebridService"];
+            /** @description How the file is doing, as `GET /api/v1/files/{id}/hosted` explains it. */
+            state: components["schemas"]["HostedFileState"];
         };
         /** @description How many files of an account are in each state. */
         HostedFileCounts: {
@@ -5667,7 +5669,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2cb03-828b-70a1-9e95-e3fd3ebc24aa
+             * @default 01a2cb09-3f8b-76cd-acf5-3e9661b43259
              */
             id: string;
             /**

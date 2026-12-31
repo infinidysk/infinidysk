@@ -822,13 +822,15 @@ async fn a_file_says_which_account_serves_it_until_it_is_removed() {
             &hosted["account"],
             &hosted["account_name"],
             &hosted["service"],
-            &hosted["account_state"]
+            &hosted["account_state"],
+            &hosted["state"]
         ),
         (
             &json!(id),
             &json!("main"),
             &json!("torbox"),
-            &json!("ready")
+            &json!("ready"),
+            &json!("unchecked")
         )
     );
     let page = server.get("files?kind=torrent_file").await;
@@ -876,6 +878,7 @@ async fn a_file_says_which_account_serves_it_until_it_is_removed() {
             (&hosted["account_state"], &hosted["account_name"]),
             (&json!(state), &name)
         );
+        assert_eq!(hosted["state"], "account_down");
         assert_eq!(hosted["service"], "torbox");
     }
 
