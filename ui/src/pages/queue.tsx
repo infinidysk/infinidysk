@@ -459,7 +459,7 @@ function AddNzbs() {
 }
 
 /** Finished downloads an Arr will not import for a reason only the user can settle, counted per Arr, and Arr queues too long to read in full. */
-function ArrIssues() {
+export function ArrIssues() {
   const { t } = useTranslation();
   // Overview links here with this hash: open the list, since the Arr's messages are the point of the visit.
   const { hash } = useLocation();

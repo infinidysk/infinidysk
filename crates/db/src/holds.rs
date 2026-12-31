@@ -291,6 +291,7 @@ impl Db {
             }
             let hold = hold_item!(tx, instance, owner, job, why);
             tx.commit().await?;
+            self.notify(Change::Torrents);
             Ok(Some(hold))
         })
     }
@@ -393,14 +394,29 @@ impl Db {
 
     /// Ends hold `id`; `false` when there is none.
     pub async fn release_hold(&self, id: Uuid) -> Result<bool, Error> {
-        Ok(
-            on!(self, pool => sqlx::query("DELETE FROM replacement_holds WHERE id = $1")
+        self.delete_hold("DELETE FROM replacement_holds WHERE id = $1", id)
+            .await
+    }
+
+    /// As [`Db::release_hold`] for a person, but not while a repair of the item runs: only
+    /// the hold protects the file then.
+    pub async fn end_hold(&self, id: Uuid) -> Result<bool, Error> {
+        // 4 is `Repairing`, 5 is `Hidden`.
+        const END: &str = "DELETE FROM replacement_holds WHERE id = $1 AND item_id NOT IN \
+             (SELECT id FROM items WHERE health_state IN (4, 5))";
+        self.delete_hold(END, id).await
+    }
+
+    async fn delete_hold(&self, sql: &'static str, id: Uuid) -> Result<bool, Error> {
+        let gone = on!(self, pool => sqlx::query(sql)
             .bind(id)
             .execute(pool)
             .await?
-            .rows_affected())
-                > 0,
-        )
+            .rows_affected());
+        if gone > 0 {
+            self.notify(Change::Torrents);
+        }
+        Ok(gone > 0)
     }
 
     /// The holds on `item`, or every hold, oldest first.

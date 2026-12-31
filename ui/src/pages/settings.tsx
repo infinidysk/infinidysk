@@ -1055,6 +1055,52 @@ export function Settings() {
     else setPreview(req);
   };
 
+  // Used for torrents too, so without Usenet it stands below their logins and not among the SABnzbd fields.
+  const categoriesPanel = category.slug === "download-client" && (
+    <SettingsPanel title={t("settings.sab.categories_scope")}>
+      <Field
+        id="categories"
+        label={label(t("settings.sab.categories"), "sab.categories")}
+        hint={t("settings.sab.categories_hint")}
+      >
+        <TagInput
+          key={discards}
+          id="categories"
+          disabled={locked("sab.categories")}
+          remove={(name) => t("settings.sab.categories_remove", { name })}
+          invalid={t("settings.sab.categories_invalid")}
+          onUnfinished={setUnfinished}
+          value={draft.sab.categories}
+          onChange={(categories) => patch("sab", { categories })}
+        />
+      </Field>
+      <Field
+        id="manual-category"
+        layout="row"
+        label={label(t("settings.sab.default_category"), "sab.manual_category")}
+        hint={t("settings.sab.default_category_about")}
+        error={fieldError("sab.manual_category")}
+      >
+        <Select
+          disabled={locked("sab.manual_category")}
+          value={draft.sab.manual_category}
+          onValueChange={(manual_category) => patch("sab", { manual_category })}
+        >
+          <SelectTrigger id="manual-category" className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {/* The choice in use stays listed after its category is removed, and clients are still offered it. */}
+            {[...new Set([DEFAULT_CATEGORY, saved.sab.manual_category, draft.sab.manual_category, ...draft.sab.categories])].map((c) => (
+              <SelectItem key={c} value={c}>
+                {c}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </Field>
+    </SettingsPanel>
+  );
   const torrentClients = (
     <TorrentClients
       first={debridOnly}
@@ -1084,11 +1130,12 @@ export function Settings() {
           {category.slug === "database" && <DatabasePanel title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
           {/* The part this install uses comes first. Torrent logins save on their own, so they are not in the form. */}
           {category.slug === "download-client" && debridOnly && (
-            <div className="mb-8">
+            <div className="mb-6">
               <Section category={category}>{torrentClients}</Section>
             </div>
           )}
           <form id="settings" onSubmit={submit}>
+            {debridOnly && categoriesPanel && <div className="mb-8 max-w-3xl">{categoriesPanel}</div>}
             {category.slug === "download-client" && (
               <SabSection category={category} below={debridOnly}>
                 <SettingsPanel title={t("settings.sab.connection")}>
@@ -1131,49 +1178,7 @@ export function Settings() {
                     onChange={(unread_api_key) => patch("sab", { unread_api_key })}
                   />
                 </SettingsPanel>
-                <SettingsPanel title={t("settings.sab.categories_scope")}>
-                  <Field
-                    id="categories"
-                    label={label(t("settings.sab.categories"), "sab.categories")}
-                    hint={t("settings.sab.categories_hint")}
-                  >
-                    <TagInput
-                      key={discards}
-                      id="categories"
-                      disabled={locked("sab.categories")}
-                      remove={(name) => t("settings.sab.categories_remove", { name })}
-                      invalid={t("settings.sab.categories_invalid")}
-                      onUnfinished={setUnfinished}
-                      value={draft.sab.categories}
-                      onChange={(categories) => patch("sab", { categories })}
-                    />
-                  </Field>
-                  <Field
-                    id="manual-category"
-                    layout="row"
-                    label={label(t("settings.sab.default_category"), "sab.manual_category")}
-                    hint={t("settings.sab.default_category_about")}
-                    error={fieldError("sab.manual_category")}
-                  >
-                    <Select
-                      disabled={locked("sab.manual_category")}
-                      value={draft.sab.manual_category}
-                      onValueChange={(manual_category) => patch("sab", { manual_category })}
-                    >
-                      <SelectTrigger id="manual-category" className="w-full">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {/* The choice in use stays listed after its category is removed, and clients are still offered it. */}
-                        {[...new Set([DEFAULT_CATEGORY, saved.sab.manual_category, draft.sab.manual_category, ...draft.sab.categories])].map((c) => (
-                          <SelectItem key={c} value={c}>
-                            {c}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </Field>
-                </SettingsPanel>
+                {!debridOnly && categoriesPanel}
               </SabSection>
             )}
 

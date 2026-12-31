@@ -286,7 +286,7 @@ function Summary({ account: a, onToken }: { account?: AccountView; /** Opens the
       {canReconnect(a.state) && <Reconnect id={a.id} next={a.retry_at} />}
       {a.state === "unauthorized" && onToken && (
         <div className="pt-1">
-          <Button type="button" variant="outline" size="xs" onClick={onToken}>
+          <Button type="button" variant="outline" size="xs" className="max-sm:h-9" onClick={onToken}>
             <KeyRound />
             {t("debrid.enter_token")}
           </Button>
@@ -311,7 +311,7 @@ export function Reconnect({ id, next }: { id: string; next?: number | null }) {
   });
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1">
-      <Button type="button" variant="outline" size="xs" disabled={reconnect.isPending} onClick={() => reconnect.mutate()}>
+      <Button type="button" variant="outline" size="xs" className="max-sm:h-9" disabled={reconnect.isPending} onClick={() => reconnect.mutate()}>
         {reconnect.isPending ? <Loader2 className="animate-spin" /> : <RefreshCw />}
         {t("debrid.reconnect")}
       </Button>

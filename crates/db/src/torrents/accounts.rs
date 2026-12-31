@@ -121,8 +121,7 @@ pub enum AccountBinding {
 pub struct AccountFiles {
     pub account: Uuid,
     pub files: i64,
-    /// Files with a fault, or an absence that is suspected, confirmed or not yet disproved
-    /// by a read.
+    /// The files [`Db::hosted_attention`] lists.
     pub troubled: i64,
 }
 
@@ -140,12 +139,14 @@ macro_rules! select_accounts {
 /// Files and files in trouble per account. Two counts over two indexes, so that no row of a
 /// healthy file is read. Without `MATERIALIZED`, SQLite groups the troubled files over the
 /// index of all files.
-pub(super) const ACCOUNT_FILES: &str = "WITH troubled AS MATERIALIZED \
-         (SELECT account_id FROM torrent_files WHERE fault IS NOT NULL OR presence > 1) \
-     SELECT f.account_id AS account, f.files, \
+pub(super) const ACCOUNT_FILES: &str = concat!(
+    "WITH troubled AS MATERIALIZED (SELECT account_id FROM torrent_files WHERE ",
+    super::health::attention!(),
+    ") SELECT f.account_id AS account, f.files, \
          (SELECT COUNT(*) FROM troubled t WHERE t.account_id = f.account_id) AS troubled \
      FROM (SELECT account_id, COUNT(*) AS files FROM torrent_files GROUP BY account_id) f \
-     ORDER BY f.account_id";
+     ORDER BY f.account_id"
+);
 
 /// Starts the clocks of the resolving and downloading jobs of account `$1` again at `$2`. With
 /// `account_id = $1`, SQLite would read every job the account ever had, not the active ones.

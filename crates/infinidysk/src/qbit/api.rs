@@ -13,7 +13,6 @@ use uuid::Uuid;
 use super::Qbit;
 use crate::admin::{Admin, Fail};
 use crate::arr::TorrentUser;
-use crate::config::TorrentClient;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// Sonarr and Radarr call every minute.
@@ -34,7 +33,9 @@ pub struct TorrentClientStatus {
     /// none of them. The finished torrent jobs keep each with its reason.
     refused_last_day: i64,
     last_refused_at: Option<i64>,
-    /// What a person should change, each as one or two sentences.
+    /// What a person should change at the app or with the logins, each as one or two
+    /// sentences. That the client has no account or no choice about downloads is in the
+    /// settings.
     warnings: Vec<String>,
 }
 
@@ -79,7 +80,7 @@ impl Qbit {
                 let lost = looked
                     && users.is_empty()
                     && last_call_at.is_some_and(|at| now - at < RECENT_MS);
-                let mut warnings = warnings(&client, &users);
+                let mut warnings = warnings(&users);
                 warnings.extend(self.shared_by(&client));
                 if lost {
                     warnings.push(
@@ -113,25 +114,16 @@ impl From<TorrentUser> for TorrentClientArr {
     }
 }
 
-fn warnings(client: &TorrentClient, users: &[TorrentUser]) -> Vec<String> {
-    let mut warnings = Vec::new();
-    if client.account.is_none() {
-        warnings.push(
-            "No debrid account is chosen, so every torrent is refused. Choose one.".to_owned(),
-        );
-    } else if client.downloads.is_none() {
-        warnings.push(
-            "Every torrent is refused until you choose whether this client may start downloads \
-             at the debrid service."
-                .to_owned(),
-        );
-    }
-    for user in users.iter().filter(|user| user.adds_stopped) {
-        warnings.push(format!(
-            "{} adds torrents stopped, so every torrent is refused. Set Initial State to Start \
-             in its download client {}.",
-            user.name, user.client
-        ));
-    }
-    warnings
+/// The settings say themselves when the account or the choice about downloads is missing.
+fn warnings(users: &[TorrentUser]) -> Vec<String> {
+    let stopped = users.iter().filter(|user| user.adds_stopped);
+    stopped
+        .map(|user| {
+            format!(
+                "{} adds torrents stopped, so every torrent is refused. Set Initial State to \
+                 Start in its download client {}.",
+                user.name, user.client
+            )
+        })
+        .collect()
 }

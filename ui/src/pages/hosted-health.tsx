@@ -6,7 +6,8 @@ import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { type AccountHealth, accountTone, checkTones, fileStates, fileTones, inTrouble, needsSettings, serviceNames } from "../debrid";
-import { ago, bytes, stamp } from "../format";
+import { ago, bytes, stamp, time } from "../format";
+import { useUsesTorrents } from "../debrid-accounts";
 import { TO_TITLE } from "../settings";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -34,8 +35,10 @@ function useHostedHealth(enabled = true) {
 export function HostedFiles() {
   const { t } = useTranslation();
   const health = useHostedHealth();
-  if (!health.isFetched) return <Loading />;
-  if (health.data ? health.data.accounts.length === 0 : !health.isError) return null;
+  // Files of a removed account show too, but an install that uses no torrents sees neither the wait nor a failure.
+  const uses = useUsesTorrents();
+  if (!health.isFetched) return uses ? <Loading /> : null;
+  if (health.data ? health.data.accounts.length === 0 : !uses) return null;
   return (
     <section aria-labelledby="hosted-files" className="mb-6">
       <h2 id="hosted-files" className="mb-1 font-medium">
@@ -44,9 +47,9 @@ export function HostedFiles() {
       <p className="text-muted-foreground mb-3 text-pretty">{t("hosted.description")}</p>
       {health.isError && <Failure error={health.error} className="mb-3" />}
       {health.data && (
-        <ul className="bg-card divide-y rounded-lg border">
+        <ul className="space-y-3">
           {health.data.accounts.map((account) => (
-            <li key={account.account}>
+            <li key={account.account} className="bg-card overflow-hidden rounded-lg border">
               <Account account={account} />
             </li>
           ))}
@@ -143,7 +146,7 @@ function Files({ account }: { account: string }) {
                   <p lang="en" className="text-muted-foreground break-words">
                     {file.health.summary}
                   </p>
-                  <NextStep id={file.item_id} health={file.health} notify />
+                  <NextStep id={file.item_id} health={file.health} listed />
                 </div>
               </TableCell>
               <TableCell className="hidden align-top sm:table-cell">
@@ -172,12 +175,12 @@ function FileState({ health, compact }: { health: Pick<FileHealth, "state">; com
   );
 }
 
-/** The one thing to do about a file, or when infinidysk looks again by itself. */
-function NextStep({ id, health, notify }: { id: string; health: FileHealth; notify?: boolean }) {
+/** The one thing to do about a file, or when infinidysk looks again by itself. `listed`: in a list, not in the opened file. */
+function NextStep({ id, health, listed }: { id: string; health: FileHealth; listed?: boolean }) {
   const { t } = useTranslation();
-  if (health.action === "check_access") return <CheckAccess id={id} summary={health.summary} notify={notify} />;
+  if (health.action === "check_access") return <CheckAccess id={id} health={health} listed={listed} />;
   if (health.action === "review_in_arr") return <p>{t("hosted.next.review_in_arr")}</p>;
-  if (health.action === "review") return <p>{t("hosted.next.review")}</p>;
+  if (health.action === "review") return <p>{listed ? t("hosted.next.review") : t("hosted.next.review_here")}</p>;
   if (health.action === "wait" && health.next_check_at != null)
     return (
       <p className="text-muted-foreground" title={stamp(health.next_check_at)}>
@@ -188,16 +191,19 @@ function NextStep({ id, health, notify }: { id: string; health: FileHealth; noti
 }
 
 /**
- * Asks the service about a file, reads a little of it and shows the answer. `notify` also shows a good one as a toast,
- * where the file leaves the list with it.
+ * Asks the service about a file, reads a little of it and shows the answer, until the state of the file is another one.
+ * A `listed` file leaves the list with a good answer, so that one is a toast too.
  */
-function CheckAccess({ id, summary, notify, children }: { id: string; summary: string; notify?: boolean; children?: ReactNode }) {
+function CheckAccess({ id, health, listed, children }: { id: string; health: FileHealth; listed?: boolean; children?: ReactNode }) {
   const { t } = useTranslation();
   const client = useQueryClient();
   const check = useMutation({
     mutationFn: () => body(api.POST("/api/v1/files/{id}/check-access", { params: { path: { id } } })),
+    // What the page said before tells whether the check changed anything.
+    onMutate: () => health.summary,
     onSuccess: (report) => {
-      if (notify && report.result === "works") toast.success(<span lang="en">{report.message}</span>);
+      client.setQueryData(["debrid", "file", id], report.health);
+      if (listed && report.result === "works") toast.success(<span lang="en">{report.message}</span>);
     },
     // Also after a failure, which can have changed what is known.
     onSettled: () => {
@@ -206,7 +212,8 @@ function CheckAccess({ id, summary, notify, children }: { id: string; summary: s
       void client.invalidateQueries({ queryKey: ["files"] });
     },
   });
-  const report = check.data;
+  const report = check.data?.health.state === health.state ? check.data : undefined;
+  const at = { time: time(check.submittedAt) };
   return (
     <div className="space-y-1.5 pt-1">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -219,12 +226,17 @@ function CheckAccess({ id, summary, notify, children }: { id: string; summary: s
           {check.isPending ? (
             <span className="text-muted-foreground">{t("hosted.check.running")}</span>
           ) : (
-            report && (
+            report &&
+            (report.message !== health.summary ? (
               <Status tone={checkTones[report.result]} wrap>
-                {/* An answer that is already on the page as the state of the file is not said twice. */}
-                {report.message === summary ? t("hosted.check.done") : <span lang="en">{report.message}</span>}
+                <span lang="en">{report.message}</span>
               </Status>
-            )
+            ) : (
+              // The answer is on the page already, as the state of the file.
+              <span className="text-muted-foreground">
+                {check.context === report.message ? t("hosted.check.unchanged", at) : t("hosted.check.done_at", at)}
+              </span>
+            ))
           )}
         </span>
       </div>
@@ -262,7 +274,7 @@ export function HostedFileHealth({ id, down }: { id: string; down: boolean }) {
             {health.summary}
           </p>
           {health.action !== "check_access" && <NextStep id={id} health={health} />}
-          <CheckAccess id={id} summary={health.summary}>
+          <CheckAccess id={id} health={health}>
             <p className="text-muted-foreground text-xs text-pretty">
               {limits ? t("hosted.check.cost", { service, size: bytes(limits.bytes) }) : t("hosted.check.cost_unknown", { service })}
             </p>

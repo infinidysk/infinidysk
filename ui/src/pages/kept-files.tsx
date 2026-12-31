@@ -26,11 +26,12 @@ const why: Record<Schemas["HoldReason"], MessageKey> = {
 /** Whether an Arr waits here for a replacement of the file, since when, and the way to end that. */
 export function KeptFile({ id }: { id: string }) {
   const { t } = useTranslation();
+  // Asked for without an account and a login too: a file can outlive both. Only a failure is no concern then.
+  const uses = useUsesTorrents();
   const client = useQueryClient();
   const kept = useQuery({
     queryKey: [...KEPT, "item", id],
     queryFn: () => body(api.GET("/api/v1/health/kept", { params: { query: { item: id } } })),
-    enabled: useUsesTorrents(),
   });
   const end = useMutation({
     mutationFn: (hold: string) => body(api.DELETE("/api/v1/health/kept/{id}", { params: { path: { id: hold } } })),
@@ -39,7 +40,7 @@ export function KeptFile({ id }: { id: string }) {
   });
   return (
     <>
-      {kept.isError && <Failure error={kept.error} />}
+      {kept.isError && (uses || !!kept.data?.total) && <Failure error={kept.error} />}
       {kept.data?.files.map((file) => (
         <Alert key={file.id}>
           <Info />
@@ -71,13 +72,13 @@ const arrName = (file: Kept, removed: string) => file.arr_name ?? removed;
 /** The files that have waited for more than a day. Nothing ends that by itself, so a person has to look. */
 export function KeptFiles() {
   const { t } = useTranslation();
+  const uses = useUsesTorrents();
   const query = { overdue: true, limit: SHOWN };
   const kept = useQuery({
     queryKey: [...KEPT, "overdue"],
     queryFn: () => body(api.GET("/api/v1/health/kept", { params: { query } })),
-    enabled: useUsesTorrents(),
   });
-  const failure = kept.isError && <Failure error={kept.error} className="mb-6" />;
+  const failure = kept.isError && (uses || !!kept.data?.total) && <Failure error={kept.error} className="mb-6" />;
   if (!kept.data?.total) return failure || null;
   const { files, total } = kept.data;
   return (
@@ -89,18 +90,18 @@ export function KeptFiles() {
           <p className="text-muted-foreground text-xs text-pretty">{t("kept.overdue_about")}</p>
         </div>
         {/* Reachable by keyboard: a list that scrolls needs something in it that takes focus, and each row is a link. */}
-        <ul className="max-h-48 overflow-y-auto px-4 py-2 text-xs">
+        <ul className="max-h-64 divide-y overflow-y-auto px-4 text-xs">
           {files.map((file) => (
             <li key={file.id} className="flex flex-wrap items-baseline gap-x-3">
-              <Link to={`/explorer?${new URLSearchParams({ item: file.item_id, search: file.name })}`} className="min-w-0 truncate py-1 hover:underline" title={file.path}>
+              <Link to={`/explorer?${new URLSearchParams({ item: file.item_id, search: file.name })}`} className="min-w-0 truncate py-2 hover:underline max-sm:pt-3" title={file.path}>
                 <ReleaseName name={file.name} />
               </Link>
-              <span className="text-muted-foreground" title={stamp(file.since)}>
+              <span className="text-muted-foreground max-sm:pb-3" title={stamp(file.since)}>
                 {t(why[file.reason], { arr: arrName(file, t("kept.removed_arr")), time: ago(file.since) })}
               </span>
             </li>
           ))}
-          {total > files.length && <li className="text-muted-foreground py-1">{t("kept.more", { count: total - files.length })}</li>}
+          {total > files.length && <li className="text-muted-foreground py-2">{t("kept.more", { count: total - files.length })}</li>}
         </ul>
       </Panel>
     </>

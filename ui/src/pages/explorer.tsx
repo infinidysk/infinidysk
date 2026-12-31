@@ -31,7 +31,8 @@ import { Link, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import type { operations } from "../api/schema";
-import { canReconnect, fileStates, fileTones, serves, serviceNames, usesTorrents } from "../debrid";
+import { canReconnect, fileStates, fileTones, type Service, serves, serviceNames, usesTorrents } from "../debrid";
+import { useDebridOnly } from "../debrid-accounts";
 import { ago, bytes, duration, fixed, millis, num, rate, stamp, typedCount, typedNumber } from "../format";
 import type { MessageKey } from "../i18n";
 import { TO_TITLE, useSettings } from "../settings";
@@ -535,11 +536,14 @@ function removalPreview(id: string) {
  */
 function RemoveDialog({
   id,
+  service,
   open,
   onOpenChange,
   onRemoved,
 }: {
   id: string;
+  /** Where the item is from, for a torrent file. */
+  service?: Service;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** Gets the removed item IDs (the dialog's item and the removed target, which is its folder for a whole-folder
@@ -681,6 +685,7 @@ function RemoveDialog({
                                 })
                               : t("explorer.remove.summary", { count: p!.files, size: bytes(p!.bytes) }),
                             p!.links.length > 0 && t("explorer.remove.links_break"),
+                            service && t("explorer.remove.stays_at_service", { service: serviceNames[service] }),
                           ]
                             .filter(Boolean)
                             .join(" ")}
@@ -790,7 +795,7 @@ function Details({
    * Opens the removal dialog. Explorer owns it, so a removal that closes these details cannot take a newer
    * confirmation with them.
    */
-  onRemove: (id: string) => void;
+  onRemove: (entry: Entry) => void;
 }) {
   const { t } = useTranslation();
   const client = useQueryClient();
@@ -906,7 +911,7 @@ function Details({
                         {media.info || media.outcome ? t("explorer.details.reanalyze") : t("explorer.details.analyze")}
                       </Button>
                     )}
-                    <Button variant="outline" size="sm" onClick={() => onRemove(id)}>
+                    <Button variant="outline" size="sm" onClick={() => onRemove(entry)}>
                       <Trash2 />
                       {t("explorer.action.remove")}
                     </Button>
@@ -1091,10 +1096,11 @@ export function Explorer() {
       if (lost && target.isConnected) target.focus();
     });
   }, [layered]);
-  const [removing, setRemoving] = useState<string>();
+  const [removing, setRemoving] = useState<{ id: string; service?: Service }>();
   const [system, setSystem] = useState(false);
   const settings = useSettings().data?.settings;
   const torrents = !!settings && usesTorrents(settings);
+  const debridOnly = useDebridOnly();
 
   const minBytes = typedNumber(minSize) * 1e9;
   const filters: Filters = {
@@ -1155,7 +1161,7 @@ export function Explorer() {
       remember();
       setPlaying(e);
     },
-    remove: (e) => setRemoving(e.item_id ?? undefined),
+    remove: (e) => setRemoving(e.item_id ? { id: e.item_id, service: e.hosted?.service } : undefined),
     select: (e) => {
       remember();
       setSelected(e.item_id ?? undefined);
@@ -1217,19 +1223,22 @@ export function Explorer() {
         </div>
         {/* Grouped so phones get one row for filtering and one for viewing instead of a ragged wrap. */}
         <div className="flex items-center gap-2">
-          <Select value={health} onValueChange={reset(setHealth)}>
-            <SelectTrigger className="w-36" aria-label={t("explorer.filter.health")}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={ANY}>{t("explorer.filter.any_health")}</SelectItem>
-              {Object.entries(healthStates).map(([value, label]) => (
-                <SelectItem key={value} value={value}>
-                  {t(label)}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          {/* These are the states of Usenet files. A filter in use stays, so it can be taken back. */}
+          {(!debridOnly || health !== ANY) && (
+            <Select value={health} onValueChange={reset(setHealth)}>
+              <SelectTrigger className="w-36" aria-label={t("explorer.filter.health")}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={ANY}>{t("explorer.filter.any_health")}</SelectItem>
+                {Object.entries(healthStates).map(([value, label]) => (
+                  <SelectItem key={value} value={value}>
+                    {t(label)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
           <Button variant={showFilters ? "secondary" : "outline"} onClick={() => setShowFilters((s) => !s)}>
             <SlidersHorizontal />
             {t("explorer.filter.button")}
@@ -1447,13 +1456,14 @@ export function Explorer() {
           id={selected}
           actions={actions}
           onClose={() => setSelected(undefined)}
-          onRemove={setRemoving}
+          onRemove={actions.remove}
         />
       )}
       {removing && (
         <RemoveDialog
-          key={`remove-${removing}`}
-          id={removing}
+          key={`remove-${removing.id}`}
+          id={removing.id}
+          service={removing.service}
           open
           onOpenChange={(open) => !open && setRemoving(undefined)}
           onRemoved={removed}

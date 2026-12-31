@@ -223,18 +223,24 @@ test("a login shows the app that calls with it, and its warnings", async ({ sign
 });
 
 test("the torrent logins come first where nothing uses Usenet", async ({ signedIn: page }) => {
+  /** The parts of the page from the top. */
   const order = async () => {
-    const [torrents, sab] = await Promise.all(["torrent_clients.title", "settings.sab.connection"].map((key) => page.getByText(msg(key), { exact: true }).boundingBox()));
-    return torrents!.y < sab!.y;
+    const parts = ["torrent_clients.title", "settings.sab.connection", "settings.sab.default_category"];
+    const at = await Promise.all(parts.map(async (key) => ({ key, y: (await page.getByText(msg(key), { exact: true }).boundingBox())!.y })));
+    return at.sort((a, b) => a.y - b.y).map(({ key }) => key);
   };
   await page.goto(CLIENTS.path);
   await arrived(page, CLIENTS);
-  expect(await order()).toBe(false);
+  expect(await order()).toEqual(["settings.sab.connection", "settings.sab.default_category", "torrent_clients.title"]);
   await store(page, { debrid: { accounts: [account(1, "torbox", "TorBox")] } });
   await page.goto(CLIENTS.path);
   await arrived(page, CLIENTS);
   await expect(page.getByRole("heading", { name: msg("settings.sab.below_title") })).toBeVisible();
-  expect(await order()).toBe(true);
+  // Torrents go to a category too.
+  expect(await order()).toEqual(["torrent_clients.title", "settings.sab.default_category", "settings.sab.connection"]);
+  await page.goto(MAIN.explorer.path);
+  await arrived(page, MAIN.explorer);
+  await expect(page.getByRole("combobox", { name: msg("explorer.filter.health") })).toHaveCount(0);
 });
 
 test("the Overview of a new install offers both sources, and one is enough", async ({ signedIn: page }) => {

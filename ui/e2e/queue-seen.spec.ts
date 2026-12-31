@@ -123,4 +123,7 @@ test("the Overview Arr warning opens Queue with the download issues expanded", a
   await expect(page).toHaveURL(`${MAIN.queue.path}#arr-issues`);
   await expect(page.getByRole("button", { name: msg("queue.issues.downloads") })).toHaveAttribute("aria-expanded", "true");
   await expect(page.getByText(reason, { exact: true })).toBeVisible();
+  // It covers torrents too, so their tab tells the same.
+  await page.goto("/queue/torrents");
+  await expect(page.getByText(msg("queue.issues.title", { count: 1 }))).toBeVisible();
 });

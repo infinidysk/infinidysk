@@ -14,8 +14,9 @@ use infinidysk::app::{Boot, Exit, serve};
 use infinidysk::config::{
     ConfigStore, DebridAccount, DebridService, Error, MASK, Secret, Settings, TorrentClient,
 };
-use infinidysk_core::ItemKind;
-use infinidysk_db::{Db, Item, ReplacementHold};
+use infinidysk_core::{ItemKind, JobId};
+use infinidysk_db::torrents::{NewTorrentJob, TorrentOrigin, TorrentSubmission};
+use infinidysk_db::{Db, HealthState, HealthStatus, Item, Recheck, ReplacementHold};
 use infinidysk_testkit::debrid::{ApiFault, Call, FakeDebrid, Options, Pack, Speed, Supply, When};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -778,6 +779,54 @@ async fn a_hosted_file_plays_only_while_its_account_serves() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+/// An app that was refused went on to another release, and can have sent this one again.
+#[tokio::test]
+async fn what_an_app_was_refused_is_not_retried_for_it() {
+    let library = hosted::Library::torbox(&[hosted::MB]).await;
+    let now = infinidysk_db::now_ms();
+    let new = NewTorrentJob {
+        id: JobId::new(),
+        created_at: now,
+        origin: TorrentOrigin::Client,
+        client: Some(Uuid::now_v7()),
+        arr_instance: None,
+        info_hash: "0123456789abcdef0123456789abcdef01234567".parse().unwrap(),
+        account: hosted::ACCOUNT,
+        downloads: false,
+        category: "tv",
+        name: "refused",
+        selection: None,
+        total_bytes: 1,
+        source: b"",
+    };
+    let submitted = library.db.submit_torrent(&new).await.unwrap();
+    let TorrentSubmission::Created(job) = submitted else {
+        panic!("{submitted:?}")
+    };
+    let stamp = job.stamp();
+    let failed = library.db.fail_torrent(&stamp, "no", true, now).await;
+    assert!(failed.unwrap());
+    library.db.close().await;
+    let home = home();
+    let nowhere = "http://127.0.0.1:9";
+    let server = Server::start_on(&home, library.url.clone(), nowhere, nowhere).await;
+    let retry = format!("torrents/{}/retry", new.id.0);
+    let (status, answer) = server.call("POST", &retry, Value::Null).await;
+    assert_eq!(status, 409);
+    let why = answer["error"].as_str().unwrap();
+    assert!(
+        why.starts_with("The app went on to another release."),
+        "{why}"
+    );
+    let job = server.get(&format!("torrents/{}", new.id.0)).await;
+    assert_eq!(
+        (&job["state"], &job["refused"]),
+        (&json!("failed"), &json!(true))
+    );
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(home);
+}
+
 /// A file whose replacement never gets proved is listed with its Arr, and a person can end
 /// the wait. The file stays.
 #[tokio::test]
@@ -786,7 +835,7 @@ async fn a_kept_file_waits_until_a_person_ends_it() {
     let holds = [("upgrade", 2), ("missing", 0)].map(|(reason, days)| ReplacementHold {
         id: Uuid::now_v7(),
         instance: Uuid::now_v7(),
-        item: library.files[0].id,
+        item: library.files[usize::from(reason == "missing")].id,
         file_id: Some(7),
         path: "/library/tv/placeholder.mkv".to_owned(),
         job: None,
@@ -798,6 +847,16 @@ async fn a_kept_file_waits_until_a_person_ends_it() {
     for hold in &holds {
         assert!(library.db.hold_for_replacement(hold).await.unwrap());
     }
+    // A repair of the second file hid it for the time it takes.
+    let hidden = HealthStatus {
+        state: HealthState::Hidden,
+        next_check: Some(i64::MAX),
+        ..HealthStatus::default()
+    };
+    let db = &library.db;
+    db.set_health(library.files[1].id, &hidden, Recheck::None)
+        .await
+        .unwrap();
     library.db.close().await;
     let item = library.files[0].id.0;
     let home = home();
@@ -829,7 +888,12 @@ async fn a_kept_file_waits_until_a_person_ends_it() {
         let status = server.send("DELETE", &one, Value::Null).await.status();
         assert_eq!(status, expected);
     }
-    let left = server.get(&format!("health/kept?item={item}")).await;
+    let two = format!("health/kept/{}", holds[1].id);
+    let (status, refused) = server.call("DELETE", &two, Value::Null).await;
+    assert_eq!(status, 409);
+    let why = refused["error"].as_str().unwrap();
+    assert!(why.starts_with("A repair of this file runs now."), "{why}");
+    let left = server.get("health/kept").await;
     assert_eq!((&left["total"], &left["overdue"]), (&json!(1), &json!(0)));
     let file = server.get(&format!("files/{item}")).await;
     assert_eq!(file["entry"]["item_id"], json!(item), "{file}");
@@ -1062,7 +1126,19 @@ async fn torrents_are_added_together_and_each_says_what_became_of_it() {
         (&job["file_count"], &job["total_bytes"]),
         (&json!(2), &json!(5 * hosted::MB))
     );
-    assert_eq!(job["files"][0]["path"], "one.mkv");
+    assert_eq!(
+        (&job["files"][0]["path"], &job["in_account"]),
+        (&json!("one.mkv"), &json!(true))
+    );
+    // Without leave to download, nothing was sent.
+    let kept = async |result: &Value| {
+        let job = server
+            .get(&format!("torrents/{}", result["job"].as_str().unwrap()))
+            .await;
+        assert_eq!(job["refused"], true, "{job}");
+        job["in_account"].clone()
+    };
+    assert_eq!(kept(&results[2]).await, false);
     let item = job["files"][0]["item_id"].as_str().unwrap();
     let file = server.get(&format!("files/{item}")).await;
     assert_eq!(file["entry"]["hosted"]["job"], json!(added));
@@ -1141,6 +1217,15 @@ async fn torrents_are_added_together_and_each_says_what_became_of_it() {
         let (status, body) = server.add(&fields, &[]).await;
         assert_eq!((status, &body["error"]), (400, &json!(why)));
     }
+    // With it, the service tells the files of a link only once it has the torrent, and keeps it
+    // when they are refused.
+    let archive = Pack::builder("archive").file("one.rar", hosted::MB).build();
+    torbox.hold(&archive, Supply::Cached);
+    let link = ("magnet", archive.magnet());
+    let fields = [account.clone(), link, ("downloads", "true".to_owned())];
+    let (_, answer) = server.add(&fields, &[]).await;
+    assert_eq!(answer[0]["outcome"], "refused", "{answer}");
+    assert_eq!(kept(&answer[0]).await, true);
     server.stop().await;
     let _ = std::fs::remove_dir_all(home);
 }

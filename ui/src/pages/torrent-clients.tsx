@@ -197,7 +197,7 @@ export function TorrentClients({ first, address, connection }: { /** Nothing is 
                       <span className="block truncate font-medium">{c.name}</span>
                       <PolicyLine client={c} account={accounts.find((a) => a.id === c.account)} />
                       <AccountTrouble account={accountViews?.find((a) => a.id === c.account)} />
-                      <Use status={used.data?.find((s) => s.id === c.id)} refuses={!!refusesAll(c)} />
+                      <Use status={used.data?.find((s) => s.id === c.id)} />
                       <Login client={c} />
                     </div>
                     <div className="flex shrink-0 gap-2 max-sm:[&_button]:size-9">
@@ -291,7 +291,7 @@ function AccountTrouble({ account }: { account?: Schemas["DebridAccountView"] })
 }
 
 /** Which Arr signs in with a login, when it last called, and what a person should change. */
-function Use({ status, refuses }: { status?: Schemas["TorrentClientStatus"]; /** The row says already that every torrent is refused. */ refuses: boolean }) {
+function Use({ status }: { status?: Schemas["TorrentClientStatus"] }) {
   const { t } = useTranslation();
   if (!status) return null;
   const { arrs, last_call_at: called, refused_last_day: refused } = status;
@@ -301,13 +301,12 @@ function Use({ status, refuses }: { status?: Schemas["TorrentClientStatus"]; /**
         {arrs.length > 0 ? <span>{t("torrent_clients.used_by", { arrs: arrs.map((a) => a.name).join(", ") })}</span> : called == null && <span>{t("torrent_clients.unused")}</span>}
         {called != null && <span title={stamp(called)}>{t("torrent_clients.last_call", { time: ago(called) })}</span>}
         {refused > 0 && (
-          <Link to="/queue/torrents" className={inlineLink}>
+          <Link to="/queue/torrents?status=refused" className={inlineLink}>
             {t("torrent_clients.refused", { count: refused })}
           </Link>
         )}
       </p>
-      {/* The first warning is about the missing account or choice, if there is one. */}
-      {status.warnings.slice(refuses ? 1 : 0).map((warning) => (
+      {status.warnings.map((warning) => (
         <p key={warning} lang="en" className="flex items-start gap-2 text-warning-text">
           <TriangleAlert className="mt-px size-3.5 shrink-0" />
           {warning}

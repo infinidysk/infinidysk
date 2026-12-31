@@ -7,6 +7,7 @@ import { useDebridOnly, useUsesTorrents } from "../debrid-accounts";
 import { ago } from "../format";
 import type { MessageKey } from "../i18n";
 import { draftRevision, type Editing, MASK, notAPassword, rebased, staleEntry, StaleSettings, usePatchSettings, useSettings, uuid } from "../settings";
+import { cn } from "@/lib/utils";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -444,7 +445,7 @@ function Discovered({ status }: { status: ArrStatus }) {
             <li key={c.name} className="flex items-center justify-between gap-2 px-3 py-2">
               <span className="min-w-0 break-words">
                 {c.name}
-                <span className="text-muted-foreground ml-2 font-mono break-all">{c.categories.join(", ") || t("arr.discovered.no_category")}</span>
+                <span className={cn("text-muted-foreground ml-2 font-mono", c.categories.length > 0 && "break-all")}>{c.categories.join(", ") || t("arr.discovered.no_category")}</span>
               </span>
               <span className="flex shrink-0 items-center gap-1.5">
                 <Badge variant={bindingVariants[c.binding]}>{t(bindingLabels[c.binding])}</Badge>
@@ -464,7 +465,7 @@ function Discovered({ status }: { status: ArrStatus }) {
                 <li key={c.name} className="flex items-center justify-between gap-2 px-3 py-2">
                   <span className="min-w-0 break-words">
                     {c.name}
-                    <span className="text-muted-foreground ml-2 font-mono break-all">{c.categories.join(", ") || t("arr.discovered.no_category")}</span>
+                    <span className={cn("text-muted-foreground ml-2 font-mono", c.categories.length > 0 && "break-all")}>{c.categories.join(", ") || t("arr.discovered.no_category")}</span>
                   </span>
                   {c.login ? (
                     <Badge variant="secondary">{t("arr.discovered.login", { name: logins?.find((l) => l.id === c.login)?.name ?? "–" })}</Badge>
