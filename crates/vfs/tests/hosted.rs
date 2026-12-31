@@ -158,6 +158,23 @@ async fn a_traced_read_tells_what_the_service_did() {
 }
 
 #[tokio::test]
+async fn a_player_that_reads_the_index_at_the_end_first_goes_on_with_its_first_request() {
+    let size = 90 * MB;
+    for library in Library::both(&[size]).await {
+        let vfs = library.vfs("/mnt");
+        let node = node(&vfs, &library.files[0].id.ids_path()).await;
+        let opened = vfs.open(&node, origin(Delivery::Fuse)).await.unwrap();
+        let mut file = opened.expect("a file");
+        for range in [0..MB, size - MB..size, 0..20 * MB] {
+            let len = range.end - range.start;
+            assert_eq!(read(&mut file, &library, 0, range).await.unwrap(), len);
+        }
+        let ranges = library.fake.host().ranges(&library.pack, 0);
+        assert_eq!(ranges, [0..64 * MB, size - MB..size]);
+    }
+}
+
+#[tokio::test]
 async fn a_bounded_read_and_a_media_analysis_ask_for_nothing_more() {
     let library = Library::torbox(&[40 * MB]).await;
     let vfs = library.vfs("/mnt");
@@ -444,12 +461,11 @@ async fn only_bytes_requested_after_a_fault_end_it() {
     let after = saved(&library, &vfs, 0).await;
     assert_eq!(after.fault, faulty.fault, "a late success ends nothing");
 
-    // The same reader asks anew once it was elsewhere.
+    // The same reader asks anew once it was at two other places.
     library.fake.host().clear_faults();
-    read(&mut early, &library, 0, 39 * MB..40 * MB)
-        .await
-        .unwrap();
-    read(&mut early, &library, 0, MB..3 * MB).await.unwrap();
+    for range in [39 * MB..40 * MB, 20 * MB..21 * MB, MB..3 * MB] {
+        read(&mut early, &library, 0, range).await.unwrap();
+    }
     assert_eq!(saved(&library, &vfs, 0).await.fault, None);
 }
 

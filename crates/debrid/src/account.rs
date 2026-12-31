@@ -22,7 +22,7 @@ use crate::links::Links;
 use crate::listing::is_last;
 use crate::memory::Memory;
 use crate::net::{Fault, HostLimits, Hosts, api_client};
-use crate::reader::{Open, RangeReader, ReadEvents, ReadLimits, ReadMode};
+use crate::reader::{Open, Positions, RangeReader, ReadEvents, ReadLimits, ReadMode};
 use crate::remote::{
     Added, Cursor, FileRef, FileState, Lookup, Page, Profile, RemoteFileId, RemoteId, RemoteState,
     Says,
@@ -378,7 +378,7 @@ impl Standing {
 #[derive(Debug, Default)]
 struct Readers {
     suspension: Option<Suspension>,
-    open: HashMap<u64, Arc<Open>>,
+    open: HashMap<u64, Positions>,
     opened: u64,
 }
 
@@ -456,8 +456,8 @@ impl Inner {
                 return;
             }
             readers.suspension = Some(why);
-            for (_, open) in readers.open.drain() {
-                open.suspend(self, why);
+            for (_, positions) in readers.open.drain() {
+                positions.suspend(self, why);
             }
         }
         self.links.clear();
@@ -469,9 +469,21 @@ impl Inner {
         });
     }
 
-    /// Forgets a reader that closes.
+    /// Forgets a reader that closes, and ends what it kept.
     pub(crate) fn closed(&self, id: u64) {
-        self.standing.lock().open.remove(&id);
+        let positions = self.standing.lock().open.remove(&id);
+        if let Some(mut positions) = positions {
+            positions.let_go(self);
+        }
+    }
+
+    /// Looks at what the reader `id` has open. `None` once it ended.
+    pub(crate) fn positions<T>(
+        &self,
+        id: u64,
+        look: impl FnOnce(&mut Positions) -> T,
+    ) -> Option<T> {
+        self.standing.lock().open.get_mut(&id).map(look)
     }
 
     /// Asks the service for a new link, once it proved that `file` is still the same.
@@ -720,7 +732,7 @@ impl Account {
         readers.opened += 1;
         let id = readers.opened;
         let open = Open::new(file.size, mode, self.class, &self.inner.shared.memory);
-        readers.open.insert(id, Arc::clone(&open));
+        readers.open.insert(id, Positions::new(Arc::clone(&open)));
         drop(readers);
         let account = Arc::clone(&self.inner);
         Ok(RangeReader::new(account, id, open, file, events, place))

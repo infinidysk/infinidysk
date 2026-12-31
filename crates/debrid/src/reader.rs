@@ -11,6 +11,11 @@
 //!
 //! Everything the caller can see changes under the state's lock, so a seek, a suspension or
 //! a drop takes effect at once and a late answer finds that its request no longer counts.
+//!
+//! A player that jumps gets a second [`State`] and comes back to the first one if it soon
+//! returns; see [`Positions`].
+
+mod positions;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -38,6 +43,7 @@ use crate::links::{Instead, Link};
 use crate::memory::{Lease, Memory};
 use crate::net::{Body, Fault, STALL};
 use crate::remote::{FileRef, Proof};
+pub(crate) use positions::Positions;
 
 /// The first request of a player at a position, and the longest one later.
 const REQUEST: u64 = 64_000_000;
@@ -101,7 +107,7 @@ pub enum ReadMode {
 }
 
 /// How much may be read ahead, in bytes. Each open file can also hold 1 MB for the read
-/// that waits.
+/// that waits, and 1 MB more where a player was in the last 10 seconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadLimits {
     /// The most one open file reads ahead.
@@ -158,7 +164,7 @@ pub enum ReadEvent {
 /// it must not block.
 pub type ReadEvents = Arc<dyn Fn(ReadEvent) + Send + Sync>;
 
-/// One open file, as its reader, its task and its account see it.
+/// One open file at one position, as its reader, its task and its account see it.
 pub(crate) struct Open {
     state: Mutex<State>,
     /// Wakes the task.
@@ -188,9 +194,9 @@ struct State {
     /// The end of the bytes delivered since the last jump, and how many they were.
     furthest: u64,
     run: u64,
-    /// Bytes received since the last jump, and ever.
+    /// Bytes received since the last jump.
     received: u64,
-    fetched: u64,
+    counts: Arc<Mutex<Counts>>,
 
     /// Read-ahead memory held for the buffer, and for what comes up to `reserved`.
     lease: Lease,
@@ -198,7 +204,6 @@ struct State {
     /// The buffer drains until the lease is this small, for somebody who holds less.
     gives: Option<u64>,
     fetch: Option<Fetch>,
-    fetches: u64,
     task: Option<AbortHandle>,
 
     /// Bytes the caller asked for, while it waits, since when and until when.
@@ -234,6 +239,14 @@ struct State {
     /// Received bytes that nobody read, not yet counted for the account.
     wasted: u64,
     life: Life,
+}
+
+/// What both positions of a reader did together.
+#[derive(Default)]
+struct Counts {
+    requests: u64,
+    /// Bytes received.
+    fetched: u64,
 }
 
 /// Bytes as they came off a connection.
@@ -418,9 +431,13 @@ impl State {
             (limit, longest)
         };
         let end = limit.min(self.size).min(self.end.saturating_add(most));
-        self.fetches += 1;
+        let id = {
+            let mut counts = lock(&self.counts);
+            counts.requests += 1;
+            counts.requests
+        };
         let job = Job {
-            id: self.fetches,
+            id,
             range: self.end..end,
             memory: if blocked {
                 0
@@ -792,6 +809,23 @@ impl State {
         self.balance();
     }
 
+    /// Whether bytes that are here or about to arrive lead to `pos`.
+    fn reaches(&self, pos: u64) -> bool {
+        let coming = self
+            .fetch
+            .as_ref()
+            .is_some_and(|f| pos < f.end && pos.saturating_sub(self.end) <= SKIP);
+        self.life == Life::Open && pos >= self.start && (pos <= self.end || coming)
+    }
+
+    /// The reader jumps elsewhere. Returns whether it is of use to come back: there are
+    /// bytes, and it did not wait for more in vain.
+    fn leave(&mut self) -> bool {
+        let waited = self.is_blocked();
+        self.want = None;
+        self.life == Life::Open && self.start < self.end && !waited
+    }
+
     /// Moves to `pos`. Bytes already here or about to arrive stay useful.
     fn seek(&mut self, pos: u64) {
         self.pos = pos;
@@ -799,11 +833,7 @@ impl State {
         self.failure = None;
         self.episode.last = None;
         self.episode.retry_at = None;
-        let coming = self
-            .fetch
-            .as_ref()
-            .is_some_and(|f| pos < f.end && pos.saturating_sub(self.end) <= SKIP);
-        if pos < self.start || (pos > self.end && !coming) {
+        if !self.reaches(pos) {
             self.jump();
             self.episode = Episode::default();
         }
@@ -871,6 +901,10 @@ fn start_of(window: u64) -> u64 {
     AHEAD.min(window / 8).max(STEP)
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// A length or offset inside one buffer.
 fn to_usize(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
@@ -901,12 +935,11 @@ impl Open {
             furthest: 0,
             run: 0,
             received: 0,
-            fetched: 0,
+            counts: Arc::default(),
             lease: Lease::none(memory),
             reserved: 0,
             gives: None,
             fetch: None,
-            fetches: 0,
             task: None,
             want: None,
             since: now,
@@ -933,12 +966,20 @@ impl Open {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
     }
 
-    /// Ends the file for a suspended account. No byte is served after this returns.
-    pub(crate) fn suspend(&self, account: &Inner, why: Suspension) {
-        self.end(account, Life::Suspended(why));
+    /// Another position of the same file, which knows how to recognize it.
+    fn beside(&self, memory: &Arc<Memory>) -> Arc<Self> {
+        let known = self.lock();
+        let open = Self::new(known.size, known.mode, known.class, memory);
+        let mut state = open.lock();
+        state.counts = Arc::clone(&known.counts);
+        state.link.clone_from(&known.link);
+        state.validator.clone_from(&known.validator);
+        state.sample = known.sample.clone();
+        drop((known, state));
+        open
     }
 
     fn end(&self, account: &Inner, life: Life) {
@@ -961,8 +1002,9 @@ impl Inner {
 
     /// Bytes that came for every open file but the one of `state`.
     fn fetched_for_others(&self, state: &State) -> u64 {
+        let counts = lock(&state.counts);
         let fetched = self.counters.fetched.load(Ordering::Relaxed);
-        fetched.saturating_sub(state.fetched)
+        fetched.saturating_sub(counts.fetched)
     }
 }
 
@@ -1249,13 +1291,15 @@ impl Task {
         body
     }
 
-    /// Counts bytes that came off a connection. Under the lock of the state, so that nobody
+    /// Counts bytes that came off a connection. Under the lock of the counts, so that nobody
     /// takes them for those of another file.
-    fn count(&self, state: &mut State, len: usize) {
+    fn count(&self, state: &State, len: usize) {
         let len = len as u64;
-        state.fetched += len;
+        let mut counts = lock(&state.counts);
+        counts.fetched += len;
         let fetched = &self.account.counters.fetched;
         fetched.fetch_add(len, Ordering::Relaxed);
+        drop(counts);
     }
 
     /// Reads bytes this file gave before again over `link`. Other bytes there are another
@@ -1270,7 +1314,7 @@ impl Task {
             }
             {
                 let mut state = self.open.lock();
-                self.count(&mut state, chunk.len());
+                self.count(&state, chunk.len());
                 state.wasted += chunk.len() as u64;
             }
             // A body never has more bytes than its range.
@@ -1305,7 +1349,7 @@ impl Task {
             got += chunk.len() as u64;
             {
                 let mut state = self.open.lock();
-                self.count(&mut state, chunk.len());
+                self.count(&state, chunk.len());
                 state.push(job, chunk, body.sent_at);
             }
             if got >= PIECE {
@@ -1663,6 +1707,16 @@ impl AsyncSeek for RangeReader {
             io::Error::new(io::ErrorKind::InvalidInput, "seek before start of file")
         })?;
         if pos != state.pos {
+            let player = state.mode == ReadMode::Playback && state.life == Life::Open;
+            if player && !state.reaches(pos) {
+                drop(state);
+                let (id, account) = (this.id, &this.account);
+                let next = account.positions(id, |positions| positions.jump(pos, id, account));
+                if let Some(next) = next.flatten() {
+                    this.open = next;
+                }
+                state = this.open.lock();
+            }
             state.seek(pos);
             this.account.wasted(&mut state.wasted);
             drop(state);
@@ -1951,11 +2005,12 @@ mod tests {
             (|s| s.start - 1, false),
         ];
         for (n, (to, same)) in steps.into_iter().enumerate() {
-            let before = rig.state().fetches;
+            let before = lock(&rig.state().counts).requests;
             let pos = to(&rig.state());
             rig.state().seek(pos);
             rig.play(pos + READ);
-            assert_eq!(rig.state().fetches == before, same, "step {n} to {pos}");
+            let after = lock(&rig.state().counts).requests;
+            assert_eq!(after == before, same, "step {n} to {pos}");
         }
     }
 

@@ -1,4 +1,4 @@
-//! What players would notice on hosts like the real ones. Takes 45 seconds:
+//! What players would notice on hosts like the real ones. Takes 60 seconds:
 //!
 //!     cargo test -p infinidysk-debrid --test measure -- --ignored --nocapture
 #![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
@@ -154,4 +154,44 @@ async fn players_on_hosts_like_the_real_ones() {
     }
     println!("| Five players | Waited in the first 3 s | Waited later |\n|---|---|---|");
     println!("{}", five.await.unwrap());
+}
+
+/// Reads the first MB of a file, its last MB and then from the beginning, as many players do
+/// when somebody presses play. Returns how long it takes until 2 s of video at 25 Mbit/s are
+/// there, and the requests for it.
+async fn press_play(rig: &Rig, size: u64) -> (u128, usize) {
+    let pack = Pack::single("placeholder-file.mkv", size);
+    let file = rig.file(&pack, 0).await;
+    let mut reader = rig.account.open(file, ReadMode::Playback, None).unwrap();
+    let mut buf = vec![0; 250_000];
+    let begun = Instant::now();
+    for (at, len) in [(0, MB), (size - MB, MB), (0, 25 * MB / 4)] {
+        reader.seek(SeekFrom::Start(at)).await.unwrap();
+        for _ in 0..len / buf.len() as u64 {
+            reader.read_exact(&mut buf).await.unwrap();
+        }
+    }
+    let requests = rig.fake.host().ranges(&pack, 0).len();
+    (begun.elapsed().as_millis(), requests)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "measures, and takes 15 seconds"]
+async fn pressing_play_on_hosts_like_the_real_ones() {
+    println!("| Host | Median of 5 | Fastest | Slowest | Requests |\n|---|---|---|---|---|");
+    for options in [Options::torbox(), Options::real_debrid()] {
+        let service = options.service;
+        let rig = Rig::new(options, ReadLimits::BALANCED).await;
+        rig.fake.host().set_speed(Speed::measured(service));
+        let mut plays = Vec::new();
+        for n in 0..5 {
+            plays.push(press_play(&rig, 9_000 * MB + n).await);
+        }
+        plays.sort_unstable();
+        let (ms, requests) = plays[2];
+        println!(
+            "| {service:?} | {ms} ms | {} ms | {} ms | {requests} |",
+            plays[0].0, plays[4].0
+        );
+    }
 }

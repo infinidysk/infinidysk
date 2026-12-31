@@ -571,9 +571,10 @@ async fn an_expired_link_is_renewed_once_for_all_readers() {
     }
 }
 
-/// What a trace says about links and requests. Each that began has ended before the next.
+/// What a trace says about links and requests. Each step of one that began has ended before
+/// its next.
 fn told(trace: &Trace) -> Vec<String> {
-    let mut open = false;
+    let mut open = HashSet::new();
     let mut steps = Vec::new();
     for record in trace.records().0 {
         let Event::Hosted { step } = record.event else {
@@ -581,14 +582,17 @@ fn told(trace: &Trace) -> Vec<String> {
         };
         match step {
             HostedStep::Waiting { .. } | HostedStep::Waited { .. } => continue,
-            HostedStep::LinkAsked { .. } | HostedStep::Sent { .. } => {
-                assert!(!open, "{step:?} after {steps:?}");
-                open = true;
+            HostedStep::LinkAsked { request } | HostedStep::Sent { request, .. } => {
+                assert!(open.insert(request), "{step:?} after {steps:?}");
             }
-            HostedStep::Answered { .. } => assert!(open, "{step:?} after {steps:?}"),
-            HostedStep::LinkGiven { .. }
-            | HostedStep::LinkRefused { .. }
-            | HostedStep::Ended { .. } => open = false,
+            HostedStep::Answered { request } => {
+                assert!(open.contains(&request), "{step:?} after {steps:?}");
+            }
+            HostedStep::LinkGiven { request, .. }
+            | HostedStep::LinkRefused { request, .. }
+            | HostedStep::Ended { request, .. } => {
+                open.remove(&request);
+            }
         }
         steps.push(serde_json::to_string(&step).unwrap());
     }
@@ -1074,7 +1078,7 @@ async fn a_token_revoked_during_playback_ends_every_reader() {
 }
 
 #[tokio::test]
-async fn closing_or_seeking_away_stops_the_transfer() {
+async fn closing_after_a_jump_stops_both_transfers() {
     let rig = Rig::torbox().await;
     let (pack, file) = video(&rig, 60 * MB).await;
     rig.fake.host().set_speed(Speed {
@@ -1089,15 +1093,207 @@ async fn closing_or_seeking_away_stops_the_transfer() {
         begun.elapsed() < Duration::from_secs(5),
         "it waited for old bytes"
     );
-    soon("the old transfer", || rig.fake.host().open_transfers() <= 1).await;
+    assert_eq!(rig.fake.host().open_transfers(), 2);
     drop(reader);
-    soon("the last transfer", || {
-        rig.fake.host().open_transfers() == 0
+    soon("the transfers", || rig.fake.host().open_transfers() == 0).await;
+    soon("the connections", || {
+        rig.fake.host().open_connections() == 0
     })
     .await;
-    soon("its connection", || rig.fake.host().open_connections() == 0).await;
     let usage = rig.account.usage();
     assert_eq!(usage.fetched_bytes, usage.abandoned_bytes + 2000);
+}
+
+/// A player that read the first MB of a file and is at 50 MB now. Two requests run.
+async fn jumped(rig: &Rig, events: &Events) -> (Pack, RangeReader) {
+    let (pack, file) = video(rig, 200 * MB).await;
+    let (mode, events) = (ReadMode::Playback, Some(events.callback()));
+    let mut reader = rig.account.open(file, mode, events).unwrap();
+    read(&mut reader, &pack, 0, MB).await.unwrap();
+    read_at(&mut reader, &pack, 50 * MB, 1000).await.unwrap();
+    settle().await;
+    assert_eq!(rig.fake.host().open_transfers(), 2);
+    assert_eq!(rig.account.usage().open_reads, 1, "one open file");
+    (pack, reader)
+}
+
+#[tokio::test]
+async fn jumps_to_and_fro_keep_two_requests_and_leave_nothing_behind() {
+    for options in [Options::torbox(), Options::real_debrid()] {
+        // Nothing else fits beside one full window.
+        let limits = ReadLimits {
+            window: 8 * MB,
+            total: 8 * MB,
+        };
+        let rig = Rig::new(options, limits).await;
+        let host = rig.fake.host();
+        let (pack, file) = video(&rig, 500 * MB).await;
+        let trace = Arc::new(Trace::new(10_000));
+        let mut reader = play(&rig, &file).with_trace(Arc::clone(&trace));
+        // Where to go, and the requests there are after it.
+        let mut starts = Vec::new();
+        for (at, new) in [
+            (0, true),
+            (100, true),
+            (0, false),
+            (100, false),
+            (0, false),
+            // The third place ends the older one.
+            (200, true),
+            (0, false),
+            (200, false),
+            (100, true),
+            (0, true),
+            (100, false),
+        ] {
+            read_at(&mut reader, &pack, at * MB, MB).await.unwrap();
+            starts.extend(new.then_some(at * MB));
+            let sent: Vec<u64> = host.ranges(&pack, 0).iter().map(|r| r.start).collect();
+            assert_eq!(sent, starts, "at {at} MB");
+            soon("the third one", || host.open_transfers() <= 2).await;
+        }
+        // The host sees the end of a transfer a moment after the next one began.
+        assert!(host.peak_transfers() <= 3);
+        drop(reader);
+        soon("the last ones", || host.open_transfers() == 0).await;
+        let usage = rig.account.usage();
+        assert_eq!(usage.open_reads, 0);
+        let numbers: Vec<u64> = trace
+            .records()
+            .0
+            .iter()
+            .filter_map(|record| match record.event {
+                Event::Hosted {
+                    step: HostedStep::Sent { request, .. },
+                } => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(numbers, (1..=starts.len() as u64).collect::<Vec<_>>());
+
+        // All of the memory is free for the next player.
+        let before = rig.account.usage().fetched_bytes;
+        read(&mut play(&rig, &file), &pack, 0, 4 * MB)
+            .await
+            .unwrap();
+        let mut next = play(&rig, &file);
+        read(&mut next, &pack, 0, 4 * MB).await.unwrap();
+        soon("a full window", || {
+            rig.account.usage().fetched_bytes >= before + 4 * MB + 11 * MB
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn an_account_that_is_refused_ends_both_positions_at_once() {
+    for rig in Rig::both().await {
+        let (pack, mut reader) = jumped(&rig, &Events::default()).await;
+        rig.fake.revoke_token();
+        let ended = Error::Suspended(Suspension::Unauthorized);
+        assert_eq!(rig.account.profile().await, Err(Error::Unauthorized));
+        let usage = rig.account.usage();
+        assert_eq!(usage.open_reads, 0);
+        let kept = usage.fetched_bytes - usage.abandoned_bytes;
+        assert_eq!(kept, MB + 1000, "every other byte is gone already");
+        soon("closing", || rig.fake.host().open_connections() == 0).await;
+        // Neither position gives anything, and no jump gets a new one.
+        for at in [50 * MB, 0, 100 * MB] {
+            let failed = read_at(&mut reader, &pack, at, 1).await;
+            assert_eq!(failed, Err((0, ended.clone())));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_position_that_nobody_comes_back_to_ends_after_ten_seconds() {
+    for rig in Rig::both().await {
+        let host = rig.fake.host();
+        let (pack, mut reader) = jumped(&rig, &Events::default()).await;
+        skip(Duration::from_secs(8)).await;
+        settle().await;
+        assert_eq!(host.open_transfers(), 2);
+        skip(Duration::from_secs(3)).await;
+        soon("the first one", || host.open_connections() == 1).await;
+        read_at(&mut reader, &pack, 0, 5 * MB).await.unwrap();
+        let ranges = host.ranges(&pack, 0);
+        assert_eq!(ranges.len(), 3);
+        assert_eq!(ranges[2], ranges[0], "a fresh start");
+    }
+}
+
+#[tokio::test]
+async fn a_position_that_is_kept_makes_room_for_who_waits_for_memory() {
+    let limits = ReadLimits {
+        window: 8 * MB,
+        total: 8 * MB,
+    };
+    let rig = Rig::new(Options::real_debrid(), limits).await;
+    let (pack, _reader) = jumped(&rig, &Events::default()).await;
+    let (other, file) = video(&rig, 60 * MB).await;
+    let mut player = play(&rig, &file);
+    read(&mut player, &other, 0, 5 * MB).await.unwrap();
+    soon("its end", || rig.fake.host().open_transfers() == 2).await;
+    let left = rig.fake.host().ranges(&pack, 0).len();
+    assert_eq!(left, 2, "nobody asked for more there");
+}
+
+#[tokio::test]
+async fn a_position_that_fails_while_it_is_kept_is_no_failure() {
+    for rig in Rig::both().await {
+        let host = rig.fake.host();
+        let (pack, file) = video(&rig, 60 * MB).await;
+        let speed = Speed {
+            per_connection: Some(4 * MB),
+            ..Speed::default()
+        };
+        host.set_speed(speed);
+        // It breaks after the player left, and so does every try to go on there.
+        let first = Target::file(&pack, 0).starting(0..1);
+        host.fault(first, When::Once, HostFault::Truncate(2 * MB));
+        let later = Target::file(&pack, 0).starting(MB..40 * MB);
+        host.fault(later, When::Always, HostFault::Drop);
+        let events = Events::default();
+        let (mode, told) = (ReadMode::Playback, Some(events.callback()));
+        let mut reader = rig.account.open(file, mode, told).unwrap();
+        read(&mut reader, &pack, 0, MB).await.unwrap();
+        read_at(&mut reader, &pack, 59 * MB, MB).await.unwrap();
+        soon("a failure", || host.requests().len() > 2).await;
+        settle().await;
+        host.clear_faults();
+        host.set_speed(Speed::default());
+        let back = read_at(&mut reader, &pack, 0, 10 * MB).await;
+        assert_eq!(back, Ok(10 * MB));
+        drop(reader);
+        // It panics at a failure.
+        assert_eq!(events.verified().0, [0..MB, 59 * MB..60 * MB, 0..10 * MB]);
+    }
+}
+
+#[tokio::test]
+async fn bytes_for_the_position_that_is_kept_do_not_count_as_those_of_others() {
+    let rig = Rig::real_debrid().await;
+    let host = rig.fake.host();
+    let (pack, file) = video(&rig, 200 * MB).await;
+    host.set_speed(Speed {
+        per_connection: Some(2 * MB),
+        ..Speed::default()
+    });
+    let hang = Target::file(&pack, 0).starting(50 * MB..200 * MB);
+    host.fault(hang, When::Always, HostFault::Hang);
+    let events = Events::default();
+    let (mode, told) = (ReadMode::Playback, Some(events.callback()));
+    let mut reader = rig.account.open(file, mode, told).unwrap();
+    read(&mut reader, &pack, 0, MB).await.unwrap();
+    let before = rig.account.usage().fetched_bytes;
+    reader.set_deadline(Some(Instant::now() + Duration::from_secs(1)));
+    let failed = read_at(&mut reader, &pack, 50 * MB, 1).await;
+    assert_eq!(failed, Err((0, Error::Timeout)));
+    assert!(rig.account.usage().fetched_bytes > before, "it went on");
+    let Some(ReadEvent::Failed { others_served, .. }) = events.take().pop() else {
+        panic!("a failed read is told")
+    };
+    assert!(!others_served, "the trouble may be with the service");
 }
 
 #[tokio::test]
