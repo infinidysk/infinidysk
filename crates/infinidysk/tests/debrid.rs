@@ -1126,7 +1126,19 @@ async fn torrents_are_added_together_and_each_says_what_became_of_it() {
         (&job["file_count"], &job["total_bytes"]),
         (&json!(2), &json!(5 * hosted::MB))
     );
-    assert_eq!(job["files"][0]["path"], "one.mkv");
+    assert_eq!(
+        (&job["files"][0]["path"], &job["in_account"]),
+        (&json!("one.mkv"), &json!(true))
+    );
+    // Without leave to download, nothing was sent.
+    let kept = async |result: &Value| {
+        let job = server
+            .get(&format!("torrents/{}", result["job"].as_str().unwrap()))
+            .await;
+        assert_eq!(job["refused"], true, "{job}");
+        job["in_account"].clone()
+    };
+    assert_eq!(kept(&results[2]).await, false);
     let item = job["files"][0]["item_id"].as_str().unwrap();
     let file = server.get(&format!("files/{item}")).await;
     assert_eq!(file["entry"]["hosted"]["job"], json!(added));
@@ -1205,6 +1217,15 @@ async fn torrents_are_added_together_and_each_says_what_became_of_it() {
         let (status, body) = server.add(&fields, &[]).await;
         assert_eq!((status, &body["error"]), (400, &json!(why)));
     }
+    // With it, the service tells the files of a link only once it has the torrent, and keeps it
+    // when they are refused.
+    let archive = Pack::builder("archive").file("one.rar", hosted::MB).build();
+    torbox.hold(&archive, Supply::Cached);
+    let link = ("magnet", archive.magnet());
+    let fields = [account.clone(), link, ("downloads", "true".to_owned())];
+    let (_, answer) = server.add(&fields, &[]).await;
+    assert_eq!(answer[0]["outcome"], "refused", "{answer}");
+    assert_eq!(kept(&answer[0]).await, true);
     server.stop().await;
     let _ = std::fs::remove_dir_all(home);
 }

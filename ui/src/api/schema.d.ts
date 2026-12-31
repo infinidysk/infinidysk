@@ -899,7 +899,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The files that stay until their replacement is proved. */
+        /** The files that stay until their replacement is confirmed. */
         get: operations["get_kept"];
         put?: never;
         post?: never;
@@ -921,7 +921,7 @@ export interface paths {
         post?: never;
         /**
          * Stops keeping a file for one Arr. The file itself stays: from now on the cleanup jobs
-         *     treat it like any other file.
+         *     treat it like any other file. Not while a repair of it runs.
          */
         delete: operations["delete_kept"];
         options?: never;
@@ -2177,8 +2177,8 @@ export interface paths {
         put?: never;
         /**
          * Starts a failed job again from where it can resume, with its account, files and permission.
-         * @description A refused submission starts anew. Its app went on to another release already, so it does
-         *     not see the job.
+         * @description One that was added by hand and refused starts anew. One of an app does not: the app went on
+         *     to another release and may even have sent this one again.
          */
         post: operations["post_torrent_retry"];
         delete?: never;
@@ -3351,7 +3351,7 @@ export interface components {
             state: components["schemas"]["DebridState"];
             /**
              * Format: int64
-             * @description Files with an open fault, or that the service may no longer hold.
+             * @description Files that `GET /api/v1/health/hosted/files` lists.
              */
             troubled_files: number;
             /**
@@ -4197,7 +4197,7 @@ export interface components {
          * @enum {string}
          */
         Kept: "root" | "configured" | "not_empty";
-        /** @description A file that stays until the one that replaces it is proved. No cleanup deletes it. */
+        /** @description A file that stays until the one that replaces it is confirmed. No cleanup deletes it. */
         KeptFile: {
             /**
              * Format: uuid
@@ -5777,7 +5777,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2cb1f-1e82-777b-9bff-387727a95ae7
+             * @default 01a2cb36-4fc7-7356-8345-5ed8fe657670
              */
             id: string;
             /**
@@ -7277,7 +7277,11 @@ export interface components {
              *     none of them. The finished torrent jobs keep each with its reason.
              */
             refused_last_day: number;
-            /** @description What a person should change, each as one or two sentences. */
+            /**
+             * @description What a person should change at the app or with the logins, each as one or two
+             *     sentences. That the client has no account or no choice about downloads is in the
+             *     settings.
+             */
             warnings: string[];
         };
         TorrentDetails: components["schemas"]["TorrentJobView"] & {
@@ -7288,6 +7292,11 @@ export interface components {
              *     told them. Empty while it has not.
              */
             files: components["schemas"]["TorrentFileView"][];
+            /**
+             * @description Whether the account at the service has it, also after a refusal: the service told its
+             *     files only then. Nothing is deleted there.
+             */
+            in_account: boolean;
             /** @description What is worth knowing about it that is no failure. */
             notes: string[];
         };
@@ -9745,6 +9754,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
+            /** @description A repair of the file runs */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
         };
     };
     get_par2_jobs: {
@@ -11817,7 +11835,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description The job did not fail, its account is gone, or the same torrent was added again */
+            /** @description The job did not fail, it is a refused one of an app, its account is gone, or the same torrent was added again */
             409: {
                 headers: {
                     [name: string]: unknown;

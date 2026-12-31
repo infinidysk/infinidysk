@@ -191,7 +191,7 @@ impl Health {
         };
         if self.is_superseded(item).await? {
             let reason = format!(
-                "{} replaced it, and the replacement is not proved yet",
+                "{} replaced it, and the replacement is not confirmed yet",
                 arr.name
             );
             return self.give_up(item, status, &reason).await;
@@ -946,8 +946,10 @@ impl Health {
             // again, still held.
             (_, Lookup::Found { arr, owner, .. }) if owner.replaced() && held => {
                 if late {
-                    let reason =
-                        format!("{} imported a replacement that is not proved yet", arr.name);
+                    let reason = format!(
+                        "{} imported a replacement that is not confirmed yet",
+                        arr.name
+                    );
                     return self.give_up(item, status, &reason).await;
                 }
             }

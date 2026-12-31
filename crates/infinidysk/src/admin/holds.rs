@@ -1,5 +1,5 @@
-//! Files an Arr replaced that stay until the new one is proved. Only a person can end one
-//! whose replacement never gets proved.
+//! Files an Arr replaced that stay until the new one is confirmed. Only a person can end one
+//! whose replacement never gets confirmed.
 
 use std::sync::Arc;
 
@@ -32,7 +32,7 @@ pub(super) enum HoldReason {
     Repair,
 }
 
-/// A file that stays until the one that replaces it is proved. No cleanup deletes it.
+/// A file that stays until the one that replaces it is confirmed. No cleanup deletes it.
 #[derive(Debug, Serialize, ToSchema)]
 pub(super) struct KeptFile {
     /// Names it in `DELETE /api/v1/health/kept/{id}`. A file has one for each Arr.
@@ -72,7 +72,7 @@ pub(super) struct KeptQuery {
     offset: Option<usize>,
 }
 
-/// The files that stay until their replacement is proved.
+/// The files that stay until their replacement is confirmed.
 #[utoipa::path(get, path = "/api/v1/health/kept", tag = "health",
     params(KeptQuery),
     responses((status = 200, body = KeptPage)))]

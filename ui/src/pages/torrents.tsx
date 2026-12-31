@@ -427,7 +427,12 @@ function Details({ id, onClose }: { id: string; onClose: () => void }) {
                   <div lang="en" className="bg-muted/50 rounded-md border p-3 text-sm wrap-anywhere whitespace-pre-wrap">
                     {job.reason}
                   </div>
-                  {job.refused && job.added_by === "client" && <p className="text-muted-foreground text-xs">{t("torrents.details.refused_client")}</p>}
+                  {job.refused && job.in_account && job.service && (
+                    <p className="text-muted-foreground text-xs">{t("torrents.details.refused_in_account", { service: serviceNames[job.service] })}</p>
+                  )}
+                  {job.refused && !job.in_account && job.added_by === "client" && (
+                    <p className="text-muted-foreground text-xs">{t("torrents.details.refused_client")}</p>
+                  )}
                   {job.state === "failed" && !job.refused && job.added_by === "client" && (
                     <p className="text-muted-foreground text-xs">{t("torrents.details.failed_client")}</p>
                   )}

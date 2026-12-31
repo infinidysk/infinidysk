@@ -373,6 +373,9 @@ pub(super) struct TorrentFileView {
 pub(super) struct TorrentDetails {
     #[serde(flatten)]
     job: TorrentJobView,
+    /// Whether the account at the service has it, also after a refusal: the service told its
+    /// files only then. Nothing is deleted there.
+    in_account: bool,
     /// What is worth knowing about it that is no failure.
     notes: Vec<String>,
     /// The files of the torrent, at most 1000, in its order, or by path when only the service
@@ -439,6 +442,7 @@ async fn details(admin: &Admin, id: Uuid) -> Result<TorrentDetails, Fail> {
             })
             .collect(),
         notes,
+        in_account: job.remote_id.is_some(),
         job: around.view(admin, job, path),
     })
 }
