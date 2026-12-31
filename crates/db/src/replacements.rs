@@ -922,7 +922,7 @@ impl Db {
     /// `repairing`, due at `now`, and raises its [`crate::HealthStatus::repair_request`],
     /// so a health step that read the file before cannot undo the request with its older
     /// result ([`Self::finish_health`]). A `hidden` file already waits for its replacement
-    /// and is left alone. `false` if there is no such file.
+    /// and is left alone. `false` if there is no such file, or it is hosted.
     pub async fn request_repair(&self, item: ItemId, now: i64) -> Result<bool, Error> {
         let done = self.request_repair_from(item, now, None).await?;
         Ok(done != Guarded::NotFound)
@@ -946,8 +946,8 @@ impl Db {
         expected: Option<HealthState>,
     ) -> Result<Guarded, Error> {
         let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
-        let state = "SELECT path, health_state FROM items WHERE id = $1";
-        let locked = "SELECT path, health_state FROM items WHERE id = $1 FOR UPDATE";
+        let state = "SELECT path, health_state FROM items WHERE id = $1 AND kind <> 4";
+        let locked = "SELECT path, health_state FROM items WHERE id = $1 AND kind <> 4 FOR UPDATE";
         let stored = if matches!(self.pool, Pool::Postgres(_)) {
             locked
         } else {

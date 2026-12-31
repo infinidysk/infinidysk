@@ -103,7 +103,11 @@ impl Maintenance {
             let pointed =
                 |m: &UnreadMember| pointers.as_ref().is_some_and(|p| p.keep(m.id, &m.path));
             let kept = members.iter().any(|m| {
-                m.owned || m.other_history || m.read_ms.is_some_and(|ms| ms > read_by) || pointed(m)
+                m.owned
+                    || m.other_history
+                    || m.kept
+                    || m.read_ms.is_some_and(|ms| ms > read_by)
+                    || pointed(m)
             });
             if kept || members.iter().all(|m| m.is_dir) {
                 continue;

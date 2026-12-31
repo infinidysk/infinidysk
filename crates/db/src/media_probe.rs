@@ -122,7 +122,7 @@ impl TryFrom<MediaProbeRow> for MediaProbe {
 }
 
 pub(crate) const REQUEST: &str = "INSERT INTO media_probes (item_id, requested_at) \
-    SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM items WHERE id = $1) \
+    SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM items WHERE id = $1 AND kind <> 4) \
     ON CONFLICT (item_id) DO UPDATE \
     SET requested_at = COALESCE(media_probes.requested_at, excluded.requested_at)";
 
@@ -141,7 +141,7 @@ impl Db {
     }
 
     /// Asks for an analysis of `id`; a pending request keeps its place. `false` if the
-    /// item is gone.
+    /// item is gone or hosted: the analysis reads articles.
     pub async fn request_media_probe(&self, id: ItemId, now: i64) -> Result<bool, Error> {
         let result = on!(self, pool => sqlx::query(REQUEST)
             .bind(id.0)

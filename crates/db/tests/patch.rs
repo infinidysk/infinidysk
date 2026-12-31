@@ -1383,7 +1383,14 @@ async fn sibling_changes_before_or_after_settlement_require_a_new_check() {
 async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_zero() {
     for mut fixture in fixtures().await {
         fixture.db.close().await;
-        let old_schema = "DROP TABLE repair_bucket_history;
+        let old_schema = "DROP TABLE torrent_files;
+            DROP TABLE torrent_sources;
+            DROP TABLE torrent_jobs;
+            DROP TABLE torrent_manifests;
+            DROP TABLE debrid_accounts;
+            DROP TABLE retired_hosted_items;
+            DROP TABLE replacement_holds;
+            DROP TABLE repair_bucket_history;
             DROP TABLE arr_link_holds;
             DROP TABLE repair_bucket_inventory;
             DROP TABLE repair_bucket_recovery;
@@ -1426,6 +1433,12 @@ async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_
             ALTER TABLE queue DROP COLUMN unread_consent;
             ALTER TABLE queue DROP COLUMN waiting_par2_job;
             DELETE FROM _sqlx_migrations WHERE version >= 10;";
+        fixture
+            .execute(
+                "DROP TRIGGER items_retire_hosted",
+                "DROP TRIGGER items_retire_hosted ON items; DROP FUNCTION retire_hosted_item()",
+            )
+            .await;
         fixture.execute(old_schema, old_schema).await;
         fixture.db = Db::connect(&fixture.url).await.unwrap();
         assert_eq!(

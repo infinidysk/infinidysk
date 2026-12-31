@@ -2770,7 +2770,7 @@ mod tests {
                                 UnownedDelete::Removed => Removal::Removed,
                                 UnownedDelete::NotFound => Removal::NotFound,
                                 UnownedDelete::NotEmpty => Removal::NotEmpty,
-                                UnownedDelete::Owned => {
+                                UnownedDelete::Owned | UnownedDelete::Protected => {
                                     Removal::Refused("an Arr imported this download")
                                 }
                             },

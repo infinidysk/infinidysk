@@ -10,10 +10,12 @@ use infinidysk_core::{BlobId, ItemId, ItemKind, JobId, name::fold};
 use uuid::Uuid;
 
 use crate::health::{HealthCheck, INSERT_HEALTH_CHECK, bind_health_check};
+use crate::torrents::listed_torrents;
 use crate::{
     Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, Guarded, HealthState, Item, ItemRow,
-    JobStatus, LOCK_SUBTREE, ListingChange, Pool, RELEASE_NZB, SUBTREE_BLOBS, delete_subtree,
-    insert_rows, item_columns, now_ms, on, release_nzb, select_items,
+    JobStatus, KEPT_FROM_CLEANUP, KEPT_RETRY_MS, LOCK_SUBTREE, ListingChange, PUBLISHING, Pool,
+    RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, insert_rows, item_columns, now_ms, on,
+    refuse_publishing, release_nzb, select_items,
 };
 
 /// `1` when a file is anywhere below item `$1`.
@@ -21,6 +23,8 @@ const HOLDS_FILES: &str = "WITH RECURSIVE sub (id) AS ( \
         SELECT id FROM items WHERE parent_id = $1 \
         UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
     SELECT 1 FROM items WHERE id IN (SELECT id FROM sub) AND kind <> 1 LIMIT 1";
+
+const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 
 impl Db {
     pub async fn item(&self, id: ItemId) -> Result<Option<Item>, Error> {
@@ -73,12 +77,18 @@ impl Db {
         rows.into_iter().map(Item::try_from).collect()
     }
 
-    /// Children of `parent` that are the directory of a completed download, by name.
+    /// Children of `parent` that are the directory of a completed download or of a torrent
+    /// its client is still offered, by name.
     pub async fn completed_dirs(&self, parent: ItemId) -> Result<Vec<Item>, Error> {
-        let sql = select_items!(
-            "WHERE parent_id = $1 AND id IN (SELECT download_dir FROM history WHERE status = $2) ORDER BY name"
+        const SQL: &str = concat!(
+            select_items!(
+                "WHERE parent_id = $1 AND id IN (SELECT download_dir FROM history WHERE status = $2 \
+                 UNION ALL SELECT download_dir FROM torrent_jobs WHERE "
+            ),
+            listed_torrents!(),
+            ") ORDER BY name"
         );
-        let rows: Vec<ItemRow> = on!(self, pool => sqlx::query_as(sql)
+        let rows: Vec<ItemRow> = on!(self, pool => sqlx::query_as(SQL)
             .bind(parent.0)
             .bind(JobStatus::Completed as i16)
             .fetch_all(pool)
@@ -86,11 +96,15 @@ impl Db {
         rows.into_iter().map(Item::try_from).collect()
     }
 
-    /// Whether `id` is the directory of a completed download.
+    /// Whether [`Db::completed_dirs`] lists directory `id`.
     pub async fn is_completed_dir(&self, id: ItemId) -> Result<bool, Error> {
-        let found: Option<i32> = on!(self, pool => sqlx::query_scalar(
-            "SELECT 1 FROM history WHERE download_dir = $1 AND status = $2 LIMIT 1",
-        )
+        const SQL: &str = concat!(
+            "SELECT 1 FROM history WHERE download_dir = $1 AND status = $2 \
+             UNION ALL SELECT 1 FROM torrent_jobs WHERE download_dir = $1 AND ",
+            listed_torrents!(),
+            " LIMIT 1"
+        );
+        let found: Option<i32> = on!(self, pool => sqlx::query_scalar(SQL)
         .bind(id.0)
         .bind(JobStatus::Completed as i16)
         .fetch_optional(pool)
@@ -122,10 +136,15 @@ impl Db {
     }
 
     /// Deletes `id`, its subtree, the job folders this leaves empty, and the blobs nothing
-    /// references anymore.
+    /// references anymore. For a person's own delete: it takes hosted and held files too.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Publishing`] while a torrent job writes there or reads it back.
     pub async fn delete_item(&self, id: ItemId) -> Result<(), Error> {
         let removed = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
+            refuse_publishing!(tx, id.0);
             let removed = delete_subtree!(self, tx, id.0);
             tx.commit().await?;
             removed
@@ -137,6 +156,35 @@ impl Db {
         // A job whose download directory is gone reports as failed.
         self.notify(Change::History);
         Ok(())
+    }
+
+    /// Deletes `id` like [`Db::delete_item`] for a caller that acts on its own, such as repair
+    /// once an Arr replaced a broken file. A hosted file, one held for a replacement and a
+    /// folder a torrent job publishes stay, checked in the same transaction. Returns whether
+    /// it went.
+    pub async fn delete_replaced(&self, id: ItemId) -> Result<bool, Error> {
+        let postgres = matches!(self.pool, Pool::Postgres(_));
+        let removed = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            if postgres {
+                sqlx::query(LOCK_SUBTREE).bind(id.0).execute(&mut *tx).await?;
+            }
+            let kept: bool =
+                sqlx::query_scalar(KEPT_FROM_CLEANUP).bind(id.0).fetch_one(&mut *tx).await?;
+            if kept {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let removed = delete_subtree!(self, tx, id.0);
+            tx.commit().await?;
+            removed
+        });
+        if removed > 0 {
+            self.legacy_paths_changed();
+            self.listing_changed(|| ListingChange::Tree);
+        }
+        self.notify(Change::History);
+        Ok(true)
     }
 
     /// Deletes file `id` like [`Db::delete_item`] while it is in health state `state`,
@@ -151,7 +199,8 @@ impl Db {
     }
 
     /// Automatic deletion after an unowned verdict. A new repair request,
-    /// patch reset or reader during the owner lookup keeps the file.
+    /// patch reset or reader during the owner lookup keeps the file, and so does a hold for
+    /// a replacement.
     pub async fn delete_after_check(
         &self,
         check: &HealthCheck,
@@ -203,7 +252,16 @@ impl Db {
                     Guarded::LeftState
                 }
                 Some((_, revision)) => {
-                    let mut hold = defer();
+                    let kept: bool = request.is_some()
+                        && sqlx::query_scalar(KEPT_FROM_CLEANUP)
+                            .bind(id.0)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                    let mut hold = if kept {
+                        Some(now_ms().saturating_add(KEPT_RETRY_MS))
+                    } else {
+                        defer()
+                    };
                     if hold.is_none() {
                         if let Some((_, check)) = request {
                             bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), check)
@@ -235,7 +293,12 @@ impl Db {
 
     /// Deletes folder `id` like [`Db::delete_item`] if no file is below it, checked in the
     /// same transaction. Returns whether it went.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Publishing`] while a torrent job writes there.
     pub async fn delete_without_files(&self, id: ItemId) -> Result<bool, Error> {
+        let postgres = matches!(self.pool, Pool::Postgres(_));
         let deleted = on!(self, pool => {
             let holds: Option<i32> = sqlx::query_scalar(HOLDS_FILES)
                 .bind(id.0)
@@ -245,6 +308,13 @@ impl Db {
                 return Ok(false);
             }
             let mut tx = pool.begin_with(self.begin_write()).await?;
+            if postgres {
+                // As in `delete_item_holding`: a publication that commits meanwhile is seen
+                // by the check below instead of going with the folder.
+                sqlx::query(ISOLATION).execute(&mut *tx).await?;
+                sqlx::query(LOCK_SUBTREE).bind(id.0).execute(&mut *tx).await?;
+            }
+            refuse_publishing!(tx, id.0);
             let holds: Option<i32> = sqlx::query_scalar(HOLDS_FILES)
                 .bind(id.0)
                 .fetch_optional(&mut *tx)
@@ -271,10 +341,13 @@ impl Db {
 
     /// Deletes `id` like [`Db::delete_item`] if its subtree still holds exactly `files`
     /// files, checked in the same transaction. Returns whether it went.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Publishing`] while a torrent job writes there or reads it back.
     pub async fn delete_item_holding(&self, id: ItemId, files: u64) -> Result<bool, Error> {
         // Locking every folder in the subtree holds new files out; SQLite has one writer.
         // READ COMMITTED lets the count below see files committed while the lock waited.
-        const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
         const COUNT: &str = "WITH RECURSIVE sub (id) AS ( \
                 SELECT id FROM items WHERE id = $1 \
                 UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
@@ -287,6 +360,7 @@ impl Db {
                 sqlx::query(ISOLATION).execute(&mut *tx).await?;
                 sqlx::query(LOCK_SUBTREE).bind(id.0).execute(&mut *tx).await?;
             }
+            refuse_publishing!(tx, id.0);
             let held: i64 = sqlx::query_scalar(COUNT)
                 .bind(id.0)
                 .bind(ItemKind::Directory as i16)

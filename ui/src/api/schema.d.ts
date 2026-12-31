@@ -467,9 +467,9 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Server-sent events naming what changed: `queue`, `history` or `health`; refetch that
-         *     list. `resync` means notices were dropped: refetch everything. `live` carries a
-         *     [`metrics::LiveView`] as JSON every 2 s.
+         * Server-sent events naming what changed: `queue`, `history`, `health` or `torrents`;
+         *     refetch that list. `resync` means notices were dropped: refetch everything. `live`
+         *     carries a [`metrics::LiveView`] as JSON every 2 s.
          */
         get: operations["get_events"];
         put?: never;
