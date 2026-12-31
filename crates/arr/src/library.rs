@@ -127,19 +127,6 @@ pub async fn monitored(
         .collect())
 }
 
-/// Asks the Arr to rescan the files of `media`; returns the command id.
-pub async fn rescan(http: &reqwest::Client, arr: &Arr, media: Media) -> Result<i64, Error> {
-    let body = match media {
-        Media::Series(id) => json!({ "name": "RescanSeries", "seriesId": id }),
-        Media::Movie(id) => json!({ "name": "RescanMovie", "movieId": id }),
-    };
-    let s = Session::open(http, arr).await?;
-    let command: Value = fetch(s.call(Method::POST, "command").json(&body)).await?;
-    command["id"]
-        .as_i64()
-        .ok_or(Error::Unexpected("command without id"))
-}
-
 /// `None` while command `id` runs, then whether it completed.
 pub async fn command_done(
     http: &reqwest::Client,
@@ -154,49 +141,55 @@ pub async fn command_done(
     })
 }
 
-/// Gives file `id` of `media` back the details recorded from the file it replaced.
-pub async fn restore(
-    http: &reqwest::Client,
-    arr: &Arr,
-    media: Media,
-    id: i64,
-    details: &Value,
-) -> Result<(), Error> {
-    let mut file = details.as_object().cloned().unwrap_or_default();
-    file.insert("id".to_owned(), id.into());
-    let path = match media {
-        Media::Series(_) => "episodefile/bulk",
-        Media::Movie(_) => "moviefile/bulk",
-    };
-    send(
-        Session::open(http, arr)
-            .await?
-            .call(Method::PUT, path)
-            .json(&[file]),
-    )
-    .await
-}
+/// One conversion write. Negotiate the API first so the caller can
+/// recheck the library mapping after the last read and before sending.
+pub struct LibraryWrite<'a>(Session<'a>);
 
-/// Monitors the episodes or movie `ids` of `media` again.
-pub async fn monitor(
-    http: &reqwest::Client,
-    arr: &Arr,
-    media: Media,
-    ids: &[i64],
-) -> Result<(), Error> {
-    if ids.is_empty() {
-        return Ok(());
+impl<'a> LibraryWrite<'a> {
+    pub async fn open(http: &'a reqwest::Client, arr: &'a Arr) -> Result<Self, Error> {
+        Session::open(http, arr).await.map(Self)
     }
-    let s = Session::open(http, arr).await?;
-    let request = match media {
-        Media::Series(_) => s
-            .call(Method::PUT, "episode/monitor")
-            .json(&json!({ "episodeIds": ids, "monitored": true })),
-        Media::Movie(_) => s
-            .call(Method::PUT, "movie/editor")
-            .json(&json!({ "movieIds": ids, "monitored": true })),
-    };
-    send(request).await
+
+    /// Asks the Arr to rescan the files of `media`; returns the command id.
+    pub async fn rescan(self, media: Media) -> Result<i64, Error> {
+        let body = match media {
+            Media::Series(id) => json!({ "name": "RescanSeries", "seriesId": id }),
+            Media::Movie(id) => json!({ "name": "RescanMovie", "movieId": id }),
+        };
+        let command: Value = fetch(self.0.call(Method::POST, "command").json(&body)).await?;
+        command["id"]
+            .as_i64()
+            .ok_or(Error::Unexpected("command without id"))
+    }
+
+    /// Gives file `id` of `media` back the details recorded from the file it replaced.
+    pub async fn restore(self, media: Media, id: i64, details: &Value) -> Result<(), Error> {
+        let mut file = details.as_object().cloned().unwrap_or_default();
+        file.insert("id".to_owned(), id.into());
+        let path = match media {
+            Media::Series(_) => "episodefile/bulk",
+            Media::Movie(_) => "moviefile/bulk",
+        };
+        send(self.0.call(Method::PUT, path).json(&[file])).await
+    }
+
+    /// Monitors the episodes or movie `ids` of `media` again.
+    pub async fn monitor(self, media: Media, ids: &[i64]) -> Result<(), Error> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let request = match media {
+            Media::Series(_) => self
+                .0
+                .call(Method::PUT, "episode/monitor")
+                .json(&json!({ "episodeIds": ids, "monitored": true })),
+            Media::Movie(_) => self
+                .0
+                .call(Method::PUT, "movie/editor")
+                .json(&json!({ "movieIds": ids, "monitored": true })),
+        };
+        send(request).await
+    }
 }
 
 /// Deletes the record of `file` if the Arr still has it at the same path, then searches

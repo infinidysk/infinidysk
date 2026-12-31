@@ -2677,55 +2677,74 @@ async fn check_shared_move(previous: i64) {
 /// the monitoring response. No later write may use the Sonarr result.
 #[tokio::test]
 async fn a_rescan_cannot_settle_an_owner_that_migrated_to_holyarrs() {
-    use crate::config::{ArrProfile, Secret};
-    for change_at in ["episodefile", "episodefile/bulk", "episode/monitor"] {
-        let f = Fixture::new().await;
-        let instance = uuid::Uuid::now_v7();
-        let row = seed_pending_remap(&f, instance, 5).await;
-        let path = row.target.clone();
-        let lib = Arc::clone(&f.library);
-        let (late, writes) = tokio::sync::watch::channel(false);
-        let api = Router::new().fallback(move |uri: axum::http::Uri| {
-            let (lib, path, late) = (Arc::clone(&lib), path.clone(), late.clone());
-            async move {
-                let endpoint = uri.path().trim_start_matches("/sonarr/api/v3/");
-                if endpoint == change_at {
-                    let mut settings = lib.settings().await;
-                    settings.arr_instances[0].profile = ArrProfile::HolyArrs;
-                    settings.arr_instances[0].api_key = Secret("placeholder-shows".into());
-                    lib.parts.config.write().await.save(settings).await.unwrap();
-                } else if matches!(endpoint, "episodefile/bulk" | "episode/monitor")
-                    && lib.settings().await.arr_instances[0].profile == ArrProfile::HolyArrs
-                {
-                    late.send_replace(true);
-                }
-                axum::Json(match endpoint {
-                    "/sonarr/api" => serde_json::json!({"current":"v3","deprecated":[]}),
-                    "command" => serde_json::json!({"id":7}),
-                    "command/7" => serde_json::json!({"status":"completed"}),
-                    "episodefile" => serde_json::json!([{"id":6,"path":path}]),
-                    "episodefile/bulk" | "episode/monitor" => serde_json::json!({}),
-                    _ => panic!("unexpected request to {uri}"),
-                })
-            }
-        });
-        legacy_sonarr(&f, instance, api).await;
-        f.library.start(Run::default()).await;
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let next = tokio::time::timeout(LIMIT, f.library.convert(&cancel))
-            .await
-            .unwrap();
-        assert_eq!(next, Next::Later);
-        assert_eq!(f.job().1.as_deref(), Some(super::MAPPING_CHANGED));
-        assert_eq!(
-            f.library.settings().await.arr_instances[0].profile,
-            ArrProfile::HolyArrs
-        );
-        assert!(!*writes.borrow(), "write after {change_at}");
-        assert_eq!(f.db.remap_pending().await.unwrap(), 1);
-        assert_eq!(f.db.owner_file(instance, row.item).await.unwrap(), Some(5));
-        assert_eq!(f.db.conversions().await.unwrap(), [row]);
+    for endpoint in ["episodefile", "episodefile/bulk", "episode/monitor"] {
+        check_rescan_migration(endpoint, false).await;
     }
+}
+
+/// GET /api precedes the rescan, quality restore and monitoring writes.
+#[tokio::test]
+async fn a_profile_change_during_api_negotiation_stops_the_next_write() {
+    for after in ["start", "episodefile", "episodefile/bulk"] {
+        check_rescan_migration(after, true).await;
+    }
+}
+
+async fn check_rescan_migration(endpoint: &'static str, during_negotiation: bool) {
+    use crate::config::{ArrProfile, Secret};
+    use axum::http::{Method, Uri};
+    let f = Fixture::new().await;
+    let instance = uuid::Uuid::now_v7();
+    let row = seed_pending_remap(&f, instance, 5).await;
+    let path = row.target.clone();
+    let lib = Arc::clone(&f.library);
+    let (late, writes) = tokio::sync::watch::channel(None);
+    let armed = tokio::sync::watch::channel(endpoint == "start").0;
+    let api = Router::new().fallback(move |method: Method, uri: Uri| {
+        let (lib, path, late) = (Arc::clone(&lib), path.clone(), late.clone());
+        let here = uri.path().trim_start_matches("/sonarr/api/v3/");
+        let change = if during_negotiation {
+            armed.send_replace(here == endpoint) && here == "/sonarr/api"
+        } else {
+            here == endpoint
+        };
+        async move {
+            if change {
+                let mut settings = lib.settings().await;
+                settings.arr_instances[0].profile = ArrProfile::HolyArrs;
+                settings.arr_instances[0].api_key = Secret("placeholder-shows".into());
+                lib.parts.config.write().await.save(settings).await.unwrap();
+            } else if method != Method::GET
+                && lib.settings().await.arr_instances[0].profile == ArrProfile::HolyArrs
+            {
+                late.send_replace(Some(format!("{method} {uri}")));
+            }
+            axum::Json(match uri.path().trim_start_matches("/sonarr/api/v3/") {
+                "/sonarr/api" => serde_json::json!({"current":"v3","deprecated":[]}),
+                "command" => serde_json::json!({"id":7}),
+                "command/7" => serde_json::json!({"status":"completed"}),
+                "episodefile" => serde_json::json!([{"id":6,"path":path}]),
+                "episodefile/bulk" | "episode/monitor" => serde_json::json!({}),
+                _ => panic!("unexpected request to {uri}"),
+            })
+        }
+    });
+    legacy_sonarr(&f, instance, api).await;
+    f.library.start(Run::default()).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let next = tokio::time::timeout(LIMIT, f.library.convert(&cancel))
+        .await
+        .unwrap();
+    assert_eq!(next, Next::Later);
+    assert_eq!(f.job().1.as_deref(), Some(super::MAPPING_CHANGED));
+    assert_eq!(
+        f.library.settings().await.arr_instances[0].profile,
+        ArrProfile::HolyArrs
+    );
+    assert_eq!(*writes.borrow(), None, "write after {endpoint}");
+    assert_eq!(f.db.remap_pending().await.unwrap(), 1);
+    assert_eq!(f.db.owner_file(instance, row.item).await.unwrap(), Some(5));
+    assert_eq!(f.db.conversions().await.unwrap(), [row]);
 }
 
 #[tokio::test]

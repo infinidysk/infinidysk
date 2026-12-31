@@ -2685,10 +2685,17 @@ impl Library {
     ) -> Result<(), Stop> {
         let http = self.parts.discovery.http();
         let unreachable = |e: infinidysk_arr::Error| Stop::Wait(format!("{}: {e}", arr.name));
-        pass.mapping.check()?;
-        let command = arr_library::rescan(http, arr, media)
-            .await
-            .map_err(unreachable)?;
+        // Sonarr can change profiles while GET /api is in flight. Each
+        // write consumes its negotiated session, so every write checks again.
+        let write = async || {
+            pass.mapping.check()?;
+            let session = arr_library::LibraryWrite::open(http, arr)
+                .await
+                .map_err(unreachable)?;
+            pass.mapping.check()?;
+            Ok::<_, Stop>(session)
+        };
+        let command = write().await?.rescan(media).await.map_err(unreachable)?;
         let started = tokio::time::Instant::now();
         loop {
             tokio::select! {
@@ -2759,10 +2766,8 @@ impl Library {
                 }
                 // A failed Arr write keeps the owner pending, so Check library can
                 // retry it from the saved details and monitoring.
-                pass.mapping.check()?;
                 if o.details.as_object().is_some_and(|d| !d.is_empty())
-                    && let Err(error) =
-                        arr_library::restore(http, arr, media, file.id, &o.details).await
+                    && let Err(error) = write().await?.restore(media, file.id, &o.details).await
                 {
                     warn!(arr = %arr.name, reason = %error, "could not restore a converted file's quality details");
                     c.reason = Some(format!(
@@ -2777,13 +2782,13 @@ impl Library {
         }
         monitor.sort_unstable();
         monitor.dedup();
-        pass.mapping.check()?;
-        let monitored = match arr_library::monitor(http, arr, media, &monitor).await {
-            Ok(()) => true,
-            Err(error) => {
-                warn!(arr = %arr.name, reason = %error, "could not monitor converted files again");
-                false
-            }
+        let monitored = if !monitor.is_empty()
+            && let Err(error) = write().await?.monitor(media, &monitor).await
+        {
+            warn!(arr = %arr.name, reason = %error, "could not monitor converted files again");
+            false
+        } else {
+            true
         };
         // Keep the old ID until both Arr operations finish. A restart can
         // replay them while that ID still matches the journal.
