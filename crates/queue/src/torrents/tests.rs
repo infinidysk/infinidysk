@@ -279,6 +279,7 @@ impl HandoffWriter for Files {
 /// paths. Refuses what a consumer could not reach.
 struct Reads {
     db: Db,
+    files: Arc<Files>,
     accounts: Arc<Accounts>,
     packs: Arc<Mutex<Vec<Pack>>>,
     /// The path and whether it was offered, of every file read.
@@ -292,6 +293,12 @@ impl CommittedReader for Reads {
             let item = self.db.item_by_path(file.path).await.unwrap();
             let item = item.ok_or_else(|| lost("no such path"))?;
             assert_eq!((item.id, item.size), (file.item, Some(file.size)));
+            let strms = self.files.root().is_some();
+            assert_eq!(
+                file.strm.is_some(),
+                strms,
+                "it shows nothing about the rest"
+            );
             if let Some(strm) = file.strm {
                 assert!(Path::new(strm.path).starts_with(strm.root), "{strm:?}");
                 assert!(Path::new(strm.path).exists(), "{strm:?}");
@@ -438,6 +445,7 @@ impl Rig {
         queue.set_handoff(Arc::clone(&self.files) as _);
         let reader = Arc::new(Reads {
             db: self.db().clone(),
+            files: Arc::clone(&self.files),
             accounts: Arc::clone(&accounts),
             packs: Arc::clone(&self.packs),
             seen: Mutex::default(),

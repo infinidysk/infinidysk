@@ -58,8 +58,11 @@ const POLL: Duration = Duration::from_secs(5);
 const SCAN: i64 = 2_000;
 /// Downloads of one account from which on one listing asks about all of them.
 const LISTING_FROM: usize = 4;
-/// Failed listings in a row after which each download is looked up by itself.
+/// Failed listings in a row after which one download is looked up by itself, to tell a
+/// broken list from a service that is down.
 const LISTING_TRIES: u32 = 3;
+/// How the client names a torrent that waits in `TorBox`'s own queue. No listing has it.
+const QUEUED: &str = "queued:";
 /// Failed attempts in a row before a person has to look: about a day.
 const MAX_ATTEMPTS: u32 = 55;
 
@@ -177,7 +180,7 @@ struct Watched {
 struct Listing {
     /// In a row.
     failures: u32,
-    /// Unix milliseconds of the next try, after [`LISTING_TRIES`] failures.
+    /// Until this time, Unix milliseconds, each download is looked up by itself.
     next: i64,
 }
 
@@ -396,11 +399,13 @@ impl Torrents {
     /// Ends the work on jobs that were just taken away, and takes back what a cancelled one
     /// wrote. The caller holds the publish lock.
     async fn withdrawn(&self, jobs: &[TorrentJob]) {
+        // First all of them: an add that still waits for its turn is then never sent. A
+        // published job is read back again, where it is now.
         for job in jobs {
-            // An add that still waits for its turn is never sent. A published job is read back
-            // again, where it is now.
             self.busy.end(job.id);
             self.watched().remove(&job.id);
+        }
+        for job in jobs {
             if job.state == TorrentState::Cancelled && job.reserved {
                 self.undo(job).await;
             }
@@ -549,54 +554,72 @@ impl Torrents {
                 let wait = Duration::from_millis((watched.next - now).cast_unsigned());
                 idle = idle.min(wait);
             }
-            if job.state == TorrentState::Downloading && !watched.alone {
+            let queued = job
+                .remote_id
+                .as_ref()
+                .is_some_and(|id| id.starts_with(QUEUED));
+            if job.state == TorrentState::Downloading && !watched.alone && !queued {
                 let same = downloads.entry(job.account).or_default();
                 same.push((job, is_due));
             } else if is_due {
-                self.start(running, vec![job]);
+                self.start(running, job);
             }
         }
         for (account, jobs) in downloads {
-            let listing = self.listings().get(&account).copied().unwrap_or_default();
-            let lists = listing.failures < LISTING_TRIES || listing.next <= now;
-            if jobs.len() >= LISTING_FROM && lists {
-                // One listing tells about all of them, so none has to ask again soon.
-                if jobs.iter().any(|(_, is_due)| *is_due) {
-                    self.start(running, jobs.into_iter().map(|(job, _)| job).collect());
-                }
+            let without_list = self.listings().get(&account).map_or(0, |l| l.next);
+            let together = jobs.len() >= LISTING_FROM && without_list <= now;
+            let (due, others): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|(_, due)| *due);
+            let due: Vec<TorrentJob> = due.into_iter().map(|(job, _)| job).collect();
+            if together && !due.is_empty() {
+                let others = others.into_iter().map(|(job, _)| job).collect();
+                self.start_together(running, due, others);
             } else {
-                for (job, _) in jobs.into_iter().filter(|(_, is_due)| *is_due) {
-                    self.start(running, vec![job]);
+                for job in due {
+                    self.start(running, job);
                 }
             }
         }
         idle
     }
 
-    /// Works on one job, or asks about several downloads of one account, in a task of its
-    /// own. Leaves out what is being worked on, and everything while there is no room.
-    fn start(self: &Arc<Self>, running: &mut JoinSet<()>, mut jobs: Vec<TorrentJob>) {
+    /// Works on one job in a task of its own, unless somebody does or there is no room.
+    fn start(self: &Arc<Self>, running: &mut JoinSet<()>, job: TorrentJob) {
         if running.len() >= CONCURRENCY {
             return;
         }
-        let Some(working) = self.busy.take(jobs.iter().map(|job| job.id)) else {
+        let Some(working) = self.busy.take([job.id]) else {
             return;
         };
-        jobs.retain(|job| working.ids.contains(&job.id));
         let torrents = Arc::clone(self);
         let work = self.tasks.track_future(async move {
-            let step = async {
-                if jobs.len() > 1 {
-                    torrents.ask_together(jobs).await;
-                } else {
-                    for job in jobs {
-                        torrents.drive(job, None, None).await;
-                    }
-                }
-            };
-            working.run(step).await;
+            working.run(torrents.drive(job, None, None)).await;
         });
         infinidysk_nntp::spawn_named_in(running, "torrent-job", work);
+    }
+
+    /// The same for the downloads of one account, of which only those of `due` need a look.
+    fn start_together(
+        self: &Arc<Self>,
+        running: &mut JoinSet<()>,
+        mut due: Vec<TorrentJob>,
+        mut others: Vec<TorrentJob>,
+    ) {
+        if running.len() >= CONCURRENCY {
+            return;
+        }
+        let Some(working) = self.busy.take(due.iter().chain(&others).map(|job| job.id)) else {
+            return;
+        };
+        due.retain(|job| working.ids.contains(&job.id));
+        others.retain(|job| working.ids.contains(&job.id));
+        if due.is_empty() {
+            return;
+        }
+        let torrents = Arc::clone(self);
+        let work = self.tasks.track_future(async move {
+            working.run(torrents.ask_together(due, others)).await;
+        });
+        infinidysk_nntp::spawn_named_in(running, "torrent-list", work);
     }
 
     fn listings(&self) -> MutexGuard<'_, HashMap<Uuid, Listing>> {
@@ -672,11 +695,8 @@ impl Torrents {
     /// Stores why a job does not go on now. `job` is as the last step left it, so nothing is
     /// stored once somebody else changed it.
     async fn stopped(&self, job: &TorrentJob, stop: Stop, asked: Option<&Asked>) {
-        // Later steps work with files that are there, so they fail for good at some point. So
-        // does a change that never gets an answer.
-        let counts = past(job.state, TorrentState::Downloading) || job.intent.is_some();
         let stop = match stop {
-            Stop::Backoff(reason) if counts && job.attempts >= MAX_ATTEMPTS => Stop::End(reason),
+            Stop::Backoff(reason) if job.attempts >= MAX_ATTEMPTS => Stop::End(reason),
             // Nothing was started, so whoever asks may as well take another release now.
             Stop::Held(reason) if job.intent.is_none() && asked.is_some_and(Asked::is_waiting) => {
                 Stop::End(reason)
@@ -790,9 +810,18 @@ impl Torrents {
             let settled = job.intent.is_none() || self.settle(&job).await;
             if undone && settled {
                 self.watched().remove(&job.id);
-            } else {
-                let next = now_ms().saturating_add(ms(self.timing.backoff));
-                self.watched().entry(job.id).or_default().next = next;
+                continue;
+            }
+            let after = doubled(self.timing.backoff, job.attempts, self.timing.backoff_most);
+            let now = now_ms();
+            let until = now.saturating_add(ms(after));
+            let writing = self.db.write_permit().await;
+            // It keeps the reason it ended for.
+            let delayed = self.db.delay_torrent(&job.stamp(), until, "", now).await;
+            drop(writing);
+            if let Err(error) = delayed {
+                tracing::warn!(job = %job.id, reason = %error, "could not store the state of a torrent job");
+                self.watched().entry(job.id).or_default().next = until;
             }
         }
     }
@@ -930,11 +959,6 @@ const fn can_be_refused(job: &TorrentJob) -> bool {
         TorrentState::Downloading => job.manifest.is_none(),
         _ => false,
     }
-}
-
-/// Whether an active job is further than `state`.
-const fn past(now: TorrentState, state: TorrentState) -> bool {
-    now as i16 > state as i16
 }
 
 /// Takes over the stamp a write of this step returned.

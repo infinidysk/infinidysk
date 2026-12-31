@@ -11,6 +11,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use super::select::NEEDS_FILE;
 use super::{Torrents, Working, can_be_refused, sentence, stored_layout};
 use crate::service::blocking;
 
@@ -235,7 +236,10 @@ impl Torrents {
             None | Some(Suspension::Unchecked) => {}
             Some(why) => return Some(sentence(&why.to_string())),
         }
-        self.choose(job, layout?, account.service()).await.err()
+        match layout {
+            Some(layout) => self.choose(job, layout, account.service()).await.err(),
+            None => new.selection.map(|_| NEEDS_FILE.to_owned()),
+        }
     }
 
     /// Asks the service in a task of its own, so an add that takes long is not cut off when

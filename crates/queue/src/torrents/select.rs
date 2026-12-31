@@ -13,6 +13,10 @@ use crate::import::{
 };
 use crate::names::{self, Kind};
 
+/// Why a choice of files is refused while only a service could list them.
+pub(super) const NEEDS_FILE: &str = "The chosen files can only be found with the torrent file. \
+     Add it instead of a magnet link.";
+
 /// What decides about the files of one job.
 pub(super) struct Policy<'a> {
     pub(super) service: Service,
@@ -67,11 +71,7 @@ pub(super) async fn choose(manifest: &Manifest, policy: &Policy<'_>) -> Result<C
     let wanted = |f: &ManifestFile| policy.selection.is_none_or(|s| s.contains(&f.index));
     if let Some(selection) = policy.selection {
         if !manifest.indexed {
-            return Err(
-                "The chosen files can only be found with the torrent file. Add it instead of a \
-                 magnet link."
-                    .to_owned(),
-            );
+            return Err(NEEDS_FILE.to_owned());
         }
         if selection.is_empty() || files.iter().filter(|f| wanted(f)).count() != selection.len() {
             return Err("The chosen files are not in this torrent.".to_owned());
@@ -111,28 +111,34 @@ pub(super) async fn choose(manifest: &Manifest, policy: &Policy<'_>) -> Result<C
         );
     }
 
-    // Before a service leaves files out, so the reason is about the torrent.
-    require(&picks, policy.kinds, None).map_err(|e| e.to_string())?;
+    // Before a service leaves files out, so the reason is about the torrent. What a person
+    // chose is wanted, whatever the Arrs of the category import.
+    let kinds = if policy.selection.is_none() {
+        policy.kinds
+    } else {
+        &[]
+    };
+    require(&picks, kinds, None).map_err(|e| e.to_string())?;
 
     let (fetch, wanted) = match policy.service {
         Service::TorBox => ((0..files.len()).collect(), Vec::new()),
         Service::RealDebrid => streamable(files, &picks, policy),
     };
     let served: HashSet<usize> = fetch.iter().copied().collect();
-    let (mut lost_subtitles, mut lost) = (0, Vec::new());
+    let (mut lost_subtitles, mut lost_media, mut lost_audio) = (0, 0, false);
     picks.retain(|p| {
         let kept = served.contains(&p.at);
         if !kept {
             let name = p.path.last().map_or("", String::as_str);
             lost_subtitles += usize::from(is_subtitle(name));
-            lost.extend(media::kind(name).filter(|kind| wanted.contains(kind)));
+            lost_media += usize::from(wanted.iter().any(|&kind| media::fits(name, kind)));
+            lost_audio |= media::fits(name, media::Kind::Audio);
         }
         kept
     });
     // An Arr cannot import a part of an album, and the next release may be complete.
     let album = wants_no_video(policy.kinds) && policy.selection.is_none();
-    if (album && lost.contains(&media::Kind::Audio)) || require(&picks, policy.kinds, None).is_err()
-    {
+    if (album && lost_audio) || require(&picks, kinds, None).is_err() {
         return Err(
             "Real-Debrid delivers common video files and MP3, FLAC and M4A audio, and wanted \
              files of this torrent are of other kinds."
@@ -145,7 +151,7 @@ pub(super) async fn choose(manifest: &Manifest, policy: &Policy<'_>) -> Result<C
         picks,
         fetch,
         lost_subtitles,
-        lost_media: lost.len(),
+        lost_media,
     })
 }
 
@@ -171,17 +177,18 @@ fn streamable(
         return (chosen, vec![Video, Audio, Book]);
     }
     let of_kind = |kind| -> Vec<usize> {
-        let all = (0..files.len()).filter(|&at| media::kind(name(at)) == Some(kind));
+        let all = (0..files.len()).filter(|&at| media::fits(name(at), kind));
         all.filter(served).collect()
     };
-    let picked = |kind| {
-        let kinds = picks.iter().map(|p| media::kind(name(p.at)));
-        kinds.filter(|k| *k == Some(kind)).count()
+    let picked = |is: fn(&str) -> bool| picks.iter().filter(|p| is(name(p.at))).count();
+    let audio = if wants_no_video(policy.kinds) {
+        picked(|name| media::fits(name, Audio)) > 0
+    } else {
+        // Without an Arr to say otherwise, an `.mp4` is a video.
+        let songs = picked(|name| media::kind(name) == Some(Audio));
+        let videos = picked(names::is_video);
+        songs > 0 && (videos == 0 || (policy.kinds.is_empty() && songs > videos))
     };
-    let audio = picked(Audio) > 0
-        && (picked(Video) == 0
-            || wants_no_video(policy.kinds)
-            || (policy.kinds.is_empty() && picked(Audio) > picked(Video)));
     let fetch = of_kind(if audio { Audio } else { Video });
     let kinds = if policy.kinds.is_empty() {
         vec![if audio { Audio } else { Video }]
@@ -392,6 +399,10 @@ mod tests {
         };
         let choice = choose(&flac, &person).await.unwrap();
         assert_eq!((choice.fetch, choice.picks.len()), (vec![1, 2], 2));
+        // An audiobook can come as `.mp4`.
+        let book = manifest(true, &[("Pack/One.mp4", 9), ("Pack/Two.mp3", 9)]);
+        let choice = choose(&book, &arr).await.unwrap();
+        assert_eq!((choice.fetch, choice.picks.len()), (vec![0, 1], 2));
         let refused = choose(&album("ogg"), &arr).await.unwrap_err();
         assert!(refused.contains("MP3, FLAC and M4A audio"), "{refused}");
         assert!(
@@ -480,6 +491,11 @@ mod tests {
             paths(&pack, &choice(&[0, 1])).await.unwrap(),
             ["Part One.mkv", "Part One.nfo"]
         );
+        // Also what the Arrs of the category would not import.
+        let disc = manifest(true, &[("Pack/BDMV/1.m2ts", 9), ("Pack/One.txt", 9)]);
+        for chosen in [&[0][..], &[1]] {
+            assert!(choose(&disc, &choice(chosen)).await.is_ok());
+        }
         for bad in [&[][..], &[7], &[0, 7]] {
             let refused = paths(&pack, &choice(bad)).await.unwrap_err();
             assert!(refused.contains("not in this torrent"), "{refused}");
