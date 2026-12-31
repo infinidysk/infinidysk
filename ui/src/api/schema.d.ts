@@ -3636,12 +3636,19 @@ export interface components {
             /** Format: uuid */
             id: string;
             /**
+             * Format: int64
+             * @description How long the import has stood still: no provider answered it and its step stayed the same.
+             */
+            idle_ms: number;
+            /**
              * Format: int32
              * @description 0 to 99 while importing.
              */
             percent: number;
             /** @description What the import is doing, for people. */
             step: string;
+            /** @description It only waits for a connection that playback, health checks or other imports use. */
+            waiting: boolean;
         };
         /** @description A maintenance job running now. */
         LiveMaintenance: {
@@ -4931,7 +4938,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a28bfe-b325-777c-b0e7-fb3372e42d09
+             * @default 01a2c97e-3ef9-759b-a8c5-653f24e1e65b
              */
             id: string;
             /**

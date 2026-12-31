@@ -16,14 +16,15 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use infinidysk_core::ItemId;
 use infinidysk_core::trace::Outcome;
+use infinidysk_core::{ItemId, JobId};
 use infinidysk_db::metrics::{
     BreakerEvent, Grain, Metrics as Store, ProviderUsageSnapshot, Records, SessionRecord, Usage,
 };
 use infinidysk_health::Health;
 use infinidysk_nntp::{Client, LATENCY_BUCKETS, Phase, ProviderStats, Workload};
 use infinidysk_queue::Queue;
+use infinidysk_queue::import::{Snapshot, Step};
 use infinidysk_stream::{Cache, CacheStats};
 use infinidysk_vfs::{Delivery, Kernel, Session, Vfs};
 use jiff::civil::Date;
@@ -126,6 +127,7 @@ struct Sampled {
     /// Providers whose breaker is open, by key.
     open: HashMap<String, Outage>,
     alerts: crate::notifications::ProviderAlerts,
+    import_idle: ImportIdle,
     /// Bytes served per open read at the last sample.
     served: HashMap<u64, u64>,
     /// Bytes each provider delivered per open read at the last sample.
@@ -321,6 +323,32 @@ struct LiveImport {
     step: &'static str,
     /// Estimated time left; none until there is enough to go on.
     eta_ms: Option<u64>,
+    /// How long the import has stood still: no provider answered it and its step stayed the same.
+    idle_ms: u64,
+    /// It only waits for a connection that playback, health checks or other imports use.
+    waiting: bool,
+}
+
+/// When each running import last moved, so that a slow one can be told from one that hangs.
+#[derive(Default)]
+struct ImportIdle(HashMap<JobId, (u64, Step, Instant)>);
+
+impl ImportIdle {
+    /// How long each of `imports` has stood still. Forgets the ones that ended.
+    fn sample(&mut self, imports: &[(JobId, Snapshot)], now: Instant) -> Vec<Duration> {
+        self.0
+            .retain(|id, _| imports.iter().any(|(running, _)| running == id));
+        imports
+            .iter()
+            .map(|(id, p)| {
+                let seen = self.0.entry(*id).or_insert((p.answered, p.step, now));
+                if (seen.0, seen.1) != (p.answered, p.step) {
+                    *seen = (p.answered, p.step, now);
+                }
+                now.saturating_duration_since(seen.2)
+            })
+            .collect()
+    }
 }
 
 /// CPU and memory of infinidysk's cgroup (the whole container under Docker), and of this
@@ -1693,6 +1721,10 @@ impl Metrics {
             .sources
             .maintenance
             .sample(&mut state.maintenance_generation);
+        let imports = self.sources.queue.progress();
+        let waiting = self.sources.queue.waiting_for_slot();
+        let idle = state.import_idle.sample(&imports, now);
+        let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let view = LiveView {
             at,
             read_bps,
@@ -1707,18 +1739,16 @@ impl Metrics {
             budget_waiters,
             fuse,
             reads,
-            imports: self
-                .sources
-                .queue
-                .progress()
+            imports: imports
                 .into_iter()
-                .map(|(id, p)| LiveImport {
+                .zip(idle)
+                .map(|((id, p), idle)| LiveImport {
                     id: id.0,
                     percent: p.percent,
                     step: p.step.label(),
-                    eta_ms: p
-                        .eta
-                        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                    eta_ms: p.eta.map(millis),
+                    idle_ms: millis(idle),
+                    waiting: waiting.contains(&id),
                 })
                 .collect(),
             maintenance,
@@ -4643,6 +4673,39 @@ mod tests {
         assert_eq!(Window::All.shape(DAILY_BARS * DAY_MS).2, DAY_MS);
         assert_eq!(Window::All.shape(DAILY_BARS * DAY_MS + 1).2, 7 * DAY_MS);
         assert_eq!(Window::Month.shape(400 * DAY_MS).2, 8 * HOUR_MS);
+    }
+
+    #[test]
+    fn an_import_is_idle_from_its_last_answer_or_step_and_is_forgotten_when_it_ends() {
+        let snapshot = |answered, step| Snapshot {
+            percent: 99,
+            step,
+            eta: None,
+            answered,
+        };
+        let (a, b) = (JobId(Uuid::from_u128(1)), JobId(Uuid::from_u128(2)));
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut idle = ImportIdle::default();
+        let secs = |idle: Vec<Duration>| idle.iter().map(Duration::as_secs).collect::<Vec<_>>();
+
+        let first = [
+            (a, snapshot(10, Step::Checking)),
+            (b, snapshot(0, Step::Headers)),
+        ];
+        assert_eq!(secs(idle.sample(&first, at(0))), [0, 0]);
+        // `a` gets an answer, `b` stands still.
+        let second = [
+            (a, snapshot(11, Step::Checking)),
+            (b, snapshot(0, Step::Headers)),
+        ];
+        assert_eq!(secs(idle.sample(&second, at(2))), [0, 2]);
+        assert_eq!(secs(idle.sample(&second, at(90))), [88, 90]);
+        // A new step counts as progress, also without an answer.
+        let third = [(a, snapshot(11, Step::Verifying))];
+        assert_eq!(secs(idle.sample(&third, at(92))), [0]);
+        // `b` ended, so a later attempt of the same job starts fresh.
+        assert_eq!(secs(idle.sample(&second, at(94))), [0, 0]);
     }
 
     #[test]
