@@ -1074,7 +1074,11 @@ where
         match inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(data))) => Poll::Ready(Some(Ok(data))),
             Poll::Ready(Some(Err(error))) => {
-                tracing::warn!(reason = %error, "webdav read failed mid-stream");
+                if infinidysk_vfs::Error::is_suspended_read(&error) {
+                    tracing::debug!(reason = %error, "webdav read refused mid-stream");
+                } else {
+                    tracing::warn!(reason = %error, "webdav read failed mid-stream");
+                }
                 this.inner = None;
                 this.wait = None;
                 Poll::Ready(Some(Err(error)))
@@ -1194,7 +1198,11 @@ async fn get(
         chunk = body::chunk(&mut reader, &mut remaining, fence.as_ref()) => match chunk {
             Ok(first) => first,
             Err(error) => {
-                tracing::warn!(reason = %error, "webdav read failed before the response started");
+                if infinidysk_vfs::Error::is_suspended_read(&error) {
+                    tracing::debug!(reason = %error, "webdav read refused");
+                } else {
+                    tracing::warn!(reason = %error, "webdav read failed before the response started");
+                }
                 return match infinidysk_vfs::Error::of_read(error) {
                     error @ infinidysk_vfs::Error::Hosted(_) => hosted_unavailable(&error),
                     _ => shutting_down_response(),

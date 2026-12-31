@@ -15,6 +15,12 @@ const POINTS: [Point; 8] = [
     Point::ReadBack,
 ];
 
+/// Whether how a job is handed off changes what a stop at `point` leaves behind.
+fn publishes(point: Point) -> bool {
+    use Point::{Committed, ReadBack, Reserved, Written};
+    matches!(point, Reserved | Written | Committed | ReadBack)
+}
+
 /// Whether a job of this service gets to `point`. Only an allowed download at Real-Debrid
 /// selects files.
 fn happens(rig: &Rig, point: Point, downloads: bool) -> bool {
@@ -133,10 +139,17 @@ async fn stop_and_go_on(rig: Rig, point: Point, strm: bool, downloads: bool) {
     rig.database.close().await;
 }
 
-async fn at_every_point(options: fn() -> Options, downloads: bool) {
+/// Every point once for each thing that changes what it leaves behind: the permission before
+/// the publication, the handoff from there on.
+async fn at_every_point(options: fn() -> Options) {
     let mut runs = JoinSet::new();
     for point in POINTS {
-        for strm in [false, true] {
+        for varied in [false, true] {
+            let (strm, downloads) = if publishes(point) {
+                (varied, true)
+            } else {
+                (false, varied)
+            };
             for rig in Rig::each(options).await {
                 if happens(&rig, point, downloads) {
                     runs.spawn(stop_and_go_on(rig, point, strm, downloads));
@@ -152,24 +165,13 @@ async fn at_every_point(options: fn() -> Options, downloads: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_torbox_download_survives_a_stop_at_every_point() {
-    at_every_point(Options::torbox, true).await;
+async fn a_torbox_job_survives_a_stop_at_every_point() {
+    at_every_point(Options::torbox).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_real_debrid_download_survives_a_stop_at_every_point() {
-    at_every_point(Options::real_debrid, true).await;
-}
-
-/// Without permission to download, a repeated add is harmless, so nobody has to look.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cached_torbox_torrent_survives_a_stop_at_every_point() {
-    at_every_point(Options::torbox, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_finished_real_debrid_item_survives_a_stop_at_every_point() {
-    at_every_point(Options::real_debrid, false).await;
+async fn a_real_debrid_job_survives_a_stop_at_every_point() {
+    at_every_point(Options::real_debrid).await;
 }
 
 /// The service did the work, and its answer never came. A second item would show here:

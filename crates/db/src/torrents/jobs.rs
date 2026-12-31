@@ -462,7 +462,7 @@ impl Db {
              remote_id = COALESCE($6, remote_id), name = COALESCE($7, name), \
              name_folded = COALESCE($8, name_folded), total_bytes = COALESCE($9, total_bytes), \
              done_bytes = COALESCE($10, done_bytes), \
-             progress_at = CASE WHEN $4 = 3 AND (state <> 3 OR $10 > done_bytes) THEN $5 \
+             progress_at = CASE WHEN state <> $4 OR $10 > done_bytes THEN $5 \
                  ELSE progress_at END \
              WHERE ",
             stamped!(),
@@ -548,10 +548,10 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Counts an attempt that did not get further and holds the job until `until`. An
-    /// unanswered remote change stays recorded. A job that ended takes it while
-    /// [`Db::unsettled_torrents`] can return it, and keeps the reason it ended for. `false`,
-    /// changing nothing, when the job moved on.
+    /// Counts an attempt that failed and holds the job until `until`. An unanswered remote
+    /// change stays recorded. A job that ended takes it while [`Db::unsettled_torrents`] can
+    /// return it, and keeps the reason it ended for. `false`, changing nothing, when the job
+    /// moved on.
     pub async fn delay_torrent(
         &self,
         stamp: &TorrentStamp,
@@ -559,10 +559,33 @@ impl Db {
         reason: &str,
         now: i64,
     ) -> Result<bool, Error> {
+        self.postpone_torrent(stamp, until, reason, 1, now).await
+    }
+
+    /// As [`Db::delay_torrent`] for a job that only waits: no attempt failed, so none is
+    /// counted.
+    pub async fn wait_torrent(
+        &self,
+        stamp: &TorrentStamp,
+        until: i64,
+        reason: &str,
+        now: i64,
+    ) -> Result<bool, Error> {
+        self.postpone_torrent(stamp, until, reason, 0, now).await
+    }
+
+    async fn postpone_torrent(
+        &self,
+        stamp: &TorrentStamp,
+        until: i64,
+        reason: &str,
+        failed: i32,
+        now: i64,
+    ) -> Result<bool, Error> {
         const DELAY: &str = concat!(
             "UPDATE torrent_jobs SET retry_at = $4, updated_at = $6, \
              last_error = CASE WHEN state < 6 THEN $5 ELSE last_error END, \
-             attempts = CASE WHEN attempts < 2147483647 THEN attempts + 1 ELSE attempts END WHERE ",
+             attempts = CASE WHEN attempts < 2147483647 THEN attempts + $7 ELSE attempts END WHERE ",
             stamped!(),
             " AND (state < 6 OR intent IS NOT NULL OR reserved_parent IS NOT NULL)"
         );
@@ -573,6 +596,7 @@ impl Db {
             .bind(until)
             .bind(reason)
             .bind(now)
+            .bind(failed)
             .execute(pool)
             .await?
             .rows_affected());
@@ -713,13 +737,13 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// Starts the clocks of all remote downloads anew, after all torrent work was held: that
-    /// time does not count as a download that stands still.
+    /// Starts the clocks of all remote work anew, after all torrent work was held: that time
+    /// does not count as a torrent that stands still.
     pub async fn restart_torrent_clocks(&self, now: i64) -> Result<(), Error> {
         on!(self, pool => {
             sqlx::query(
                 "UPDATE torrent_jobs SET progress_at = $1 \
-                 WHERE state < 6 AND state = 3 AND NOT paused",
+                 WHERE state < 6 AND state IN (2, 3) AND NOT paused",
             )
                 .bind(now)
                 .execute(pool)
@@ -766,9 +790,10 @@ impl Db {
         paused: bool,
         now: i64,
     ) -> Result<u64, Error> {
-        // The time spent paused does not count as a download that stands still.
+        // The time spent paused does not count as a torrent that stands still.
         const PAUSE: &str = "UPDATE torrent_jobs SET updated_at = $3, \
-             progress_at = CASE WHEN paused AND NOT $2 AND state = 3 THEN $3 ELSE progress_at END, \
+             progress_at = CASE WHEN paused AND NOT $2 AND state IN (2, 3) THEN $3 \
+                 ELSE progress_at END, \
              paused = $2 WHERE id = $1 AND state < 6";
         let mut changed = 0;
         on!(self, pool => {
