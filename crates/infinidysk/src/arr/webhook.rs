@@ -643,9 +643,10 @@ impl Discovery {
         Ok(())
     }
 
-    /// Follows a file that `arr` moved from `previous` to where `file` says. The path tells
-    /// which one it was, and an id that differs is from an earlier numbering. See
-    /// [`Discovery::apply`] for a record that only the id fits.
+    /// Follows a file that `arr` moved from `previous` to where `file` says. Without a record
+    /// that both fit, the link at the new path decides for those that one of them fits. If it
+    /// cannot be seen or read, a record at `previous` moves without its id, which is most
+    /// likely from an earlier numbering, and one that only the id fits stays as it is.
     async fn renamed(
         &self,
         arr: &Arr,
@@ -655,26 +656,40 @@ impl Discovery {
     ) -> Result<(), Failure> {
         let db = links.db;
         let there = OwnedFile::Path(previous.to_owned());
-        let mut moved = db.owners_named(arr.id, &there).await?;
-        if !moved.is_empty() {
-            let fits = |owner: &ArrOwner| file.id.is_none() || owner.file_id == file.id;
-            if moved.iter().any(|(owner, _)| fits(owner)) {
-                moved.retain(|(owner, _)| fits(owner));
-            }
-            for (owner, _) in &moved {
-                let id = owner.file_id.filter(|_| fits(owner));
+        let mut records = db.owners_named(arr.id, &there).await?;
+        let mut fitted = false;
+        for (owner, _) in &records {
+            if file.id.is_none() || owner.file_id == file.id {
                 let _writing = db.write_permit().await;
-                db.refit_owner(arr.id, owner, id, &file.path).await?;
+                db.refit_owner(arr.id, owner, owner.file_id, &file.path)
+                    .await?;
+                fitted = true;
             }
+        }
+        let Some(id) = file.id.filter(|_| !fitted) else {
+            return Ok(());
+        };
+        let by_id = db.owners_named(arr.id, &which(Some(id), previous)).await?;
+        records.extend(
+            by_id
+                .into_iter()
+                .filter(|(owner, _)| owner.path != previous),
+        );
+        if records.is_empty() {
             return Ok(());
         }
-        let Some(id) = file.id else { return Ok(()) };
-        for (owner, _) in db.owners_named(arr.id, &which(Some(id), previous)).await? {
+        let now = links.at(&file.path).await?;
+        for (owner, _) in records {
             let here = Pointer::Leads(owner.item);
-            if links.at(&file.path).await? == here {
+            if now == here {
                 let _writing = db.write_permit().await;
                 db.link_owner(arr.id, owner.item, id, &file.path, None)
                     .await?;
+            } else if owner.path == previous {
+                if matches!(now, Pointer::Unmapped | Pointer::Unreadable) {
+                    let _writing = db.write_permit().await;
+                    db.refit_owner(arr.id, &owner, None, &file.path).await?;
+                }
             } else if links.at(&owner.path).await? == here {
                 let _writing = db.write_permit().await;
                 db.refit_owner(arr.id, &owner, None, &owner.path).await?;

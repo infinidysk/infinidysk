@@ -1307,6 +1307,69 @@ async fn a_second_rename_never_loses_a_file() {
     }
 }
 
+/// A rename names the path of our record and another id. Either the Arr numbered the file anew, or
+/// it is another file and ours moved before, unseen. The link at the new path tells.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_of_another_file_takes_no_record_along() {
+    for torrents in [false, true] {
+        for what in ["another item", "a foreign file", "anew", "anew, unseen"] {
+            for rig in Rig::all(Profile::Sonarr).await {
+                let arr = &rig.arr;
+                rig.know(arr, true, torrents);
+                let library = rig.full_library(arr).await;
+                let disk = |name: &str| library.join(name);
+                let (ours, other) = (rig.usenet("ours", 1).await, rig.usenet("other", 1).await);
+                Rig::link(&library, "p.mkv", &ours, 1);
+                let dropped = "/mnt/completed-symlinks/tv/ours/1.mkv";
+                arr.import(&ours.download, dropped, 5, "/tv/p.mkv", &[1]);
+                assert!(rig.reconcile(arr).await);
+                assert_eq!(rig.owners(arr, &ours).await, [Some(5)]);
+
+                let mut seven = arr.lib().files[&5].clone();
+                if what.starts_with("anew") {
+                    arr.remove(5);
+                } else {
+                    // We hear nothing of this rename, nor of the import that follows.
+                    move_file(arr, disk, 5, "q.mkv");
+                    seven.media = vec![2];
+                    if what == "another item" {
+                        Rig::link(&library, "p.mkv", &other, 1);
+                    } else {
+                        std::fs::write(disk("p.mkv"), "").unwrap();
+                    }
+                }
+                arr.lib().files.insert(7, seven);
+                let event = move_file(arr, disk, 7, "n.mkv");
+                if what == "anew, unseen" {
+                    rig.unmap_library().await;
+                }
+                rig.deliver(arr, &event).await;
+                let row = rig.db.owners(arr.arr.id).await.unwrap();
+                let row = row.into_iter().find(|o| o.item == ours.files[0]).unwrap();
+                let case = format!("torrents {torrents}, {what}");
+                let now = match what {
+                    "anew" => (Some(7), "/tv/n.mkv"),
+                    "anew, unseen" => (None, "/tv/n.mkv"),
+                    _ => (Some(5), "/tv/p.mkv"),
+                };
+                assert_eq!((row.file_id, row.path.as_str()), now, "{case}");
+
+                if !what.starts_with("anew") {
+                    // The event can come before the file is gone here.
+                    let held = arr.lib().files[&7].clone();
+                    arr.remove(7);
+                    rig.deliver(arr, &deleted(arr, 7, &held, "manual")).await;
+                    assert!(rig.exists(&ours, 1).await, "{case}: in use");
+                    std::fs::remove_file(disk("n.mkv")).unwrap();
+                }
+                assert!(rig.reconcile(arr).await);
+                assert!(rig.exists(&ours, 1).await, "{case}: after the daily look");
+                rig.close().await;
+            }
+        }
+    }
+}
+
 /// A restored Arr gives a new import an id that we know another file by. Only the one an event is
 /// about goes, now or with the daily look.
 #[tokio::test(flavor = "multi_thread")]
