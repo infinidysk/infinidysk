@@ -227,9 +227,18 @@ async fn test(client: &Value, password: &str) -> bool {
 }
 
 async fn answer(State(fake): State<FakeArr>, method: Method, uri: Uri, body: Bytes) -> Response {
-    let Some(path) = uri.path().strip_prefix("/api/v3/") else {
+    let root = if fake.arr.profile == Profile::Lidarr {
+        "/api/v1/"
+    } else {
+        "/api/v3/"
+    };
+    let Some(path) = uri.path().strip_prefix(root) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let stuck = fake.lib().stuck.clone();
+    if let Some(mut stuck) = stuck {
+        while stuck.changed().await.is_ok() {}
+    }
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if method == Method::POST && path == "downloadclient/test" {
         fake.lib().changes.push(format!("{method} {path}"));
@@ -300,7 +309,7 @@ fn respond(
     };
     Some(match (method.as_str(), head) {
         ("GET", "system") => json!({
-            "appName": if movies { "Radarr" } else { "Sonarr" }, "version": "4.0.0",
+            "appName": format!("{:?}", fake.arr.profile), "version": "4.0.0",
         }),
         ("GET", "downloadclient") => match number {
             Some(id) => lib.clients.iter().find(|c| c["id"] == id)?.clone(),

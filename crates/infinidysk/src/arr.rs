@@ -202,8 +202,9 @@ impl DiscoveredClient {
 #[derive(Clone)]
 struct DiscoveredTorrents {
     name: String,
+    /// The categories it downloads into, each with the media the Arr imports from it. A route
+    /// that sends none has an empty one.
     categories: Vec<(String, &'static [Kind])>,
-    uncategorized: bool,
     adds_stopped: bool,
     /// The torrent client of the settings it signs in as, once the Arr's test of it reached
     /// us.
@@ -211,14 +212,23 @@ struct DiscoveredTorrents {
 }
 
 impl DiscoveredTorrents {
-    fn new(client: QbitClient, login: Option<Uuid>) -> Self {
+    fn new(client: QbitClient, login: Option<Uuid>, profile: Profile) -> Self {
+        let mut categories = client.categories;
+        if client.uncategorized {
+            categories.push((String::new(), profile.media()));
+        }
         Self {
             name: client.name,
-            categories: client.categories,
-            uncategorized: client.uncategorized,
+            categories,
             adds_stopped: client.adds_stopped,
             login,
         }
+    }
+
+    /// The categories it sends, for people to read.
+    fn named(&self) -> Vec<String> {
+        let names = self.categories.iter().map(|(name, _)| name);
+        names.filter(|name| !name.is_empty()).cloned().collect()
     }
 }
 
@@ -589,7 +599,7 @@ impl Discovery {
                     arr: k.arr.id,
                     name: k.arr.name.clone(),
                     client: c.name.clone(),
-                    categories: c.categories.iter().map(|(c, _)| c.clone()).collect(),
+                    categories: c.named(),
                     adds_stopped: c.adds_stopped,
                 })
             })
@@ -626,7 +636,7 @@ impl Discovery {
                 let torrents = found
                     .torrents
                     .into_iter()
-                    .map(|(client, login)| DiscoveredTorrents::new(client, login))
+                    .map(|(client, login)| DiscoveredTorrents::new(client, login, arr.profile))
                     .collect();
                 (Some((Some(found.version), clients, torrents)), None)
             }
@@ -949,7 +959,7 @@ impl Discovery {
                     .iter()
                     .map(|c| ArrTorrentClientStatus {
                         name: c.name.clone(),
-                        categories: c.categories.iter().map(|(c, _)| c.clone()).collect(),
+                        categories: c.named(),
                         login: c.login,
                     })
                     .collect(),
@@ -997,9 +1007,8 @@ impl Discovery {
     pub(crate) fn torrent_folders(&self) -> HashSet<String> {
         let mut folders = HashSet::new();
         for client in self.lock().values().flat_map(|k| &k.torrents) {
-            let names = client.categories.iter().map(|(name, _)| name.as_str());
-            let none = client.uncategorized.then_some("");
-            folders.extend(names.chain(none).map(|c| qbit::folder(c).to_lowercase()));
+            let names = client.categories.iter().map(|(name, _)| name);
+            folders.extend(names.map(|name| qbit::folder(name).to_lowercase()));
         }
         folders
     }

@@ -289,6 +289,47 @@ async fn an_arr_with_a_torrent_client_gets_its_own_webhook_secret() {
     );
 }
 
+/// An app that names no category gets the default folder, with the media its Arr imports.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_without_a_category_uses_the_default_one() {
+    let rig = Rig::new().await;
+    let base = rig.listen().await;
+    let lidarr = FakeArr::start("music", Profile::Lidarr).await;
+    let login = client(1, None);
+    let id = lidarr.add_qbit(&base, &login.username, &login.password.0);
+    lidarr.edit(id, "tvCategory", json!(""));
+    rig.discovery
+        .discover(std::slice::from_ref(&lidarr.arr))
+        .await;
+    let known: Vec<Known> = rig.discovery.lock().values().cloned().collect();
+    let owners = torrent_owners(&known);
+    assert_eq!(owners.keys().collect::<Vec<_>>(), [""]);
+    assert_eq!(owners[""].0, BTreeSet::from([Kind::Audio]));
+    assert_eq!(
+        rig.discovery.torrent_folders(),
+        HashSet::from(["default".to_owned()])
+    );
+    let categories = rig.discovery.verified_categories(lidarr.arr.id);
+    assert_eq!(categories, ["default"]);
+    let view = serde_json::to_value(rig.qbit.view().await.unwrap()).unwrap();
+    assert_eq!(view[0]["arrs"][0]["categories"], json!([]));
+
+    // Its files are music, not the video a category without an Arr must have.
+    let sid = rig.session(1).await;
+    let album = Pack::single("Track 1.flac", 50_000);
+    rig.fake.hold(&album, Supply::Cached);
+    let none = [("category", "")];
+    assert_eq!(rig.add_file(&sid, album.torrent(), &none).await.body, "Ok.");
+    let job = async || rig.db.client_torrents(ONE).await.unwrap().remove(0);
+    while job().await.state.is_active() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let job = job().await;
+    assert_eq!(job.state, infinidysk_db::torrents::TorrentState::Completed);
+    let storage = job.storage.unwrap();
+    assert!(storage.contains("/default/"), "{storage}");
+}
+
 #[test]
 fn a_probe_counts_only_at_the_address_that_works() {
     let call = "/qbittorrent/infinidysk-probe-0123abcd/api/v2/auth/login";

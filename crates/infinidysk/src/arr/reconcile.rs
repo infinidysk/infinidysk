@@ -760,7 +760,7 @@ impl Discovery {
     }
 
     /// Lowercased categories of `instance`'s clients that are us.
-    fn verified_categories(&self, instance: Uuid) -> Vec<String> {
+    pub(super) fn verified_categories(&self, instance: Uuid) -> Vec<String> {
         self.lock().get(&instance).map_or_else(Vec::new, |k| {
             let sab = k
                 .clients

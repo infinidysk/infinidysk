@@ -104,7 +104,6 @@ impl Rig {
         let login = DiscoveredTorrents {
             name,
             categories,
-            uncategorized: false,
             adds_stopped: false,
             login: Some(LOGIN),
         };
