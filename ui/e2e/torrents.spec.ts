@@ -158,3 +158,83 @@ test("the Torrents tab leaves the seen marker of the Usenet tab alone", async ({
   expect(await marker()).toBe("1000");
   expect(history, "the Torrents tab reads no NZB history").toEqual([]);
 });
+
+test("an install without Usenet counts what comes from debrid, apart from providers", async ({ signedIn: page, simulator }) => {
+  const pack = await simulator.pack({ name: "played", files: [{ path: "played.mkv", size: 4_000_000 }] });
+  await connect(page);
+  const form = { account: ACCOUNT, magnet: pack.magnet };
+  await page.goto(MAIN.overview.path);
+  // Any page of the server can add it: the browser holds the session.
+  const outcome = await page.evaluate(async (fields) => {
+    const body = new FormData();
+    for (const [name, value] of Object.entries(fields)) body.append(name, value);
+    return (await (await fetch("/api/v1/torrents", { method: "POST", body })).json())[0].outcome;
+  }, form);
+  expect(outcome).toBe("added");
+  await expect.poll(async () => (await jobs(page, "finished"))[0]?.state).toBe("completed");
+  const [file] = (await api(page).get("/api/v1/files?kind=torrent_file")).json<Schemas["FilePage"]>().entries;
+  const { url } = (await api(page).post("/api/v1/links", { data: { path: file!.path } })).json<Schemas["LinkView"]>();
+  expect(await page.evaluate(async (link) => (await (await fetch(link)).arrayBuffer()).byteLength, url)).toBe(4_000_000);
+
+  await page.goto(MAIN.overview.path);
+  await settled(page);
+  const main = page.getByRole("main");
+  await expect(main.getByText(msg("overview.now.from_debrid"))).toBeVisible();
+  for (const usenet of ["overview.now.article_memory", "overview.totals.misses", "overview.activity.title"]) {
+    await expect(main.getByText(msg(usenet), { exact: true })).toHaveCount(0);
+  }
+  await expect(page.getByRole("heading", { name: msg("overview.start.title") })).toHaveCount(0);
+
+  await page.goto(MAIN.stats.path);
+  await settled(page);
+  const account = main.getByRole("table").filter({ hasText: msg("stats.debrid.received") }).getByRole("row", { name: /Main account/ });
+  await expect(account).toContainText("TorBox");
+  // At least the whole file came from the service.
+  const { usage } = (await api(page).get("/api/v1/debrid/accounts")).json<Schemas["DebridAccountView"][]>()[0]!;
+  expect(usage.fetched_bytes).toBeGreaterThanOrEqual(4_000_000);
+  expect(usage.served_bytes).toBeGreaterThanOrEqual(4_000_000);
+});
+
+test("running and finished torrents page as one list, which stays in view when it gets shorter", async ({ signedIn: page }) => {
+  await connect(page);
+  const job = (n: number, state: Schemas["TorrentState"]): Schemas["TorrentJobView"] => ({
+    id: `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`,
+    name: `job-${n}`,
+    category: "tv",
+    state,
+    paused: false,
+    refused: false,
+    attempts: 0,
+    added_by: "person",
+    downloads: false,
+    total_bytes: 1_000_000,
+    done_bytes: 0,
+    speed_bps: 0,
+    seeds: 0,
+    checked_files: 0,
+    files_to_check: 0,
+    created_at: Date.now() - n * 1000,
+  });
+  const running = Array.from({ length: 3 }, (_, n) => job(n + 1, "resolving"));
+  let finished = Array.from({ length: 48 }, (_, n) => job(n + 4, "completed"));
+  await page.route((url) => url.pathname === "/api/v1/torrents", (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const all = query.get("list") === "finished" ? finished : running;
+    const offset = Number(query.get("offset") ?? 0);
+    return route.fulfill({ json: { torrents: all.slice(offset, offset + Number(query.get("limit"))), total: all.length } });
+  });
+  await page.goto(PATH);
+  // The header row, then 3 running and 47 finished ones.
+  await expect(page.getByRole("row")).toHaveCount(51);
+  await page.getByRole("button", { name: msg("common.pager.next") }).click();
+  await expect(page.getByRole("row")).toHaveCount(2);
+  await expect(row(page, "job-51")).toBeVisible();
+  await expect(page.getByRole("button", { name: msg("common.pager.next") })).toBeDisabled();
+
+  finished = finished.slice(0, -1);
+  await page.route("/api/v1/torrents/delete", (route) => route.fulfill({ json: { removed: 1 } }));
+  await row(page, "job-51").getByRole("button", { name: msg("queue.action.remove") }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: msg("queue.action.remove") }).click();
+  await expect(page.getByRole("row")).toHaveCount(51);
+  await expect(row(page, "job-50")).toBeVisible();
+});

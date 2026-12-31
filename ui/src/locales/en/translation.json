@@ -461,6 +461,7 @@
       "description": "To let Sonarr and Radarr send torrents to this account, give each of them a login on the <settings_link>Download client</settings_link> page."
     },
     "next_try": "Next automatic try {{time}}",
+    "no_proxy": "The provider proxy is on, but it is for Usenet only. Debrid services see the IP address of this server.",
     "plan": {
       "cooldown": "The service starts no new downloads for now. That ends {{time}}.",
       "expired": "expired {{date}}",
@@ -1836,16 +1837,20 @@
       "empty": "Nothing is being read. Files opened through the mount or WebDAV show up here.",
       "fetch_errors": "Fetch errors",
       "fetch_errors_hint": "failed requests / min",
+      "from_debrid": "From debrid",
       "open_files": "Open files",
       "opened": "opened {{ago}}",
       "position": "Position",
       "rate": "Rate",
       "requests": "Requests / s",
+      "since_start": "since the last start",
       "source_articles_one": "{{count, number}} article, {{size}}",
       "source_articles_other": "{{count, number}} articles, {{size}}",
       "throughput": "Read throughput",
       "title": "Right now",
       "unknown_provider": "Unknown provider",
+      "waited": "Waited",
+      "waited_hint": "for debrid data, since the last start",
       "warm_one": "{{count, number}} warm",
       "warm_other": "{{count, number}} warm",
       "warm_about": "About warm connections",
@@ -2439,7 +2444,7 @@
       "stays_primary": "{{name}} stays in Primary."
     },
     "empty": {
-      "description": "Add a Usenet provider to start importing and streaming.",
+      "description": "Add a Usenet provider to import and stream from Usenet.",
       "title": "No providers yet"
     },
     "intro": "Providers on one level share the load; the next level only fetches articles the levels above it miss.",
@@ -3502,6 +3507,23 @@
       "uploaded_hint": "Acknowledged by the bucket",
       "waiting": "Waiting to upload"
     },
+    "debrid": {
+      "description": "Traffic since the last start or token change, apart from Usenet providers and the time window",
+      "file_requests_one": "{{count, number}} for files",
+      "file_requests_other": "{{count, number}} for files",
+      "received": "Received",
+      "served": "Sent to players",
+      "settings": "Debrid settings",
+      "title": "Debrid accounts",
+      "unused": "Unused",
+      "unused_about": "About unused data",
+      "unused_tip": "Read ahead and then not needed, for example after a seek. It counts toward the traffic of your account.",
+      "wait_count_one": "{{count, number}} time",
+      "wait_count_other": "{{count, number}} times",
+      "waits": "Waited",
+      "waits_about": "About waiting",
+      "waits_tip": "How long reads waited for data from the service in total, and how often. Many short waits are normal."
+    },
     "description": {
       "all": "Providers, workloads, rescues and reads, all time",
       "day": "Providers, workloads, rescues and reads, last 24 h",
@@ -3764,12 +3786,12 @@
       "unavailable_reason": "Unavailable: <reason>{{reason}}</reason>"
     },
     "support": {
-      "description": "A ZIP of recent logs, settings, provider and queue status to attach to a bug report. It is built when you download it and not kept on the server.",
+      "contents": "A ZIP of recent logs, settings, and the status of providers, debrid accounts and queues, to attach to a bug report. It is built when you download it and not kept on the server.",
       "download": "Download support pack",
       "no_traces": "No read traces are kept. Start one under Read traces on this page, reproduce the problem, then come back.",
       "note": "Note",
       "note_hint": "Optional. What went wrong and roughly when; saved as NOTE.txt in the pack.",
-      "privacy": "Passwords, API keys, provider usernames and public IP addresses are removed. File and release names, paths and host names stay, so share the pack only with people you trust.",
+      "privacy_note": "Passwords, API keys, debrid tokens, usernames of providers and torrent logins, and public IP addresses are removed. File and release names, paths and host names stay, so share the pack only with people you trust.",
       "traces": "Include read traces",
       "traces_kept_one": "{{count, number}} trace is kept. They show how playback read a file, segment by segment.",
       "traces_kept_other": "{{count, number}} traces are kept. They show how playback read a file, segment by segment."

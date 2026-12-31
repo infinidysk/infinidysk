@@ -30,6 +30,7 @@ import {
   PAGE,
   PageHeader,
   Pager,
+  pageWithin,
   Panel,
   ReleaseName,
   RowActions,
@@ -108,6 +109,11 @@ export function Torrents() {
   });
   const ended = filter === "active" ? [] : (finished.data?.torrents.slice(0, limit) ?? []);
   const total = before + (filter === "active" ? 0 : (finished.data?.total ?? 0));
+  // A list that got shorter shows its last page, not an empty one.
+  const settled = (!withRunning || (active.isSuccess && !active.isPlaceholderData)) && (filter === "active" || (finished.isSuccess && !finished.isPlaceholderData));
+  useEffect(() => {
+    if (settled) setOffset((current) => pageWithin(current, total));
+  }, [settled, total]);
   const paused = useQuery({ queryKey: [...TORRENTS, "paused"], queryFn: () => body(api.GET("/api/v1/torrents/paused")) });
 
   const setPaused = useMutation({

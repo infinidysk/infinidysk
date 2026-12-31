@@ -93,6 +93,12 @@ export function DebridAccounts({ title, description }: { title: string; descript
       )}
       {save.isError && editing === null && <Failure error={save.error} />}
       {status.isError && <Failure error={status.error} />}
+      {view.settings.network.provider_proxy.enabled && (
+        <Alert>
+          <TriangleAlert className="text-warning-text" />
+          <AlertDescription>{t("debrid.no_proxy")}</AlertDescription>
+        </Alert>
+      )}
       {accounts.length === 0 ? (
         <Empty title={t("debrid.empty.title")} action={!locked && addButton("outline")}>
           {t("debrid.empty.description")}

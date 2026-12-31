@@ -930,6 +930,8 @@ The optional API browser at `/api/v1/docs` is Scalar's own page, not part of thi
 - A torrent row names the app that sent it and the account under its name. **Refused** is `muted`, not a failure: the login was told to refuse, nothing was started and the Arr went on. **Failed** is `destructive`, because someone has to act. The reason stands under the name for both, since Sonarr and Radarr show none.
 - Adding torrents starts on the choice that downloads nothing. The dialog stays open with one line for each torrent unless all were added.
 - **Torrent files in Explorer** have the `Cloud` icon, their service and account, and no article, PAR2, NZB, encryption or disk cache controls. When the account serves nothing, an `Alert` above the facts says so and offers Reconnect or the Debrid page.
+- **An install with debrid accounts and no provider** (`useDebridOnly`) is complete. Overview drops what stays at zero there (connections, article memory, provider misses, the plot of provider downloads) and shows what came from debrid and how often a read waited. The Queue item in the sidebar opens the Torrents tab, and the live block leaves out Connections.
+- Stats shows debrid traffic in a card of its own, counted since the last start, so it never looks like part of the selected window.
 - Never merge the two sources into one number. Debrid traffic, requests and health stand apart from those of Usenet providers.
 
 ### PAR2 work

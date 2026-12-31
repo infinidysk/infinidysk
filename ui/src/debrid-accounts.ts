@@ -1,5 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { api, body } from "./api/client";
+import { usesTorrents } from "./debrid";
+import { useSettings } from "./settings";
 
 /** How many torrent jobs are not finished. */
 export function useActiveTorrents(): number {
@@ -19,4 +21,10 @@ export function useDebridAccounts(refetchInterval: number | false = 30_000) {
     queryFn: () => body(api.GET("/api/v1/debrid/accounts")),
     refetchInterval,
   });
+}
+
+/** Whether every file comes from a debrid account. False until the settings say so. */
+export function useDebridOnly(): boolean {
+  const settings = useSettings().data?.settings;
+  return !!settings && settings.providers.length === 0 && usesTorrents(settings);
 }

@@ -22,11 +22,14 @@
   const issue = (title) => ({ kind: "download", title, messages: ["Needs a manual import"] });
   // Not a download, so not counted as one.
   const partial = { kind: "partial_queue", read: 10000, total: 10001 };
-  const queueLink = () => document.querySelector('a[href="/queue"]');
+  const queueLink = () => document.querySelector('a[href^="/queue"]');
+  const sources = (providers, accounts) => ({ settings: { providers, debrid: { accounts }, torrents: { clients: [] } } });
 
   try {
     const { Nav } = await import("/src/layout.tsx");
     client.setQueryData(["queue"], [{ id: "a" }, { id: "b" }, { id: "c" }]);
+    client.setQueryData(["torrents", "count"], { torrents: [], total: 0 });
+    client.setQueryData(["settings"], sources([{ id: "p" }], []));
     client.setQueryData(["health", "summary"], []);
     client.setQueryData(["arr-status"], {
       instances: [
@@ -52,6 +55,18 @@
 
     await act(async () => client.setQueryData(["arr-status"], { instances: [], categories: [] }));
     check(queueLink().querySelectorAll("span.rounded-full").length === 0, "No issues must leave no counters");
+
+    // Running torrents count too, and without Usenet the link goes to their list.
+    await act(async () => client.setQueryData(["torrents", "count"], { torrents: [], total: 2 }));
+    check(queueLink().textContent.includes("2 in queue"), `Missing torrent count: ${queueLink().textContent}`);
+    for (const [providers, accounts, href] of [
+      [[{ id: "p" }], [{ id: "a" }], "/queue"],
+      [[], [{ id: "a" }], "/queue/torrents"],
+      [[], [], "/queue"],
+    ]) {
+      await act(async () => client.setQueryData(["settings"], sources(providers, accounts)));
+      check(queueLink().getAttribute("href") === href, `Wrong queue link: ${queueLink().getAttribute("href")}`);
+    }
 
     const { MaintenanceNow } = await import("/src/maintenance.tsx");
     document.getElementById("root").style.width = "208px";

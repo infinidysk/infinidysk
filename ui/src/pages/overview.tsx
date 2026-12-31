@@ -7,7 +7,7 @@ import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { serviceNames } from "../debrid";
-import { useDebridAccounts } from "../debrid-accounts";
+import { useDebridAccounts, useDebridOnly } from "../debrid-accounts";
 import { ago, bucketTime, bytes, clock, duration, fixed, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
 import type { MessageKey } from "../i18n";
 import { parseImportReport } from "../import-report";
@@ -606,6 +606,7 @@ export function Card({ title, description, action, children, sub }: { title: Rea
 
 // The 5-tile grid stretches its last tile so no row ends in an empty cell.
 const grids: Record<number, string> = {
+  2: "grid-cols-2",
   4: "grid-cols-2 sm:grid-cols-4",
   5: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 [&>:last-child]:col-span-2 lg:[&>:last-child]:col-span-1",
   6: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-6",
@@ -625,8 +626,11 @@ function TilesSkeleton({ n, tall, flush }: { n: number; tall?: boolean; flush?: 
   );
 }
 
+/** A label, its value, and an optional hint and sparkline. */
+type Tile = [ReactNode, ReactNode, ReactNode?, ReactNode?];
+
 /** `flush` drops the outer border for tiles inside a card, which is already raised. */
-export function Tiles({ tiles, flush }: { tiles: [ReactNode, ReactNode, ReactNode?, ReactNode?][]; flush?: boolean }) {
+export function Tiles({ tiles, flush }: { tiles: Tile[]; flush?: boolean }) {
   return (
     <dl className={cn("bg-border grid gap-px overflow-hidden", !flush && "rounded-lg border", grids[tiles.length])}>
       {tiles.map(([label, value, hint, spark], i) => (
@@ -643,6 +647,10 @@ export function Tiles({ tiles, flush }: { tiles: [ReactNode, ReactNode, ReactNod
 
 function Now({ live }: { live: Live }) {
   const { t } = useTranslation();
+  const accounts = useDebridAccounts().data ?? [];
+  const debridOnly = useDebridOnly();
+  const received = accounts.reduce((n, a) => n + a.usage.fetched_bytes, 0);
+  const waited = accounts.reduce((n, a) => n + a.usage.waited_ms, 0);
   const nearCap = live.article_cap > 0 && live.article_bytes >= live.article_cap * 0.9;
   // The same count as the sidebar's "Connections": busy ones, with the warm ones after them.
   const busy = live.providers.reduce((n, p) => n + p.active, 0);
@@ -658,7 +666,13 @@ function Now({ live }: { live: Live }) {
     >
       <Tiles
         flush
-        tiles={[
+        // Connections, articles and provider errors stay at zero without Usenet, so they say nothing there.
+        tiles={debridOnly ? [
+          [t("overview.now.open_files"), num(live.reads.length)],
+          [t("overview.now.throughput"), rate(live.read_bps), `${bytes(live.read_minute)} / min`],
+          [t("overview.now.from_debrid"), bytes(received), t("overview.now.since_start")],
+          [t("overview.now.waited"), seconds(waited), t("overview.now.waited_hint")],
+        ] : [
           [
             // It counts open files: a paused player keeps one open at 0 B/s.
             t("overview.now.open_files"),
@@ -713,7 +727,7 @@ function Now({ live }: { live: Live }) {
                   <div className="text-muted-foreground text-xs whitespace-normal wrap-anywhere">
                     {r.delivery === "fuse" ? "FUSE" : "WebDAV"} · <Client client={r.client} /> · {t("overview.now.opened", { ago: ago(r.opened_at) })}
                   </div>
-                  <Sources sources={r.sources} />
+                  {r.hosted ? <HostedSource hosted={r.hosted} accounts={accounts} /> : <Sources sources={r.sources} />}
                 </TableCell>
                 <TableCell className="hidden md:table-cell">
                   <div className="flex items-center gap-2">
@@ -737,6 +751,13 @@ function Now({ live }: { live: Live }) {
       )}
     </Card>
   );
+}
+
+/** Which debrid account serves a read. It serves all of it, so there is no share to tell. */
+function HostedSource({ hosted, accounts }: { hosted: Schemas["LiveHosted"]; accounts: Schemas["DebridAccountView"][] }) {
+  const service = hosted.service in serviceNames ? serviceNames[hosted.service as Schemas["DebridService"]] : hosted.service;
+  const name = accounts.find((a) => a.id === hosted.account)?.name;
+  return <div className="mt-0.5 text-xs">{name && name !== service ? `${name} (${service})` : service}</div>;
 }
 
 /** Which providers fetched a read's articles: share of articles and their current rate. */
@@ -764,6 +785,7 @@ const Windowed = memo(function Windowed({ history: h, span }: { history: History
   const { t } = useTranslation();
   const totals = h.totals;
   const p = h.points;
+  const debridOnly = useDebridOnly();
   const checks = totals.healthy + totals.unhealthy + totals.inconclusive;
   const imports = totals.imports + totals.import_failures;
   // Health checks and backup providers miss by design; playback misses are the ones a viewer feels.
@@ -774,9 +796,11 @@ const Windowed = memo(function Windowed({ history: h, span }: { history: History
   const ratio = (part: number, whole: number) => (whole > 0 ? part / whole : 0);
   return (
     <>
-      <Activity history={h} span={span} />
+      {/* It plots what providers delivered. */}
+      {!debridOnly && <Activity history={h} span={span} />}
       <Tiles
-        tiles={[
+        // After the first two, a tile counts articles, NZB imports or article checks.
+        tiles={([
           [
             t("overview.totals.reads"),
             num(totals.reads),
@@ -838,7 +862,7 @@ const Windowed = memo(function Windowed({ history: h, span }: { history: History
             t("overview.totals.cache_hint"),
             trend(p.map((x) => ratio(x.cache_hits, x.cache_hits + x.cache_misses)), "var(--color-primary)", { max: 1 }),
           ],
-        ]}
+        ] as Tile[]).slice(0, debridOnly ? 2 : undefined)}
       />
     </>
   );
