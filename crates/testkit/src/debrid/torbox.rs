@@ -56,7 +56,10 @@ const GROUPS_NOT_MODELLED: &[&str] = &[
 
 /// Documented `mylist` filters this simulation does not apply.
 const FILTERS_NOT_MODELLED: &[&str] = &[
+    "active",
     "airlocked",
+    "cached",
+    "download_state",
     "download_speed",
     "eta",
     "has_magnet",
@@ -648,39 +651,20 @@ fn list(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<Re
     }
     let fresh = flag("query", "bypass_cache", ask.param("bypass_cache"), false)?;
     let files = flag("query", "files", ask.param("files"), true)?;
-    let choice = |name| {
-        ask.param(name)
-            .map(|value| flag("query", name, Some(value), false))
-            .transpose()
-    };
-    let (active, cached) = (choice("active")?, choice("cached")?);
-    let states: Vec<String> = ask
-        .query
-        .iter()
-        .filter(|(key, _)| key == "download_state")
-        .map(|(_, value)| value.to_lowercase())
-        .collect();
     let offset = number(ask, "offset")?.unwrap_or(0);
     // Measured: 1000 is the most as well as the documented default.
     let limit = number(ask, "limit")?.unwrap_or(1000).min(1000);
 
     let (seen, items) = snapshot(account, "list", fresh, now, |account| account.listed(now));
-    // Measured: an account without torrents gets a 404. Documented: filters that match
-    // nothing give an empty list.
+    // Measured: an account without torrents gets a 404. A page past the end is empty.
     if items.is_empty() {
         return Ok(nothing("No torrents found for this user."));
     }
     let page: Vec<Value> = items
         .iter()
-        .map(|item| entry(api, account, item, seen, files))
-        .filter(|entry| {
-            let state = entry["download_state"].as_str().unwrap_or_default();
-            active.is_none_or(|wanted| entry["active"] == wanted)
-                && cached.is_none_or(|wanted| entry["cached"] == wanted)
-                && (states.is_empty() || states.contains(&state.to_lowercase()))
-        })
         .skip(usize::try_from(offset).unwrap_or(usize::MAX))
         .take(usize::try_from(limit).unwrap_or(1000))
+        .map(|item| entry(api, account, item, seen, files))
         .collect();
     account.page_served(now);
     Ok(success("Torrent list retrieved successfully.", page.into()))

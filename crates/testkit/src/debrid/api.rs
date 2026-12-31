@@ -25,11 +25,9 @@ use super::{Options, Service, content, real_debrid, torbox};
 
 /// Parameters the log keeps. Everything else could be a secret.
 const LOGGED: &[&str] = &[
-    "active",
     "add_only_if_cached",
     "allow_zip",
     "bypass_cache",
-    "cached",
     "file_id",
     "files",
     "filter",
