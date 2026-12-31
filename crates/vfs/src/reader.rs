@@ -861,6 +861,7 @@ impl crate::Vfs {
 }
 
 #[cfg(test)]
+#[allow(clippy::significant_drop_tightening)] // Readers stay open to the end of a test.
 mod tests {
     use std::process::Command;
     use std::time::Duration;

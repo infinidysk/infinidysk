@@ -333,6 +333,7 @@ impl Reports {
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             pending.scheduled = true;
+            drop(pending);
             runtime.spawn(write_soon(Arc::downgrade(self)));
         }
     }
@@ -348,14 +349,28 @@ impl Reports {
                 result = self.write_file(item, &reports).await;
             }
             if result.is_err() {
-                let mut pending = self.lock();
-                let slot = pending.files.entry(item).or_default();
-                for newer in std::mem::replace(slot, reports) {
-                    merge(slot, newer);
-                }
+                self.put_back(item, reports);
             }
         }
         result
+    }
+
+    /// Puts `older` before what has gathered meanwhile.
+    fn put_back(&self, item: ItemId, older: Vec<Report>) {
+        let mut pending = self.lock();
+        let slot = pending.files.entry(item).or_default();
+        let newer = std::mem::replace(slot, older);
+        for report in newer {
+            merge(slot, report);
+        }
+        drop(pending);
+    }
+
+    /// Whether nothing gathered while the last batch was written. The task ends then.
+    fn is_done(&self) -> bool {
+        let mut pending = self.lock();
+        pending.scheduled = !pending.files.is_empty();
+        !pending.scheduled
     }
 
     async fn write_file(
@@ -428,9 +443,7 @@ async fn write_soon(reports: Weak<Reports>) {
             tracing::warn!(reason = %error, "{UNSAVED}");
         }
         failing = result.is_err();
-        let mut pending = reports.lock();
-        if pending.files.is_empty() {
-            pending.scheduled = false;
+        if reports.is_done() {
             return;
         }
     }

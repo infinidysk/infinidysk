@@ -23,6 +23,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 infinidysk-testkit.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 
 [lints]

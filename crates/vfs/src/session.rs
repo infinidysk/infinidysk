@@ -919,6 +919,7 @@ impl AsyncSeek for Handle {
 }
 
 #[cfg(test)]
+#[allow(clippy::significant_drop_tightening)] // Readers stay open to the end of a test.
 mod tests {
     use std::io::Cursor;
 

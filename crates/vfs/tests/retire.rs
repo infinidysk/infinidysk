@@ -16,6 +16,7 @@ use infinidysk_vfs::{Delivery, Node, Origin, Vfs};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 #[tokio::test]
+#[allow(clippy::significant_drop_tightening)] // The reader ends with the function.
 async fn retirement_replaces_buffered_bytes_at_the_open_cursor() {
     let db = Db::connect("sqlite::memory:").await.unwrap();
     let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
