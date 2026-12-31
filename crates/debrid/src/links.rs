@@ -156,11 +156,14 @@ impl State {
         {
             return Ok(Source::Request(request, shared.clone()));
         }
-        if current.is_some_and(|link| !link.has_worked())
-            && slot.renewed.is_some_and(|at| fresh(at, RENEWAL_GAP))
+        let gap = slot
+            .renewed
+            .map(|at| RENEWAL_GAP.saturating_sub(at.elapsed()));
+        if let Some(gap) = gap.filter(|gap| !gap.is_zero())
+            && current.is_some_and(|link| !link.has_worked())
         {
             let error = Error::unavailable("the file host refused a new link too");
-            return Err(Fault::Link(error));
+            return Err(Fault::Gap(error, gap));
         }
         let renewal = current.is_some();
         let shared = urgency.shared();

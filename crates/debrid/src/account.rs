@@ -433,14 +433,17 @@ impl Inner {
     }
 
     /// Ends every reader before it returns. A reason we found out never replaces one that
-    /// is already there, such as the user's own switch.
+    /// is already there. The user's own switch stays until the account itself is gone.
     fn suspend(&self, why: Suspension, replace: bool) {
         {
             // Held to the end, so whoever suspends at the same moment waits for it too.
             let mut readers = self.standing.lock();
             let before = readers.suspension;
-            let over = matches!(before, Some(Suspension::Removed | Suspension::Replaced));
-            if over || before == Some(why) || (before.is_some() && !replace) {
+            let gone = |why| matches!(why, Suspension::Removed | Suspension::Replaced);
+            let stays = before.is_some_and(|before| {
+                gone(before) || (before == Suspension::Disabled && !gone(why))
+            });
+            if stays || before == Some(why) || (before.is_some() && !replace) {
                 return;
             }
             readers.suspension = Some(why);
@@ -694,7 +697,7 @@ impl Account {
     }
 
     /// Ends every open reader before it returns, and refuses everything until
-    /// [`Self::resume`].
+    /// [`Self::resume`]. An account that is disabled, removed or replaced stays so.
     pub fn suspend(&self, why: Suspension) {
         self.inner.suspend(why, true);
     }

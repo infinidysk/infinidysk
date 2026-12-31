@@ -15,6 +15,7 @@ use reqwest::header::{
     LAST_MODIFIED, LOCATION, RANGE, RETRY_AFTER,
 };
 use reqwest::{Client, ClientBuilder, Response, StatusCode, Url, redirect, retry};
+use tokio::time::error::Elapsed;
 use tokio::time::{Instant, timeout};
 use tracing::warn;
 
@@ -89,6 +90,8 @@ pub(crate) enum Fault {
     Link(Error),
     /// The same, but a link that is a moment old can say so and work a second later.
     Fresh(Error),
+    /// The host refused a new link too. After this time another one may be made.
+    Gap(Error, Duration),
     /// The host is closed, silent or crawls. The link may be good, and one to another host
     /// better.
     Host(Error),
@@ -102,6 +105,7 @@ impl fmt::Display for Fault {
         match self {
             Self::Link(error)
             | Self::Fresh(error)
+            | Self::Gap(error, _)
             | Self::Host(error)
             | Self::Final(error)
             | Self::Other(error) => error.fmt(f),
@@ -245,6 +249,21 @@ impl Hosts {
         Ok(())
     }
 
+    /// Why the host is closed to us, if that is what this answer to a request means. After a
+    /// `test` of a closed one everything but a response means that.
+    fn is_closed(&self, answer: &Answer, test: bool) -> Option<&'static str> {
+        match answer {
+            Ok(Ok(_)) => None,
+            // We went nowhere.
+            Ok(Err(e)) if is_local(e) => None,
+            Ok(Err(e)) if is_refused(e) => Some("connection refused"),
+            // A TorBox host that had enough is silent before it refuses connections.
+            Err(_) if self.torbox => Some("no answer"),
+            Ok(Err(e)) if self.torbox && e.is_connect() && e.is_timeout() => Some("no answer"),
+            _ => test.then_some("no answer"),
+        }
+    }
+
     /// Requests `range` of a file of `size` bytes once its host and the account have a place
     /// for `urgency`. The answer is checked in full, so the bytes of the returned body are
     /// those of `range`. `sent` is called for each request that goes out.
@@ -273,21 +292,14 @@ impl Hosts {
                 .header(ACCEPT_ENCODING, "identity");
             sent();
             let sent_at = jiff::Timestamp::now().as_millisecond();
-            let response = match timeout(STALL, request.send()).await {
-                // A TorBox host that had enough is silent before it refuses connections.
-                Err(_) if self.torbox => {
-                    return Err(HostLimit::turned_away(&mut turn, host, "no answer"));
-                }
-                Err(_) => return Err(Fault::Host(Error::Timeout)),
-                Ok(Err(e)) if is_refused(&e) => {
-                    return Err(HostLimit::turned_away(
-                        &mut turn,
-                        host,
-                        "connection refused",
-                    ));
-                }
-                Ok(Err(e)) => return Err(failure(&e, "the file host").into()),
+            let answer = timeout(STALL, request.send()).await;
+            if let Some(reason) = self.is_closed(&answer, turn.is_test()) {
+                return Err(HostLimit::turned_away(&mut turn, host, reason));
+            }
+            let response = match answer {
                 Ok(Ok(response)) => response,
+                Ok(Err(e)) => return Err(failure(&e, "the file host").into()),
+                Err(_) => return Err(Fault::Host(Error::Timeout)),
             };
             turn.answered();
             if !response.status().is_redirection() {
@@ -306,6 +318,9 @@ impl Hosts {
         Err(Fault::Link(Error::Malformed("too many redirects")))
     }
 }
+
+/// What came of a request, or that nothing did in time.
+type Answer = Result<Result<Response, reqwest::Error>, Elapsed>;
 
 const LOCAL: Error = Error::Malformed("a file link to a private or local address");
 
@@ -485,7 +500,7 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 /// The error for a request without a usable answer. Nothing of `error` is kept, as its
 /// text can hold the URL.
 pub(crate) fn failure(error: &reqwest::Error, who: &str) -> Error {
-    if has_cause(error, <dyn std::error::Error>::is::<Refused>) {
+    if is_local(error) {
         LOCAL
     } else if error.is_timeout() {
         Error::Timeout
@@ -496,6 +511,10 @@ pub(crate) fn failure(error: &reqwest::Error, who: &str) -> Error {
     } else {
         Error::unavailable(format!("the connection to {who} broke"))
     }
+}
+
+fn is_local(error: &reqwest::Error) -> bool {
+    has_cause(error, <dyn std::error::Error>::is::<Refused>)
 }
 
 /// The [`Guard`] refused an address.
