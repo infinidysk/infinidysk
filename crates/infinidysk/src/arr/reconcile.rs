@@ -538,6 +538,11 @@ impl Discovery {
             return Ok(Adoption::default());
         }
         let db = self.queue.db();
+        // A migrated instance can reuse the old ID and path. Verify a pending
+        // move even in that case before accepting it as a HolyArrs import.
+        let confirmed = |o: &ArrOwner, file: &File| {
+            o.file_id == file.id && o.path == file.path && (revision.is_none() || !o.remap_pending)
+        };
         // Verify changed IDs outside the publication lock. Re-read the
         // same pointers below so a repointed path cannot inherit an old ID.
         let mut verified = HashMap::new();
@@ -554,9 +559,7 @@ impl Discovery {
                 .collect();
             for (i, id) in links {
                 let file = &files[i];
-                if !existing
-                    .get(&id)
-                    .is_some_and(|o| o.file_id == file.id && o.path == file.path)
+                if !existing.get(&id).is_some_and(|o| confirmed(o, file))
                     && let Some(file_id) = file.id
                     && inventory::holy_current(&self.http, arr, file_id, &file.path)
                         .await
@@ -607,11 +610,10 @@ impl Discovery {
         let mut recorded = 0;
         for (i, id) in linked {
             let file = &files[i];
-            let unchanged = current
-                .get(&id)
-                .is_some_and(|o| o.file_id == file.id && o.path == file.path);
+            let unchanged = current.get(&id).is_some_and(|o| confirmed(o, file));
             // A stale listing must not mask a second, valid link to this item.
-            if revision.is_some() && !unchanged && verified.get(&i) != Some(&id) {
+            let verified_link = verified.get(&i) == Some(&id);
+            if revision.is_some() && !unchanged && !verified_link {
                 unreadable += 1;
                 continue;
             }
@@ -641,7 +643,7 @@ impl Discovery {
                 tracing::warn!(arr = %arr.name, reason = "the category is not in the verified SAB clients", "found a HolyArrs link outside the configured categories");
             }
             if db
-                .record_link_owner(arr.id, &item, file.id, &file.path, job)
+                .record_link_owner(arr.id, &item, file.id, &file.path, job, verified_link)
                 .await
                 .map_err(|e| e.to_string())?
             {

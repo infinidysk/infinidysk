@@ -24,7 +24,7 @@ pub(super) async fn shared_link(db: &Db) {
     let path = "/library/a.strm";
     // Inventory finds the link without a download id. It cannot take over the job.
     assert!(
-        !db.record_link_owner(b, &file, Some(2), path, None)
+        !db.record_link_owner(b, &file, Some(2), path, None, true)
             .await
             .expect("check conflicting link")
     );
@@ -55,13 +55,13 @@ pub(super) async fn shared_link(db: &Db) {
 
     // Only a verified replacement may clear the hold at this path.
     assert!(
-        !db.record_link_owner(b, &other, None, path, Some(JobId::new()))
+        !db.record_link_owner(b, &other, None, path, Some(JobId::new()), false)
             .await
             .expect("check wrong job")
     );
     assert!(!db.delete_unowned(file.id).await.expect("try deletion"));
     assert!(
-        db.record_link_owner(b, &other, None, path, Some(job))
+        db.record_link_owner(b, &other, None, path, Some(job), false)
             .await
             .expect("record replacement")
     );
@@ -74,6 +74,20 @@ pub(super) async fn shared_link(db: &Db) {
         db.owner_jobs(other.id).await.expect("owner jobs"),
         [(b, job)]
     );
+    db.move_owner(b, other.id, None, path, path, true)
+        .await
+        .expect("mark a pending move");
+    for confirmed in [false, true] {
+        assert!(
+            db.record_link_owner(b, &other, Some(3), path, None, confirmed)
+                .await
+                .expect("adopt linked file")
+        );
+        assert_eq!(
+            db.item_remap_pending(other.id).await.expect("pending move"),
+            !confirmed
+        );
+    }
     let owner = db
         .owners(b)
         .await

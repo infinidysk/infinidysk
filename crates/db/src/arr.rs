@@ -344,6 +344,8 @@ impl Db {
     /// Record a library pointer and retire only the previous claim at that path.
     /// A webhook must name the job stamped on the target's download folder.
     /// A repeated delivery without a file id keeps the id learned from inventory.
+    /// Set `confirmed` only after checking the current id and path with the Arr.
+    /// This settles a pending move after migration in the same transaction.
     /// A verified link blocked by another instance protects the file from deletion
     /// without granting ownership or reporting a successful adoption.
     pub async fn record_link_owner(
@@ -353,6 +355,7 @@ impl Db {
         file_id: Option<i64>,
         path: &str,
         expected: Option<JobId>,
+        confirmed: bool,
     ) -> Result<bool, Error> {
         if item.kind == infinidysk_core::ItemKind::Directory || !item.path.starts_with("/content/")
         {
@@ -372,7 +375,8 @@ impl Db {
                      file_id = CASE WHEN arr_owners.path = excluded.path
                                     THEN COALESCE(excluded.file_id, arr_owners.file_id)
                                     ELSE excluded.file_id END,
-                     path = excluded.path, job_id = COALESCE(excluded.job_id, arr_owners.job_id)";
+                     path = excluded.path, job_id = COALESCE(excluded.job_id, arr_owners.job_id),
+                     remap_pending = arr_owners.remap_pending AND NOT $6";
         let recorded = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             // Serialize validation and publication with the subtree lock in unowned_delete.
@@ -398,6 +402,7 @@ impl Db {
             }
             let done = sqlx::query(sql)
                 .bind(instance).bind(item.id.0).bind(file_id).bind(path).bind(job)
+                .bind(confirmed && file_id.is_some())
                 .execute(&mut *tx).await?;
             if done.rows_affected() > 0 {
                 sqlx::query("DELETE FROM arr_link_holds WHERE instance_id = $1 AND path = $2")

@@ -274,18 +274,23 @@ impl Fixture {
     }
 
     /// Reserve the TV folder through a real discovery pass.
-    async fn holyarrs(&self) -> uuid::Uuid {
+    async fn holyarrs(&self) -> (uuid::Uuid, tokio::sync::watch::Sender<&'static str>) {
         use crate::config::{ArrInstance, ArrProfile, Secret};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/sonarr", listener.local_addr().unwrap());
         let root = self.tv.clone();
+        let (current, file) = tokio::sync::watch::channel("b.mkv");
         let api = Router::new().fallback(move |uri: axum::http::Uri| {
             let root = root.clone();
+            let file = *file.borrow();
             async move {
                 axum::Json(match uri.path() {
                     "/sonarr/api/v3/system/status" => serde_json::json!({
                         "appName":"Sonarr","version":"4.0","instanceName":"HolyArrs","packageAuthor":"HolyArrs"
                     }),
+                    "/sonarr/api/v3/series" => serde_json::json!([{"id":3}]),
+                    "/sonarr/api/v3/episodefile" => serde_json::json!([{"id":5,"path":root.join("a.mkv")}]),
+                    "/sonarr/api/v3/episodefile/5" => serde_json::json!({"id":5,"path":root.join(file)}),
                     "/sonarr/api/v3/rootfolder" => serde_json::json!([{"path":root,"accessible":true}]),
                     _ => serde_json::json!([]),
                 })
@@ -318,7 +323,7 @@ impl Fixture {
             () = discovery.run(rx) => panic!("discovery stopped"),
             result = tokio::time::timeout(LIMIT, ready.changed()) => result.unwrap().unwrap(),
         }
-        id
+        (id, current)
     }
 
     /// What an Arr does to grab a release: `mode=addfile`.
@@ -2411,12 +2416,9 @@ async fn refusing_sonarr(f: &Fixture, id: uuid::Uuid) {
     crate::arr::tests::enable_sonarr(&f.library.parts.discovery, &arr).await;
 }
 
-/// A failed reverse conversion keeps the earlier pending remap until the reverse move
-/// finishes, so rolling back the reverse move does not orphan the pending owner.
-#[tokio::test]
-async fn a_failed_reverse_move_preserves_the_earlier_pending_remap() {
-    let f = Fixture::new().await;
-    let (source, original) = seed_old_strm(&f).await;
+/// The link was published, but the original Arr still owed a rescan.
+async fn seed_pending_remap(f: &Fixture, instance: uuid::Uuid) -> Conversion {
+    let (source, original) = seed_old_strm(f).await;
     let item = super::parse_strm(&original).unwrap().item;
     std::fs::remove_file(&source).unwrap();
     let source = f.tv.join("a.strm");
@@ -2428,7 +2430,6 @@ async fn a_failed_reverse_move_preserves_the_earlier_pending_remap() {
     std::os::unix::fs::symlink(&written, &target).unwrap();
     let from = source.display().to_string();
     let to = target.display().to_string();
-    let instance = uuid::Uuid::now_v7();
     let owner = super::Owned {
         instance,
         file_id: Some(5),
@@ -2459,6 +2460,138 @@ async fn a_failed_reverse_move_preserves_the_earlier_pending_remap() {
         .await
         .unwrap();
     f.db.put_conversion(&row).await.unwrap();
+    row
+}
+
+#[tokio::test]
+async fn a_migrated_library_waits_only_on_its_own_moves_and_verifies_completed_links() {
+    let f = Fixture::new().await;
+    let (instance, current) = f.holyarrs().await;
+    let row = seed_pending_remap(&f, instance).await;
+    let unfinished = Conversion {
+        source: f.tv.join("pending.strm").display().to_string(),
+        target: f.tv.join("pending.mkv").display().to_string(),
+        state: INTENT,
+        owners: "[]".into(),
+        reason: None,
+        ..row.clone()
+    };
+    f.db.put_conversion(&unfinished).await.unwrap();
+    f.link(&f.movies.join("gone.mkv"));
+    f.library.start(Run::default()).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert_eq!(f.library.convert(&cancel).await, Next::Later);
+    assert_eq!(f.job().2, 1, "the unrelated library was walked");
+    assert!(f.db.conversions().await.unwrap().contains(&unfinished));
+    assert_eq!(f.db.remap_pending().await.unwrap(), 1);
+
+    // Even the same path and file ID need a verified permanent link after migration.
+    f.db.forget_conversion(&unfinished.source).await.unwrap();
+    assert_eq!(f.library.convert(&cancel).await, Next::Later);
+    assert_eq!(f.job().2, 1);
+    let arrs = crate::app::arr_instances(&f.library.settings().await.arr_instances);
+    let scan = || f.library.parts.discovery.reconcile(arrs.clone());
+    std::fs::remove_file(&row.target).unwrap();
+    let _ = scan().await;
+    assert_eq!(f.db.remap_pending().await.unwrap(), 1);
+    std::os::unix::fs::symlink(&row.written, &row.target).unwrap();
+    assert_eq!(scan().await, [instance], "the listing is stale");
+    assert_eq!(f.db.remap_pending().await.unwrap(), 1);
+    current.send("a.mkv").unwrap();
+    assert_eq!(scan().await, [] as [uuid::Uuid; 0]);
+    assert_eq!(f.db.remap_pending().await.unwrap(), 0);
+    assert_eq!(f.library.convert(&cancel).await, Next::Again);
+    assert_eq!(f.db.conversions().await.unwrap(), []);
+    assert!(Path::new(&row.target).is_symlink());
+}
+
+#[tokio::test]
+async fn a_nonconverting_peer_keeps_its_remap_while_sonarr_settles() {
+    use crate::config::{ArrInstance, ArrProfile, Secret};
+    let f = Fixture::new().await;
+    let first = uuid::Uuid::from_u128(1);
+    let second = uuid::Uuid::from_u128(2);
+    let mut row = seed_pending_remap(&f, first).await;
+    let mut owners: Vec<super::Owned> = serde_json::from_str(&row.owners).unwrap();
+    owners.push(super::Owned {
+        instance: second,
+        details: serde_json::Value::Null,
+        monitor: Vec::new(),
+        ..owners[0].clone()
+    });
+    row.owners = serde_json::to_string(&owners).unwrap();
+    f.db.record_owner(second, row.item, Some(5), &row.source, None)
+        .await
+        .unwrap();
+    f.db.move_owner(second, row.item, Some(5), &row.source, &row.target, true)
+        .await
+        .unwrap();
+    f.db.put_conversion(&row).await.unwrap();
+    let mut settings = f.library.settings().await;
+    settings.arr_instances.push(ArrInstance {
+        id: first,
+        name: "music".into(),
+        profile: ArrProfile::Lidarr,
+        url: "http://127.0.0.1:9".into(),
+        api_key: Secret("placeholder-music".into()),
+        enabled: true,
+    });
+    f.library
+        .parts
+        .config
+        .write()
+        .await
+        .save(settings)
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let arr = infinidysk_arr::Arr {
+        id: second,
+        name: "series".into(),
+        profile: infinidysk_arr::Profile::Sonarr,
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        api_key: "placeholder-series".into(),
+    };
+    let path = row.target;
+    let api = Router::new().fallback(move |uri: axum::http::Uri| {
+        let path = path.clone();
+        async move {
+            axum::Json(match uri.path() {
+                "/api" => serde_json::json!({"current":"v3","deprecated":[]}),
+                "/api/v3/command" => serde_json::json!({"id":7}),
+                "/api/v3/command/7" => serde_json::json!({"status":"completed"}),
+                "/api/v3/episodefile" => serde_json::json!([{"id":6,"path":path}]),
+                _ => panic!("unexpected request to {uri}"),
+            })
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, api).await });
+    crate::arr::tests::enable_sonarr(&f.library.parts.discovery, &arr).await;
+    f.library.start(Run::default()).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert_eq!(f.library.convert(&cancel).await, Next::Later);
+    assert_eq!(
+        f.job().1.as_deref(),
+        Some("music cannot rescan this library")
+    );
+    assert_eq!(f.db.remap_pending().await.unwrap(), 1);
+    assert_eq!(f.db.owner_file(second, row.item).await.unwrap(), Some(6));
+    let saved = f.db.conversions().await.unwrap();
+    let owners: Vec<super::Owned> = serde_json::from_str(&saved[0].owners).unwrap();
+    assert!(!owners[0].settled);
+    assert!(owners[1].settled);
+}
+
+/// A failed reverse conversion keeps the earlier pending remap until the reverse move
+/// finishes, so rolling back the reverse move does not orphan the pending owner.
+#[tokio::test]
+async fn a_failed_reverse_move_preserves_the_earlier_pending_remap() {
+    let f = Fixture::new().await;
+    let instance = uuid::Uuid::now_v7();
+    let row = seed_pending_remap(&f, instance).await;
+    let item = row.item;
+    let (from, to) = (row.source.clone(), row.target.clone());
+    let (source, target) = (PathBuf::from(&from), PathBuf::from(&to));
     let mut settings = f.library.settings().await;
     settings.imports.strategy = super::ImportStrategy::Strm;
     f.library

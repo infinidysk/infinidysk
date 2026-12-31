@@ -269,9 +269,13 @@ struct Owned {
 }
 
 impl Owned {
-    fn at_target(&self, current: &[(Uuid, infinidysk_db::ArrOwner)]) -> bool {
-        current.iter().any(|(id, file)| {
-            *id == self.instance && file.path == self.to && file.file_id == self.file_id
+    fn at_target<'a>(
+        &self,
+        current: &'a [(Uuid, infinidysk_db::ArrOwner)],
+    ) -> Option<&'a infinidysk_db::ArrOwner> {
+        current.iter().find_map(|(id, file)| {
+            (*id == self.instance && file.path == self.to && file.file_id == self.file_id)
+                .then_some(file)
         })
     }
 }
@@ -2023,14 +2027,16 @@ impl Library {
             if cancel.is_cancelled() {
                 return Err(Stop::Cancelled);
             }
-            if pass
-                .reserved
-                .iter()
-                .any(|r| Path::new(&c.source).starts_with(r) || Path::new(&c.target).starts_with(r))
-            {
-                return Err(Stop::Wait(
-                    "a pending conversion overlaps a HolyArrs folder".into(),
-                ));
+            if pass.overlaps_reserved(&c) {
+                pass.block(&c);
+                // Never resume a move here. Completed moves can settle in remap.
+                if c.state != CONVERTED || serde_json::from_str::<Vec<Owned>>(&c.owners).is_err() {
+                    left = true;
+                    waiting.get_or_insert_with(|| {
+                        "a pending conversion overlaps a HolyArrs folder".into()
+                    });
+                }
+                continue;
             }
             if c.state == CONVERTED {
                 if let Ok(owned) = serde_json::from_str(&c.owners) {
@@ -2425,7 +2431,9 @@ impl Library {
             .collect();
         let mut rows: Vec<(Conversion, Vec<Owned>)> = all
             .into_iter()
-            .filter(|c| c.state == CONVERTED && (retry || c.reason.is_none()))
+            .filter(|c| {
+                c.state == CONVERTED && (retry || c.reason.is_none() || pass.overlaps_reserved(c))
+            })
             .filter_map(|c| {
                 // Never close an unreadable row as if all its owners had settled.
                 let owned = serde_json::from_str(&c.owners).ok()?;
@@ -2436,6 +2444,7 @@ impl Library {
             rows.iter().map(|(c, _)| c.reason.clone()).collect();
         let arrs = crate::app::arr_instances(&settings.arr_instances);
         let mut groups: BTreeMap<Uuid, BTreeMap<Media, Vec<usize>>> = BTreeMap::new();
+        let mut wait = None;
         for (i, (c, owned)) in rows.iter_mut().enumerate() {
             // A new import can supersede the journal before or after the move.
             let current = db
@@ -2446,11 +2455,26 @@ impl Library {
                 if owner_in_flight(&unfinished, c.item, o) {
                     continue;
                 }
-                if !o.at_target(&current) {
+                let Some(owner) = o.at_target(&current) else {
                     o.settled = true;
                     continue;
-                }
+                };
                 if let Some(media) = o.media {
+                    // HolyArrs cannot rescan a converted file. Reconciliation
+                    // clears the pending flag after verifying the permanent link.
+                    if pass.overlaps_reserved(c) {
+                        if owner.remap_pending {
+                            wait.get_or_insert_with(|| {
+                                Stop::Wait(
+                                    "waiting for HolyArrs to confirm a converted library link"
+                                        .into(),
+                                )
+                            });
+                        } else {
+                            o.settled = true;
+                        }
+                        continue;
+                    }
                     // Exclude unmapped files before requesting a rescan. Removed
                     // Arr instances still need their pending flags cleared below.
                     let path = Path::new(&c.target);
@@ -2483,7 +2507,6 @@ impl Library {
             p.rescans_total = total as u64;
             p.rescans_done = 0;
         });
-        let mut wait = None;
         for (instance, medias) in groups {
             let Some(arr) = arrs.iter().find(|a| a.id == instance) else {
                 // The Arr is gone; nothing will remap its files.
@@ -2501,10 +2524,10 @@ impl Library {
                 continue;
             };
             if !arr_library::converts(arr) || !self.parts.discovery.eligible(arr) {
-                return Err(Stop::Wait(format!(
-                    "{} cannot rescan this library",
-                    arr.name
-                )));
+                wait.get_or_insert_with(|| {
+                    Stop::Wait(format!("{} cannot rescan this library", arr.name))
+                });
+                continue;
             }
             for (media, list) in medias {
                 if cancel.is_cancelled() {
@@ -2643,7 +2666,7 @@ impl Library {
                 .enumerate()
                 .filter(|(_, o)| o.instance == arr.id && o.media == Some(media) && !o.settled)
             {
-                if !o.at_target(&current) {
+                if o.at_target(&current).is_none() {
                     o.settled = true;
                     continue;
                 }
@@ -2729,7 +2752,7 @@ impl Library {
                 .item_owners(c.item)
                 .await
                 .map_err(|e| Stop::Wait(e.to_string()))?;
-            if o.at_target(&current) {
+            if o.at_target(&current).is_some() {
                 c.reason = Some(format!(
                     "{} gave {} a file ID another file already has",
                     arr.name, o.to
@@ -4147,6 +4170,12 @@ impl Pass {
             blocked: HashSet::new(),
             reserved: Vec::new(),
         }
+    }
+
+    fn overlaps_reserved(&self, c: &Conversion) -> bool {
+        self.reserved.iter().any(|root| {
+            Path::new(&c.source).starts_with(root) || Path::new(&c.target).starts_with(root)
+        })
     }
 
     fn block(&mut self, c: &Conversion) {
