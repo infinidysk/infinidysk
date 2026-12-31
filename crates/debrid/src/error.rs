@@ -47,6 +47,10 @@ pub enum Error {
     /// An answer that does not follow the service's documentation. Proves nothing.
     #[error("the debrid service sent an unexpected answer: {0}")]
     Malformed(&'static str),
+    /// The same while a reader asked for a link. It says nothing about the file, whoever else
+    /// is served.
+    #[error("the debrid service sent an unexpected answer")]
+    NoLink,
     /// The account is suspended, so nothing is requested or served.
     #[error("{0}")]
     Suspended(Suspension),
@@ -77,7 +81,7 @@ impl Error {
             Self::Changed => "changed",
             Self::Unavailable(_) => "unavailable",
             Self::Timeout => "timeout",
-            Self::Malformed(_) => "malformed",
+            Self::Malformed(_) | Self::NoLink => "malformed",
             Self::Suspended(_) => "suspended",
         }
     }
@@ -87,7 +91,11 @@ impl Error {
     pub const fn is_transient(&self) -> bool {
         matches!(
             self,
-            Self::Throttled { .. } | Self::Busy | Self::Unavailable(_) | Self::Timeout
+            Self::Throttled { .. }
+                | Self::Busy
+                | Self::Unavailable(_)
+                | Self::Timeout
+                | Self::NoLink
         )
     }
 }

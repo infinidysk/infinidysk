@@ -264,19 +264,15 @@ async fn request(
     urgency: Urgency,
 ) -> Issued {
     let issued = async {
-        let url = match account.new_link(&urgency, &file).await {
-            // A broken answer of the service says nothing about the file.
-            Err(Fault::Other(Error::Malformed(_))) => {
-                return Err(
-                    Error::unavailable("the debrid service sent an unexpected answer").into(),
-                );
-            }
-            url => url?,
-        };
+        let url = account.new_link(&urgency, &file).await?;
         account.hosts.check(&url)?;
         Ok(url)
     }
-    .await;
+    .await
+    .map_err(|fault| match fault {
+        Fault::Other(Error::Malformed(_)) => Error::NoLink.into(),
+        fault => fault,
+    });
     account.links.lock().store(&file, issued, renewal)
 }
 
