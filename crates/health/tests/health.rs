@@ -997,19 +997,20 @@ async fn missing_article_is_replaced_through_sonarr() {
     );
 
     // Held for a replacement that is not proved, the file waits and nothing is recorded.
-    let hold = infinidysk_db::ReplacementHold {
-        id: uuid::Uuid::now_v7(),
-        instance: uuid::Uuid::now_v7(),
+    let owner = infinidysk_db::ArrOwner {
         item: item.id,
         file_id: None,
         path: String::new(),
-        job: None,
-        kind: "episode".to_owned(),
-        media: vec![5],
-        reason: "test".to_owned(),
-        created_at: 0,
+        remap_pending: false,
     };
-    assert!(db.hold_for_replacement(&hold).await.unwrap());
+    let why = infinidysk_db::Superseded {
+        kind: "episode",
+        media: &[5],
+        reason: infinidysk_db::HELD_BY_REPAIR,
+        at: 0,
+    };
+    let hold = db.hold_before(uuid::Uuid::now_v7(), &owner, None, &why);
+    let hold = hold.await.unwrap().unwrap();
     let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
     status.next_check = Some(0);
     db.set_health(item.id, &status, Recheck::None)
@@ -5728,7 +5729,12 @@ async fn a_repair_waits_a_day_for_a_torrent_and_only_once() {
     let asked = rig.changes();
     assert_eq!(asked.len(), 3, "blocklist, delete and search: {asked:?}");
     assert_eq!(*rig.arr.held.lock().unwrap(), [true, true, true]);
-    let hold = rig.db.replacement_holds(None).await.unwrap().remove(0);
+    let hold = rig
+        .db
+        .replacement_holds(None, None)
+        .await
+        .unwrap()
+        .remove(0);
     assert_eq!((hold.item, hold.media.as_slice()), (rig.item.id, &[5][..]));
 
     // The Arr holds no other file yet, and has a torrent of ours queued.
@@ -5838,7 +5844,12 @@ async fn a_replaced_file_goes_only_when_nothing_holds_it() {
         .await
         .unwrap();
     assert_eq!(rig.look(true).await.state, HealthState::ActionNeeded);
-    let hold = rig.db.replacement_holds(None).await.unwrap().remove(0);
+    let hold = rig
+        .db
+        .replacement_holds(None, None)
+        .await
+        .unwrap()
+        .remove(0);
     assert!(rig.db.release_hold(hold.id).await.unwrap());
     let (_, mut status) = rig.db.health(rig.item.id).await.unwrap().unwrap();
     status.state = HealthState::Hidden;
@@ -5875,4 +5886,13 @@ async fn a_replaced_file_goes_only_when_nothing_holds_it() {
         [] as [&str; 0],
         "what the Arr has is not this file"
     );
+
+    // Another Arr that replaced it says nothing about the one that still has it.
+    let rig = TorrentRepair::new().await;
+    let other = uuid::Uuid::from_u128(5);
+    let owner = &rig.db.owners(uuid::Uuid::nil()).await.unwrap()[0];
+    let held = rig.db.hold_before(other, owner, None, &why).await;
+    assert!(held.unwrap().is_some());
+    assert_eq!(rig.repair().await.state, HealthState::Hidden);
+    assert_eq!(rig.changes().len(), 3);
 }

@@ -83,7 +83,7 @@ pub(super) async fn get_kept(
     let db = admin.vfs.db();
     // ponytail: reads every hold for one page. Few files wait at once; page in SQL if a
     // library ever keeps many thousands.
-    let mut holds = db.replacement_holds(q.item.map(ItemId)).await?;
+    let mut holds = db.replacement_holds(q.item.map(ItemId), None).await?;
     let before = now_ms() - DAY_MS;
     let overdue = holds.iter().filter(|h| h.created_at < before).count();
     if q.overdue {
@@ -125,8 +125,9 @@ fn reason(hold: &ReplacementHold) -> HoldReason {
     }
 }
 
-/// Stops keeping a file for one Arr. The file itself stays: from now on the cleanup jobs
-/// treat it like any other file. Not while a repair of it runs.
+/// Stops keeping a file for one Arr. After that it is like any other file its Arr let go: a
+/// Usenet file that no Arr has any more is deleted, a torrent file is left to the cleanup. Not
+/// while a repair of it runs.
 #[utoipa::path(delete, path = "/api/v1/health/kept/{id}", tag = "health",
     params(("id" = Uuid, Path)),
     responses((status = 204), (status = 404, body = ApiError),
@@ -140,7 +141,12 @@ pub(super) async fn delete_kept(
         tracing::info!(target: "infinidysk::admin", hold = %id, "a person ended the wait for a replacement");
         return Ok(StatusCode::NO_CONTENT);
     }
-    if !db.replacement_holds(None).await?.iter().any(|h| h.id == id) {
+    if !db
+        .replacement_holds(None, None)
+        .await?
+        .iter()
+        .any(|h| h.id == id)
+    {
         return Err(Fail::NotFound);
     }
     Err(Fail::Conflict(

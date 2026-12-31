@@ -2,7 +2,7 @@
 //! through us, accepting deliveries, and applying them to the items the Arrs own.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
@@ -10,6 +10,8 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use infinidysk_arr::inventory::LibraryFile;
 use infinidysk_arr::library as arr_library;
 use infinidysk_arr::webhook::{self, DeleteReason, Event, File, Hook, Media};
@@ -18,6 +20,7 @@ use infinidysk_core::{ItemId, JobId};
 use infinidysk_db::replacements::Download;
 use infinidysk_db::{Db, OwnedFile, now_ms};
 use tokio::sync::watch;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::protect::{self, Pointer};
@@ -35,6 +38,10 @@ const MAX_BODY: usize = 4_000_000;
 /// delete before it adds the new file records, and one reassignment often moves several
 /// files of the same series.
 const REASSIGN_SETTLE: Duration = Duration::from_secs(30);
+/// How long after an import that could not be confirmed the file is looked at again, at first
+/// and in the end. A library folder can show the new link late, or not be mounted.
+const PROVE_MIN: Duration = Duration::from_mins(1);
+const PROVE_MAX: Duration = Duration::from_hours(6);
 
 pub fn router(discovery: Arc<Discovery>) -> Router {
     Router::new()
@@ -52,15 +59,13 @@ async fn receive(
     headers: HeaderMap,
     body: Bytes,
 ) -> StatusCode {
-    let key = discovery
-        .config
-        .read()
-        .await
-        .settings()
-        .sab
-        .api_key
-        .0
-        .clone();
+    // By the settings: the Arr never sends an event again that comes before the first look
+    // at the Arrs has begun.
+    let store = discovery.config.read().await;
+    let key = store.settings().sab.api_key.0.clone();
+    let arrs = &store.settings().arr_instances;
+    let enabled = arrs.iter().any(|arr| arr.id == id && arr.enabled);
+    drop(store);
     let db = discovery.queue.db();
     let signed = |password: String| {
         let auth = infinidysk_webdav::Auth::Basic {
@@ -84,7 +89,7 @@ async fn receive(
             return StatusCode::SERVICE_UNAVAILABLE;
         }
     }
-    if !discovery.lock().contains_key(&id) {
+    if !enabled {
         return StatusCode::NOT_FOUND;
     }
     match webhook::parse(&body) {
@@ -224,111 +229,250 @@ impl Discovery {
             .map(String::as_str)
     }
 
-    /// Applies stored deliveries oldest first. Deliveries from instances no longer
-    /// enabled are dropped; transient failures retry with backoff, in order.
+    /// Applies stored deliveries, those of one instance oldest first. An instance whose
+    /// delivery could not be applied is tried again with backoff, by itself: one that is
+    /// offline holds up no other. Deliveries from instances no longer enabled are dropped.
     pub async fn apply_events(&self, instances: watch::Receiver<Vec<Arr>>) {
-        let db = self.queue.db().clone();
-        let mut retry = Duration::ZERO;
+        // What an event means depends on the clients of its Arr. Cannot fail: `self` holds
+        // the sender.
+        let _ = self.discovered.subscribe().wait_for(|d| *d).await;
+        let db = self.queue.db();
+        let mut busy = BTreeSet::new();
+        // Until when an instance waits after a failure, and how long that was.
+        let mut pauses: BTreeMap<Uuid, (Instant, Duration)> = BTreeMap::new();
+        let mut steps = FuturesUnordered::new();
         loop {
-            self.rebind_due(&db, &instances).await;
-            let next = match db.next_arr_event().await {
-                Ok(Some(next)) => next,
-                Ok(None) => {
-                    match self.next_rebind() {
-                        Some(at) => {
-                            tokio::select! {
-                                () = self.wake.notified() => {}
-                                () = tokio::time::sleep_until(at) => {}
-                            }
-                        }
-                        None => self.wake.notified().await,
-                    }
-                    continue;
-                }
+            let now = Instant::now();
+            let mut due = self.lookups();
+            let mut next = None;
+            match db.arr_event_instances().await {
+                Ok(instances) => due.extend(instances.into_iter().map(|id| (id, now))),
                 Err(error) => {
                     tracing::warn!(reason = %error, "reading Arr webhook deliveries failed");
-                    retry = (retry * 2).clamp(RETRY_MIN, RETRY_MAX);
-                    tokio::time::sleep(retry).await;
+                    next = Some(now + RETRY_MIN);
+                }
+            }
+            for (instance, at) in due {
+                if busy.contains(&instance) {
                     continue;
                 }
-            };
-            let (id, instance, body) = next;
-            let writing = db.write_permit().await;
-            let arr = instances
-                .borrow()
-                .iter()
-                .find(|a| a.id == instance)
-                .cloned();
-            let result = match &arr {
-                Some(arr) => self.apply(&db, arr, &body).await,
-                None => Err(Failure::Drop("the instance is not enabled".to_owned())),
-            };
-            let error = match result {
-                Ok(()) => None,
-                Err(Failure::Retry(reason)) => {
-                    tracing::warn!(reason, "applying an Arr webhook delivery failed; retrying");
-                    self.delivered(instance, Some(reason));
-                    drop(writing);
-                    retry = (retry * 2).clamp(RETRY_MIN, RETRY_MAX);
-                    tokio::time::sleep(retry).await;
+                let at = pauses
+                    .get(&instance)
+                    .map_or(at, |(until, _)| at.max(*until));
+                if at > now {
+                    next = Some(next.map_or(at, |next: Instant| next.min(at)));
                     continue;
                 }
-                Err(Failure::Drop(reason)) => {
-                    tracing::warn!(reason, "dropping an Arr webhook delivery");
-                    Some(reason)
+                busy.insert(instance);
+                let arr = instances
+                    .borrow()
+                    .iter()
+                    .find(|a| a.id == instance)
+                    .cloned();
+                steps.push(async move {
+                    let applied = self.step(db, instance, arr.as_ref()).await;
+                    (instance, applied)
+                });
+            }
+            tokio::select! {
+                Some((instance, applied)) = steps.next() => {
+                    busy.remove(&instance);
+                    let paused = pauses.remove(&instance);
+                    if !applied {
+                        let pause = paused.map_or(Duration::ZERO, |(_, pause)| pause * 2);
+                        let pause = pause.clamp(RETRY_MIN, RETRY_MAX);
+                        pauses.insert(instance, (Instant::now() + pause, pause));
+                    }
                 }
-            };
-            retry = Duration::ZERO;
-            self.delivered(instance, error);
-            if let Err(error) = db.drop_arr_event(id).await {
-                tracing::warn!(reason = %error, "removing an applied Arr webhook delivery failed");
+                () = self.wake.notified() => {}
+                () = tokio::time::sleep_until(next.unwrap_or(now)), if next.is_some() => {}
             }
         }
     }
 
-    /// When the next reassignment lookup is due.
-    fn next_rebind(&self) -> Option<tokio::time::Instant> {
-        self.rebinds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .min()
-            .copied()
+    /// Does the lookups that are due for `instance`, then applies its oldest delivery.
+    /// `false` when that has to be tried again.
+    pub(super) async fn step(&self, db: &Db, instance: Uuid, arr: Option<&Arr>) -> bool {
+        self.rebind_due(db, instance, arr).await;
+        self.prove_due(db, instance, arr).await;
+        let (id, body) = match db.next_arr_event(instance).await {
+            Ok(Some(next)) => next,
+            Ok(None) => return true,
+            Err(error) => {
+                tracing::warn!(reason = %error, "reading Arr webhook deliveries failed");
+                return false;
+            }
+        };
+        let result = match arr {
+            Some(arr) => self.apply(db, arr, &body).await,
+            None => Err(Failure::Drop("the instance is not enabled".to_owned())),
+        };
+        let error = match result {
+            Ok(()) => None,
+            Err(Failure::Retry(reason)) => {
+                tracing::warn!(reason, "applying an Arr webhook delivery failed; retrying");
+                self.delivered(instance, Some(reason));
+                return false;
+            }
+            Err(Failure::Drop(reason)) => {
+                tracing::warn!(reason, "dropping an Arr webhook delivery");
+                Some(reason)
+            }
+        };
+        self.delivered(instance, error);
+        let _writing = db.write_permit().await;
+        if let Err(error) = db.drop_arr_event(id).await {
+            tracing::warn!(reason = %error, "removing an applied Arr webhook delivery failed");
+            return false;
+        }
+        true
+    }
+
+    /// When the next lookup of each instance is due: the new ids of reassigned files, and
+    /// imports that could not be confirmed yet.
+    fn lookups(&self) -> BTreeMap<Uuid, Instant> {
+        let mut due = BTreeMap::new();
+        let mut add = |instance: Uuid, at: Instant| {
+            let first = due.entry(instance).or_insert(at);
+            *first = at.min(*first);
+        };
+        for ((instance, _), at) in locked(&self.rebinds).iter() {
+            add(*instance, *at);
+        }
+        for ((instance, _), look) in locked(&self.unproved).iter() {
+            add(*instance, look.at);
+        }
+        due
     }
 
     /// Gives the owners whose file id a reassignment cleared the id of the Arr's file now
-    /// at their path, for each lookup that is due. A lookup that fails is left to daily
-    /// reconciliation. The lookups of one instance share one read of its import history.
-    async fn rebind_due(&self, db: &Db, instances: &watch::Receiver<Vec<Arr>>) {
-        let now = tokio::time::Instant::now();
-        let mut due: BTreeMap<Uuid, Vec<arr_library::Media>> = BTreeMap::new();
-        for (instance, media) in self
-            .rebinds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extract_if(|_, at| *at <= now)
-            .map(|(key, _)| key)
-        {
-            due.entry(instance).or_default().push(media);
-        }
-        for (instance, media) in due {
-            let arr = instances
-                .borrow()
-                .iter()
-                .find(|a| a.id == instance)
-                .cloned();
-            let Some(arr) = arr else { continue };
-            match self.rebind(db, &arr, &media).await {
-                Ok(0) => {}
-                Ok(files) => {
-                    tracing::info!(arr = %arr.name, files, "followed reassigned files to their new ids");
-                }
-                Err(reason) => tracing::warn!(
-                    arr = %arr.name,
-                    reason,
-                    "could not look up the new ids of reassigned files; daily reconciliation follows them"
-                ),
+    /// at their path, for each lookup of `instance` that is due. A lookup that fails is left
+    /// to daily reconciliation. The lookups share one read of the import history.
+    async fn rebind_due(&self, db: &Db, instance: Uuid, arr: Option<&Arr>) {
+        let now = Instant::now();
+        let media: Vec<arr_library::Media> = locked(&self.rebinds)
+            .extract_if(|(of, _), at| *of == instance && *at <= now)
+            .map(|((_, media), _)| media)
+            .collect();
+        let Some(arr) = arr.filter(|_| !media.is_empty()) else {
+            return;
+        };
+        match self.rebind(db, arr, &media).await {
+            Ok(0) => {}
+            Ok(files) => {
+                tracing::info!(arr = %arr.name, files, "followed reassigned files to their new ids");
             }
+            Err(reason) => tracing::warn!(
+                arr = %arr.name,
+                reason,
+                "could not look up the new ids of reassigned files; daily reconciliation follows them"
+            ),
+        }
+    }
+
+    /// Looks again at hosted `item`, whose import by `arr` as `look.file` could not be
+    /// confirmed. A newer event about it takes the place of an earlier one.
+    pub(super) fn prove_later(&self, arr: &Arr, item: ItemId, look: Unproved) {
+        let known = locked(&self.unproved).insert((arr.id, item), look);
+        if known.is_none() {
+            tracing::warn!(
+                arr = %arr.name, item = %item,
+                reason = "the library file does not lead to it",
+                "could not confirm the import of a torrent file; looking again later"
+            );
+        }
+        self.wake.notify_one();
+    }
+
+    /// Whether [`Self::prove_later`] looks at `item` for Arr `arr` already.
+    pub(super) fn is_unproved(&self, arr: Uuid, item: ItemId) -> bool {
+        locked(&self.unproved).contains_key(&(arr, item))
+    }
+
+    /// Records the imports of `instance` that can be confirmed now, of those due for another
+    /// look. The others wait longer each time. An Arr that does not answer is asked once.
+    async fn prove_due(&self, db: &Db, instance: Uuid, arr: Option<&Arr>) {
+        let now = Instant::now();
+        let due: Vec<(ItemId, Unproved)> = locked(&self.unproved)
+            .extract_if(|(of, _), look| *of == instance && look.at <= now)
+            .map(|((_, item), look)| (item, look))
+            .collect();
+        let Some(arr) = arr else { return };
+        let mut answers = true;
+        for (item, mut look) in due {
+            let settled = if answers {
+                self.prove(db, arr, item, &mut look).await
+            } else {
+                Ok(false)
+            };
+            if let Err(reason) = &settled {
+                tracing::debug!(arr = %arr.name, item = %item, %reason, "could not look at a torrent file again");
+                answers = false;
+            }
+            if settled.is_ok_and(|settled| settled) {
+                continue;
+            }
+            look.pause = (look.pause * 2).min(PROVE_MAX);
+            look.at = Instant::now() + look.pause;
+            // Reconciliation can have found it meanwhile.
+            let mut unproved = locked(&self.unproved);
+            unproved.entry((instance, item)).or_insert(look);
+        }
+    }
+
+    /// Whether nothing is left to find out about the import `look` of `item`.
+    async fn prove(
+        &self,
+        db: &Db,
+        arr: &Arr,
+        item: ItemId,
+        look: &mut Unproved,
+    ) -> Result<bool, Failure> {
+        match self.proved(db, arr, look.job, item, &look.file).await? {
+            Proof::Current(id, path) => (look.file.id, look.file.path) = (Some(id), path),
+            Proof::Stale => return Ok(true),
+            Proof::Later => return Ok(false),
+        }
+        self.own(db, arr, item, look).await?;
+        if let Some(media) = &look.media {
+            self.settle_now(db, arr, media).await;
+        }
+        Ok(true)
+    }
+
+    /// Records `arr` as the owner of `item`, which it holds as `import.file`.
+    async fn own(
+        &self,
+        db: &Db,
+        arr: &Arr,
+        item: ItemId,
+        import: &Unproved,
+    ) -> Result<(), Failure> {
+        let file = &import.file;
+        let _writing = db.write_permit().await;
+        db.record_owner(arr.id, item, file.id, &file.path, Some(import.job))
+            .await?;
+        if let Some(media) = &import.media {
+            let download = Download {
+                id: &import.download,
+                job: import.torrent.then_some(import.job),
+            };
+            infinidysk_health::replacement_imported(
+                db, arr.id, media.kind, &media.ids, item, download,
+            )
+            .await
+            .map_err(|e| Failure::Retry(e.to_string()))?;
+        }
+        locked(&self.imported).push(file.path.clone());
+        Ok(())
+    }
+
+    /// Looks at the holds that an import for `media` can end. What is not proved now is
+    /// looked at again after every discovery.
+    async fn settle_now(&self, db: &Db, arr: &Arr, media: &Media) {
+        let settled = self.settle_holds(db, arr, Some(media), None).await;
+        if let Err(reason) = settled {
+            tracing::debug!(arr = %arr.name, %reason, "could not check what an import replaced");
         }
     }
 
@@ -413,9 +557,9 @@ impl Discovery {
                     replaced,
                     ..
                 } => {
-                    if let Ok(job) = Uuid::parse_str(&id) {
+                    if let Some(job) = downloads::job_of(db, arr.id, &id, None).await? {
                         let adoption = self
-                            .adopt_pointers(arr, &files, Some(JobId(job)), &replaced)
+                            .adopt_pointers(arr, &files, Some(job), &replaced)
                             .await
                             .map_err(Failure::Retry)?;
                         // ponytail: a scan finds only events its leagues list; persist the
@@ -459,12 +603,8 @@ impl Discovery {
                         .await?;
                 }
                 if protects && let Some(media) = &media {
-                    // The import counts whatever this finds. What is not proved now is looked
-                    // at again after every discovery.
-                    let settled = self.settle_holds(db, arr, Some(media), None).await;
-                    if let Err(Failure::Retry(reason) | Failure::Drop(reason)) = settled {
-                        tracing::debug!(arr = %arr.name, reason, "could not check what an import replaced");
-                    }
+                    // The import counts whatever this finds.
+                    self.settle_now(db, arr, media).await;
                 }
             }
             // The import that replaces it is still to come.
@@ -486,18 +626,13 @@ impl Discovery {
                 let mut cleared = false;
                 for file in &files {
                     if let Some(id) = file.id {
+                        let _writing = db.write_permit().await;
                         cleared |= db.clear_owner_file(arr.id, id).await?;
                     }
                 }
                 // Without a series or movie, daily reconciliation follows the new ids.
                 if let Some(media) = within.filter(|_| cleared) {
-                    self.rebinds
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(
-                            (arr.id, media),
-                            tokio::time::Instant::now() + REASSIGN_SETTLE,
-                        );
+                    locked(&self.rebinds).insert((arr.id, media), Instant::now() + REASSIGN_SETTLE);
                 }
             }
             Event::FolderDeleted(folder) => {
@@ -511,6 +646,7 @@ impl Discovery {
                 // An owner whose id a reassignment cleared moves without taking the id;
                 // the rebind lookup or daily reconciliation checks the import history first.
                 for (file, previous) in moves {
+                    let _writing = db.write_permit().await;
                     db.rename_owner(arr.id, file.id, &previous, &file.path)
                         .await?;
                 }
@@ -539,24 +675,20 @@ impl Discovery {
         };
         // The media ids belong to the whole delivery; with several files none can be
         // said to replace them all.
-        let media = media.filter(|_| files.len() == 1);
+        let media = media.filter(|_| files.len() == 1).cloned();
         let torrent = db.torrent_job(job).await?;
         let storage = match &torrent {
             Some(torrent) => torrent.storage.clone(),
             None => db.history_entry(job).await?.and_then(|h| h.storage),
         };
-        let job_id = job.to_string();
         let download = match &torrent {
-            Some(_) => Download {
-                id: download,
-                job: Some(job),
-            },
-            None => Download::from(&job_id),
+            Some(_) => download.to_owned(),
+            None => job.to_string(),
         };
         let mut history = None;
-        for mut file in files {
+        for file in files {
             if file.source.is_none() && history.is_none() {
-                history = Some(arr::imports(&self.http, arr, download.id).await?);
+                history = Some(arr::imports(&self.http, arr, &download).await?);
             }
             let dropped = file.source.as_deref().or_else(|| {
                 history
@@ -576,37 +708,34 @@ impl Discovery {
                 Some(id) => db.item(id).await?,
                 None => item_at(db, &format!("{dir}/{rel}")).await?,
             };
-            if let Some(item) = item {
-                if torrent.is_some() {
-                    match self.proved(db, arr, job, item.id, &file).await? {
-                        Proof::Current(id, path) => (file.id, file.path) = (Some(id), path),
-                        Proof::Stale => continue,
-                        Proof::Later => {
-                            self.request_reconcile(arr.id);
-                            continue;
-                        }
+            let Some(item) = item else { continue };
+            let mut import = Unproved {
+                torrent: torrent.is_some(),
+                media: media.clone(),
+                ..Unproved::new(job, download.clone(), file)
+            };
+            if torrent.is_some() {
+                let proof = self.proved(db, arr, job, item.id, &import.file).await?;
+                // Whatever an earlier event left open, this one is about the file now.
+                locked(&self.unproved).remove(&(arr.id, item.id));
+                match proof {
+                    Proof::Current(id, path) => {
+                        (import.file.id, import.file.path) = (Some(id), path);
+                    }
+                    Proof::Stale => continue,
+                    Proof::Later => {
+                        self.prove_later(arr, item.id, import);
+                        continue;
                     }
                 }
-                db.record_owner(arr.id, item.id, file.id, &file.path, Some(job))
-                    .await?;
-                if let Some(media) = media {
-                    infinidysk_health::replacement_imported(
-                        db, arr.id, media.kind, &media.ids, item.id, download,
-                    )
-                    .await
-                    .map_err(|e| Failure::Retry(e.to_string()))?;
-                }
-                self.imported
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(file.path);
             }
+            self.own(db, arr, item.id, &import).await?;
         }
         Ok(())
     }
 
-    /// Whether `arr` holds hosted `item` of `job` as `file` now, and the library entry, where
-    /// it can be seen from here, leads to it.
+    /// Whether `arr` holds hosted `item` of its `job` as `file` now, and the library entry,
+    /// where it can be seen from here, leads to it.
     pub(super) async fn proved(
         &self,
         db: &Db,
@@ -615,11 +744,14 @@ impl Discovery {
         item: ItemId,
         file: &File,
     ) -> Result<Proof, Failure> {
-        if db.torrent_file(item).await?.is_none_or(|f| f.job != job) {
+        let of_job = db.torrent_file(item).await?.is_some_and(|f| f.job == job);
+        let job = db.torrent_job(job).await?;
+        if !of_job || job.is_none_or(|job| job.arr_instance != Some(arr.id)) {
             return Ok(Proof::Stale);
         }
+        // Nothing to ask the Arr for. The daily look finds the file by its path.
         let Some(id) = file.id else {
-            return Ok(Proof::Later);
+            return Ok(Proof::Stale);
         };
         // An Arr whose files cannot be asked for one by one is taken at its word.
         let path = match protect::kind(arr) {
@@ -633,14 +765,7 @@ impl Discovery {
         Ok(match self.pointer(db, &settings, &path).await? {
             Pointer::Unmapped => Proof::Current(id, path),
             Pointer::Leads(there) if there == item => Proof::Current(id, path),
-            Pointer::Leads(_) | Pointer::Foreign | Pointer::Unreadable => {
-                tracing::warn!(
-                    arr = %arr.name, item = %item,
-                    reason = "the library file does not lead to it",
-                    "could not confirm the import of a torrent file; looking again later"
-                );
-                Proof::Later
-            }
+            Pointer::Leads(_) | Pointer::Foreign | Pointer::Unreadable => Proof::Later,
         })
     }
 }
@@ -651,12 +776,52 @@ pub(super) enum Proof {
     Current(i64, String),
     /// It no longer does, or the file is not of that job.
     Stale,
-    /// It cannot be told now. Daily reconciliation looks again, hourly while it fails.
+    /// It cannot be told now, see [`Discovery::prove_later`].
     Later,
+}
+
+/// An import that has to be confirmed before it counts.
+pub(super) struct Unproved {
+    job: JobId,
+    /// Whether that is a torrent job.
+    torrent: bool,
+    /// The id the Arr knows the job by.
+    download: String,
+    /// The library file as the Arr named it.
+    file: File,
+    /// What it is for, where the event was about this file alone.
+    media: Option<Media>,
+    /// When to look again, and how long the wait before that is.
+    at: Instant,
+    pause: Duration,
+}
+
+impl Unproved {
+    pub(super) fn new(job: JobId, download: String, file: File) -> Self {
+        Self {
+            job,
+            torrent: true,
+            download,
+            file,
+            media: None,
+            at: Instant::now() + PROVE_MIN,
+            pause: PROVE_MIN,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn due_now(&mut self) {
+        self.at = Instant::now();
+    }
+}
+
+fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Forgets `arr`'s files matching `which` and deletes the items nobody owns anymore.
 async fn release(db: &Db, arr: &Arr, which: OwnedFile) -> Result<(), Failure> {
+    let _writing = db.write_permit().await;
     for item in db.forget_owners(arr.id, &which).await? {
         if db.delete_unowned(item).await? {
             tracing::info!(arr = %arr.name, item = %item, "deleted a file its Arr deleted");

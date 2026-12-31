@@ -1,11 +1,11 @@
 //! What the checks of hosted files and their cleanup find.
 
-use super::{completed, fixtures, torrent};
+use super::{completed, fixtures, held, torrent};
 use infinidysk_core::{ByteRange, ItemId};
+use infinidysk_db::Db;
 use infinidysk_db::torrents::{
     AccessCheck, Attention, CheckResult, FailedRead, FaultKind, HOSTED_MISS_GAP_MS, HostedState,
 };
-use infinidysk_db::{Db, ReplacementHold};
 use uuid::Uuid;
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
@@ -313,19 +313,7 @@ async fn cleanup_sees_open_imports_of_detached_jobs_and_files_nothing_needs() {
             .expect("owner");
         let owner = &db.owners(arr).await.expect("query")[0];
         db.forget_owner(arr, owner).await.expect("forget");
-        let hold = ReplacementHold {
-            id: Uuid::now_v7(),
-            instance: arr,
-            item: b,
-            file_id: None,
-            path: "/tv/b".to_owned(),
-            job: None,
-            kind: "episode".to_owned(),
-            media: vec![1],
-            reason: "upgrade".to_owned(),
-            created_at: 1,
-        };
-        assert!(db.hold_for_replacement(&hold).await.expect("hold"));
+        let hold = held(db, arr, b, "/tv/b").await.expect("held");
         assert_eq!(settled().await, [(a, None)]);
         assert!(db.release_hold(hold.id).await.expect("release"));
         assert_eq!(settled().await, [(a, None), (b, None)]);

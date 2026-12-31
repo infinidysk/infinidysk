@@ -14,6 +14,8 @@ use infinidysk_arr::{Arr, Profile};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::config::{ArrInstance, ArrProfile, Secret};
+
 const MASK: &str = "********";
 
 /// A library file of the Arr.
@@ -40,6 +42,8 @@ pub(crate) struct Library {
     pub calls: usize,
     /// Answers 503 while set.
     pub down: bool,
+    /// Answers nothing until the sender goes.
+    pub stuck: Option<tokio::sync::watch::Receiver<()>>,
 }
 
 #[derive(Clone)]
@@ -68,6 +72,22 @@ impl FakeArr {
         let app = Router::new().fallback(answer).with_state(fake.clone());
         tokio::spawn(async move { axum::serve(listener, app).await });
         fake
+    }
+
+    /// It as an instance of the settings.
+    pub(crate) fn instance(&self) -> ArrInstance {
+        ArrInstance {
+            id: self.arr.id,
+            name: self.arr.name.clone(),
+            profile: match self.arr.profile {
+                Profile::Radarr => ArrProfile::Radarr,
+                Profile::Lidarr => ArrProfile::Lidarr,
+                _ => ArrProfile::Sonarr,
+            },
+            url: self.arr.url.clone(),
+            api_key: Secret(self.arr.api_key.clone()),
+            enabled: true,
+        }
     }
 
     pub(crate) fn lib(&self) -> MutexGuard<'_, Library> {

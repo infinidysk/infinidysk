@@ -2,14 +2,14 @@
 //! not.
 
 use super::{
-    Fixture, category, completed, created, exists, fixtures, job, nzb_download, published,
+    Fixture, category, completed, created, exists, fixtures, held, job, nzb_download, published,
     reserved, torrent,
 };
 use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::torrents::HandoffState;
 use infinidysk_db::{
     Change, Db, Error, FileQuery, Guarded, Handoff, HealthCheck, HealthResult, HealthState,
-    HealthStatus, Item, Recheck, Repair, ReplacementHold, UnownedDelete,
+    HealthStatus, Item, Recheck, Repair, UnownedDelete,
 };
 use uuid::Uuid;
 
@@ -420,21 +420,6 @@ async fn hosted_cleanup_takes_only_what_every_reference_let_go() {
     }
 }
 
-fn hold(item: ItemId, path: &str) -> ReplacementHold {
-    ReplacementHold {
-        id: Uuid::now_v7(),
-        instance: Uuid::now_v7(),
-        item,
-        file_id: Some(7),
-        path: path.to_owned(),
-        job: Some(JobId::new()),
-        kind: "episode".to_owned(),
-        media: vec![11, 12],
-        reason: "upgrade".to_owned(),
-        created_at: 5,
-    }
-}
-
 /// A hold keeps an NZB file as well, from every automatic delete and a client's, and from
 /// nothing a person does. Without one, everything goes as before.
 #[tokio::test]
@@ -442,15 +427,19 @@ async fn a_held_usenet_file_stays_until_its_replacement_is_proved() {
     for f in fixtures().await {
         let db = &f.db;
         let tv = category(db, "tv").await;
-        let (held_job, held) = nzb_download(db, &tv, "held").await;
+        let (held_job, kept) = nzb_download(db, &tv, "held").await;
         let (free_job, free) = nzb_download(db, &tv, "free").await;
-        let hold = hold(held[1].id, "/tv/a.mkv");
-        assert!(db.hold_for_replacement(&hold).await.expect("hold"));
+        let file = kept[1].id;
+        let hold = held(db, Uuid::now_v7(), file, "/tv/a.mkv").await;
+        let hold = hold.expect("held");
+        let holds = async |item, arr| db.replacement_holds(item, arr).await.expect("query");
         assert_eq!(
-            db.replacement_holds(Some(held[1].id)).await.expect("query"),
+            holds(Some(file), Some(hold.instance)).await,
             std::slice::from_ref(&hold)
         );
-        assert!(db.is_held(held[1].id).await.expect("query"));
+        assert_eq!(holds(Some(file), Some(Uuid::now_v7())).await, []);
+        assert_eq!(holds(Some(free[1].id), None).await, []);
+        assert!(db.is_held(file).await.expect("query"));
         db.delete_history(&[held_job.id, free_job.id])
             .await
             .expect("history");
@@ -460,8 +449,8 @@ async fn a_held_usenet_file_stays_until_its_replacement_is_proved() {
             outside.iter().map(|i| i.id).collect::<Vec<_>>(),
             [free[1].id]
         );
-        run_cleanups(db, &[held[1].id]).await;
-        for id in [held[0].id, held[1].id] {
+        run_cleanups(db, &[file]).await;
+        for id in [kept[0].id, file] {
             assert_eq!(
                 db.delete_unowned_exact(id, true, None)
                     .await
@@ -472,12 +461,11 @@ async fn a_held_usenet_file_stays_until_its_replacement_is_proved() {
         }
         assert!(!exists(db, free[1].id).await, "nothing kept the other one");
 
+        // A person ends the wait. Nothing else would ever delete a file no Arr has.
         assert!(db.release_hold(hold.id).await.expect("release"));
-        assert!(db.delete_unowned(held[1].id).await.expect("delete"));
-        assert!(
-            !db.hold_for_replacement(&hold).await.expect("hold"),
-            "it is gone"
-        );
+        assert!(!exists(db, file).await);
+        assert!(!db.release_hold(hold.id).await.expect("release"), "once");
+        assert_eq!(held(db, hold.instance, file, "/tv/a.mkv").await, None);
         f.close().await;
     }
 }
@@ -505,9 +493,8 @@ async fn health_deletes_a_broken_file_but_not_a_held_one() {
                 .expect("health");
             ids.push(item);
         }
-        db.hold_for_replacement(&hold(ids[0].id, "/tv/a.mkv"))
-            .await
-            .expect("hold");
+        let hold = held(db, Uuid::now_v7(), ids[0].id, "/tv/a.mkv").await;
+        assert!(hold.is_some());
         for (item, goes) in ids.iter().zip([false, true]) {
             let check = HealthCheck {
                 created_at: 1,

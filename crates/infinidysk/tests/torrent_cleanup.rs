@@ -15,7 +15,7 @@ use infinidysk_db::torrents::{
     HandoffState, NewTorrentJob, PublishedFile, Reserved, TorrentOrigin, TorrentOutput,
     TorrentStep, TorrentSubmission, TorrentWork,
 };
-use infinidysk_db::{Db, Item, ReplacementHold, now_ms};
+use infinidysk_db::{ArrOwner, Db, HELD_FOR_UPGRADE, Item, Superseded, now_ms};
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
 use tokio::net::TcpListener;
@@ -433,19 +433,20 @@ async fn only_what_nobody_needs_goes_and_only_with_the_whole_library_in_view() {
         install.owned(first, both, true).await;
         install.owned(second, both, true).await;
         install.owned(first, offered.files[0], false).await;
-        let hold = ReplacementHold {
-            id: Uuid::now_v7(),
-            instance: first,
+        let owner = ArrOwner {
             item: held,
             file_id: None,
             path: "/tv/Show/held.mkv".to_owned(),
-            job: None,
-            kind: "episode".to_owned(),
-            media: vec![1],
-            reason: "upgrade".to_owned(),
-            created_at: 1,
+            remap_pending: false,
         };
-        assert!(install.db.hold_for_replacement(&hold).await.unwrap());
+        let why = Superseded {
+            kind: "episode",
+            media: &[1],
+            reason: HELD_FOR_UPGRADE,
+            at: 1,
+        };
+        let hold = install.db.hold_before(first, &owner, None, &why).await;
+        assert!(hold.unwrap().is_some());
 
         // In history they stay, whatever else let them go.
         let run = async || install.run("run", json!({})).await;

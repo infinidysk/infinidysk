@@ -539,6 +539,54 @@ impl Db {
             .collect())
     }
 
+    /// The files of Arr `instance` that `which` names, with the download each came from.
+    pub async fn owners_named(
+        &self,
+        instance: Uuid,
+        which: &OwnedFile,
+    ) -> Result<Vec<(ArrOwner, Option<JobId>)>, Error> {
+        macro_rules! named {
+            ($filter:literal) => {
+                concat!(
+                    "SELECT item_id, file_id, path, remap_pending, job_id FROM arr_owners \
+                     WHERE instance_id = $1 AND ",
+                    $filter
+                )
+            };
+        }
+        type Row = (Uuid, Option<i64>, String, bool, Option<Uuid>);
+        let rows: Vec<Row> = on!(self, pool => match which {
+            OwnedFile::File { id, path } => {
+                sqlx::query_as(named!("(file_id = $2 OR (file_id IS NULL AND path = $3))"))
+                    .bind(instance)
+                    .bind(*id)
+                    .bind(path.as_str())
+            }
+            OwnedFile::Path(path) => sqlx::query_as(named!("path = $2"))
+                .bind(instance)
+                .bind(path.as_str()),
+            OwnedFile::Under(folder) => {
+                sqlx::query_as(named!("substr(path, 1, length($2)) = $2"))
+                    .bind(instance)
+                    .bind(under(folder))
+            }
+        }
+        .fetch_all(pool)
+        .await?);
+        Ok(rows
+            .into_iter()
+            .map(|(item, file_id, path, remap_pending, job)| {
+                let owner = ArrOwner {
+                    item: ItemId(item),
+                    file_id,
+                    path,
+                    remap_pending,
+                };
+                (owner, job.map(JobId))
+            })
+            .collect())
+    }
+
     /// Forgets exactly `owner` of Arr `instance`, unless it changed or awaits a rescan.
     /// Returns its item when no Arr owns it anymore.
     pub async fn forget_owner(
@@ -713,10 +761,16 @@ impl Db {
         Ok(())
     }
 
-    /// The oldest stored delivery as `(id, instance, body)`.
-    pub async fn next_arr_event(&self) -> Result<Option<(Uuid, Uuid, Vec<u8>)>, Error> {
-        let sql = "SELECT id, instance_id, body FROM arr_events ORDER BY id LIMIT 1";
-        Ok(on!(self, pool => sqlx::query_as(sql).fetch_optional(pool).await?))
+    /// The Arr instances with stored deliveries.
+    pub async fn arr_event_instances(&self) -> Result<Vec<Uuid>, Error> {
+        let sql = "SELECT DISTINCT instance_id FROM arr_events";
+        Ok(on!(self, pool => sqlx::query_scalar(sql).fetch_all(pool).await?))
+    }
+
+    /// The oldest stored delivery of Arr `instance` as `(id, body)`.
+    pub async fn next_arr_event(&self, instance: Uuid) -> Result<Option<(Uuid, Vec<u8>)>, Error> {
+        let sql = "SELECT id, body FROM arr_events WHERE instance_id = $1 ORDER BY id LIMIT 1";
+        Ok(on!(self, pool => sqlx::query_as(sql).bind(instance).fetch_optional(pool).await?))
     }
 
     pub async fn drop_arr_event(&self, id: Uuid) -> Result<(), Error> {

@@ -22,15 +22,15 @@ async fn a_refused_torrent_is_kept_for_people_only() {
         assert_eq!(db.due_torrents(i64::MAX, 10).await.expect("due"), []);
 
         // The same torrent is a new job once nothing speaks against it, and it can be
-        // refused by the service as well.
+        // refused by the service as well, however long that takes.
         let again = created(db, &torrent(Some(client), account, 1, at + 10)).await;
         assert!(
-            db.fail_torrent(&again.stamp(), "not cached", true, at + 20)
+            db.fail_torrent(&again.stamp(), "not cached", true, at + 60_000)
                 .await
                 .expect("fail")
         );
-        // Neither a failure after a while nor one the client still sees is a refusal.
-        for (n, after) in [(2, 60_000), (3, 5)] {
+        // Neither a failure the client let go of later nor one it still sees is a refusal.
+        for (n, after) in [(2, 70_000), (3, 5)] {
             let accepted = created(db, &torrent(Some(client), account, n, at)).await;
             assert!(
                 db.fail_torrent(&accepted.stamp(), "gone", false, at + after)
@@ -47,8 +47,8 @@ async fn a_refused_torrent_is_kept_for_people_only() {
         assert!(own.state.is_active());
         let counts = db.refused_torrents(at).await.expect("count");
         let counts: Vec<_> = counts.iter().map(|r| (r.client, r.count, r.last)).collect();
-        assert_eq!(counts, [(client, 2, at + 20)]);
-        assert_eq!(db.refused_torrents(at + 21).await.expect("count"), []);
+        assert_eq!(counts, [(client, 2, at + 60_000)]);
+        assert_eq!(db.refused_torrents(at + 60_001).await.expect("count"), []);
         f.close().await;
     }
 }

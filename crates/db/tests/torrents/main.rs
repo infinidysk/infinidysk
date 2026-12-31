@@ -6,7 +6,10 @@ use infinidysk_db::torrents::{
     NewTorrentJob, PublishedFile, Reserved, TorrentChange, TorrentClaim, TorrentJob, TorrentOrigin,
     TorrentOutput, TorrentStamp, TorrentState, TorrentStep, TorrentSubmission, TorrentWork,
 };
-use infinidysk_db::{Db, Handoff, HistoryEntry, Item, JobStatus};
+use infinidysk_db::{
+    ArrOwner, Db, HELD_FOR_UPGRADE, Handoff, HistoryEntry, Item, JobStatus, ReplacementHold,
+    Superseded,
+};
 use sqlx::AssertSqlSafe;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -341,6 +344,23 @@ async fn nzb_download(db: &Db, category: &Item, folder: &str) -> (HistoryEntry, 
     let items = vec![dir, file];
     db.add_history(&entry, &items, &[]).await.expect("history");
     (entry, items)
+}
+
+/// Holds `item`, the file of `arr` at `path`; `None` when there is no such item.
+async fn held(db: &Db, arr: Uuid, item: ItemId, path: &str) -> Option<ReplacementHold> {
+    let owner = ArrOwner {
+        item,
+        file_id: Some(7),
+        path: path.to_owned(),
+        remap_pending: false,
+    };
+    let why = Superseded {
+        kind: "episode",
+        media: &[11, 12],
+        reason: HELD_FOR_UPGRADE,
+        at: 5,
+    };
+    db.hold_before(arr, &owner, None, &why).await.expect("hold")
 }
 
 async fn exists(db: &Db, id: ItemId) -> bool {
