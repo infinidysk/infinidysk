@@ -182,15 +182,19 @@ fn account_config(account: &config::DebridAccount) -> AccountConfig {
 /// What the database knows a provider user by. It is as private as the user id, which it
 /// would not take long to find by trying: keep it out of logs, the API and support packs.
 pub(crate) fn identity(service: Service, user_id: &str) -> String {
+    hex_digest(&format!("{service}:{user_id}"))
+}
+
+/// The hex SHA-256 of `text`.
+fn hex_digest(text: &str) -> String {
     use std::fmt::Write as _;
-    Sha256::digest(format!("{service}:{user_id}")).iter().fold(
-        String::with_capacity(64),
-        |mut hex, byte| {
+    Sha256::digest(text)
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
             // Writing to a String cannot fail.
             let _ = write!(hex, "{byte:02x}");
             hex
-        },
-    )
+        })
 }
 
 /// Asks who the account's token belongs to.
@@ -460,7 +464,13 @@ impl Debrid {
         let user = identity(config.service, &profile.user_id);
         match self
             .db
-            .verify_debrid_account(config.id, config.service.as_str(), &user, now_ms())
+            .verify_debrid_account(
+                config.id,
+                config.service.as_str(),
+                &user,
+                &hex_digest(&config.token),
+                now_ms(),
+            )
             .await
         {
             Ok(AccountBinding::Bound) => Some(profile),
@@ -655,7 +665,13 @@ impl Debrid {
         let user = identity(config.service, &profile.user_id);
         let binding = self
             .db
-            .verify_debrid_account(config.id, config.service.as_str(), &user, now_ms())
+            .verify_debrid_account(
+                config.id,
+                config.service.as_str(),
+                &user,
+                &hex_digest(&config.token),
+                now_ms(),
+            )
             .await?;
         Ok(match binding {
             AccountBinding::Bound => None,
