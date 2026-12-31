@@ -280,6 +280,8 @@ pub struct Torrents {
     wake: Notify,
     paused: AtomicBool,
     busy: Busy,
+    /// Submissions by their job, cancelled once they have their answer.
+    submissions: Mutex<HashMap<JobId, CancellationToken>>,
     watched: Mutex<HashMap<JobId, Watched>>,
     /// Media kinds the Arrs owning each lowercased category through a torrent client import.
     owners: Mutex<Arc<HashMap<String, Vec<media::Kind>>>>,
@@ -315,6 +317,7 @@ impl Torrents {
             wake: Notify::new(),
             paused: AtomicBool::new(false),
             busy: Busy::default(),
+            submissions: Mutex::default(),
             watched: Mutex::default(),
             owners: Mutex::default(),
             probes: Semaphore::new(verify::AT_ONCE),
@@ -635,6 +638,12 @@ impl Torrents {
 
     fn listings(&self) -> MutexGuard<'_, HashMap<Uuid, Listing>> {
         self.listings.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn submissions(&self) -> MutexGuard<'_, HashMap<JobId, CancellationToken>> {
+        self.submissions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn watched(&self) -> MutexGuard<'_, HashMap<JobId, Watched>> {

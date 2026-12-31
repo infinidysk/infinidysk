@@ -259,6 +259,47 @@ async fn a_refusal_after_the_answer_stays_visible() {
     }
 }
 
+/// The client sends a torrent again before the service answered the first time. Told yes at
+/// once, it would wait for a job that is refused a moment later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_submission_gets_the_answer_of_the_first() {
+    for (allowed, kept) in [(false, false), (true, true)] {
+        for rig in Rig::each(Options::torbox).await {
+            let torrents = rig.boot();
+            let pack = season("Pack");
+            rig.hold(&pack, FAST);
+            torrents.crash.arm(Point::AddAnswered);
+            let submit = || {
+                let (torrents, pack) = (Arc::clone(&torrents), pack.clone());
+                tokio::spawn(async move {
+                    let downloads = Some(allowed);
+                    let new = NewTorrent {
+                        downloads,
+                        ..grab(&pack)
+                    };
+                    torrents.submit(new).await
+                })
+            };
+            let first = submit();
+            torrents.crash.reached().await;
+            let second = submit();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!second.is_finished(), "nobody knows the answer yet");
+            torrents.crash.go_on.notify_one();
+            let (first, second) = (first.await.unwrap(), second.await.unwrap());
+            if kept {
+                let (first, second) = (first.unwrap(), second.unwrap());
+                assert_eq!(first.job.id, second.job.id);
+                assert!(!first.existing && second.existing);
+            } else {
+                let why = refused(&rig, first).await;
+                assert_eq!(refused(&rig, second).await, why);
+            }
+            rig.database.close().await;
+        }
+    }
+}
+
 /// The add was sent, and the client removed the job before the answer came.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_add_without_an_owner_is_found_for_the_next_job() {

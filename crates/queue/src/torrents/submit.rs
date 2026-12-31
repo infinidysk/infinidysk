@@ -9,6 +9,7 @@ use infinidysk_db::torrents::{NewTorrentJob, TorrentJob, TorrentOrigin, TorrentS
 use infinidysk_debrid::Suspension;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::select::NEEDS_FILE;
@@ -168,21 +169,25 @@ impl Torrents {
     /// refusal is the answer and the client can take another release. A job whose outcome is
     /// not known by then is accepted, and any later refusal stays visible as a failure.
     ///
-    /// The same torrent with the same files again returns the job the client has. Never
-    /// starts a download at the service unless `downloads` allows it.
+    /// The same torrent with the same files again returns the job the client has, or the
+    /// refusal when its first submission still waits and ends so. Never starts a download at
+    /// the service unless `downloads` allows it.
     pub async fn submit(self: &Arc<Self>, new: NewTorrent<'_>) -> Result<Submitted, SubmitError> {
         let parsed = read(new.input).await?;
         let id = JobId::new();
         // The worker must not take the job before this call did.
         let working = self.busy.take_new(id);
+        // Cancelled when this call ends, however that is.
+        let answered = CancellationToken::new();
+        {
+            let mut open = self.submissions();
+            open.retain(|_, answered| !answered.is_cancelled());
+            open.insert(id, answered.clone());
+        }
+        let _answered = answered.drop_guard();
         let job = match self.db.submit_torrent(&parsed.job(id, &new)).await? {
             TorrentSubmission::Created(job) => job,
-            TorrentSubmission::Existing(job) => {
-                return Ok(Submitted {
-                    job,
-                    existing: true,
-                });
-            }
+            TorrentSubmission::Existing(job) => return self.same(job).await,
             TorrentSubmission::Conflict(job) => {
                 let reason = "This torrent is in the list already, with other files or on \
                               another account. Remove it there first.";
@@ -206,6 +211,28 @@ impl Torrents {
         self.admit(job, parsed.layout, working).await
     }
 
+    /// Answers for a torrent that is `job` already. While the submission of that job waits for
+    /// the service, so does this one, or its client would be told yes about a torrent that is
+    /// refused a moment later.
+    async fn same(&self, job: TorrentJob) -> Result<Submitted, SubmitError> {
+        let first = self.submissions().get(&job.id).cloned();
+        if let Some(answered) = first {
+            answered.cancelled().await;
+        }
+        let job = self.db.torrent_job(job.id).await?.unwrap_or(job);
+        if job.is_refused() {
+            let reason = job.last_error.unwrap_or_default();
+            return Err(SubmitError::Refused {
+                job: job.id,
+                reason,
+            });
+        }
+        Ok(Submitted {
+            job,
+            existing: true,
+        })
+    }
+
     /// Refuses a torrent for a `reason` of its client, and keeps it in the history with it.
     /// The error says so, or why it could not be kept.
     pub async fn refuse(&self, new: NewTorrent<'_>, reason: String) -> SubmitError {
@@ -226,9 +253,7 @@ impl Torrents {
     /// checked.
     pub fn account_fault(&self, id: Uuid) -> Option<String> {
         let Some(account) = self.accounts.get(id) else {
-            return Some(
-                "The debrid account of this download client is not in the settings.".to_owned(),
-            );
+            return Some("The chosen debrid account is not in the settings.".to_owned());
         };
         match account.suspension() {
             // Checked in a moment, and the job can wait for that.
