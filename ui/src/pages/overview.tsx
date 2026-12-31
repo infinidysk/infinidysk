@@ -6,6 +6,8 @@ import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
+import { serviceNames, troubledFiles } from "../debrid";
+import { useDebridAccounts, useDebridOnly, useTorrentsPaused } from "../debrid-accounts";
 import { ago, bucketTime, bytes, clock, duration, fixed, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
 import type { MessageKey } from "../i18n";
 import { parseImportReport } from "../import-report";
@@ -34,6 +36,14 @@ const historyIntro = {
   "7d": "overview.history.description.week",
   "30d": "overview.history.description.month",
   all: "overview.history.description.all",
+} as const satisfies Record<Window, MessageKey>;
+/** Without Usenet, Stats has no providers, workloads or rescues to send anyone to. */
+const historyIntroReads = {
+  "1h": "overview.history.description_reads.hour",
+  "24h": "overview.history.description_reads.day",
+  "7d": "overview.history.description_reads.week",
+  "30d": "overview.history.description_reads.month",
+  all: "overview.history.description_reads.all",
 } as const satisfies Record<Window, MessageKey>;
 /** Speed per bucket of a measured length ("15 min", "2 h"). */
 const perUnit: Record<Window, MessageKey> = {
@@ -158,6 +168,8 @@ export function Overview() {
     staleTime: Infinity,
   });
   const history = useHistory(span);
+  const debridOnly = useDebridOnly();
+  const statsLink = <Link to="/stats" className="text-foreground relative underline underline-offset-2 after:absolute after:-inset-y-1 after:inset-x-0" />;
 
   return (
     <>
@@ -208,14 +220,11 @@ export function Overview() {
             <div>
               <h2 className="font-medium">{t("overview.history.title")}</h2>
               <p className="text-muted-foreground text-xs">
-                <Trans
-                  i18nKey={historyIntro[span]}
-                  components={{
-                    stats: (
-                      <Link to="/stats" className="text-foreground relative underline underline-offset-2 after:absolute after:-inset-y-1 after:inset-x-0" />
-                    ),
-                  }}
-                />
+                {debridOnly ? (
+                  <Trans i18nKey={historyIntroReads[span]} components={{ stats: statsLink }} />
+                ) : (
+                  <Trans i18nKey={historyIntro[span]} components={{ stats: statsLink }} />
+                )}
               </p>
             </div>
             <WindowPicker value={span} onChange={setSpan} />
@@ -251,23 +260,47 @@ function Attention({ live }: { live?: Live }) {
   const paused = useQuery({ queryKey: ["queue", "paused"], queryFn: () => body(api.GET("/api/v1/queue/paused")) }).data?.paused;
   const status = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }).data;
   const arr = useQuery({ queryKey: ["arr-status"], queryFn: () => body(api.GET("/api/v1/arr/status")), refetchInterval: 30_000 }).data;
-  const settings = useSettings();
+  const settings = useSettings().data?.settings;
+  const accounts = useDebridAccounts();
+  const torrentsPaused = useTorrentsPaused();
+  // The notices about the Arrs are on both tabs. Without Usenet, the first one has nothing else to show.
+  const queuePage = useDebridOnly() ? "/queue/torrents" : "/queue";
   const actionNeeded = summary?.find((s) => s.state === "action_needed")?.files ?? 0;
   const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.filter((issue) => issue.kind === "download").length, 0) ?? 0;
   const partialQueues =
     arr?.instances.flatMap((i) => i.queue_issues.flatMap((issue) => (issue.kind === "partial_queue" ? [{ name: i.name, total: issue.total }] : []))) ?? [];
   const down = live?.providers.filter((p) => p.open_for_ms != null) ?? [];
   const items: { id: string; to: string; tone: Tone; text: ReactNode }[] = [];
-  // Only once the settings say so: a failed read is no reason to send anyone there.
-  if (settings.isSuccess && settings.data.settings.providers.length === 0) {
-    items.push({ id: "no-provider", to: "/settings/providers", tone: "warning", text: t("overview.attention.no_provider") });
+  // One row for an account, however many files it holds.
+  const troubled = troubledFiles(accounts.data);
+  for (const a of accounts.data ?? []) {
+    const { name, files: count } = a;
+    const text =
+      a.state === "removed"
+        ? t("overview.attention.debrid_removed", { service: serviceNames[a.service], count })
+        : a.state === "unauthorized"
+          ? count > 0
+            ? t("overview.attention.debrid_token_files", { name, count })
+            : t("overview.attention.debrid_token", { name })
+          : a.state === "plan"
+            ? count > 0
+              ? t("overview.attention.debrid_plan", { name, count })
+              : t("overview.attention.debrid_no_access", { name })
+            : // The first look after a start takes a moment. Only one without an answer is a problem.
+              a.state === "checking" && a.unanswered
+              ? count > 0
+                ? t("overview.attention.debrid_checking", { name, count })
+                : t("overview.attention.debrid_no_answer", { name })
+              : null;
+    if (text) items.push({ id: `debrid-${a.id}`, to: "/settings/debrid", tone: "destructive", text });
   }
   if (actionNeeded > 0) items.push({ id: "action-needed", to: "/health", tone: "warning", text: t("overview.attention.action_needed", { count: actionNeeded }) });
-  if (arrIssues > 0) items.push({ id: "arr-issues", to: "/queue#arr-issues", tone: "warning", text: t("overview.attention.arr_issues", { count: arrIssues }) });
+  if (troubled > 0) items.push({ id: "torrent-files", to: "/health", tone: "warning", text: t("overview.attention.torrent_files", { count: troubled }) });
+  if (arrIssues > 0) items.push({ id: "arr-issues", to: `${queuePage}#arr-issues`, tone: "warning", text: t("overview.attention.arr_issues", { count: arrIssues }) });
   for (const q of partialQueues) {
     items.push({
       id: `partial-${q.name}`,
-      to: "/queue",
+      to: queuePage,
       tone: "warning",
       text: q.total != null ? t("overview.attention.queue_too_long", { name: q.name }) : t("overview.attention.queue_maybe_too_long", { name: q.name }),
     });
@@ -281,6 +314,7 @@ function Attention({ live }: { live?: Live }) {
     });
   }
   if (paused) items.push({ id: "queue-paused", to: "/queue", tone: "warning", text: t("overview.attention.queue_paused") });
+  if (torrentsPaused) items.push({ id: "torrents-paused", to: "/queue/torrents", tone: "warning", text: t("overview.attention.torrents_paused") });
   if (status?.mount.enabled && !status.mount.mounted) {
     const reason = status.mount.reason;
     items.push({
@@ -298,28 +332,58 @@ function Attention({ live }: { live?: Live }) {
   if (status?.backup_warning) {
     items.push({ id: "backup", to: "/settings/backups", tone: "warning", text: <span lang="en">{status.backup_warning}</span> });
   }
-  if (items.length === 0) return null;
+  // Only once the settings say so: a failed read is no reason to send anyone there.
+  const empty = !!settings && settings.providers.length === 0 && settings.debrid.accounts.length === 0;
+  if (items.length === 0) return empty ? <Start /> : null;
   return (
-    <section aria-labelledby="attention" className="mb-6">
-      <h2 id="attention" className="sr-only">
-        {t("overview.attention.title")}
+    <>
+      {empty && <Start />}
+      <section aria-labelledby="attention" className="mb-6">
+        <h2 id="attention" className="sr-only">
+          {t("overview.attention.title")}
+        </h2>
+        <ul className="bg-card divide-y rounded-lg border">
+          {items.map((item) => (
+            <li key={item.id}>
+              <Link
+                to={item.to}
+                state={item.to.startsWith("/settings/") ? TO_TITLE : undefined}
+                className="hover:bg-muted/50 flex items-center gap-3 px-4 py-2.5"
+              >
+                <Status tone={item.tone} className="min-w-0 flex-1 whitespace-normal">
+                  <span>{item.text}</span>
+                </Status>
+                <ChevronRight className="text-muted-foreground size-4 shrink-0" aria-hidden />
+              </Link>
+            </li>
+          ))}
+        </ul>
+      </section>
+    </>
+  );
+}
+
+/** A new install plays nothing yet. Either source is enough, and both work side by side. */
+function Start() {
+  const { t } = useTranslation();
+  return (
+    <section aria-labelledby="start" className="mb-6 rounded-lg border border-dashed px-6 py-8 text-center">
+      <h2 id="start" className="font-medium">
+        {t("overview.start.title")}
       </h2>
-      <ul className="bg-card divide-y rounded-lg border">
-        {items.map((item) => (
-          <li key={item.id}>
-            <Link
-              to={item.to}
-              state={item.to.startsWith("/settings/") ? TO_TITLE : undefined}
-              className="hover:bg-muted/50 flex items-center gap-3 px-4 py-2.5"
-            >
-              <Status tone={item.tone} className="min-w-0 flex-1 whitespace-normal">
-                <span>{item.text}</span>
-              </Status>
-              <ChevronRight className="text-muted-foreground size-4 shrink-0" aria-hidden />
-            </Link>
-          </li>
-        ))}
-      </ul>
+      <p className="text-muted-foreground mx-auto mt-1 max-w-prose text-pretty">{t("overview.start.description")}</p>
+      <div className="mt-4 flex flex-wrap justify-center gap-2">
+        <Button variant="outline" asChild>
+          <Link to="/settings/providers" state={TO_TITLE}>
+            {t("overview.start.usenet")}
+          </Link>
+        </Button>
+        <Button variant="outline" asChild>
+          <Link to="/settings/debrid" state={TO_TITLE}>
+            {t("overview.start.debrid")}
+          </Link>
+        </Button>
+      </div>
     </section>
   );
 }
@@ -560,6 +624,8 @@ export function Card({ title, description, action, children, sub }: { title: Rea
 
 // The 5-tile grid stretches its last tile so no row ends in an empty cell.
 const grids: Record<number, string> = {
+  2: "grid-cols-2",
+  3: "grid-cols-2 sm:grid-cols-3 [&>:last-child]:col-span-2 sm:[&>:last-child]:col-span-1",
   4: "grid-cols-2 sm:grid-cols-4",
   5: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 [&>:last-child]:col-span-2 lg:[&>:last-child]:col-span-1",
   6: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-6",
@@ -579,8 +645,11 @@ function TilesSkeleton({ n, tall, flush }: { n: number; tall?: boolean; flush?: 
   );
 }
 
+/** A label, its value, and an optional hint and sparkline. */
+type Tile = [ReactNode, ReactNode, ReactNode?, ReactNode?];
+
 /** `flush` drops the outer border for tiles inside a card, which is already raised. */
-export function Tiles({ tiles, flush }: { tiles: [ReactNode, ReactNode, ReactNode?, ReactNode?][]; flush?: boolean }) {
+export function Tiles({ tiles, flush }: { tiles: Tile[]; flush?: boolean }) {
   return (
     <dl className={cn("bg-border grid gap-px overflow-hidden", !flush && "rounded-lg border", grids[tiles.length])}>
       {tiles.map(([label, value, hint, spark], i) => (
@@ -597,6 +666,10 @@ export function Tiles({ tiles, flush }: { tiles: [ReactNode, ReactNode, ReactNod
 
 function Now({ live }: { live: Live }) {
   const { t } = useTranslation();
+  const accounts = useDebridAccounts().data ?? [];
+  const debridOnly = useDebridOnly();
+  const received = accounts.reduce((n, a) => n + a.usage.fetched_bytes, 0);
+  const waited = accounts.reduce((n, a) => n + a.usage.waited_ms, 0);
   const nearCap = live.article_cap > 0 && live.article_bytes >= live.article_cap * 0.9;
   // The same count as the sidebar's "Connections": busy ones, with the warm ones after them.
   const busy = live.providers.reduce((n, p) => n + p.active, 0);
@@ -612,7 +685,13 @@ function Now({ live }: { live: Live }) {
     >
       <Tiles
         flush
-        tiles={[
+        // Connections, articles and provider errors stay at zero without Usenet, so they say nothing there.
+        tiles={debridOnly ? [
+          [t("overview.now.open_files"), num(live.reads.length)],
+          [t("overview.now.throughput"), rate(live.read_bps), `${bytes(live.read_minute)} / min`],
+          [t("overview.now.from_debrid"), bytes(received), t("overview.now.since_start")],
+          [t("overview.now.waited"), seconds(waited), t("overview.now.waited_hint")],
+        ] : [
           [
             // It counts open files: a paused player keeps one open at 0 B/s.
             t("overview.now.open_files"),
@@ -667,7 +746,7 @@ function Now({ live }: { live: Live }) {
                   <div className="text-muted-foreground text-xs whitespace-normal wrap-anywhere">
                     {r.delivery === "fuse" ? "FUSE" : "WebDAV"} · <Client client={r.client} /> · {t("overview.now.opened", { ago: ago(r.opened_at) })}
                   </div>
-                  <Sources sources={r.sources} />
+                  {r.hosted ? <HostedSource hosted={r.hosted} accounts={accounts} /> : <Sources sources={r.sources} />}
                 </TableCell>
                 <TableCell className="hidden md:table-cell">
                   <div className="flex items-center gap-2">
@@ -691,6 +770,13 @@ function Now({ live }: { live: Live }) {
       )}
     </Card>
   );
+}
+
+/** Which debrid account serves a read. It serves all of it, so there is no share to tell. */
+function HostedSource({ hosted, accounts }: { hosted: Schemas["LiveHosted"]; accounts: Schemas["DebridAccountView"][] }) {
+  const service = hosted.service in serviceNames ? serviceNames[hosted.service as Schemas["DebridService"]] : hosted.service;
+  const name = accounts.find((a) => a.id === hosted.account)?.name;
+  return <div className="mt-0.5 text-xs">{name && name !== service ? `${name} (${service})` : service}</div>;
 }
 
 /** Which providers fetched a read's articles: share of articles and their current rate. */
@@ -718,6 +804,7 @@ const Windowed = memo(function Windowed({ history: h, span }: { history: History
   const { t } = useTranslation();
   const totals = h.totals;
   const p = h.points;
+  const debridOnly = useDebridOnly();
   const checks = totals.healthy + totals.unhealthy + totals.inconclusive;
   const imports = totals.imports + totals.import_failures;
   // Health checks and backup providers miss by design; playback misses are the ones a viewer feels.
@@ -728,9 +815,11 @@ const Windowed = memo(function Windowed({ history: h, span }: { history: History
   const ratio = (part: number, whole: number) => (whole > 0 ? part / whole : 0);
   return (
     <>
-      <Activity history={h} span={span} />
+      {/* It plots what providers delivered. */}
+      {!debridOnly && <Activity history={h} span={span} />}
       <Tiles
-        tiles={[
+        // After the first two, a tile counts articles, NZB imports or article checks.
+        tiles={([
           [
             t("overview.totals.reads"),
             num(totals.reads),
@@ -792,7 +881,7 @@ const Windowed = memo(function Windowed({ history: h, span }: { history: History
             t("overview.totals.cache_hint"),
             trend(p.map((x) => ratio(x.cache_hits, x.cache_hits + x.cache_misses)), "var(--color-primary)", { max: 1 }),
           ],
-        ]}
+        ] as Tile[]).slice(0, debridOnly ? 2 : undefined)}
       />
     </>
   );

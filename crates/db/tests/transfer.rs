@@ -11,8 +11,9 @@ use infinidysk_db::torrents::{
 };
 use infinidysk_db::transfer::{self, Capture, PgConnection};
 use infinidysk_db::{
-    Blocklisted, Conversion, Db, Handoff, HealthCheck, HealthResult, HealthState, HealthStatus,
-    HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair, ReplacementHold,
+    ArrOwner, Blocklisted, Conversion, Db, HELD_FOR_UPGRADE, Handoff, HealthCheck, HealthResult,
+    HealthState, HealthStatus, HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair,
+    Superseded,
     repair::Owner,
     repair_bucket::{Mode, Object, RecoverySaved},
 };
@@ -182,7 +183,20 @@ fn torrent(id: JobId, client: uuid::Uuid, account: uuid::Uuid, at: i64) -> NewTo
         selection: Some(&[0, 1]),
         total_bytes: 20,
         source: b"source",
-        change: Some(TorrentChange::Add { known: &["other"] }),
+    }
+}
+
+/// Submits [`torrent`] with an add that has no answer yet, so it holds the claim.
+async fn claim_torrent(db: &Db, new: &NewTorrentJob<'_>) -> TorrentStamp {
+    let TorrentSubmission::Created(job) = db.submit_torrent(new).await.expect("submit") else {
+        panic!("not created")
+    };
+    let add = TorrentChange::Add { known: &["other"] };
+    let stamp = job.stamp();
+    let begun = db.begin_torrent_change(&stamp, add, new.created_at);
+    match begun.await.expect("begin") {
+        TorrentClaim::Taken(stamp) => stamp,
+        other => panic!("not claimed: {other:?}"),
     }
 }
 
@@ -193,17 +207,14 @@ async fn reserve_torrent(
     parent: &Item,
     name: &str,
 ) -> (TorrentStamp, Item) {
-    let TorrentSubmission::Created(job) = db.submit_torrent(new).await.expect("submit") else {
-        panic!("not created")
-    };
-    assert!(job.intent.is_some(), "it holds the claim");
+    let stamp = claim_torrent(db, new).await;
     let step = TorrentStep {
         remote_id: Some("remote"),
         manifest: Some(b"layout"),
         ..TorrentStep::to(TorrentWork::Verifying)
     };
     let stamp = db
-        .advance_torrent(&job.stamp(), &step, new.created_at + 1)
+        .advance_torrent(&stamp, &step, new.created_at + 1)
         .await
         .expect("advance")
         .expect("current");
@@ -521,20 +532,21 @@ async fn seed(s: &Sqlite) -> Seeded {
     let new = torrent(JobId::new(), uuid::Uuid::now_v7(), account, 100);
     let (stamp, folder) = reserve_torrent(db, &new, &content, "Pack").await;
     publish_torrent(db, &stamp, folder).await;
-    db.hold_for_replacement(&ReplacementHold {
-        id: uuid::Uuid::now_v7(),
-        instance,
+    let owner = ArrOwner {
         item: file.id,
         file_id: Some(7),
-        path: "/tv/b.mkv".into(),
-        job: None,
-        kind: "episode".into(),
-        media: vec![1, 2],
-        reason: "upgrade".into(),
-        created_at: 9,
-    })
-    .await
-    .expect("hold");
+        path: "/tv/b.mkv".to_owned(),
+        remap_pending: false,
+    };
+    let why = Superseded {
+        kind: "episode",
+        media: &[1, 2],
+        reason: HELD_FOR_UPGRADE,
+        at: 9,
+    };
+    db.hold_before(instance, &owner, None, &why)
+        .await
+        .expect("hold");
     Seeded {
         dir,
         sub,

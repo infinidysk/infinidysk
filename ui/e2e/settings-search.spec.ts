@@ -254,6 +254,13 @@ test.describe("on a wide page", () => {
       settings.performance.disk_cache_enabled = true;
       settings.health.auto_repair = true;
       settings.queue.history_retention_days ??= 30;
+      // Both sources: an install with debrid alone has its torrent logins above the SABnzbd fields.
+      settings.providers = [
+        { id: "00000000-0000-4000-8000-000000000002", name: "First", enabled: false, profile: null, backbone: null, quota: null, pipeline_depth: 1, hostname: "127.0.0.1", port: 119, tls: false, username: "reader", password: "********", max_connections: 10, priority: 0 },
+      ];
+      settings.debrid.accounts = [
+        { id: "00000000-0000-4000-8000-000000000001", name: "TorBox", service: "torbox", token: "********", enabled: true },
+      ];
     });
     await page.route("/api/v1/maintenance", async (route) => {
       const view = (await api(page).get("/api/v1/maintenance")).json<Schemas["MaintenanceView"]>();
@@ -265,7 +272,7 @@ test.describe("on a wide page", () => {
   }
 
   // Copied, never edited: the row of their category finds them.
-  const WITHOUT_A_ROW = ["sab-host", "sab-port", "sab-url-base", "dav-address"];
+  const WITHOUT_A_ROW = ["sab-host", "sab-port", "sab-url-base", "qbit-host", "qbit-port", "qbit-url-base", "dav-address"];
 
   test("every row of the index leads to its control, and every control has a row", async ({ signedIn: page }) => {
     test.setTimeout(120_000);

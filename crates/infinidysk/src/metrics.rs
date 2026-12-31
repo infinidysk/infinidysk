@@ -653,6 +653,18 @@ struct LiveRead {
     /// Providers that delivered articles to this read, in the order they first did.
     /// Cache hits and fetches shared with another read are not counted.
     sources: Vec<LiveSource>,
+    /// `usenet` or `torrent`.
+    source: &'static str,
+    /// The debrid account that serves a torrent file.
+    hosted: Option<LiveHosted>,
+}
+
+#[derive(Clone, Copy, Serialize, ToSchema)]
+struct LiveHosted {
+    /// Its id in the settings.
+    account: Uuid,
+    /// `torbox` or `real_debrid`.
+    service: &'static str,
 }
 
 #[derive(Clone, Serialize, ToSchema)]
@@ -1623,6 +1635,15 @@ impl Metrics {
                             }
                         })
                         .collect(),
+                    source: if s.hosted.is_some() {
+                        "torrent"
+                    } else {
+                        "usenet"
+                    },
+                    hosted: s.hosted.map(|h| LiveHosted {
+                        account: h.account,
+                        service: h.service.as_str(),
+                    }),
                 }
             })
             .collect();
@@ -3175,6 +3196,9 @@ fn stall_reason(r: &LiveRead) -> &'static str {
         (Some("done"), _) => "the segment is in but the reader has not taken it",
         (_, Some(p)) if p.stage == "order" => "FUSE reads wait for earlier reads of the file",
         (_, Some(p)) if p.stage == "handle_lock" => "the file's reader is busy with another read",
+        _ if r.hosted.is_some() && r.waiting_ms.is_some() => {
+            "the debrid service has not sent the data yet"
+        }
         (_, Some(_)) => "the reader has not returned",
         _ => "the reader is waiting without a known cause",
     }
@@ -3987,6 +4011,8 @@ mod tests {
                 .collect(),
             head: None,
             sources: Vec::new(),
+            source: "usenet",
+            hosted: None,
         };
         let mut stalled = HashMap::new();
         let now = Instant::now();
@@ -3999,6 +4025,13 @@ mod tests {
         let ids = |started: Vec<&LiveRead>| started.iter().map(|r| r.id).collect::<Vec<_>>();
         let (started, ended) = stall_episodes(&mut stalled, &reads, now);
         assert_eq!(ids(started), [1, 2]);
+        let mut hosted = read(4, Some(STALL_WARN_MS), None);
+        hosted.hosted = Some(LiveHosted {
+            account: Uuid::nil(),
+            service: "torbox",
+        });
+        let reason = stall_reason(&hosted);
+        assert_eq!(reason, "the debrid service has not sent the data yet");
         assert_eq!(ended.len(), 0);
         let (started, _) = stall_episodes(&mut stalled, &reads, now + SAMPLE_EVERY);
         assert_eq!(ids(started), [0; 0], "warned once per episode");

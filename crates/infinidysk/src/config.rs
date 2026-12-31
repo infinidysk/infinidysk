@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 mod arr;
 mod auth;
+mod debrid;
 mod experiments;
 mod health;
 mod imports;
@@ -36,6 +37,8 @@ mod webdav;
 
 pub use self::arr::{ArrInstance, ArrOptions, ArrProfile};
 pub use self::auth::{Auth, AuthMode, Oidc};
+pub(crate) use self::debrid::check_token;
+pub use self::debrid::{Debrid, DebridAccount, DebridService, TorrentClient, Torrents};
 pub(crate) use self::experiments::promoted_experiment;
 pub use self::experiments::{EXPERIMENTS, Experiment};
 use self::experiments::{known_experiments, move_opt_ins};
@@ -234,12 +237,29 @@ pub struct Settings {
     pub update: UpdateSettings,
     /// S3-compatible storage for PAR2 repairs and recovery data.
     pub par2_bucket: Par2Bucket,
+    pub debrid: Debrid,
+    pub torrents: Torrents,
     /// Experiments switched on, by name; they apply after a restart.
     #[serde(deserialize_with = "known_experiments")]
     pub experiments: Vec<String>,
 }
 
 impl Settings {
+    /// The folder finished downloads are handed off in, as the Arrs see it; no slash at the
+    /// end.
+    #[must_use]
+    pub fn completed_dir(&self) -> String {
+        match self.imports.strategy {
+            ImportStrategy::Symlinks => {
+                format!(
+                    "{}/completed-symlinks",
+                    self.mount.dir.trim_end_matches('/')
+                )
+            }
+            ImportStrategy::Strm => self.imports.strm_dir.trim_end_matches('/').to_owned(),
+        }
+    }
+
     /// A copy safe to return from the API or log: every non-empty secret is [`MASK`].
     #[must_use]
     pub fn masked(&self) -> Self {
@@ -255,6 +275,8 @@ impl Settings {
         out.network.provider_proxy.password = out.network.provider_proxy.password.masked();
         out.imports.strm_key = out.imports.strm_key.masked();
         out.par2_bucket.mask();
+        out.debrid.mask();
+        out.torrents.mask();
         for p in &mut out.providers {
             p.password = p.password.masked();
         }
@@ -267,8 +289,9 @@ impl Settings {
         out
     }
 
-    /// Replaces [`MASK`] placeholders with the secrets in `current`.
-    fn restore_secrets(&mut self, current: &Self) -> Result<(), Error> {
+    /// Replaces [`MASK`] placeholders with the secrets in `current`. `owned_clients`: a
+    /// variable defines the torrent clients.
+    fn restore_secrets(&mut self, current: &Self, owned_clients: bool) -> Result<(), Error> {
         for (i, d) in self.notification_destinations.iter_mut().enumerate() {
             d.restore_at(current, Some(i))?;
         }
@@ -301,7 +324,9 @@ impl Settings {
                 a.api_key.restore(&c.api_key);
             }
         }
-        Ok(())
+        self.debrid.restore(&current.debrid)?;
+        self.torrents
+            .follow(&current.torrents, &self.debrid.accounts, owned_clients)
     }
 
     /// On load: resets out-of-range numbers and a blank manual category to their defaults,
@@ -488,6 +513,7 @@ impl Settings {
                 ));
             }
         }
+        self.torrents.validate(&self.debrid.accounts)?;
         self.auth.oidc.check_required()?;
         if self.imports.strategy == ImportStrategy::Strm && self.network.public_url.is_empty() {
             return Err(invalid(
@@ -727,7 +753,8 @@ impl Settings {
             }
             a.validate(&ArrInstance::label(i))?;
         }
-        Ok(())
+        self.debrid.check_values()?;
+        self.torrents.check_values()
     }
 }
 
@@ -754,6 +781,14 @@ const GENERATED: [[&str; 2]; 6] = [
     ["webdav", "download_key"],
     ["imports", "strm_key"],
 ];
+
+/// The variable that fixes the setting at a dotted `path`.
+pub(crate) fn variable(path: &str) -> String {
+    format!(
+        "{ENV_PREFIX}{}",
+        path.replace('.', "__").to_ascii_uppercase()
+    )
+}
 
 fn input(path: impl Into<String>, reason: &'static str) -> Error {
     Error::Input {
@@ -874,14 +909,19 @@ pub(crate) fn parse_overrides(
         };
         let default = lookup(&defaults, &path).unwrap_or(&Value::Null);
         let mut value = decode_text(&name, &path, default, raw)?;
-        if let [list] = &path[..]
-            && matches!(
-                list.as_str(),
-                "providers" | "arr_instances" | "notification_destinations"
-            )
-            && let Some(entries) = value.as_array_mut()
-        {
-            resolve_env_ids(list, entries)?;
+        for list in ENV_LISTS {
+            let Some(below) = list.strip_prefix(path.join(".").as_str()) else {
+                continue;
+            };
+            // The variable can hold the list itself or the object around it.
+            let entries = if below.is_empty() {
+                Some(&mut value)
+            } else {
+                below.strip_prefix('.').and_then(|key| value.get_mut(key))
+            };
+            if let Some(entries) = entries.and_then(Value::as_array_mut) {
+                resolve_env_ids(list, entries)?;
+            }
         }
         set(&mut tree, &path, value.clone());
         env.push(Override { path, value });
@@ -968,6 +1008,16 @@ fn decode_text(name: &str, path: &[String], default: &Value, raw: String) -> Res
     }
 }
 
+/// Lists whose entries have an id. An entry of a variable that leaves it out gets one
+/// from its name, the same at every start.
+const ENV_LISTS: [&str; 5] = [
+    "providers",
+    "arr_instances",
+    "notification_destinations",
+    "debrid.accounts",
+    "torrents.clients",
+];
+
 /// The namespace and key format are persistent: quotas and Arr webhooks use these IDs.
 fn resolve_env_ids(list: &str, entries: &mut [Value]) -> Result<(), Error> {
     const NAMESPACE: Uuid = uuid::uuid!("13428296-ca9c-44e3-8440-2056062debab");
@@ -981,10 +1031,11 @@ fn resolve_env_ids(list: &str, entries: &mut [Value]) -> Result<(), Error> {
             }
             continue;
         }
-        let fields: &[&str] = if list == "providers" {
-            &["name", "profile", "hostname"]
-        } else {
-            &["name"]
+        let fields: &[&str] = match list {
+            "providers" => &["name", "profile", "hostname"],
+            // The username is what an app keeps when its name here changes.
+            "torrents.clients" => &["username"],
+            _ => &["name"],
         };
         let Some((field, key)) = fields.iter().find_map(|&field| {
             let key = entry.get(field)?.as_str()?;
@@ -1245,6 +1296,14 @@ impl ConfigStore {
         self.env.iter().map(|o| o.path.join("."))
     }
 
+    /// The setting a variable fixes, when one defines the debrid accounts.
+    pub(crate) fn locked_debrid_accounts(&self) -> Option<String> {
+        self.env
+            .iter()
+            .find(|o| overrides_path(std::slice::from_ref(o), &["debrid", "accounts"]))
+            .map(|o| o.path.join("."))
+    }
+
     fn env_sets<const N: usize>(&self, path: [&str; N]) -> bool {
         env_sets(&self.env, path)
     }
@@ -1444,7 +1503,7 @@ impl ConfigStore {
         )?;
         let bucket_entered = [&bucket.access_key_id, &bucket.secret_access_key]
             .map(|key| key.0 != MASK && !key.0.is_empty());
-        new.restore_secrets(&self.settings)?;
+        new.restore_secrets(&self.settings, self.env_owns(["torrents", "clients"]))?;
         new.validate_in(&self.default_cache_dir)?;
         if new.mount.dir != self.settings.mount.dir
             && let Some(old) = self.stored.get(DECYPHARR_MIXED_MOUNT)
@@ -1670,6 +1729,11 @@ fn effective(
         set(&mut tree, &o.path, o.value.clone());
     }
     let mut settings: Settings = serde_json::from_value(tree)?;
+    if !overrides_path(env, &["torrents", "clients"]) {
+        settings
+            .torrents
+            .drop_missing_accounts(&settings.debrid.accounts);
+    }
     settings.validate_in(default_cache_dir)?;
     check_rc_url_override(stored, env, &settings.rclone_rc)?;
     check_proxy_override(stored, env, &settings.network.provider_proxy)?;

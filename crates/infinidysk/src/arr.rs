@@ -1,10 +1,19 @@
-//! Arr discovery (import policy §10.1): which SAB download clients in each enabled Arr
-//! instance point at this installation, and the categories they own. Owners hear about
-//! finished jobs (§10.2), get stuck imports cleared (§10.3) and tell us about theirs
+//! Arr discovery (import policy §10.1): which SAB and qBittorrent download clients in each
+//! enabled Arr instance point at this installation, and the categories they own. Owners hear
+//! about finished jobs (§10.2), get stuck imports cleared (§10.3) and tell us about theirs
 //! through webhooks (§10.4).
 
+mod downloads;
+#[cfg(test)]
+pub(crate) mod fake;
+mod protect;
+#[cfg(test)]
+mod protect_tests;
 mod queue;
 mod reconcile;
+mod secrets;
+#[cfg(test)]
+mod torrent_tests;
 mod webhook;
 
 use std::collections::hash_map::Entry;
@@ -12,24 +21,27 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use infinidysk_arr::{self as arr, Arr, Profile, SabClient};
+use infinidysk_arr::{self as arr, Arr, Profile, QbitClient, SabClient};
+use infinidysk_core::ItemId;
 use infinidysk_core::media::{self, Kind};
 use infinidysk_db::{Change, Db, Item, ListingChange, now_ms};
 use infinidysk_health::CategoryMatch;
 use infinidysk_queue::Queue;
+use infinidysk_queue::torrents::Torrents;
 use serde::Serialize;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::{Notify, OnceCell, RwLock, broadcast, watch};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+pub(crate) use infinidysk_db::{HELD_AS_MISSING as MISSING, HELD_FOR_UPGRADE as UPGRADE};
 pub use queue::ArrQueueIssue;
 pub use reconcile::{HeldFile, HeldReconcile};
 pub use webhook::router;
 
 use crate::config::ConfigStore;
 use crate::rclone_rc::{Batch, RcClient};
-use crate::sab;
+use crate::{qbit, sab};
 
 const EVERY: Duration = Duration::from_hours(1);
 /// Finished jobs within this window share one refresh per Arr.
@@ -41,18 +53,29 @@ const DISCOVER_RETRY_MIN: Duration = Duration::from_secs(15);
 /// URL-base suffix that marks an Arr's test calls as our probe.
 const MARKER: &str = "infinidysk-probe-";
 
-/// Probes in flight: nonce → whether its calls arrived with a valid API key.
+/// Probes in flight, by nonce.
 #[derive(Default)]
-pub struct Probes(Mutex<HashMap<String, bool>>);
+pub struct Probes(Mutex<HashMap<String, Arrival>>);
 
-/// A probe nonce, carried from the rewritten request path to the SAB API.
+/// What a probe's calls proved so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Arrival {
+    #[default]
+    Nothing,
+    /// They reached the SAB API with this installation's key.
+    Sab,
+    /// They logged in to the qBittorrent API as this torrent client.
+    Torrents(Uuid),
+}
+
+/// A probe nonce, carried from the rewritten request path to the API it calls.
 #[derive(Clone)]
 pub struct Probe(pub String);
 
 impl Probes {
     fn start(&self) -> Pending<'_> {
         let nonce = Uuid::new_v4().simple().to_string();
-        self.lock().insert(nonce.clone(), false);
+        self.lock().insert(nonce.clone(), Arrival::Nothing);
         Pending {
             probes: self,
             nonce,
@@ -62,11 +85,18 @@ impl Probes {
     /// Records that a probe's call arrived with this installation's API key.
     pub fn arrived(&self, nonce: &str) {
         if let Some(seen) = self.lock().get_mut(nonce) {
-            *seen = true;
+            *seen = Arrival::Sab;
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
+    /// Records that a probe logged in as torrent client `client`.
+    pub fn logged_in(&self, nonce: &str, client: Uuid) {
+        if let Some(seen) = self.lock().get_mut(nonce) {
+            *seen = Arrival::Torrents(client);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arrival>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -82,8 +112,12 @@ impl Pending<'_> {
         format!("{MARKER}{}", self.nonce)
     }
 
-    fn arrived(&self) -> bool {
-        self.probes.lock().get(&self.nonce) == Some(&true)
+    fn arrival(&self) -> Arrival {
+        self.probes
+            .lock()
+            .get(&self.nonce)
+            .copied()
+            .unwrap_or_default()
     }
 }
 
@@ -95,11 +129,21 @@ impl Drop for Pending<'_> {
 
 /// The nonce of a probe call path, `…/infinidysk-probe-<nonce>/api`.
 pub fn nonce(path: &str) -> Option<&str> {
-    let nonce = path
-        .strip_suffix("/api")?
-        .rsplit('/')
-        .next()?
-        .strip_prefix(MARKER)?;
+    marked(path.strip_suffix("/api")?.rsplit('/').next()?)
+}
+
+/// The nonce of a probe call to the qBittorrent API,
+/// `/qbittorrent/infinidysk-probe-<nonce>/api/v2/…`, and the path without it. Another base
+/// would not work for the client's other calls either, so it proves nothing.
+pub fn torrent_nonce(path: &str) -> Option<(&str, String)> {
+    let rest = path.strip_prefix(qbit::BASE)?.strip_prefix('/')?;
+    let (marker, call) = rest.split_once('/')?;
+    call.starts_with("api/v2/")
+        .then(|| Some((marked(marker)?, format!("{}/{call}", qbit::BASE))))?
+}
+
+fn marked(segment: &str) -> Option<&str> {
+    let nonce = segment.strip_prefix(MARKER)?;
     (!nonce.is_empty() && nonce.bytes().all(|b| b.is_ascii_hexdigit())).then_some(nonce)
 }
 
@@ -155,6 +199,58 @@ impl DiscoveredClient {
     }
 }
 
+/// An enabled qBittorrent client of an Arr whose address is that of our API.
+#[derive(Clone)]
+struct DiscoveredTorrents {
+    name: String,
+    /// The categories it downloads into, each with the media the Arr imports from it. A route
+    /// that sends none has an empty one.
+    categories: Vec<(String, &'static [Kind])>,
+    adds_stopped: bool,
+    /// The torrent client of the settings it signs in as, once the Arr's test of it reached
+    /// us.
+    login: Option<Uuid>,
+}
+
+impl DiscoveredTorrents {
+    fn new(client: QbitClient, login: Option<Uuid>, profile: Profile) -> Self {
+        let mut categories = client.categories;
+        if client.uncategorized {
+            categories.push((String::new(), profile.media()));
+        }
+        Self {
+            name: client.name,
+            categories,
+            adds_stopped: client.adds_stopped,
+            login,
+        }
+    }
+
+    /// The categories it sends, for people to read.
+    fn named(&self) -> Vec<String> {
+        let names = self.categories.iter().map(|(name, _)| name);
+        names.filter(|name| !name.is_empty()).cloned().collect()
+    }
+}
+
+/// What one look at an Arr found.
+struct Found {
+    version: String,
+    sab: Vec<(SabClient, ArrBinding)>,
+    torrents: Vec<(QbitClient, Option<Uuid>)>,
+}
+
+/// An Arr that signs in as a torrent client of the settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TorrentUser {
+    pub arr: Uuid,
+    pub name: String,
+    /// The name of its download client.
+    pub client: String,
+    pub categories: Vec<String>,
+    pub adds_stopped: bool,
+}
+
 #[derive(Clone)]
 struct Known {
     arr: Arr,
@@ -166,6 +262,7 @@ struct Known {
     version: Option<String>,
     error: Option<Arc<arr::Error>>,
     clients: Vec<DiscoveredClient>,
+    torrents: Vec<DiscoveredTorrents>,
     webhook_url: Option<String>,
     webhook_error: Option<String>,
     delivery_at_ms: Option<i64>,
@@ -194,6 +291,8 @@ pub struct ArrInstanceStatus {
     /// Why the last discovery failed; earlier findings stay listed while it is transient.
     pub error: Option<String>,
     pub clients: Vec<ArrClientStatus>,
+    /// Its qBittorrent clients with the address of this installation.
+    pub torrent_clients: Vec<ArrTorrentClientStatus>,
     /// Where our webhook on this Arr sends; `None` while it is not registered, such as
     /// when no download client of this Arr is this installation.
     pub webhook_url: Option<String>,
@@ -218,6 +317,15 @@ pub struct ArrClientStatus {
 }
 
 #[derive(Serialize, ToSchema)]
+pub struct ArrTorrentClientStatus {
+    pub name: String,
+    pub categories: Vec<String>,
+    /// The torrent client of the settings it signs in as; `None` while no test of it has
+    /// reached us with a known username and password.
+    pub login: Option<Uuid>,
+}
+
+#[derive(Serialize, ToSchema)]
 pub struct CategoryOwners {
     pub category: String,
     /// A download in this category must contain one of these.
@@ -230,12 +338,15 @@ pub struct Discovery {
     config: Arc<RwLock<ConfigStore>>,
     probes: Arc<Probes>,
     queue: Arc<Queue>,
+    /// Hears which media each category's Arrs want from its torrent clients.
+    torrents: Option<Arc<Torrents>>,
     known: Mutex<HashMap<Uuid, Known>>,
     /// Wakes the webhook worker.
     wake: Notify,
     /// Starts a discovery now.
     rediscover: Notify,
     install: OnceCell<String>,
+    hook_secrets: secrets::HookSecrets,
     /// Keep a link scan and a webhook from publishing the same path out of order.
     link_lock: tokio::sync::Mutex<()>,
     /// Serializes updates of the held reconciliations.
@@ -248,6 +359,11 @@ pub struct Discovery {
     /// Series and movies of an instance whose reassigned files the webhook worker looks
     /// up, and when.
     rebinds: Mutex<HashMap<(Uuid, arr::library::Media), tokio::time::Instant>>,
+    /// Torrent files whose import could not be confirmed yet, by instance and item.
+    unproved: Mutex<HashMap<(Uuid, ItemId), webhook::Unproved>>,
+    /// The holds that waited for a file outside the library folders when they were last looked
+    /// at.
+    unseen: Mutex<HashSet<Uuid>>,
     /// Library paths Arrs imported from us since the library converter last looked, as
     /// the Arrs see them.
     pub imported: Mutex<Vec<String>>,
@@ -291,18 +407,41 @@ impl Discovery {
             config,
             probes,
             queue,
+            torrents: None,
             known: Mutex::default(),
             wake: Notify::new(),
             rediscover: Notify::new(),
             install: OnceCell::new(),
+            hook_secrets: secrets::HookSecrets::default(),
             link_lock: tokio::sync::Mutex::new(()),
             held_lock: tokio::sync::Mutex::default(),
             discovered: watch::channel(false).0,
             reconcile_requests: Mutex::default(),
             reconcile_wake: Notify::new(),
             rebinds: Mutex::default(),
+            unproved: Mutex::default(),
+            unseen: Mutex::default(),
             imported: Mutex::default(),
         })
+    }
+
+    /// Reads what earlier runs learned about the Arrs. Until each was asked again, that says
+    /// which of them can replace a file with a torrent.
+    pub async fn restore(&self) {
+        if let Err(error) = self.hook_secrets.restore(self.queue.db()).await {
+            tracing::warn!(reason = %error, "reading the secrets of the Arr webhooks failed");
+        }
+    }
+
+    /// Tells the torrent jobs what each category must contain.
+    #[must_use]
+    pub fn with_torrents(mut self, torrents: Arc<Torrents>) -> Self {
+        self.torrents = Some(torrents);
+        self
+    }
+
+    pub(crate) fn probes(&self) -> &Probes {
+        &self.probes
     }
 
     pub const fn http(&self) -> &reqwest::Client {
@@ -361,6 +500,7 @@ impl Discovery {
                             version: None,
                             error: None,
                             clients: Vec::new(),
+                            torrents: Vec::new(),
                             webhook_url: None,
                             webhook_error: None,
                             delivery_at_ms: None,
@@ -384,7 +524,7 @@ impl Discovery {
             let found = self.check(arr, &sab_key).await;
             let check_ok = found.is_ok();
             let hook = match &found {
-                Ok((_, clients)) => Some(self.register(arr, clients, &sab_key).await),
+                Ok(found) => Some(self.register(arr, found, &sab_key).await),
                 Err(_) => None,
             };
             ok &= check_ok && !matches!(hook, Some(Err(_)));
@@ -411,7 +551,9 @@ impl Discovery {
                 checked.push(arr);
             }
         }
+        self.attribute().await;
         self.discovered.send_replace(true);
+        self.settle_all(&checked).await;
         // Optional warnings come last, so a slow Arr does not hold back readiness.
         for arr in checked {
             let warnings = self.warnings(arr).await;
@@ -426,30 +568,98 @@ impl Discovery {
         ok
     }
 
-    /// Hands the queue what each owned category must contain.
+    /// Hands the queue and the torrent jobs what each owned category must contain. What an
+    /// NZB must contain never depends on a torrent client.
     fn publish(&self) {
+        let media = |owners: Owners| {
+            owners
+                .into_iter()
+                .map(|(category, (media, _))| (category, media.into_iter().collect()))
+                .collect()
+        };
         let known: Vec<Known> = self.lock().values().cloned().collect();
-        let owners = owners(&known)
-            .into_iter()
-            .map(|(category, (media, _))| (category, media.into_iter().collect()))
+        self.queue
+            .update_rules(|r| r.owners = media(owners(&known)));
+        if let Some(torrents) = &self.torrents {
+            torrents.set_owners(media(torrent_owners(&known)));
+        }
+    }
+
+    /// Names the Arr of the torrent jobs that came through a login before it was proved
+    /// whose it is.
+    async fn attribute(&self) {
+        let logins: BTreeSet<Uuid> = self
+            .lock()
+            .values()
+            .flat_map(|k| k.torrents.iter().filter_map(|c| c.login))
             .collect();
-        self.queue.update_rules(|r| r.owners = owners);
+        for login in logins {
+            let Some(arr) = self.arr_of(login) else {
+                continue;
+            };
+            let _writing = self.queue.db().write_permit().await;
+            if let Err(error) = self.queue.db().set_torrent_arr(login, arr).await {
+                tracing::warn!(reason = %error, "could not record the Arr of torrent jobs");
+            }
+        }
+    }
+
+    /// The Arrs that sign in as torrent client `login`, by name.
+    pub(crate) fn torrent_users(&self, login: Uuid) -> Vec<TorrentUser> {
+        let mut users: Vec<TorrentUser> = self
+            .lock()
+            .values()
+            .flat_map(|k| {
+                let clients = k.torrents.iter().filter(|c| c.login == Some(login));
+                clients.map(|c| TorrentUser {
+                    arr: k.arr.id,
+                    name: k.arr.name.clone(),
+                    client: c.name.clone(),
+                    categories: c.named(),
+                    adds_stopped: c.adds_stopped,
+                })
+            })
+            .collect();
+        users.sort_by(|a, b| (&a.name, a.arr, &a.client).cmp(&(&b.name, b.arr, &b.client)));
+        users
+    }
+
+    /// The one Arr that signs in as torrent client `login`; `None` when that is not proved,
+    /// or there are several.
+    pub(crate) fn arr_of(&self, login: Uuid) -> Option<Uuid> {
+        let users: BTreeSet<Uuid> = self
+            .torrent_users(login)
+            .into_iter()
+            .map(|user| user.arr)
+            .collect();
+        users.first().copied().filter(|_| users.len() == 1)
+    }
+
+    /// Whether every enabled Arr was looked at since this app started.
+    pub(crate) fn has_looked(&self) -> bool {
+        *self.discovered.borrow()
     }
 
     /// Stores a discovery result; a transient failure keeps what was found before.
-    fn record(&self, arr: &Arr, found: Result<(String, Vec<(SabClient, ArrBinding)>), arr::Error>) {
+    fn record(&self, arr: &Arr, found: Result<Found, arr::Error>) {
         let (update, error) = match found {
-            Ok((version, clients)) => {
-                let clients = clients
+            Ok(found) => {
+                let clients = found
+                    .sab
                     .into_iter()
                     .map(|(client, binding)| DiscoveredClient::new(client, binding))
                     .collect();
-                (Some((Some(version), clients)), None)
+                let torrents = found
+                    .torrents
+                    .into_iter()
+                    .map(|(client, login)| DiscoveredTorrents::new(client, login, arr.profile))
+                    .collect();
+                (Some((Some(found.version), clients, torrents)), None)
             }
             Err(error) => {
                 tracing::warn!(arr = %arr.name, reason = %error, "Arr discovery failed");
                 (
-                    (!error.is_transient()).then(|| (None, Vec::new())),
+                    (!error.is_transient()).then(|| (None, Vec::new(), Vec::new())),
                     Some(Arc::new(error)),
                 )
             }
@@ -458,21 +668,19 @@ impl Discovery {
             k.checked_at_ms = Some(now_ms());
             k.checking = false;
             k.error = error;
-            if let Some((version, clients)) = update {
+            if let Some((version, clients, torrents)) = update {
                 k.version = version;
                 k.clients = clients;
+                k.torrents = torrents;
             }
         }
     }
 
-    async fn check(
-        &self,
-        arr: &Arr,
-        sab_key: &str,
-    ) -> Result<(String, Vec<(SabClient, ArrBinding)>), arr::Error> {
+    async fn check(&self, arr: &Arr, sab_key: &str) -> Result<Found, arr::Error> {
         let version = arr::version(&self.http, arr).await?;
         let mut clients = Vec::new();
-        for mut client in arr::sab_clients(&self.http, arr).await? {
+        let found = arr::download_clients(&self.http, arr).await?;
+        for mut client in found.sab {
             if !client.enabled {
                 continue;
             }
@@ -484,7 +692,35 @@ impl Discovery {
             };
             clients.push((client, binding));
         }
-        Ok((version, clients))
+        let mut torrents = Vec::new();
+        if !self
+            .config
+            .read()
+            .await
+            .settings()
+            .torrents
+            .clients
+            .is_empty()
+        {
+            // At any other base it cannot be us, so somebody's real client is not tested.
+            let ours = |c: &QbitClient| {
+                let base = format!("/{}", c.url_base.trim_matches('/'));
+                c.enabled && base.ends_with(qbit::BASE)
+            };
+            for client in found.qbit.into_iter().filter(ours) {
+                // The Arr hides the stored password, so only its own test can show it.
+                let login = match self.arrival(arr, client.id).await {
+                    Arrival::Torrents(login) => Some(login),
+                    Arrival::Nothing | Arrival::Sab => None,
+                };
+                torrents.push((client, login));
+            }
+        }
+        Ok(Found {
+            version,
+            sab: clients,
+            torrents,
+        })
     }
 
     /// Settings of `arr` that work against us; read only, never changed. Each check
@@ -511,15 +747,21 @@ impl Discovery {
     }
 
     async fn probe(&self, arr: &Arr, id: i64) -> ArrBinding {
+        match self.arrival(arr, id).await {
+            Arrival::Sab => ArrBinding::Verified,
+            Arrival::Nothing | Arrival::Torrents(_) => ArrBinding::Unverified,
+        }
+    }
+
+    /// Has `arr` test its download client `id`; what of that reached us.
+    async fn arrival(&self, arr: &Arr, id: i64) -> Arrival {
         let pending = self.probes.start();
         let sent = arr::probe(&self.http, arr, id, &pending.marker()).await;
-        if pending.arrived() {
-            return ArrBinding::Verified;
-        }
-        if let Err(error) = sent {
+        let arrival = pending.arrival();
+        if let (Arrival::Nothing, Err(error)) = (arrival, sent) {
             tracing::debug!(arr = %arr.name, reason = %error, "download client probe failed");
         }
-        ArrBinding::Unverified
+        arrival
     }
 
     /// Sends `RefreshMonitoredDownloads` to the Arrs owning categories with finished jobs,
@@ -668,7 +910,12 @@ impl Discovery {
         }
         // Until every instance was checked, a category without owners may still get one.
         let settled = known.iter().all(|k| k.checked_at_ms.is_some());
-        let owners = owners(&known);
+        // A finished job says nothing about its source, so an Arr hears of it whichever kind
+        // of client it uses for the category.
+        let mut owners = owners(&known);
+        for (category, (_, ids)) in torrent_owners(&known) {
+            owners.entry(category).or_default().1.extend(ids);
+        }
         let mut sent: HashMap<Uuid, bool> = HashMap::new();
         let mut done = true;
         for (category, generation) in pending {
@@ -723,6 +970,15 @@ impl Discovery {
                         binding: c.binding,
                     })
                     .collect(),
+                torrent_clients: k
+                    .torrents
+                    .iter()
+                    .map(|c| ArrTorrentClientStatus {
+                        name: c.name.clone(),
+                        categories: c.named(),
+                        login: c.login,
+                    })
+                    .collect(),
                 webhook_url: k.webhook_url.clone(),
                 webhook_error: k.webhook_error.clone(),
                 delivery_at_ms: k.delivery_at_ms,
@@ -760,6 +1016,17 @@ impl Discovery {
             .map_or(CategoryMatch::Pending, |known| {
                 known.owns_folder(arr, &config.settings().sab, folder)
             })
+    }
+
+    /// The lowercased category folders under `/content` that torrent clients of the Arrs use,
+    /// verified or not.
+    pub(crate) fn torrent_folders(&self) -> HashSet<String> {
+        let mut folders = HashSet::new();
+        for client in self.lock().values().flat_map(|k| &k.torrents) {
+            let names = client.categories.iter().map(|(name, _)| name);
+            folders.extend(names.map(|name| qbit::folder(name).to_lowercase()));
+        }
+        folders
     }
 
     /// The categories that download clients of `enabled` Arrs use when they are, or may
@@ -867,9 +1134,27 @@ pub(crate) fn protected_folders<'a>(
     folders
 }
 
-/// Lowercased categories of verified clients, with the media their Arrs import there.
-fn owners(known: &[Known]) -> BTreeMap<String, (BTreeSet<Kind>, BTreeSet<Uuid>)> {
-    let mut owners: BTreeMap<String, (BTreeSet<Kind>, BTreeSet<Uuid>)> = BTreeMap::new();
+/// Lowercased categories, with the media their Arrs import there and those Arrs.
+type Owners = BTreeMap<String, (BTreeSet<Kind>, BTreeSet<Uuid>)>;
+
+/// The categories of torrent clients whose login is known.
+fn torrent_owners(known: &[Known]) -> Owners {
+    let mut owners = Owners::new();
+    for k in known {
+        for client in k.torrents.iter().filter(|c| c.login.is_some()) {
+            for (category, kinds) in &client.categories {
+                let (media, ids) = owners.entry(category.to_lowercase()).or_default();
+                media.extend(kinds.iter().copied());
+                ids.insert(k.arr.id);
+            }
+        }
+    }
+    owners
+}
+
+/// The categories of verified SAB clients.
+fn owners(known: &[Known]) -> Owners {
+    let mut owners = Owners::new();
     for k in known {
         for client in k
             .clients
@@ -941,7 +1226,7 @@ fn merge_warnings(previous: &[String], found: [(&'static str, Option<bool>); 2])
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -992,7 +1277,7 @@ mod tests {
         }
     }
 
-    fn known(arr: &Arr, key: &str, clients: &[(&str, ArrBinding)]) -> Known {
+    pub(super) fn known(arr: &Arr, key: &str, clients: &[(&str, ArrBinding)]) -> Known {
         Known {
             arr: arr.clone(),
             sab_key: key.to_owned(),
@@ -1009,6 +1294,7 @@ mod tests {
                     binding: *binding,
                 })
                 .collect(),
+            torrents: Vec::new(),
             webhook_url: None,
             webhook_error: None,
             delivery_at_ms: None,

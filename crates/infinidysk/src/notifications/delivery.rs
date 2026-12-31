@@ -127,42 +127,88 @@ pub(super) enum Detail {
     Import(Import),
     File(String),
     Provider(String),
+    /// A file, or several files of one torrent, that a debrid account serves.
+    Hosted(Hosted),
+    /// A debrid account, by its name in the settings.
+    Account(String),
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct Hosted {
+    name: String,
+    /// How many files it stands for, `name` included.
+    files: u64,
+    service: &'static str,
+}
+
+impl Hosted {
+    fn line(&self, needed: bool) -> String {
+        let Self {
+            name,
+            files,
+            service,
+        } = self;
+        let (what, them) = match files {
+            0 | 1 => (name.clone(), "it"),
+            2 => (format!("{name} and 1 more file"), "them"),
+            _ => (format!("{name} and {} more files", files - 1), "them"),
+        };
+        if needed {
+            format!("{what}: {service} no longer serves {them}.")
+        } else {
+            format!("{what}: {service} has {them} again.")
+        }
+    }
 }
 
 impl Detail {
+    pub(super) fn hosted(name: &str, files: u64, service: &'static str) -> Self {
+        Self::Hosted(Hosted {
+            name: file_name(name),
+            files,
+            service,
+        })
+    }
+
+    pub(super) fn account(name: &str) -> Self {
+        Self::Account(display_name(name).unwrap_or_else(|| "A debrid account".into()))
+    }
+
     pub(super) fn file(name: &str) -> Self {
-        // This is a stored POSIX basename. Duplicate suffixes can extend
-        // a queue name, and migrated files can have literal backslashes.
-        let name = if name.is_empty()
-            || name.len() > 255
-            || name.contains('/')
-            || name.starts_with('\\')
-            || name.contains(":\\")
-            || names::has_password_marker(name)
-        {
-            "Unnamed file".into()
-        } else {
-            name.replace(char::is_control, " ")
-        };
-        Self::File(name)
+        Self::File(file_name(name))
     }
 
     pub(super) fn provider(name: &str) -> Self {
-        // Display names can contain punctuation such as "Primary / EU".
-        // Don't forward a connection URL or pasted user:password@host.
-        let name = if name.len() > 255
-            || name.trim().is_empty()
-            || name.trim_start().starts_with(['/', '\\'])
-            || name.contains("://")
-            || (name.contains(':') && name.contains('@'))
-            || names::has_password_marker(name)
-        {
-            "A provider".into()
-        } else {
-            name.trim().replace(char::is_control, " ")
-        };
-        Self::Provider(name)
+        Self::Provider(display_name(name).unwrap_or_else(|| "A provider".into()))
     }
+}
+
+/// A stored POSIX basename. Duplicate suffixes can extend a queue name, and migrated files
+/// can have literal backslashes.
+fn file_name(name: &str) -> String {
+    if name.is_empty()
+        || name.len() > 255
+        || name.contains('/')
+        || name.starts_with('\\')
+        || name.contains(":\\")
+        || names::has_password_marker(name)
+    {
+        "Unnamed file".into()
+    } else {
+        name.replace(char::is_control, " ")
+    }
+}
+
+/// Display names can contain punctuation such as "Primary / EU". Don't forward a connection
+/// URL or pasted user:password@host.
+fn display_name(name: &str) -> Option<String> {
+    let unsafe_name = name.len() > 255
+        || name.trim().is_empty()
+        || name.trim_start().starts_with(['/', '\\'])
+        || name.contains("://")
+        || (name.contains(':') && name.contains('@'))
+        || names::has_password_marker(name);
+    (!unsafe_name).then(|| name.trim().replace(char::is_control, " "))
 }
 
 /// Only these fields may leave the server. Keep raw NZB names and errors in History.
@@ -246,6 +292,11 @@ pub(super) struct Summary {
     files: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<String>,
+    /// Torrent files a debrid account serves.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    torrents: Vec<Hosted>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    debrid_account: Option<String>,
 }
 
 impl Summary {
@@ -262,6 +313,8 @@ impl Summary {
             Detail::Import(import) => self.imports.push(import),
             Detail::File(name) => self.files.push(name),
             Detail::Provider(name) => self.provider = Some(name),
+            Detail::Hosted(hosted) => self.torrents.push(hosted),
+            Detail::Account(name) => self.debrid_account = Some(name),
         }
     }
 
@@ -276,6 +329,9 @@ impl Summary {
     }
 
     fn health_body(&self, needed: bool) -> String {
+        if !self.torrents.is_empty() {
+            return self.hosted_body(needed);
+        }
         if let [name] = self.files.as_slice() {
             return if needed {
                 format!("{name}\nOpen Health for details.")
@@ -292,6 +348,40 @@ impl Summary {
             format!("{} files passed their health checks.", self.count)
         };
         self.listed(heading, self.files.iter())
+    }
+
+    /// [`Self::health_body`] with torrent files, which can come beside Usenet files.
+    fn hosted_body(&self, needed: bool) -> String {
+        let lines = self.torrents.iter().map(|t| t.line(needed));
+        if let ([only], []) = (self.torrents.as_slice(), self.files.as_slice()) {
+            let end = if needed {
+                "\nOpen Health for details."
+            } else {
+                ""
+            };
+            return format!("{}{end}", only.line(needed));
+        }
+        let hosted: u64 = self.torrents.iter().map(|t| t.files.max(1)).sum();
+        let files = hosted + self.files.len() as u64;
+        let heading = if needed {
+            format!("{files} files need attention. Open Health for details.")
+        } else {
+            format!("{files} files work again.")
+        };
+        self.listed(heading, lines.chain(self.files.iter().cloned()))
+    }
+
+    /// `None` when this is about a Usenet provider.
+    fn account_body(&self, needed: bool) -> Option<String> {
+        let name = self.debrid_account.as_ref()?;
+        Some(if needed {
+            format!(
+                "{name} cannot be used, so its torrent files cannot be played. Open the \
+                 debrid settings for details."
+            )
+        } else {
+            format!("{name} works again.")
+        })
     }
 
     fn import_body(&self, completed: bool) -> String {
@@ -346,6 +436,16 @@ impl Notice {
             Some(E::HealthRecovered) => (
                 "File recovered",
                 summary.health_body(false),
+                Severity::Success,
+            ),
+            Some(E::ProviderUnavailable) if summary.debrid_account.is_some() => (
+                "Debrid account unavailable",
+                summary.account_body(true).unwrap_or_default(),
+                Severity::Error,
+            ),
+            Some(E::ProviderRecovered) if summary.debrid_account.is_some() => (
+                "Debrid account recovered",
+                summary.account_body(false).unwrap_or_default(),
                 Severity::Success,
             ),
             Some(E::ProviderUnavailable) => (

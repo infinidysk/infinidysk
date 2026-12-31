@@ -4,6 +4,7 @@ import {
   ArrowUpNarrowWide,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Copy,
   Download,
   File,
@@ -19,6 +20,7 @@ import {
   SlidersHorizontal,
   Stethoscope,
   Trash2,
+  TriangleAlert,
   Wrench,
   X,
 } from "lucide-react";
@@ -29,9 +31,13 @@ import { Link, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import type { operations } from "../api/schema";
+import { canReconnect, fileStates, fileTones, type Service, serves, serviceNames, usesTorrents } from "../debrid";
+import { useDebridOnly } from "../debrid-accounts";
 import { ago, bytes, duration, fixed, millis, num, rate, stamp, typedCount, typedNumber } from "../format";
 import type { MessageKey } from "../i18n";
+import { TO_TITLE, useSettings } from "../settings";
 import { cn } from "@/lib/utils";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -46,11 +52,13 @@ import {
   checkRepairs,
   ConfirmButton,
   Empty,
+  Fact,
   Failure,
   healthStates,
   healthTones,
   IconButton,
   InfoTip,
+  inlineLink,
   Loading,
   PAGE,
   PageHeader,
@@ -62,6 +70,9 @@ import {
 } from "../ui";
 import { copyStreamLink, download, playable, Player } from "./player";
 import { FilePin, PinBadge } from "../pins";
+import { Reconnect } from "./debrid";
+import { HostedFileHealth } from "./hosted-health";
+import { KeptFile } from "./kept-files";
 import { Par2Actions } from "../par2";
 
 type Entry = Schemas["FileEntry"];
@@ -78,8 +89,19 @@ async function files(query: Filters) {
   return body(api.GET("/api/v1/files", { params: { query } }));
 }
 
+/** Whether a debrid service holds the file. It has no articles, NZB or PAR2 data, and its health is another one. */
+const isTorrent = (entry: Entry) => entry.source === "torrent";
+/** Whether the account of a torrent file serves nothing, so neither Play nor Download can work. */
+const isDown = (entry: Entry) => !!entry.hosted && !serves(entry.hosted.account_state);
+
 function HealthStatus({ entry, compact }: { entry: Entry; compact?: boolean }) {
   const { t } = useTranslation();
+  if (entry.hosted)
+    return (
+      <Status tone={fileTones[entry.hosted.state]} compact={compact} dot={compact}>
+        {t(fileStates[entry.hosted.state])}
+      </Status>
+    );
   if (entry.item_id == null || entry.kind === "directory" || !entry.state) return null;
   // The table's Health column is a dot wide on phones; the label stays for screen readers.
   return (
@@ -94,6 +116,7 @@ function Icon({ entry }: { entry: Entry }) {
   if (entry.kind === "directory") return <Folder className={className} />;
   if (entry.kind === "symlink") return <Link2 className={className} />;
   if (entry.storage === "multipart") return <FileArchive className={className} />;
+  if (isTorrent(entry)) return <Cloud className={className} />;
   return <File className={className} />;
 }
 
@@ -112,10 +135,10 @@ function EntryActions({ entry, actions }: { entry: Entry; actions: Actions }) {
     <RowActions
       name={entry.name}
       actions={[
-        file && playable(entry.name) && { label: t("explorer.action.play"), icon: <Play />, onSelect: () => actions.play(entry) },
+        file && playable(entry.name) && { label: t("explorer.action.play"), icon: <Play />, disabled: isDown(entry), onSelect: () => actions.play(entry) },
         !!id && entry.path !== "/content" && { label: t("explorer.action.details"), icon: <Info />, onSelect: () => actions.select(entry) },
-        file && { label: t("explorer.action.download"), icon: <Download />, onSelect: () => void download(entry.path, entry.name) },
-        !!id && file && { label: t("explorer.action.recheck_health"), icon: <Stethoscope />, onSelect: () => actions.check(id) },
+        file && { label: t("explorer.action.download"), icon: <Download />, disabled: isDown(entry), onSelect: () => void download(entry.path, entry.name) },
+        !!id && file && !isTorrent(entry) && { label: t("explorer.action.recheck_health"), icon: <Stethoscope />, onSelect: () => actions.check(id) },
         // Only library items; the same items under `/.ids` and the symlink folders are views of them.
         !!id &&
           entry.path.startsWith("/content/") && {
@@ -141,7 +164,7 @@ function Cells({ entry, actions, name }: { entry: Entry; actions: Actions; name:
     <>
       <TableCell className="w-full max-w-0">{name}</TableCell>
       <TableCell>
-        {entry.kind === "directory" || !entry.state ? (
+        {entry.kind === "directory" || (!entry.state && !entry.hosted) ? (
           <span className="text-muted-foreground hidden sm:inline">–</span>
         ) : (
           <HealthStatus entry={entry} compact />
@@ -333,15 +356,6 @@ function TreeRows({
   );
 }
 
-function Fact({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <>
-      <dt className="text-muted-foreground">{label}</dt>
-      <dd className="min-w-0 break-words">{children}</dd>
-    </>
-  );
-}
-
 const outcomes: Record<Schemas["AnalysisOutcome"], MessageKey> = {
   discovered: "explorer.media.outcome.discovered",
   no_streams: "explorer.media.outcome.no_streams",
@@ -522,11 +536,14 @@ function removalPreview(id: string) {
  */
 function RemoveDialog({
   id,
+  service,
   open,
   onOpenChange,
   onRemoved,
 }: {
   id: string;
+  /** Where the item is from, for a torrent file. */
+  service?: Service;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** Gets the removed item IDs (the dialog's item and the removed target, which is its folder for a whole-folder
@@ -668,6 +685,7 @@ function RemoveDialog({
                                 })
                               : t("explorer.remove.summary", { count: p!.files, size: bytes(p!.bytes) }),
                             p!.links.length > 0 && t("explorer.remove.links_break"),
+                            service && t("explorer.remove.stays_at_service", { service: serviceNames[service] }),
                           ]
                             .filter(Boolean)
                             .join(" ")}
@@ -724,6 +742,40 @@ function RemoveDialog({
   );
 }
 
+/** Why a torrent file cannot be played now, when its account is the reason, and the way back. */
+function HostedAccess({ hosted }: { hosted: Schemas["HostedFile"] }) {
+  const { t } = useTranslation();
+  const { account_state: state, account_name: name } = hosted;
+  const service = serviceNames[hosted.service];
+  if (serves(state)) return null;
+  return (
+    <Alert>
+      <TriangleAlert className="text-warning-text" />
+      <AlertDescription>
+        <p>
+          {state === "removed"
+            ? t("explorer.hosted.down_removed", { service })
+            : state === "disabled"
+              ? t("explorer.hosted.down_disabled", { name })
+              : state === "unauthorized"
+                ? t("explorer.hosted.down_token", { service })
+                : state === "plan"
+                  ? t("explorer.hosted.down_plan", { service })
+                  : t("explorer.hosted.down_checking", { service })}
+        </p>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          {canReconnect(state) && <Reconnect id={hosted.account} />}
+          <Button variant="outline" size="xs" className="mt-1 no-underline! max-sm:h-9" asChild>
+            <Link to="/settings/debrid" state={TO_TITLE}>
+              {t("torrent_clients.account_link")}
+            </Link>
+          </Button>
+        </div>
+      </AlertDescription>
+    </Alert>
+  );
+}
+
 /** The state of the import job behind a file. */
 const jobStates: Record<Schemas["JobState"], MessageKey> = {
   completed: "explorer.details.job_completed",
@@ -743,7 +795,7 @@ function Details({
    * Opens the removal dialog. Explorer owns it, so a removal that closes these details cannot take a newer
    * confirmation with them.
    */
-  onRemove: (id: string) => void;
+  onRemove: (entry: Entry) => void;
 }) {
   const { t } = useTranslation();
   const client = useQueryClient();
@@ -793,6 +845,7 @@ function Details({
             (() => {
               const { entry, checks, job, links, segments, contents, has_nzb, media } = details.data;
               const file = entry.kind === "file";
+              const usenet = file && !isTorrent(entry);
               return (
                 <div className="space-y-6">
                   <div className="flex flex-wrap gap-2">
@@ -800,6 +853,7 @@ function Details({
                       // The player is a dialog of its own; close these details first so modals never stack.
                       <Button
                         size="sm"
+                        disabled={isDown(entry)}
                         onClick={() => {
                           onClose();
                           actions.play(entry);
@@ -810,7 +864,7 @@ function Details({
                       </Button>
                     )}
                     {file && (
-                      <Button variant="outline" size="sm" onClick={() => void download(entry.path, entry.name)}>
+                      <Button variant="outline" size="sm" disabled={isDown(entry)} onClick={() => void download(entry.path, entry.name)}>
                         <Download />
                         {t("explorer.action.download")}
                       </Button>
@@ -829,7 +883,7 @@ function Details({
                         </a>
                       </Button>
                     )}
-                    {file && (
+                    {usenet && (
                       <>
                         <Button variant="outline" size="sm" onClick={() => actions.check(id)}>
                           <Stethoscope />
@@ -857,13 +911,16 @@ function Details({
                         {media.info || media.outcome ? t("explorer.details.reanalyze") : t("explorer.details.analyze")}
                       </Button>
                     )}
-                    <Button variant="outline" size="sm" onClick={() => onRemove(id)}>
+                    <Button variant="outline" size="sm" onClick={() => onRemove(entry)}>
                       <Trash2 />
                       {t("explorer.action.remove")}
                     </Button>
                   </div>
-                  {file && <FilePin key={id} id={id} />}
-                  {file && <Par2Actions id={id} hasNzb={has_nzb} />}
+                  {file && <KeptFile id={id} torrent={isTorrent(entry)} />}
+                  {entry.hosted && <HostedAccess hosted={entry.hosted} />}
+                  {entry.hosted && <HostedFileHealth id={id} down={isDown(entry)} />}
+                  {usenet && <FilePin key={id} id={id} />}
+                  {usenet && <Par2Actions id={id} hasNzb={has_nzb} />}
                   <div className="grid gap-6">
                     <dl className="grid grid-cols-[auto_1fr] content-start gap-x-4 gap-y-1.5">
                       <Fact label={t("explorer.details.kind")}>
@@ -873,11 +930,23 @@ function Details({
                             ? t("explorer.details.kind_multipart")
                             : t("explorer.details.kind_file")}
                       </Fact>
+                      {isTorrent(entry) && (
+                        <Fact label={t("explorer.details.source")}>
+                          {entry.hosted ? t("explorer.hosted.source", { service: serviceNames[entry.hosted.service] }) : t("explorer.hosted.source_unknown")}
+                        </Fact>
+                      )}
+                      {entry.hosted && (
+                        <Fact label={t("explorer.hosted.account")}>
+                          <Link to="/settings/debrid" state={TO_TITLE} className={inlineLink}>
+                            {entry.hosted.account_name ?? t("explorer.hosted.account_removed")}
+                          </Link>
+                        </Fact>
+                      )}
                       {/* A folder has no size of its own; Contents gives its total. */}
                       {(entry.size != null || entry.kind !== "directory") && (
                         <Fact label={t("explorer.details.size")}>{entry.size != null ? bytes(entry.size) : "–"}</Fact>
                       )}
-                      {entry.kind !== "directory" && (
+                      {entry.kind !== "directory" && !isTorrent(entry) && (
                         <Fact label={t("explorer.details.encrypted")}>
                           {entry.encrypted ? t("explorer.details.encrypted_yes") : t("explorer.details.encrypted_no")}
                         </Fact>
@@ -918,7 +987,8 @@ function Details({
                           <span className="text-muted-foreground"> · {t(jobStates[job.status])}</span>
                         </Fact>
                       )}
-                      {job && <Fact label={t("explorer.details.nzb")}>{job.file_name}</Fact>}
+                      {/* The job of a torrent has no NZB. */}
+                      {job && has_nzb && <Fact label={t("explorer.details.nzb")}>{job.file_name}</Fact>}
                       {(job?.category ?? entry.category) && (
                         <Fact label={t("explorer.details.category")}>{job?.category ?? entry.category}</Fact>
                       )}
@@ -945,32 +1015,34 @@ function Details({
                           </ul>
                         )}
                       </div>
-                      <div>
-                        <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">
-                          {t("explorer.details.health_history")}
-                        </h3>
-                        {checks.length === 0 ? (
-                          <p className="text-muted-foreground">{t("explorer.details.not_checked")}</p>
-                        ) : (
-                          <ul className="space-y-1">
-                            {checks.map((c) => (
-                              <li key={c.created_at} className="flex items-baseline gap-3">
-                                <span className="text-muted-foreground w-28 shrink-0" title={stamp(c.created_at)}>
-                                  {ago(c.created_at)}
-                                </span>
-                                <span className="min-w-0">
-                                  <CheckStatus check={c} />
-                                  {c.message && (
-                                    <span lang="en" className="text-muted-foreground block text-xs break-words">
-                                      {c.message}
-                                    </span>
-                                  )}
-                                </span>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
+                      {!isTorrent(entry) && (
+                        <div>
+                          <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">
+                            {t("explorer.details.health_history")}
+                          </h3>
+                          {checks.length === 0 ? (
+                            <p className="text-muted-foreground">{t("explorer.details.not_checked")}</p>
+                          ) : (
+                            <ul className="space-y-1">
+                              {checks.map((c) => (
+                                <li key={c.created_at} className="flex items-baseline gap-3">
+                                  <span className="text-muted-foreground w-28 shrink-0" title={stamp(c.created_at)}>
+                                    {ago(c.created_at)}
+                                  </span>
+                                  <span className="min-w-0">
+                                    <CheckStatus check={c} />
+                                    {c.message && (
+                                      <span lang="en" className="text-muted-foreground block text-xs break-words">
+                                        {c.message}
+                                      </span>
+                                    )}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1024,8 +1096,11 @@ export function Explorer() {
       if (lost && target.isConnected) target.focus();
     });
   }, [layered]);
-  const [removing, setRemoving] = useState<string>();
+  const [removing, setRemoving] = useState<{ id: string; service?: Service }>();
   const [system, setSystem] = useState(false);
+  const settings = useSettings().data?.settings;
+  const torrents = !!settings && usesTorrents(settings);
+  const debridOnly = useDebridOnly();
 
   const minBytes = typedNumber(minSize) * 1e9;
   const filters: Filters = {
@@ -1086,7 +1161,7 @@ export function Explorer() {
       remember();
       setPlaying(e);
     },
-    remove: (e) => setRemoving(e.item_id ?? undefined),
+    remove: (e) => setRemoving(e.item_id ? { id: e.item_id, service: e.hosted?.service } : undefined),
     select: (e) => {
       remember();
       setSelected(e.item_id ?? undefined);
@@ -1148,19 +1223,22 @@ export function Explorer() {
         </div>
         {/* Grouped so phones get one row for filtering and one for viewing instead of a ragged wrap. */}
         <div className="flex items-center gap-2">
-          <Select value={health} onValueChange={reset(setHealth)}>
-            <SelectTrigger className="w-36" aria-label={t("explorer.filter.health")}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={ANY}>{t("explorer.filter.any_health")}</SelectItem>
-              {Object.entries(healthStates).map(([value, label]) => (
-                <SelectItem key={value} value={value}>
-                  {t(label)}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          {/* These are the states of Usenet files. A filter in use stays, so it can be taken back. */}
+          {(!debridOnly || health !== ANY) && (
+            <Select value={health} onValueChange={reset(setHealth)}>
+              <SelectTrigger className="w-36" aria-label={t("explorer.filter.health")}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={ANY}>{t("explorer.filter.any_health")}</SelectItem>
+                {Object.entries(healthStates).map(([value, label]) => (
+                  <SelectItem key={value} value={value}>
+                    {t(label)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
           <Button variant={showFilters ? "secondary" : "outline"} onClick={() => setShowFilters((s) => !s)}>
             <SlidersHorizontal />
             {t("explorer.filter.button")}
@@ -1225,6 +1303,7 @@ export function Explorer() {
                 <SelectItem value={ANY}>{t("explorer.filter.any_kind")}</SelectItem>
                 <SelectItem value="nzb_file">{t("explorer.filter.kind_file")}</SelectItem>
                 <SelectItem value="multipart">{t("explorer.filter.kind_multipart")}</SelectItem>
+                {torrents && <SelectItem value="torrent_file">{t("explorer.filter.kind_torrent")}</SelectItem>}
                 <SelectItem value="directory">{t("explorer.filter.kind_folder")}</SelectItem>
               </SelectContent>
             </Select>
@@ -1377,13 +1456,14 @@ export function Explorer() {
           id={selected}
           actions={actions}
           onClose={() => setSelected(undefined)}
-          onRemove={setRemoving}
+          onRemove={actions.remove}
         />
       )}
       {removing && (
         <RemoveDialog
-          key={`remove-${removing}`}
-          id={removing}
+          key={`remove-${removing.id}`}
+          id={removing.id}
+          service={removing.service}
           open
           onOpenChange={(open) => !open && setRemoving(undefined)}
           onRemoved={removed}

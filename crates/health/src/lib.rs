@@ -120,12 +120,15 @@ pub enum CategoryMatch {
     Failed(String),
 }
 
+/// Whether an Arr signs in as a torrent client; see [`Health::with_torrent_clients`].
+type TorrentClients = Box<dyn Fn(uuid::Uuid) -> bool + Send + Sync>;
 type CategoryOwner = Box<dyn Fn(&Arr, &str) -> CategoryMatch + Send + Sync>;
 /// Told when a file starts or stops needing action; see [`Health::with_action_observer`].
 type ActionObserver = Box<dyn Fn(&Item, bool) + Send + Sync>;
 
 pub struct Health {
     category_owner: CategoryOwner,
+    torrent_client: TorrentClients,
     db: Db,
     client: Arc<Client>,
     arr: watch::Receiver<Vec<Arr>>,
@@ -180,6 +183,7 @@ impl Health {
             arr,
             settings,
             category_owner: Box::new(|_, _| CategoryMatch::Other),
+            torrent_client: Box::new(|_| false),
             importing: Box::new(|| false),
             streaming: Arc::new(|| false),
             repair_delay: Box::new(|_, _| None),
@@ -201,6 +205,17 @@ impl Health {
         lookup: impl Fn(&Arr, &str) -> CategoryMatch + Send + Sync + 'static,
     ) -> Self {
         self.category_owner = Box::new(lookup);
+        self
+    }
+
+    /// `lookup` says whether an Arr instance has a torrent client of ours, so that a torrent
+    /// can replace a broken file. Its repairs keep the file until that is proved.
+    #[must_use]
+    pub fn with_torrent_clients(
+        mut self,
+        lookup: impl Fn(uuid::Uuid) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.torrent_client = Box::new(lookup);
         self
     }
 

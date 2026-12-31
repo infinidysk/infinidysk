@@ -1046,8 +1046,9 @@ async fn reader_at_5_mb(rig: &Rig, fault: HostFault, when: When) -> (Pack, Range
 async fn a_host_that_stops_answering_costs_at_most_a_minute() {
     let status = |code, retry_after| HostFault::Status { code, retry_after };
     for rig in Rig::both().await {
-        // At TorBox silence means a closed host, and then no time is left to wait for it.
-        let silent = if rig.is_torbox() { 14..=19 } else { 50..=63 };
+        // At TorBox two silent requests mean a closed host, and then no time is left to wait
+        // for it.
+        let silent = if rig.is_torbox() { 29..=34 } else { 50..=63 };
         for (fault, seconds) in [
             (HostFault::Hang, silent),
             (status(503, None), 50..=63),
@@ -1062,6 +1063,26 @@ async fn a_host_that_stops_answering_costs_at_most_a_minute() {
             rig.fake.host().clear_faults();
             skip(Duration::from_secs(61)).await;
         }
+    }
+}
+
+/// One request without an answer is no closed host. The player waits for its end, and nobody
+/// else waits at all.
+#[tokio::test]
+async fn a_request_that_got_lost_is_sent_again() {
+    for rig in Rig::both().await {
+        let other_pack = Pack::single("placeholder-file.mkv", 3 * MB);
+        rig.fake.hold(&other_pack, Supply::Cached);
+        let other = rig.file(&other_pack, 0).await;
+        let (pack, reader) = reader_at_5_mb(&rig, HostFault::Hang, When::Once).await;
+        let (result, took) = read_while_time_flies(reader, &pack, 5 * MB).await;
+        assert_eq!(result, Ok(7 * MB));
+        assert!((14..=19).contains(&took), "{took} s");
+
+        let begun = Instant::now();
+        let result = read(&mut play(&rig, &other), &other_pack, 0, u64::MAX).await;
+        assert_eq!(result, Ok(3 * MB));
+        assert!(begun.elapsed() < Duration::from_secs(5));
     }
 }
 
@@ -1232,17 +1253,29 @@ async fn a_read_looks_for_an_open_host_before_it_gives_up() {
 }
 
 #[tokio::test]
-async fn a_torbox_host_that_drops_connection_attempts_is_closed() {
+async fn a_torbox_host_that_drops_two_connection_attempts_is_closed() {
+    // It never says a word, so the connection is never ready.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let to = |host| HostFault::Redirect(format!("https://{host}:{port}/a"));
     for rig in Rig::both().await {
-        // It never says a word, so the connection is never ready.
-        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let to = format!("https://{}/a", silent.local_addr().unwrap());
-        let (pack, reader) = reader_at_5_mb(&rig, HostFault::Redirect(to), When::Once).await;
+        let (pack, reader) = reader_at_5_mb(&rig, to("127.0.0.1"), When::Once).await;
         let (result, took) = read_while_time_flies(reader, &pack, 5 * MB).await;
         assert_eq!(result, Ok(7 * MB));
-        // Ten seconds for the attempt, and then the pause.
-        let seconds = if rig.is_torbox() { 39..=44 } else { 9..=14 };
-        assert!(seconds.contains(&took), "{took} s");
+        // For the attempt alone. A closed host would keep it waiting for 30 more.
+        assert!((9..=14).contains(&took), "{took} s");
+    }
+    for rig in Rig::both().await {
+        // Another name, because the redirect is an answer of the first host.
+        let (pack, reader) = reader_at_5_mb(&rig, to("localhost"), When::Always).await;
+        let (result, took) = read_while_time_flies(reader, &pack, 5 * MB).await;
+        let (good, error) = result.unwrap_err();
+        assert_eq!(good, 0);
+        // Closed after 20 seconds. The read waits out the pause, because another one may open
+        // the host. It has no time left for a test of its own.
+        assert!((49..=63).contains(&took), "{took} s");
+        let closed = matches!(error, Error::Throttled { .. });
+        assert_eq!(closed, rig.is_torbox(), "{error:?}");
     }
 }
 
@@ -1426,13 +1459,13 @@ async fn silence_locks_a_host_until_one_request_gets_through() {
     let before = rig.fake.host().requests().len();
     rig.fake
         .host()
-        .fault(Target::default(), When::Times(1), HostFault::Hang);
+        .fault(Target::default(), When::Times(2), HostFault::Hang);
     let readers: Vec<_> = (0..4)
         .map(|n| {
             let (mut reader, pack) = (play(&rig, &file), pack.clone());
             tokio::spawn(async move {
-                // The first runs into the silence before the others come.
-                sleep(Duration::from_millis(if n == 0 { 0 } else { 14_900 })).await;
+                // The first asks twice and gets no answer before the others come.
+                sleep(Duration::from_millis(if n == 0 { 0 } else { 31_000 })).await;
                 read_at(&mut reader, &pack, 10 * MB, 1000).await
             })
         })
@@ -1452,7 +1485,7 @@ async fn silence_locks_a_host_until_one_request_gets_through() {
         "{found_out:?}"
     );
     assert_eq!(results, [Ok(1000), Ok(1000), Ok(1000)]);
-    // The one that found out, and then one more for each reader.
+    // The two that found out, and then one for each other reader.
     let sent = rig.fake.host().requests().len() - before;
-    assert!(sent <= 6, "{sent} requests to a closed host");
+    assert!(sent <= 7, "{sent} requests to a closed host");
 }

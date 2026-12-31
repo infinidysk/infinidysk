@@ -176,6 +176,8 @@ struct State {
     refused: u32,
     /// That request runs now. The others wait for its result.
     testing: bool,
+    /// When a request ended without an answer, if none was answered since.
+    silent: Option<Instant>,
     /// Waiters by class, then arrival. Only the first may start.
     queue: BTreeSet<(Class, u64)>,
     arrivals: u64,
@@ -185,6 +187,7 @@ struct State {
 #[derive(Debug)]
 pub(crate) struct Permit {
     gate: Arc<Gate>,
+    started: Instant,
     /// It tests a closed gate for everyone and has no result yet.
     test: bool,
     leaving: bool,
@@ -222,14 +225,30 @@ impl Permit {
     /// The service answered this request, whatever it said. Only a test opens the gate: an
     /// older request says nothing about a service that closed since.
     pub(crate) fn answered(&mut self) {
-        if std::mem::take(&mut self.test) {
-            {
-                let mut state = self.gate.lock();
+        let opens = std::mem::take(&mut self.test);
+        {
+            let mut state = self.gate.lock();
+            state.silent = None;
+            if opens {
                 state.testing = false;
                 state.refused = 0;
             }
+        }
+        if opens {
             self.gate.changed.notify_waiters();
         }
+    }
+
+    /// The service never answered this request. Returns whether that means it is closed, and
+    /// then [`Self::turned_away`] follows. One request can get lost, so an open gate takes two
+    /// in a row for that: the second began after the first had ended, and nothing was answered
+    /// in between. Requests that ran at the same time count once.
+    pub(crate) fn unanswered(&self) -> bool {
+        let mut state = self.gate.lock();
+        let closed = self.test || state.refused > 0;
+        let first = *state.silent.get_or_insert_with(Instant::now);
+        drop(state);
+        closed || self.started > first
     }
 
     /// The service turned this request away without an answer. Returns how long everyone
@@ -329,6 +348,7 @@ impl Gate {
                 paused: None,
                 refused: 0,
                 testing: false,
+                silent: None,
                 queue: BTreeSet::new(),
                 arrivals: 0,
             }),
@@ -382,6 +402,7 @@ impl Gate {
                 Try::Start { test } => {
                     return Ok(Permit {
                         gate: Arc::clone(self),
+                        started: Instant::now(),
                         test,
                         leaving: false,
                     });
@@ -602,6 +623,39 @@ mod tests {
         test.answered();
         settle().await;
         assert_eq!(*order.lock().unwrap(), ["ahead"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_closes_a_gate_when_it_comes_twice_in_a_row() {
+        let gate = host();
+        let enter = async || gate.enter(&player(60)).await.unwrap();
+        let second = Duration::from_secs(1);
+        // Whatever runs at the same time is lost together.
+        let (first, same) = (enter().await, enter().await);
+        tokio::time::advance(second).await;
+        assert!(!first.unanswered());
+        let mut answered = enter().await;
+        tokio::time::advance(second).await;
+        assert!(!same.unanswered(), "it began before the first had ended");
+        answered.answered();
+
+        // The answer in between made the next silence a first one again.
+        let lost = enter().await;
+        tokio::time::advance(second).await;
+        assert!(!lost.unanswered());
+        tokio::time::advance(second).await;
+        let mut again = enter().await;
+        let late = enter().await;
+        tokio::time::advance(second).await;
+        assert!(again.unanswered());
+        assert_eq!(again.turned_away(), (Duration::from_secs(30), true));
+        // Now it is closed, and every silence is one of a closed gate.
+        tokio::time::advance(second).await;
+        assert!(late.unanswered());
+        let mut test = enter().await;
+        assert!(test.is_test() && test.unanswered());
+        test.answered();
+        assert!(!enter().await.unanswered(), "it starts over");
     }
 
     #[tokio::test(start_paused = true)]

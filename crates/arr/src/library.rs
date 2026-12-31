@@ -4,6 +4,8 @@
 //! library link (`infinidysk-lab:docs/maintenance-policy.md`) deletes the file record it was
 //! and searches the media again.
 
+use std::collections::BTreeMap;
+
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -68,6 +70,110 @@ pub async fn files_of(
     media: Media,
 ) -> Result<Vec<MediaFile>, Error> {
     files_in(&Session::open(http, arr).await?, media).await
+}
+
+/// The file an Arr holds for an episode or a movie now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Holder {
+    /// The Arr does not know this episode or movie.
+    NoMedia,
+    NoFile,
+    File {
+        id: i64,
+        path: String,
+    },
+}
+
+/// Who holds each of `ids`, episodes or movies by `kind` (`episode`, `movie`), read now.
+/// Every read must succeed for the answer to count.
+pub async fn holders(
+    http: &reqwest::Client,
+    arr: &Arr,
+    kind: &str,
+    ids: &[i64],
+) -> Result<BTreeMap<i64, Holder>, Error> {
+    let s = Session::open(http, arr).await?;
+    let mut holders = BTreeMap::new();
+    // An episode names its file by id only, and episodes can share one.
+    let mut files: BTreeMap<i64, Holder> = BTreeMap::new();
+    for &id in ids {
+        let holder = match kind {
+            "episode" => match found(s.call(Method::GET, &format!("episode/{id}"))).await? {
+                None => Holder::NoMedia,
+                Some(episode) => match episode["episodeFileId"].as_i64() {
+                    None => return Err(Error::Unexpected("episode without episodeFileId")),
+                    Some(0) => Holder::NoFile,
+                    Some(file) => {
+                        if let Some(known) = files.get(&file) {
+                            known.clone()
+                        } else {
+                            // It can go between the two reads.
+                            let path = path_of(&s, "episodefile", file).await?;
+                            let holder =
+                                path.map_or(Holder::NoFile, |path| Holder::File { id: file, path });
+                            files.insert(file, holder.clone());
+                            holder
+                        }
+                    }
+                },
+            },
+            "movie" => match found(s.call(Method::GET, &format!("movie/{id}"))).await? {
+                None => Holder::NoMedia,
+                Some(movie) => {
+                    let file = &movie["movieFile"];
+                    match (file["id"].as_i64(), file["path"].as_str()) {
+                        (Some(id), Some(path)) => Holder::File {
+                            id,
+                            path: path.to_owned(),
+                        },
+                        _ => Holder::NoFile,
+                    }
+                }
+            },
+            _ => return Err(Error::Unexpected("only episodes and movies have one file")),
+        };
+        holders.insert(id, holder);
+    }
+    Ok(holders)
+}
+
+/// The path of library file `id` for media of `kind`; `None` when the Arr has no such file.
+pub async fn file_path(
+    http: &reqwest::Client,
+    arr: &Arr,
+    kind: &str,
+    id: i64,
+) -> Result<Option<String>, Error> {
+    let list = match kind {
+        "episode" => "episodefile",
+        "movie" => "moviefile",
+        _ => return Err(Error::Unexpected("only episodes and movies have one file")),
+    };
+    path_of(&Session::open(http, arr).await?, list, id).await
+}
+
+async fn path_of(s: &Session<'_>, list: &str, id: i64) -> Result<Option<String>, Error> {
+    match found(s.call(Method::GET, &format!("{list}/{id}"))).await? {
+        None => Ok(None),
+        Some(file) => Ok(Some(
+            file["path"]
+                .as_str()
+                .ok_or(Error::Unexpected("library file without path"))?
+                .to_owned(),
+        )),
+    }
+}
+
+/// `None` for 404.
+async fn found(request: reqwest::RequestBuilder) -> Result<Option<Value>, Error> {
+    match fetch(request).await {
+        Ok(value) => Ok(Some(value)),
+        Err(Error::Rejected {
+            status: reqwest::StatusCode::NOT_FOUND,
+            ..
+        }) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 async fn files_in(s: &Session<'_>, media: Media) -> Result<Vec<MediaFile>, Error> {

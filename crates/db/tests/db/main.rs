@@ -1110,12 +1110,20 @@ async fn exercise(db: &Db) {
 
     db.push_arr_event(a, b"1").await.expect("push");
     db.push_arr_event(b, b"2").await.expect("push");
-    let (id, arr, body) = db.next_arr_event().await.expect("query").expect("stored");
-    assert_eq!((arr, body.as_slice()), (a, &b"1"[..]));
-    db.drop_arr_event(id).await.expect("drop");
-    let (id, _, _) = db.next_arr_event().await.expect("query").expect("stored");
-    db.drop_arr_event(id).await.expect("drop");
-    assert_eq!(db.next_arr_event().await.expect("query"), None);
+    db.push_arr_event(a, b"3").await.expect("push");
+    // Each instance has an order of its own.
+    let mut waiting = db.arr_event_instances().await.expect("query");
+    waiting.sort_unstable();
+    assert_eq!(waiting, [a.min(b), a.max(b)]);
+    for (arr, event) in [(b, b"2"), (a, b"1"), (a, b"3")] {
+        let next = db.next_arr_event(arr).await.expect("query");
+        let (id, body) = next.expect("stored");
+        assert_eq!(body.as_slice(), event);
+        db.drop_arr_event(id).await.expect("drop");
+    }
+    assert_eq!(db.next_arr_event(a).await.expect("query"), None);
+    let waiting = db.arr_event_instances().await.expect("query");
+    assert_eq!(waiting, [] as [uuid::Uuid; 0]);
 
     let job = QueueEntry {
         id: JobId::new(),

@@ -2,10 +2,11 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { CheckCheck, ChevronRight, Download, Info, Loader2, Pause, Play, RotateCcw, Search, Trash2, TriangleAlert, Upload } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import { Link, useLocation } from "react-router";
+import { Link, NavLink, useLocation } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
-import { ago, bytes, duration, pct, stamp } from "../format";
+import { useActiveTorrents, useTorrentTab } from "../debrid-accounts";
+import { ago, bytes, duration, num, pct, stamp } from "../format";
 import { useSettings } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -58,6 +59,74 @@ function readSeenThrough() {
   }
 }
 
+/** The two lists are two pages with an address each, so neither loads, pages or marks the other as seen. */
+export function QueueTabs() {
+  const { t } = useTranslation();
+  const queue = useQuery({ queryKey: ["queue"], queryFn: () => body(api.GET("/api/v1/queue")) }).data;
+  const torrents = useActiveTorrents();
+  // Nobody who only uses Usenet has to know about torrents.
+  if (!useTorrentTab()) return null;
+  const tabs = [
+    { to: "/queue", label: t("queue.tabs.usenet"), count: queue?.length ?? 0 },
+    { to: "/queue/torrents", label: t("queue.tabs.torrents"), count: torrents },
+  ];
+  return (
+    <nav aria-label={t("queue.tabs.label")} className="mb-6 flex gap-1 border-b">
+      {tabs.map(({ to, label, count }) => (
+        <NavLink
+          key={to}
+          to={to}
+          end
+          className={({ isActive }) =>
+            cn(
+              "-mb-px flex h-9 items-center gap-2 border-b-2 px-3 transition-colors",
+              isActive ? "border-primary font-medium" : "text-muted-foreground hover:text-foreground border-transparent",
+            )
+          }
+        >
+          {label}
+          {count > 0 && (
+            <>
+              <span aria-hidden className="bg-foreground/10 text-muted-foreground min-w-5 rounded-full px-1.5 text-center text-xs leading-5 font-normal tabular-nums">
+                {num(count)}
+              </span>
+              <span className="sr-only">{t("queue.tabs.running", { count })}</span>
+            </>
+          )}
+        </NavLink>
+      ))}
+    </nav>
+  );
+}
+
+/** How far something got, as a ring beside its percentage. */
+export function Ring({ percent, label }: { percent: number; label: string }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      className="size-3.5 shrink-0 -rotate-90"
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={percent}
+    >
+      <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2.5" className="stroke-muted" />
+      <circle
+        cx="8"
+        cy="8"
+        r="6"
+        fill="none"
+        strokeWidth="2.5"
+        stroke="currentColor"
+        strokeDasharray={RING}
+        strokeDashoffset={RING * (1 - percent / 100)}
+        className="transition-[stroke-dashoffset] duration-500"
+      />
+    </svg>
+  );
+}
+
 function Importing({ id }: { id: string }) {
   const { t } = useTranslation();
   // Kept fresh by the `live` server-sent event every 2 s.
@@ -80,28 +149,7 @@ function Importing({ id }: { id: string }) {
     <Tooltip>
       <TooltipTrigger asChild>
         <span className="text-primary inline-flex items-center gap-2 tabular-nums">
-          <svg
-            viewBox="0 0 16 16"
-            className="size-3.5 shrink-0 -rotate-90"
-            role="progressbar"
-            aria-label={t("queue.importing.progress")}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={progress.percent}
-          >
-            <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2.5" className="stroke-muted" />
-            <circle
-              cx="8"
-              cy="8"
-              r="6"
-              fill="none"
-              strokeWidth="2.5"
-              stroke="currentColor"
-              strokeDasharray={RING}
-              strokeDashoffset={RING * (1 - progress.percent / 100)}
-              className="transition-[stroke-dashoffset] duration-500"
-            />
-          </svg>
+          <Ring percent={progress.percent} label={t("queue.importing.progress")} />
           {pct(progress.percent)}
           {eta && <span className="text-muted-foreground hidden sm:inline">· {t("queue.importing.time_left", { time: eta })}</span>}
         </span>
@@ -217,7 +265,25 @@ function Meta({ bytes: size, at, finished }: { bytes: number; at: number; finish
  * `status` and `meta` show on one line under it, and the reason keeps two lines (the status opens the full text),
  * so jobs that share a long prefix stay distinguishable on a phone.
  */
-function Name({ name, href, reason, status, meta }: { name: string; href?: string; reason?: string; status?: ReactNode; meta?: ReactNode }) {
+export function Name({
+  name,
+  href,
+  reason,
+  status,
+  meta,
+  detail,
+  onReason,
+}: {
+  name: string;
+  href?: string;
+  reason?: string;
+  status?: ReactNode;
+  meta?: ReactNode;
+  /** A line about the job itself, at every width. */
+  detail?: ReactNode;
+  /** Opens the details behind the reason. On a phone everything under the name does. */
+  onReason?: () => void;
+}) {
   const nameClass = "line-clamp-2 font-medium whitespace-normal wrap-anywhere sm:line-clamp-1";
   return (
     <TableCell className="w-full max-w-0">
@@ -230,17 +296,27 @@ function Name({ name, href, reason, status, meta }: { name: string; href?: strin
           <ReleaseName name={name} />
         </div>
       )}
-      {(status || meta) && (
-        <div className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-3 text-xs tabular-nums sm:hidden">
-          {status && <span className="text-foreground">{status}</span>}
-          {meta && <span>{meta}</span>}
-        </div>
-      )}
-      {reason && (
-        <div lang="en" className="text-muted-foreground line-clamp-2 text-xs whitespace-normal wrap-anywhere sm:line-clamp-none">
-          {reason}
-        </div>
-      )}
+      <div className={onReason && "relative"}>
+        {(status || meta) && (
+          <div className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-3 text-xs tabular-nums sm:hidden">
+            {status && <span className="text-foreground">{status}</span>}
+            {meta && <span>{meta}</span>}
+          </div>
+        )}
+        {detail && <div className="text-muted-foreground text-xs whitespace-normal">{detail}</div>}
+        {reason && (
+          <div lang="en" className="text-muted-foreground line-clamp-2 text-xs whitespace-normal wrap-anywhere sm:line-clamp-none">
+            {onReason ? (
+              // Its touch area covers the status above it too, so a phone needs no menu to read why.
+              <button type="button" aria-haspopup="dialog" className="hover:text-foreground text-left after:absolute hover:underline max-sm:after:inset-0 sm:relative sm:after:-inset-y-1 sm:after:inset-x-0" onClick={onReason}>
+                {reason}
+              </button>
+            ) : (
+              reason
+            )}
+          </div>
+        )}
+      </div>
     </TableCell>
   );
 }
@@ -383,7 +459,7 @@ function AddNzbs() {
 }
 
 /** Finished downloads an Arr will not import for a reason only the user can settle, counted per Arr, and Arr queues too long to read in full. */
-function ArrIssues() {
+export function ArrIssues() {
   const { t } = useTranslation();
   // Overview links here with this hash: open the list, since the Arr's messages are the point of the visit.
   const { hash } = useLocation();
@@ -605,6 +681,7 @@ export function Queue() {
         )}
         <AddNzbs />
       </PageHeader>
+      <QueueTabs />
       {paused.data?.paused && (
         <Alert className="mb-6">
           <TriangleAlert className="text-warning-text" />

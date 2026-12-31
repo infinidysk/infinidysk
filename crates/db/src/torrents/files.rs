@@ -11,11 +11,10 @@ use std::sync::atomic::Ordering;
 use infinidysk_core::{ByteRange, InfoHash, ItemId, JobId};
 use uuid::Uuid;
 
-use super::{account_held, info_hash, lock_owned, stored};
+use super::{info_hash, lock_owned, stored};
 use crate::{
-    Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, Item, ItemRow, ListingChange, Pool,
-    RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, item_columns, lock_subtree, now_ms, on,
-    release_nzb, select_items,
+    Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, ListingChange, Pool, RELEASE_NZB,
+    SUBTREE_BLOBS, delete_subtree, lock_subtree, now_ms, on, release_nzb,
 };
 
 /// Two lookups at least this far apart must find a file absent before it counts as missing.
@@ -27,6 +26,9 @@ pub const HOSTED_RETRY_MS: i64 = 30 * 60 * 1000;
 pub const HOSTED_UNAVAILABLE_MS: i64 = 24 * 60 * 60 * 1000;
 /// A verified read is not written again within this time while it changes nothing else.
 const READ_NOTE_MS: i64 = 60 * 60 * 1000;
+/// Files of a listing's page that one transaction writes, so that a page of large packs does
+/// not keep other writers waiting.
+pub(super) const LISTED_BATCH: usize = 500;
 /// Ranges a fault keeps apart; more are joined to the nearest one.
 // ponytail: past this a check reads some bytes again that did not fail. Raise it if files
 // with that many separate faults show up.
@@ -82,7 +84,8 @@ pub struct Access {
     pub listed_at: Option<i64>,
     /// When the first lookup of the current absence ended.
     pub missed_at: Option<i64>,
-    /// Since when every lookup has said that the service cannot serve the file now.
+    /// Since when every lookup that got an answer has said that the service cannot serve the
+    /// file now.
     pub unavailable_at: Option<i64>,
     /// When a lookup last ended, whatever it proved.
     pub checked_at: Option<i64>,
@@ -189,14 +192,6 @@ pub struct FailedRead<'a> {
     pub at: i64,
 }
 
-/// One entry of an account listing.
-#[derive(Clone, Copy, Debug)]
-pub struct ListedMember<'a> {
-    pub remote_id: &'a str,
-    /// `None` when the listing vouches for every file of the item.
-    pub remote_file_id: Option<&'a str>,
-}
-
 impl Access {
     /// The evidence after `check`; `None` when something newer is known already.
     fn after(&self, check: &AccessCheck<'_>) -> Option<Self> {
@@ -209,7 +204,7 @@ impl Access {
             checked_at: Some(check.ended_at),
             check_reason: None,
             next_check_at: None,
-            unavailable_at: None,
+            // An answer that proves nothing does not end a day of refusals.
             ..self.clone()
         };
         let wait = |retry_at: Option<i64>| {
@@ -226,9 +221,11 @@ impl Access {
                 };
                 next.presence_at = Some(check.ended_at);
                 next.missed_at = None;
+                next.unavailable_at = None;
             }
             CheckResult::Absent => {
                 next.presence_at = Some(check.ended_at);
+                next.unavailable_at = None;
                 match (self.presence, self.missed_at) {
                     (Presence::Missing, _) => {}
                     (Presence::Suspected, Some(first))
@@ -393,7 +390,7 @@ fn ranges(stored: Option<String>) -> Result<Vec<ByteRange>, Error> {
 }
 
 #[derive(sqlx::FromRow)]
-struct FileRow {
+pub(super) struct FileRow {
     item_id: Uuid,
     job_id: Uuid,
     manifest_id: Uuid,
@@ -471,37 +468,34 @@ impl TryFrom<FileRow> for TorrentFile {
     }
 }
 
-macro_rules! select_files {
-    ($filter:expr) => {
-        concat!(
-            "SELECT f.item_id, f.job_id, f.manifest_id, f.account_id, f.info_hash, f.file_index, \
+/// The columns of [`FileRow`], for a table `f`.
+macro_rules! file_columns {
+    () => {
+        "f.item_id, f.job_id, f.manifest_id, f.account_id, f.info_hash, f.file_index, \
              f.path AS torrent_path, f.size AS torrent_size, f.remote_id, f.remote_file_id, \
              f.generation, f.handoff_state, f.presence, f.presence_at, f.listed_at, f.missed_at, f.unavailable_at, \
              f.checked_at, f.check_reason, f.next_check_at, f.read_ok_at, f.proof, f.fault, \
              f.fault_reason, f.fault_at, f.fault_seen_at, f.fault_found, f.fault_ranges, \
-             f.fault_proof FROM torrent_files f ",
+             f.fault_proof"
+    };
+}
+pub(super) use file_columns;
+
+macro_rules! select_files {
+    ($filter:expr) => {
+        concat!(
+            "SELECT ",
+            $crate::torrents::files::file_columns!(),
+            " FROM torrent_files f ",
             $filter
         )
     };
 }
+pub(super) use select_files;
 
 const FILE: &str = select_files!("WHERE f.item_id = $1");
 /// [`FILE`], keeping other writers of it out until the transaction ends (PostgreSQL).
 const FILE_LOCKED: &str = select_files!("WHERE f.item_id = $1 FOR UPDATE");
-
-/// Up to `$4` files of account `$1` after remote item `$2` and id `$3`.
-pub(super) const OF_ACCOUNT: &str = select_files!(
-    "WHERE f.account_id = $1 AND (f.remote_id, f.item_id) > ($2, $3) \
-     ORDER BY f.remote_id, f.item_id LIMIT $4"
-);
-
-/// Up to `$2` files whose own lookup is due at `$1`.
-pub(super) const DUE: &str = select_files!(concat!(
-    "WHERE f.next_check_at IS NOT NULL AND f.next_check_at <= $1 AND f.handoff_state <> 3 \
-     AND NOT ",
-    account_held!("f.account_id"),
-    " ORDER BY f.next_check_at, f.item_id LIMIT $2"
-));
 
 const SET_ACCESS: &str = "UPDATE torrent_files SET presence = $2, presence_at = $3, \
      missed_at = $4, checked_at = $5, check_reason = $6, next_check_at = $7, unavailable_at = $8 \
@@ -529,7 +523,7 @@ macro_rules! bind_fault {
     }};
 }
 
-fn files(rows: Vec<FileRow>) -> Result<Vec<TorrentFile>, Error> {
+pub(super) fn files(rows: Vec<FileRow>) -> Result<Vec<TorrentFile>, Error> {
     rows.into_iter().map(TorrentFile::try_from).collect()
 }
 
@@ -575,113 +569,37 @@ impl Db {
         files(on!(self, pool => sqlx::query_as(sql).bind(job.0).fetch_all(pool).await?))
     }
 
-    /// Up to `limit` hosted items of account `account` after `after`, the remote item and id
-    /// of the last one before. The files of one remote item come together.
-    pub async fn account_torrent_files(
-        &self,
-        account: Uuid,
-        after: Option<(&str, ItemId)>,
-        limit: i64,
-    ) -> Result<Vec<TorrentFile>, Error> {
-        // Every stored pair sorts after the empty text and the nil id.
-        let (remote_id, item) = after.unwrap_or(("", ItemId::ROOT));
-        files(on!(self, pool => sqlx::query_as(OF_ACCOUNT)
-            .bind(account)
-            .bind(remote_id)
-            .bind(item.0)
-            .bind(limit)
-            .fetch_all(pool)
-            .await?))
-    }
-
-    /// One page of the hosted items in trouble, by id, and how many there are: a fault, or
-    /// an absence that is suspected, confirmed or not yet disproved by a read.
-    pub async fn troubled_torrent_files(
-        &self,
-        limit: i64,
-        offset: i64,
-    ) -> Result<(Vec<(Item, TorrentFile)>, u64), Error> {
-        let sql = select_files!(
-            "WHERE (f.fault IS NOT NULL OR f.presence > 1) ORDER BY f.item_id LIMIT $1 OFFSET $2"
-        );
-        let count = "SELECT COUNT(*) FROM torrent_files WHERE fault IS NOT NULL OR presence > 1";
-        // One snapshot, so a file that recovers meanwhile leaves both.
-        let (rows, total): (Vec<(FileRow, ItemRow)>, i64) = on!(self, pool => {
-            let mut tx = pool.begin_with(self.begin_read()).await?;
-            let found: Vec<FileRow> = sqlx::query_as(sql)
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(&mut *tx)
-                .await?;
-            let mut rows = Vec::with_capacity(found.len());
-            for row in found {
-                let item: ItemRow = sqlx::query_as(select_items!("WHERE id = $1"))
-                    .bind(row.item_id)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                rows.push((row, item));
-            }
-            let total = sqlx::query_scalar(count).fetch_one(&mut *tx).await?;
-            tx.commit().await?;
-            (rows, total)
-        });
-        let rows = rows
-            .into_iter()
-            .map(|(file, item)| Ok((item.try_into()?, file.try_into()?)))
-            .collect::<Result<_, Error>>()?;
-        Ok((rows, total.cast_unsigned()))
-    }
-
-    /// Up to `limit` files whose own lookup is due at `now`, longest due first. Files of an
-    /// account that is held wait with it.
-    pub async fn due_torrent_checks(
-        &self,
-        now: i64,
-        limit: i64,
-    ) -> Result<Vec<TorrentFile>, Error> {
-        files(on!(self, pool => sqlx::query_as(DUE)
-            .bind(now)
-            .bind(limit)
-            .fetch_all(pool)
-            .await?))
-    }
-
-    /// Records what a page of account `account`'s listing begun at `started` named. It shows
-    /// a file present that nothing was known about, as of `started`, so a lookup that ran
-    /// meanwhile still counts; it never ends an absence. Returns how many files it named;
-    /// none once another listing replaced it.
+    /// Records that a page of account `account`'s listing begun at `started` showed `files`,
+    /// each with its generation, ready at the account. It shows a file present that nothing
+    /// was known about, as of `started`, so a lookup that ran meanwhile still counts; it never
+    /// ends an absence. Returns how many it recorded: a file bound anew since is left out,
+    /// and so are all once another listing replaced this one.
     pub async fn note_torrents_listed(
         &self,
         account: Uuid,
         started: i64,
-        members: &[ListedMember<'_>],
+        files: &[(ItemId, i64)],
         now: i64,
     ) -> Result<u64, Error> {
-        const NAMED: &str = "SELECT item_id FROM torrent_files \
-             WHERE account_id = $1 AND remote_id = $2 AND ($3 IS NULL OR remote_file_id = $3)";
-        const LISTED: &str = "UPDATE torrent_files SET listed_at = $4, \
-             presence_at = CASE WHEN presence = 0 THEN $3 ELSE presence_at END, \
+        const LISTED: &str = "UPDATE torrent_files SET listed_at = $5, \
+             presence_at = CASE WHEN presence = 0 THEN $4 ELSE presence_at END, \
              presence = CASE WHEN presence = 0 THEN 1 ELSE presence END \
-             WHERE item_id = $1 AND account_id = $2 \
+             WHERE item_id = $1 AND generation = $2 AND account_id = $3 \
              AND EXISTS (SELECT 1 FROM debrid_accounts a \
-                 WHERE a.id = $2 AND a.listing_started_at = $3)";
-        let mut named = 0;
-        on!(self, pool => {
+                 WHERE a.id = $3 AND a.listing_started_at = $4)";
+        // In id order, as every writer of several files.
+        let files: std::collections::BTreeMap<Uuid, i64> = files
+            .iter()
+            .map(|(id, generation)| (id.0, *generation))
+            .collect();
+        let files: Vec<(Uuid, i64)> = files.into_iter().collect();
+        let mut listed = 0;
+        on!(self, pool => for batch in files.chunks(LISTED_BATCH) {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            // In id order, as every writer of several files.
-            let mut items = std::collections::BTreeSet::new();
-            for member in members {
-                let found: Vec<Uuid> = sqlx::query_scalar(NAMED)
-                    .bind(account)
-                    .bind(member.remote_id)
-                    .bind(member.remote_file_id)
-                    .fetch_all(&mut *tx)
-                    .await?;
-                items.extend(found);
-            }
-            for item in items {
-                named += sqlx::query(LISTED)
+            for (item, generation) in batch {
+                listed += sqlx::query(LISTED)
                     .bind(item)
+                    .bind(generation)
                     .bind(account)
                     .bind(started)
                     .bind(now)
@@ -691,7 +609,7 @@ impl Db {
             }
             tx.commit().await?;
         });
-        Ok(named)
+        Ok(listed)
     }
 
     /// Makes the lookup of hosted item `id` due at `at`, unless it is due before. `false`
@@ -710,13 +628,14 @@ impl Db {
     }
 
     /// Applies a lookup of hosted item `id` and returns what is known now. `None`, changing
-    /// nothing, when the file is gone or bound anew, or something newer is known.
+    /// nothing, when the file is gone or bound anew, or something newer is known. Most lookups
+    /// say what was known before, and that is not announced.
     pub async fn record_torrent_check(
         &self,
         id: ItemId,
         check: &AccessCheck<'_>,
     ) -> Result<Option<Access>, Error> {
-        let next = on!(self, pool => {
+        let (next, changed) = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             let row: Option<FileRow> = sqlx::query_as(self.file_for_update())
                 .bind(id.0)
@@ -724,12 +643,12 @@ impl Db {
                 .await?;
             let file = row.map(TorrentFile::try_from).transpose()?;
             let file = file.filter(|f| f.generation == check.generation);
-            let closed = file.as_ref().is_some_and(|f| f.handoff == HandoffState::Unowned);
-            let Some(mut next) = file.and_then(|f| f.access.after(check)) else {
+            let next = file.as_ref().and_then(|f| f.access.after(check));
+            let (Some(file), Some(mut next)) = (file, next) else {
                 tx.rollback().await?;
                 return Ok(None);
             };
-            if closed {
+            if file.handoff == HandoffState::Unowned {
                 // Nobody asks again until it is imported, and that time counts for nothing.
                 next.next_check_at = None;
                 next.unavailable_at = None;
@@ -746,9 +665,13 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
-            next
+            let seen = |a: &Access| (a.presence, a.unavailable_at, a.check_reason.clone());
+            let changed = seen(&file.access) != seen(&next);
+            (next, changed)
         });
-        self.notify(Change::Torrents);
+        if changed {
+            self.notify(Change::Torrents);
+        }
         Ok(Some(next))
     }
 
@@ -919,19 +842,21 @@ impl Db {
 
     /// Deletes hosted item `id`, and its job folder with the last file, if nothing in the
     /// database needs it anymore, checked in the same transaction: its binding is still
-    /// `generation`, its import is settled, no Arr owns, links to or holds it, and its job
-    /// ended and is on no list. `in_use` says whether a reader has it open; the caller has
+    /// `generation`, its import is settled, no Arr owns, links to or holds it, its job ended and
+    /// is on no list, and cleanup has found it unused without a break since `unused_by` or
+    /// earlier. `in_use` says whether a reader has it open; the caller has
     /// checked that no library pointer leads to it.
     pub async fn delete_settled_torrent_file(
         &self,
         id: ItemId,
         generation: i64,
+        unused_by: i64,
         in_use: impl Fn() -> bool,
     ) -> Result<bool, Error> {
         const FREE: &str = "SELECT EXISTS (SELECT 1 FROM torrent_files f \
              JOIN torrent_jobs j ON j.id = f.job_id \
              WHERE f.item_id = $1 AND f.generation = $2 AND f.handoff_state IN (2, 3) \
-             AND j.state >= 6 AND NOT j.client_visible AND NOT j.history_visible \
+             AND f.unused_at <= $3 AND j.state >= 6 AND NOT j.client_visible AND NOT j.history_visible \
              AND NOT EXISTS (SELECT 1 FROM arr_owners o WHERE o.item_id = $1) \
              AND NOT EXISTS (SELECT 1 FROM arr_link_holds h WHERE h.item_id = $1) \
              AND NOT EXISTS (SELECT 1 FROM replacement_holds h WHERE h.item_id = $1))";
@@ -941,6 +866,7 @@ impl Db {
             let free: bool = sqlx::query_scalar(FREE)
                 .bind(id.0)
                 .bind(generation)
+                .bind(unused_by)
                 .fetch_one(&mut *tx)
                 .await?;
             let mut deleted = false;

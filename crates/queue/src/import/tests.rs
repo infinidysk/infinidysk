@@ -1306,7 +1306,7 @@ fn a_dropped_file_never_overrides_a_full_disc_rejection() {
         "the dropped file may be the obfuscated media"
     );
     assert!(matches!(
-        require(&[], &[], dropped()),
+        require::<Output>(&[], &[], dropped()),
         Err(Error::Missing(_))
     ));
     let obfuscated = [Output {

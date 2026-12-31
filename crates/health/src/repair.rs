@@ -6,14 +6,19 @@ use infinidysk_core::{BlobId, FileMeta, ItemId, JobId, blob, media};
 use infinidysk_db::{
     Blocklisted, Db, Finish, HealthResult, HealthState, HealthStatus, Item, Recheck, Repair,
     now_ms,
-    replacements::{Admission, REPLACEMENT_LIMIT, REPLACEMENT_WINDOW_MS, RepairStep},
+    replacements::{
+        Admission, Awaited, Download, REPLACEMENT_LIMIT, REPLACEMENT_WINDOW_MS, RepairStep,
+    },
 };
 
 use crate::checks::history_row;
+use crate::repair::hosted::Wait;
 use crate::{
     Arr, BACKFILLED_KEY, DAY_MS, Error, HOUR_MS, Health, MINUTE_MS, REPAIRED, Settings, TARGET,
     UnownedAction, Writing,
 };
+
+mod hosted;
 
 const HIDDEN_WAIT_MS: i64 = DAY_MS;
 /// Slack for the Arr's clock when telling grabs made after a replacement request.
@@ -184,6 +189,13 @@ impl Health {
                 return self.give_up(item, status, &reason).await;
             }
         };
+        if self.is_superseded(item, &arr).await? {
+            let reason = format!(
+                "{} replaced it, and the replacement is not confirmed yet",
+                arr.name
+            );
+            return self.give_up(item, status, &reason).await;
+        }
         let (kind, ids) = owner.searches();
         let job_id = job.map(|j| j.to_string());
         let resume = status
@@ -209,6 +221,7 @@ impl Health {
         // A fallback whose search may not have reached the Arr is finished on the attempt
         // that paid for it; it is not a new replacement.
         if !exhausted && let Some(attempt) = self.db.pending_fallback(item.id, arr.id).await? {
+            self.protect(item, &arr, &owner, job).await?;
             let finished = self
                 .finish_fallback(
                     item,
@@ -266,6 +279,11 @@ impl Health {
                     arr::Underway::Queued { download } => download.as_deref(),
                     arr::Underway::Imported => None,
                 };
+                let waits = status.hidden_until.is_some();
+                if let Some(reason) = self.no_wait_for(item, &arr, download, waits).await? {
+                    return self.give_up(item, status, &reason).await;
+                }
+                let download = self.awaited(&arr, download).await?;
                 if let Some(until) = status.hidden_until
                     && let Some(attempt) = self
                         .db
@@ -328,6 +346,7 @@ impl Health {
                 limited => return self.limited(item, status, &arr, limited).await,
             }
         };
+        self.protect(item, &arr, &owner, job).await?;
         let mut stored = Ok(false);
         let mut admitted = Ok(None);
         let mut ended = Ok(());
@@ -432,7 +451,7 @@ impl Health {
             Asked::Grabbed(grabbed) => {
                 // The Arr's own search brought a replacement, so nothing more is sent. Only
                 // a file from the download it grabbed replaces this one, when that is known.
-                let download = grabbed.download.as_deref();
+                let download = self.awaited(&arr, grabbed.download.as_deref()).await?;
                 let attempt = match attempt {
                     Some(attempt) => {
                         self.db.await_download(attempt, download).await?;
@@ -660,7 +679,7 @@ impl Health {
         arr: &Arr,
         kind: &str,
         ids: &[i64],
-        download: Option<&str>,
+        download: Awaited<'_>,
         now: i64,
     ) -> Result<uuid::Uuid, Error> {
         if let Some(attempt) = self
@@ -759,7 +778,8 @@ impl Health {
                 return Ok(GrabWait::Unread(error));
             }
         };
-        self.db.await_download(attempt, Some(&download)).await?;
+        let awaited = self.awaited(arr, Some(&download)).await?;
+        self.db.await_download(attempt, awaited).await?;
         Ok(GrabWait::Linked(attempt))
     }
 
@@ -886,6 +906,29 @@ impl Health {
             ..status
         };
         let lookup = self.released(writing, self.owner(item)).await?;
+        let held = self.db.is_held(item.id).await?;
+        let late = status.hidden_until.is_some_and(|t| now >= t);
+        if let Lookup::Found {
+            arr, owner, job, ..
+        } = &lookup
+            && !owner.replaced()
+        {
+            match self
+                .torrent_wait(item, status, arr, owner, *job, writing)
+                .await?
+            {
+                Wait::NoTorrent => {}
+                Wait::Failed(reason) => return self.give_up(item, status, &reason).await,
+                Wait::Pending if late => {
+                    let reason = "its replacement has not arrived within a day; it can still come";
+                    return self.give_up(item, status, reason).await;
+                }
+                Wait::Pending => {
+                    self.db.set_health(item.id, &next, Recheck::None).await?;
+                    return Ok(());
+                }
+            }
+        }
         let again = match &lookup {
             Lookup::Found {
                 arr, owner, job, ..
@@ -899,9 +942,17 @@ impl Health {
             (Again::Searched, _) => return Ok(()),
             (Again::Deferred(until), _) => next.next_check = Some(until),
             // Something still needs the file, such as a replacement that is not proved yet:
-            // it stays as it is, and the outcome is recorded once it may go.
-            (_, Lookup::Found { owner, .. })
-                if owner.replaced() && self.db.is_held(item.id).await? => {}
+            // it stays, and the outcome is recorded once it may go. After a day it is shown
+            // again, still held.
+            (_, Lookup::Found { arr, owner, .. }) if owner.replaced() && held => {
+                if late {
+                    let reason = format!(
+                        "{} imported a replacement that is not confirmed yet",
+                        arr.name
+                    );
+                    return self.give_up(item, status, &reason).await;
+                }
+            }
             (_, Lookup::Found { arr, owner, .. }) if owner.replaced() => {
                 // A file imported while the attempt still waited for the Arr's grab is
                 // linked now, so its outcome is known. A history the Arr could not give
@@ -932,6 +983,19 @@ impl Health {
                 if self.db.delete_replaced(item.id).await? {
                     return Ok(());
                 }
+            }
+            // Its replacement may have arrived, but the Arr cannot tell. A held file is safe
+            // to show again after its day, unless a delete that was sent still needs its
+            // search.
+            (
+                _,
+                Lookup::Failed {
+                    transient: true,
+                    message,
+                },
+            ) if held && late && !self.has_fallback(item).await? => {
+                let reason = format!("the Arr could not be asked for its replacement: {message}");
+                return self.give_up(item, status, &reason).await;
             }
             // An Arr that could not be asked is asked again in an hour, whichever call
             // failed. So is a fallback that started: the wait running out does not end
@@ -1006,8 +1070,10 @@ impl Health {
                 Again::No
             });
         }
+        let broken = job;
         let job = job.map(|j| j.to_string());
         if let Some(attempt) = pending {
+            self.protect(item, arr, owner, broken).await?;
             let finished = self
                 .finish_fallback(item, status, arr, owner, job.as_deref(), attempt, writing)
                 .await?;
@@ -1054,6 +1120,7 @@ impl Health {
         // file covers that the attempt has not charged needs room first (§7.4), or the
         // user's unused grant.
         let requested = hidden_until.saturating_sub(HIDDEN_WAIT_MS);
+        self.protect(item, arr, owner, broken).await?;
         // The search limit is part of the same decision.
         let prior = self
             .db
@@ -1444,7 +1511,7 @@ pub async fn replacement_imported(
     kind: &str,
     ids: &[i64],
     successor: ItemId,
-    download: &str,
+    download: impl Into<Download<'_>>,
 ) -> Result<(), Error> {
     // ponytail: an album or book has several files and repairs are counted per album or
     // book, so its id cannot tell which file replaced which; their outcome stays unknown.

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use infinidysk_arr::Arr;
 use infinidysk_db::{Db, now_ms};
+use infinidysk_queue::Queue;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -28,6 +29,7 @@ pub async fn run(
     discovery: Arc<Discovery>,
     arrs: watch::Receiver<Vec<Arr>>,
     handoff: Arc<Writer>,
+    queue: Arc<Queue>,
 ) {
     let mut last = match db.config().await {
         Ok(config) => config
@@ -54,14 +56,16 @@ pub async fn run(
             daily(&db, days).await;
             drop(writing);
             let enabled = arrs.borrow().clone();
-            let writing = db.write_permit().await;
+            // It takes a permit around each of its writes: an Arr can take long to answer.
             retry = discovery.reconcile(enabled).await;
             retry_asked.clear();
             retry_at.restart();
-            drop(writing);
             let writing = db.write_permit().await;
             handoff.sweep(&db).await;
             drop(writing);
+            if let Err(error) = queue.sweep_torrent_handoffs().await {
+                warn!(reason = %error, "could not sweep the handed-off files of torrents");
+            }
             last = now_ms();
             continue;
         }
@@ -80,7 +84,6 @@ pub async fn run(
                     };
                     let due = pick(&retry);
                     let asked = pick(&retry_asked);
-                    let _writing = db.write_permit().await;
                     retry = discovery.reconcile(due).await;
                     retry_asked = discovery.reconcile_each(asked, &mut retry).await;
                 }
@@ -99,7 +102,6 @@ pub async fn run(
                     .filter(|a| asked.contains(&a.id))
                     .cloned()
                     .collect();
-                let _writing = db.write_permit().await;
                 let failed = discovery.reconcile_each(due, &mut retry).await;
                 retry_asked.retain(|id| !asked.contains(id));
                 retry_asked.extend(failed.into_iter().filter(|id| !retry.contains(id)));
@@ -118,6 +120,14 @@ async fn daily(db: &Db, history_days: Option<u32>) {
         Ok(0) => {}
         Ok(n) => info!(jobs = n, "removed expired download history entries"),
         Err(error) => warn!(reason = %error, "could not prune history"),
+    }
+    match db
+        .prune_torrents(completed_before, now - FAILED_HISTORY_MS)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => info!(torrents = n, "removed expired torrents from the history"),
+        Err(error) => warn!(reason = %error, "could not prune the torrent history"),
     }
     expire(db).await;
     let now = now_ms().to_string();

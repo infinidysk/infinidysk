@@ -1,11 +1,12 @@
 //! Submitting, moving, pausing, removing and listing jobs.
 
-use super::{begin, completed, created, fixtures, hash, job, published, torrent};
+use super::{begin, category, completed, created, fixtures, hash, job, published, torrent};
+use infinidysk_core::ItemId;
 use infinidysk_db::torrents::{
-    AccountBinding, AccountState, TorrentChange, TorrentClaim, TorrentIntent, TorrentList,
-    TorrentQuery, TorrentState, TorrentStep, TorrentSubmission, TorrentWork,
+    AccountBinding, AccountState, TORRENT_LEASE_MS, TorrentChange, TorrentClaim, TorrentIntent,
+    TorrentList, TorrentQuery, TorrentState, TorrentStep, TorrentSubmission, TorrentWork,
 };
-use infinidysk_db::{Change, Handoff};
+use infinidysk_db::{Change, Error, Handoff};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -151,6 +152,13 @@ async fn a_write_with_an_old_stamp_changes_nothing_and_says_so() {
         }
         assert_eq!(job(db, old.id).await, before);
 
+        // Waking the account leaves the change that was just sent its lease.
+        let wake = |account| db.wake_account_torrents(account);
+        let sent = before.intent.expect("just sent").1;
+        assert_eq!(before.retry_at, Some(sent + TORRENT_LEASE_MS));
+        assert_eq!(wake(before.account).await.expect("wake"), 0);
+        assert_eq!(job(db, old.id).await, before);
+
         // A wait keeps the unanswered change; its answer ends both.
         assert!(
             db.delay_torrent(&stamp, 900, "timeout", 300)
@@ -161,6 +169,16 @@ async fn a_write_with_an_old_stamp_changes_nothing_and_says_so() {
         assert_eq!((waiting.attempts, waiting.retry_at), (1, Some(900)));
         assert_eq!(waiting.last_error.as_deref(), Some("timeout"));
         assert!(waiting.intent.is_some());
+        // An account that serves again ends the waits of its own jobs and nothing else.
+        assert_eq!(wake(Uuid::now_v7()).await.expect("wake"), 0);
+        assert_eq!(job(db, old.id).await, waiting);
+        assert_eq!(wake(waiting.account).await.expect("wake"), 1);
+        assert_eq!(wake(waiting.account).await.expect("wake"), 0);
+        let woken = super::TorrentJob {
+            retry_at: None,
+            ..waiting
+        };
+        assert_eq!(job(db, old.id).await, woken);
         let step = TorrentStep {
             remote_id: Some("r1"),
             name: Some("Näme"),
@@ -225,23 +243,19 @@ async fn one_job_at_a_time_changes_a_torrent_on_an_account() {
     for f in fixtures().await {
         let db = &f.db;
         let (a, b, account) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-        let mut new = torrent(Some(a), account, 1, 100);
-        new.change = Some(TorrentChange::Add {
+        let first = created(db, &torrent(Some(a), account, 1, 100)).await;
+        let known = TorrentChange::Add {
             known: &["user's own", "older"],
-        });
-        let first = created(db, &new).await;
+        };
+        let begun = db.begin_torrent_change(&first.stamp(), known, 105).await;
+        assert!(matches!(begun, Ok(TorrentClaim::Taken(_))));
+        let first = job(db, first.id).await;
         assert_eq!(first.state, TorrentState::Adding);
-        assert_eq!(first.intent, Some((TorrentIntent::Add, 100)));
+        assert_eq!(first.intent, Some((TorrentIntent::Add, 105)));
         assert_eq!(first.known_remotes, ["user's own", "older"]);
 
         // The second client's job is stored, but its add has to wait.
-        let mut new = torrent(Some(b), account, 1, 110);
-        new.change = Some(TorrentChange::Add { known: &[] });
-        let second = created(db, &new).await;
-        assert_eq!(
-            (second.state, second.intent),
-            (TorrentState::Submitted, None)
-        );
+        let second = created(db, &torrent(Some(b), account, 1, 110)).await;
         let begin_second = async || {
             db.begin_torrent_change(&second.stamp(), TorrentChange::Add { known: &[] }, 120)
                 .await
@@ -603,6 +617,16 @@ async fn an_arr_event_finds_one_job_or_none() {
             Some(old.id),
             "below its folder"
         );
+        // An Arr that sees our folder somewhere else names the same end of the path.
+        for (path, job) in [
+            ("/downloads/tv/one/a.mkv", Some(old.id)),
+            ("T:\\downloads\\tv\\two\\a.mkv", Some(new.id)),
+            ("/downloads/tv/two", Some(new.id)),
+            ("/downloads/tv/one more/a.mkv", None),
+            ("/downloads/movies/one/a.mkv", None),
+        ] {
+            assert_eq!(find(Some(path)).await, job, "{path}");
+        }
         // A path another job handed off is none of theirs.
         db.record_handoffs(&[Handoff {
             path: "/mnt/tv/other.strm".into(),
@@ -697,13 +721,11 @@ async fn a_change_that_was_just_sent_is_not_sent_again() {
             let jobs = db.unsettled_torrents(now).await.expect("query");
             jobs.into_iter().map(|j| j.id).collect::<Vec<_>>()
         };
-        let mut new = torrent(Some(client), account, 1, 1000);
-        new.change = Some(TorrentChange::Add { known: &[] });
-        let sent = created(db, &new).await;
-        assert_eq!(due(60_999).await, []);
-        assert_eq!(due(61_000).await, [sent.id], "its caller is gone");
+        let sent = created(db, &torrent(Some(client), account, 1, 1000)).await;
+        assert_eq!(due(1000).await, [sent.id]);
         let stamp = begin(db, &sent.stamp(), 2000).await;
         assert_eq!(due(61_999).await, []);
+        assert_eq!(due(62_000).await, [sent.id], "its caller is gone");
         let step = TorrentStep::to(TorrentWork::Resolving);
         let stamp = db
             .advance_torrent(&stamp, &step, 2100)
@@ -816,6 +838,224 @@ async fn a_quota_never_replaces_another_hold() {
                 .expect("hold"),
             "no such account"
         );
+        f.close().await;
+    }
+}
+
+/// A refusal is told apart from a failure the client let go of later, in the list and by
+/// the job itself.
+#[tokio::test]
+async fn refused_submissions_are_listed_apart_from_failures() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let (client, account) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut ids = Vec::new();
+        for n in 1..=3_u8 {
+            let new = torrent(Some(client), account, n, 100);
+            ids.push(created(db, &new).await.id);
+        }
+        for (id, refused, at) in [(ids[0], true, 200), (ids[1], false, 300)] {
+            let stamp = job(db, id).await.stamp();
+            let failed = db.fail_torrent(&stamp, "no", refused, at).await;
+            assert!(failed.expect("fail"));
+        }
+        // The client removes the failed one: now neither is offered any more.
+        db.detach_torrents(client, &ids[..2], 400)
+            .await
+            .expect("detach");
+        assert!(job(db, ids[0]).await.is_refused());
+        assert!(!job(db, ids[1]).await.is_refused());
+        assert!(!job(db, ids[2]).await.is_refused(), "it still runs");
+        let list = async |list, refused| {
+            let query = TorrentQuery {
+                list,
+                refused,
+                limit: 10,
+                ..TorrentQuery::default()
+            };
+            let (jobs, total) = db.torrent_page(&query).await.expect("page");
+            assert_eq!(jobs.len() as u64, total);
+            jobs.into_iter().map(|job| job.id).collect::<Vec<_>>()
+        };
+        let finished = TorrentList::Finished;
+        assert_eq!(list(finished, None).await, [ids[1], ids[0]]);
+        assert_eq!(list(finished, Some(true)).await, [ids[0]]);
+        assert_eq!(list(finished, Some(false)).await, [ids[1]]);
+        assert_eq!(list(TorrentList::Active, Some(true)).await, []);
+        assert_eq!(list(TorrentList::Active, Some(false)).await, [ids[2]]);
+        // The worker looks after every job, whatever people are shown.
+        assert_eq!(list(TorrentList::Unfinished, None).await, [ids[2]]);
+
+        // Folders by id; one that is gone is left out.
+        let tv = category(db, "tv").await;
+        let gone = ItemId::new();
+        let paths = db.torrent_folders(&[tv.id, gone]).await.expect("paths");
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[&tv.id], "/content/tv");
+        assert!(db.torrent_folders(&[]).await.expect("none").is_empty());
+        f.close().await;
+    }
+}
+
+/// A refused torrent that a person tries again is in the list like any other, so the same one
+/// cannot be published twice.
+#[tokio::test]
+async fn a_retry_offers_what_was_added_by_hand_again() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let (client, account) = (Uuid::now_v7(), Uuid::now_v7());
+        let refuse = async |id| {
+            let stamp = job(db, id).await.stamp();
+            let failed = db.fail_torrent(&stamp, "no", true, 200).await;
+            assert!(failed.expect("fail"));
+        };
+        let by_hand = created(db, &torrent(None, account, 1, 100)).await.id;
+        refuse(by_hand).await;
+        let again = db.retry_torrent(by_hand, 300).await.expect("retry");
+        let again = again.expect("it failed");
+        assert!(again.client_visible && !again.is_refused());
+        let same = db.submit_torrent(&torrent(None, account, 1, 400)).await;
+        assert!(
+            matches!(same.expect("submit"), TorrentSubmission::Existing(job) if job.id == by_hand)
+        );
+
+        // Added a second time after the refusal: only one of the two can run.
+        let first = created(db, &torrent(None, account, 2, 100)).await.id;
+        refuse(first).await;
+        let second = created(db, &torrent(None, account, 2, 500)).await.id;
+        assert!(matches!(
+            db.retry_torrent(first, 600).await,
+            Err(Error::TorrentListed)
+        ));
+        assert!(job(db, first).await.is_refused(), "nothing changed");
+        assert_eq!(job(db, second).await.state, TorrentState::Submitted);
+
+        // The app of a refused one took another release and must not see it come back.
+        let sent = created(db, &torrent(Some(client), account, 3, 100))
+            .await
+            .id;
+        refuse(sent).await;
+        let again = db.retry_torrent(sent, 300).await.expect("retry");
+        assert!(!again.expect("it failed").client_visible);
+        f.close().await;
+    }
+}
+
+/// Removed while it is published: people no longer see the job, and the worker finishes it.
+#[tokio::test]
+async fn a_job_removed_while_it_publishes_leaves_the_list_and_still_finishes() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let account = Uuid::now_v7();
+        db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
+            .await
+            .expect("account");
+        let new = torrent(None, account, 1, 100);
+        let (stamp, _) = published(db, &new, "Pack", &["one.mkv"]).await;
+        db.remove_torrents(&[stamp.id], 900).await.expect("remove");
+        let total = async |list| {
+            let query = TorrentQuery {
+                list,
+                ..TorrentQuery::default()
+            };
+            db.torrent_page(&query).await.expect("page").1
+        };
+        assert_eq!(total(TorrentList::Active).await, 0);
+        assert_eq!(total(TorrentList::Unfinished).await, 1);
+        // A pause that comes after it would hold the job where nobody can resume it.
+        let paused = db.pause_torrents(&[stamp.id], true, 950).await;
+        assert_eq!(paused.expect("pause"), 0);
+        assert!(!job(db, stamp.id).await.paused);
+
+        // Without an account to read from it ends as failed at once. It was not refused.
+        let new = torrent(None, Uuid::now_v7(), 2, 100);
+        let (stamp, _) = published(db, &new, "Other", &["one.mkv"]).await;
+        db.remove_torrents(&[stamp.id], 900).await.expect("remove");
+        let ended = job(db, stamp.id).await;
+        assert_eq!(ended.state, TorrentState::Failed);
+        assert!(!ended.is_refused());
+        let again = db.retry_torrent(stamp.id, 950).await;
+        assert_eq!(again.expect("retry"), None, "no list shows it");
+        f.close().await;
+    }
+}
+
+/// The clock of a step starts with it, and time in which nobody worked does not count.
+#[tokio::test]
+async fn a_clock_starts_with_each_state_and_after_each_hold() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let account = Uuid::now_v7();
+        db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"b".repeat(64), 1)
+            .await
+            .expect("bind");
+        let job = created(db, &torrent(None, account, 1, 100)).await;
+        let clock = async || super::job(db, job.id).await.progress_at;
+        let mut stamp = begin(db, &job.stamp(), 200).await;
+        for (to, now) in [
+            (TorrentWork::Resolving, 300),
+            (TorrentWork::Downloading, 400),
+            (TorrentWork::Resolving, 500),
+        ] {
+            let moved = db.advance_torrent(&stamp, &TorrentStep::to(to), now).await;
+            stamp = moved.expect("query").expect("it did not move");
+            assert_eq!(clock().await, Some(now));
+        }
+        // Waiting moves neither the clock nor the count of failures.
+        assert!(
+            db.wait_torrent(&stamp, 600, "waits", 550)
+                .await
+                .expect("query")
+        );
+        let waiting = super::job(db, job.id).await;
+        assert_eq!((waiting.progress_at, waiting.attempts), (Some(500), 0));
+        assert_eq!(
+            (waiting.retry_at, waiting.last_error.as_deref()),
+            (Some(600), Some("waits"))
+        );
+
+        db.restart_torrent_clocks(700).await.expect("query");
+        assert_eq!(clock().await, Some(700));
+        for (state, now) in [(AccountState::Plan, 800), (AccountState::Ready, 900)] {
+            db.set_debrid_account_state(account, state, None, None, now)
+                .await
+                .expect("query");
+        }
+        assert_eq!(clock().await, Some(900));
+        for (paused, now) in [(true, 1000), (false, 1100)] {
+            db.pause_torrents(&[job.id], paused, now)
+                .await
+                .expect("query");
+        }
+        assert_eq!(clock().await, Some(1100));
+        f.close().await;
+    }
+}
+
+/// The first good answer ends what earlier failures left behind.
+#[tokio::test]
+async fn an_answer_clears_what_failed_before() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let job = created(db, &torrent(None, Uuid::now_v7(), 1, 100)).await;
+        let mut stamp = begin(db, &job.stamp(), 200).await;
+        for to in [TorrentWork::Resolving, TorrentWork::Downloading] {
+            let moved = db.advance_torrent(&stamp, &TorrentStep::to(to), 300).await;
+            stamp = moved.expect("query").expect("current");
+            assert!(
+                db.delay_torrent(&stamp, 900, "down", 400)
+                    .await
+                    .expect("query")
+            );
+            let noted = db.note_torrent_progress(&stamp, 0, 10, 500).await;
+            assert!(noted.expect("query"));
+            let now = super::job(db, job.id).await;
+            assert_eq!(
+                (now.retry_at, now.attempts, now.last_error),
+                (None, 0, None)
+            );
+            assert_eq!(now.progress_at, Some(300), "nothing new arrived");
+        }
         f.close().await;
     }
 }

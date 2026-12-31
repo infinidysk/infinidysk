@@ -29,5 +29,5 @@ pub use error::{Error, Suspension};
 pub use reader::{RangeReader, ReadEvent, ReadEvents, ReadLimits, ReadMode};
 pub use remote::{
     Added, Cursor, FileRef, FileState, InvalidCursor, Lookup, Page, Profile, Proof, Remote,
-    RemoteFile, RemoteFileId, RemoteId, RemoteState, match_files,
+    RemoteFile, RemoteFileId, RemoteId, RemoteState, Says, match_files,
 };

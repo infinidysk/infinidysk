@@ -2,7 +2,9 @@
 //!
 //! Submodules hold the queries: `jobs` from submission to pruning, `publish` the folder
 //! reservation and the two commits that publish a job, `files` the hosted items with what
-//! is known about access to them, and `accounts` the debrid logins.
+//! is known about access to them, `health` what its checks and the cleanup ask about those,
+//! `accounts` the debrid logins, and `clients` what the apps that submit torrents need beside
+//! their jobs.
 //!
 //! A worker holds a [`TorrentStamp`] of the job it read. Every write it makes names that
 //! stamp and changes nothing once the job moved on, so a late reply cannot undo a pause, a
@@ -14,16 +16,19 @@ use uuid::Uuid;
 use crate::Error;
 
 mod accounts;
+mod clients;
 mod files;
+mod health;
 mod jobs;
 mod publish;
 
 pub use accounts::{AccountBinding, AccountFiles, AccountState, DebridAccount};
+pub use clients::RefusedTorrents;
 pub use files::{
     Access, AccessCheck, CheckResult, FailedRead, Fault, FaultKind, HOSTED_MISS_GAP_MS,
-    HOSTED_RETRY_MS, HOSTED_UNAVAILABLE_MS, HandoffState, ListedMember, Presence, TorrentFile,
-    VerifiedRead,
+    HOSTED_RETRY_MS, HOSTED_UNAVAILABLE_MS, HandoffState, Presence, TorrentFile, VerifiedRead,
 };
+pub use health::{Attention, HostedCount, HostedState, SettledFile};
 pub use jobs::{
     NewTorrentJob, TORRENT_LEASE_MS, TorrentChange, TorrentClaim, TorrentList, TorrentQuery,
     TorrentStep, TorrentSubmission, TorrentWork,
@@ -155,7 +160,8 @@ pub struct TorrentJob {
     pub manifest: Option<Uuid>,
     pub total_bytes: u64,
     pub done_bytes: u64,
-    /// When `done_bytes` last grew or a pause or account hold ended.
+    /// When the job got to its state, when `done_bytes` last grew, or when a pause or
+    /// account hold ended.
     pub progress_at: Option<i64>,
     /// Unix milliseconds before which the job is not tried again: a wait for `last_error`,
     /// or the lease of a change that was just sent.
@@ -183,6 +189,17 @@ impl TorrentJob {
             state: self.state,
             generation: self.generation,
         }
+    }
+
+    /// Whether its submission was refused: the write that ended it also ended its offer. A
+    /// client that lets go of a failed job does so in a later write, and a job that
+    /// published its files was accepted.
+    #[must_use]
+    pub fn is_refused(&self) -> bool {
+        self.state == TorrentState::Failed
+            && !self.client_visible
+            && self.download_dir.is_none()
+            && self.finished_at == Some(self.updated_at)
     }
 
     /// Whether its folder, items and handoffs are committed.
@@ -308,8 +325,10 @@ macro_rules! follow_owner {
 pub(crate) use follow_owner;
 
 /// See [`follow_owner`]. States 1 and 2 are [`HandoffState::Imported`] and
-/// [`HandoffState::Released`].
-pub(crate) const FOLLOW_OWNER: &str = "UPDATE torrent_files SET handoff_state = \
+/// [`HandoffState::Released`]. What cleanup found before says nothing about a file that an
+/// Arr had since.
+pub(crate) const FOLLOW_OWNER: &str = "UPDATE torrent_files SET unused_at = NULL, \
+     unused_seen_at = NULL, handoff_state = \
      CASE WHEN EXISTS (SELECT 1 FROM arr_owners o WHERE o.item_id = $1) THEN 1 ELSE 2 END \
      WHERE item_id = $1 AND (handoff_state = 1 \
          OR EXISTS (SELECT 1 FROM arr_owners o WHERE o.item_id = $1))";
@@ -449,15 +468,10 @@ mod tests {
             ),
             (jobs::DUE, "torrent_jobs_active"),
             (accounts::RESUME, "torrent_jobs_active"),
-            (accounts::ACCOUNT_FILES, "INDEX torrent_files_trouble"),
+            (accounts::ACCOUNT_FILES, "INDEX torrent_files_attention"),
             (
                 accounts::ACCOUNT_FILES,
                 "COVERING INDEX torrent_files_remote",
-            ),
-            (files::DUE, "torrent_files_due (next_check_at"),
-            (
-                files::OF_ACCOUNT,
-                "torrent_files_remote (account_id=? AND (remote_id,item_id)>(?,?))",
             ),
             (
                 jobs::OURS,
@@ -467,6 +481,16 @@ mod tests {
                 crate::items::COMPLETED_DIR,
                 "torrent_jobs_download_dir (download_dir=?)",
             ),
+            (
+                health::ACCOUNT_DUE,
+                "torrent_files_account_due (account_id=? AND next_check_at>? AND next_check_at<?)",
+            ),
+            (
+                health::STALEST,
+                "torrent_files_stalest (account_id=? AND <expr><?)",
+            ),
+            (health::OPEN, "torrent_files_open (item_id>?)"),
+            (health::SETTLED, "torrent_files_settled (item_id>?)"),
             // Reference checks when an item goes.
             (
                 "SELECT 1 FROM torrent_jobs WHERE reserved_parent = $1",

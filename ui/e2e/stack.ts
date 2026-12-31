@@ -16,6 +16,8 @@ const repo = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
  *    happens there. The release smoke test is its one user.
  */
 export type Build = "debug" | "release-copy";
+/** Nothing listens on the discard port, so a test without the simulator cannot reach a debrid service either. */
+const NO_DEBRID = "torbox=http://127.0.0.1:9,real_debrid=http://127.0.0.1:9";
 const DEBUG_BIN = join(repo, "target/debug/infinidysk");
 const RELEASE_BIN = join(repo, "target/ci-release/infinidysk");
 /** Where the UI build goes. */
@@ -42,6 +44,8 @@ export interface Options {
   /** The admin account the server creates at startup. Without it the install is fresh and asks for one. */
   admin?: Admin;
   build?: Build;
+  /** The simulated debrid services (debrid.ts). Without them every debrid request fails on a closed loopback port. */
+  debrid?: string;
 }
 
 const exited = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null;
@@ -58,7 +62,7 @@ process.on("exit", () => {
  * `INFINIDYSK_*` variables (a real database URL, a real config folder) never reach a test.
  * There is no way for a spec to add a variable.
  */
-function environment(dir: string, admin?: Admin): Record<string, string> {
+function environment(dir: string, { admin, debrid }: Options): Record<string, string> {
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? "",
     HOME: dir,
@@ -81,6 +85,7 @@ function environment(dir: string, admin?: Admin): Record<string, string> {
     INFINIDYSK__UPDATE__CHECK: "false",
     // The same answer on every machine: media analysis is off.
     INFINIDYSK_FFPROBE: join(dir, "no-ffprobe"),
+    INFINIDYSK_DEBRID_SIMULATOR: debrid ?? NO_DEBRID,
   };
   if (admin) {
     env.INFINIDYSK_ADMIN_USERNAME = admin.username;
@@ -180,7 +185,7 @@ export async function startServer(dir: string, options: Options = {}): Promise<S
     out.once("error", fail);
   });
   let printed = "";
-  const child = spawn(bin, [], { cwd: dir, env: environment(dir, options.admin), stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(bin, [], { cwd: dir, env: environment(dir, options), stdio: ["ignore", "pipe", "pipe"] });
   running.add(child);
   child.once("exit", () => running.delete(child));
   // `close` comes after the child is gone and its output is read to the end, so the log is whole.

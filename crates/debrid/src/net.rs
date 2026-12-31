@@ -249,8 +249,9 @@ impl Hosts {
         Ok(())
     }
 
-    /// Why the host is closed to us, if that is what this answer to a request means. After a
-    /// `test` of a closed one everything but a response means that.
+    /// Why the host is closed to us, if that is what this answer to a request can mean. After a
+    /// `test` of a closed one everything but a response means that. For [`SILENCE`] the
+    /// requests before it decide, see [`Permit::unanswered`].
     fn is_closed(&self, answer: &Answer, test: bool) -> Option<&'static str> {
         match answer {
             Ok(Ok(_)) => None,
@@ -258,9 +259,9 @@ impl Hosts {
             Ok(Err(e)) if is_local(e) => None,
             Ok(Err(e)) if is_refused(e) => Some("connection refused"),
             // A TorBox host that had enough is silent before it refuses connections.
-            Err(_) if self.torbox => Some("no answer"),
-            Ok(Err(e)) if self.torbox && e.is_connect() && e.is_timeout() => Some("no answer"),
-            _ => test.then_some("no answer"),
+            Err(_) if self.torbox => Some(SILENCE),
+            Ok(Err(e)) if self.torbox && e.is_connect() && e.is_timeout() => Some(SILENCE),
+            _ => test.then_some(SILENCE),
         }
     }
 
@@ -294,6 +295,10 @@ impl Hosts {
             let sent_at = jiff::Timestamp::now().as_millisecond();
             let answer = timeout(STALL, request.send()).await;
             if let Some(reason) = self.is_closed(&answer, turn.is_test()) {
+                if reason == SILENCE && !turn.unanswered() {
+                    // It may just be lost.
+                    return Err(Fault::Host(Error::Timeout));
+                }
                 return Err(HostLimit::turned_away(&mut turn, host, reason));
             }
             let response = match answer {
@@ -323,6 +328,8 @@ impl Hosts {
 type Answer = Result<Result<Response, reqwest::Error>, Elapsed>;
 
 const LOCAL: Error = Error::Malformed("a file link to a private or local address");
+/// Why a host is taken for closed that says nothing.
+const SILENCE: &str = "no answer";
 
 /// The body of a checked range response, with the places it takes at its host and in its
 /// account.

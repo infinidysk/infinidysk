@@ -76,7 +76,7 @@ use rustls::ServerConfig;
 
 pub use account::{ItemView, ListChange, Shape, Stage, Supply, Timings, Touch};
 pub use api::{ApiRequest, Submission};
-pub use content::{Pack, PackBuilder, PackFile};
+pub use content::{Pack, PackBuilder, PackFile, start_files_with};
 pub use faults::{ApiFault, Call, HostFault, Target, When};
 pub use host::{ETag, FileHost, HostOptions, HostRequest};
 pub use pace::{Speed, Stall};

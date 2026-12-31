@@ -1,9 +1,11 @@
 //! Writers that meet: each pair may end either way, but never in between.
 
-use super::{Publication, category, created, exists, fixtures, job, published, reserved, torrent};
+use super::{
+    Publication, category, created, exists, fixtures, held, job, published, reserved, torrent,
+};
 use infinidysk_core::ItemId;
-use infinidysk_db::torrents::{ListedMember, TorrentChange, TorrentClaim, TorrentState};
-use infinidysk_db::{Db, Error, OwnedFile, ReplacementHold};
+use infinidysk_db::torrents::{TorrentChange, TorrentClaim, TorrentState};
+use infinidysk_db::{Db, Error, OwnedFile};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
@@ -95,17 +97,23 @@ async fn two_workers_send_one_add() {
                 .count();
             assert_eq!(taken, 1, "{a:?} {b:?}");
 
-            // Two clients with the same torrent, in one go with their submission.
+            // The jobs of two clients with the same torrent.
             let account = Uuid::now_v7();
-            let mut left = torrent(Some(Uuid::now_v7()), account, n, 100);
-            let mut right = torrent(Some(Uuid::now_v7()), account, n, 100);
-            (left.change, right.change) = (Some(add), Some(add));
+            let left = torrent(Some(Uuid::now_v7()), account, n, 100);
+            let right = torrent(Some(Uuid::now_v7()), account, n, 100);
             let (left, right) = tokio::join!(created(db, &left), created(db, &right));
-            let claims = [&left, &right]
-                .iter()
-                .filter(|j| j.intent.is_some())
-                .count();
-            assert_eq!(claims, 1);
+            let (left, right) = (left.stamp(), right.stamp());
+            let (a, b) = tokio::join!(
+                db.begin_torrent_change(&left, add, 200),
+                db.begin_torrent_change(&right, add, 200),
+            );
+            let (a, b) = (a.expect("begin"), b.expect("begin"));
+            let one = matches!(
+                (a, b),
+                (TorrentClaim::Taken(_), TorrentClaim::Held(_))
+                    | (TorrentClaim::Held(_), TorrentClaim::Taken(_))
+            );
+            assert!(one, "{a:?} {b:?}");
 
             // One client twice: one job.
             let client = Uuid::now_v7();
@@ -367,12 +375,13 @@ async fn a_listing_and_a_delete_do_not_deadlock() {
                     .await
                     .expect("begin")
             );
-            let members = [ListedMember {
-                remote_id: "remote",
-                remote_file_id: None,
-            }];
+            let files: Vec<_> = out
+                .hosted()
+                .iter()
+                .map(|id| (*id, stamp.generation))
+                .collect();
             let (listed, deleted) = tokio::join!(
-                db.note_torrents_listed(account, started, &members, started + 1),
+                db.note_torrents_listed(account, started, &files, started + 1),
                 db.delete_item(out.dir().id),
             );
             listed.expect("no deadlock");
@@ -480,24 +489,12 @@ async fn owners_and_holds_wait_for_the_item_and_leave_newcomers_alone() {
         assert_eq!(owned().await, [first, linked]);
 
         // A hold waits for whoever changes the owners of its item or closes it.
-        let hold = ReplacementHold {
-            id: Uuid::now_v7(),
-            instance: arr,
-            item: newcomer,
-            file_id: None,
-            path: "/tv/x".to_owned(),
-            job: None,
-            kind: "episode".to_owned(),
-            media: vec![1],
-            reason: "upgrade".to_owned(),
-            created_at: 1,
-        };
         let tx = hold_item(newcomer, "FOR KEY SHARE").await;
-        let (held, ()) = tokio::join!(db.hold_for_replacement(&hold), async {
+        let (hold, ()) = tokio::join!(held(db, arr, newcomer, "/tv/x"), async {
             blocked(&raw).await;
             tx.commit().await.expect("commit");
         });
-        assert!(held.expect("hold"));
+        assert!(hold.is_some());
         raw.close().await;
         f.close().await;
     }
