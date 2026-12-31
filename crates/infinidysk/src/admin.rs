@@ -64,6 +64,7 @@ pub struct Admin {
     pub queue: Arc<Queue>,
     pub client: Arc<Client>,
     pub debrid: Arc<crate::debrid::Debrid>,
+    pub torrents: Arc<infinidysk_queue::torrents::Torrents>,
     pub vfs: Arc<Vfs>,
     pub(crate) pins: crate::pins::Pins,
     pub health: Arc<Health>,

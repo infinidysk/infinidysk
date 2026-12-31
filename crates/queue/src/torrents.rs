@@ -34,6 +34,8 @@ use infinidysk_db::{Change, Db, now_ms};
 use infinidysk_debrid::{Account, Accounts, RemoteState, Service};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 pub use publish::{Committed, CommittedReader, PublishHold, ReadBackError};
@@ -57,8 +59,11 @@ const SCAN: i64 = 2_000;
 const LISTING_FROM: usize = 4;
 /// A listing can be ten minutes old, so a job is looked up by itself this often.
 const DIRECT_MS: i64 = 5 * 60 * 1000;
-/// Failed attempts to read or publish the files before a person has to look: about a day.
-const MAX_ATTEMPTS: u32 = 50;
+/// Attempts to read or publish the files before a person has to look: about a day.
+const MAX_ATTEMPTS: u32 = 60;
+/// Attempts with short waits, about two minutes together, for files that a service calls
+/// complete before it can deliver them.
+const SHOWING: u32 = 6;
 
 /// How long the worker waits for what. Tests shorten it.
 #[derive(Clone, Copy, Debug)]
@@ -216,6 +221,9 @@ pub struct Torrents {
     /// Verification reads at once, over all jobs.
     probes: Semaphore,
     timing: Timing,
+    /// Ends every task below for good.
+    stopping: CancellationToken,
+    tasks: TaskTracker,
     #[cfg(test)]
     crash: tests::Crash,
 }
@@ -240,6 +248,8 @@ impl Torrents {
             owners: Mutex::default(),
             probes: Semaphore::new(verify::AT_ONCE),
             timing: Timing::default(),
+            stopping: CancellationToken::new(),
+            tasks: TaskTracker::new(),
             #[cfg(test)]
             crash: tests::Crash::default(),
         }
@@ -367,8 +377,21 @@ impl Torrents {
 
     // --- The worker
 
-    /// Works on jobs as they become due, forever.
+    /// Works on jobs as they become due, until [`Self::stop`].
     pub async fn run(self: &Arc<Self>) {
+        let work = self.tasks.track_future(self.work());
+        self.stopping.run_until_cancelled(work).await;
+    }
+
+    /// Ends the worker and every submission where they are, and waits until none of them
+    /// uses the database any more. The next start goes on from what is stored.
+    pub async fn stop(&self) {
+        self.stopping.cancel();
+        self.tasks.close();
+        self.tasks.wait().await;
+    }
+
+    async fn work(self: &Arc<Self>) {
         let mut running = JoinSet::new();
         loop {
             self.settle_ended(now_ms()).await;
@@ -449,7 +472,7 @@ impl Torrents {
         };
         jobs.retain(|job| working.ids.contains(&job.id));
         let torrents = Arc::clone(self);
-        infinidysk_nntp::spawn_named_in(running, "torrent-job", async move {
+        let work = self.tasks.track_future(async move {
             let _working = working;
             if jobs.len() > 1 {
                 torrents.ask_together(jobs).await;
@@ -459,6 +482,7 @@ impl Torrents {
                 }
             }
         });
+        infinidysk_nntp::spawn_named_in(running, "torrent-job", work);
     }
 
     fn watched(&self) -> MutexGuard<'_, HashMap<JobId, Watched>> {
@@ -556,10 +580,15 @@ impl Torrents {
                 self.db.delay_torrent(&stamp, until, &reason, now).await
             }
             Stop::Backoff(reason) => {
-                if job.attempts == 0 {
+                if job.last_error.as_deref() != Some(&reason) {
                     tracing::warn!(job = %job.id, %reason, "torrent job interrupted; trying again later");
                 }
-                let after = doubled(self.timing.backoff, job.attempts, self.timing.backoff_most);
+                let failed = if past(job.state, TorrentState::Downloading) {
+                    job.attempts.saturating_sub(SHOWING)
+                } else {
+                    job.attempts
+                };
+                let after = doubled(self.timing.backoff, failed, self.timing.backoff_most);
                 let until = now.saturating_add(ms(after));
                 self.db.delay_torrent(&stamp, until, &reason, now).await
             }
@@ -707,7 +736,7 @@ impl Torrents {
 
     /// What an error of the service means for a job. An error of an add or a selection goes
     /// through [`Self::refused_change`] first.
-    fn stop(&self, error: &infinidysk_debrid::Error) -> Stop {
+    fn on_error(&self, error: &infinidysk_debrid::Error) -> Stop {
         use infinidysk_debrid::Error as E;
         let reason = sentence(&error.to_string());
         match error {
