@@ -230,6 +230,40 @@ async fn lookups_go_to_what_is_due_and_then_to_what_waited_longest() {
     }
 }
 
+/// Thousands of routine lookups a day say what was known before. Only news wakes the pages.
+#[tokio::test]
+async fn a_lookup_is_announced_only_when_it_says_something_new() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let new = torrent(Some(Uuid::now_v7()), Uuid::now_v7(), 1, 100);
+        let (_, out) = completed(db, &new, "Pack", &["a"]).await;
+        let id = out.hosted()[0];
+        let mut changes = db.subscribe();
+        let mut told = || {
+            let told = changes.try_recv().is_ok();
+            while changes.try_recv().is_ok() {}
+            told
+        };
+        let other = CheckResult::Unclear {
+            reason: "another reason",
+            retry_at: None,
+        };
+        for (at, result, news) in [
+            (1000, CheckResult::Present, false),
+            (2000, UNCLEAR, true),
+            (3000, UNCLEAR, false),
+            (4000, other, true),
+            (5000, CheckResult::Present, true),
+            (6000, CheckResult::Present, false),
+            (7000, CheckResult::Absent, true),
+        ] {
+            check(db, id, at, result).await;
+            assert_eq!(told(), news, "{result:?} at {at}");
+        }
+        f.close().await;
+    }
+}
+
 #[tokio::test]
 async fn cleanup_sees_open_imports_of_detached_jobs_and_files_nothing_needs() {
     for f in fixtures().await {
