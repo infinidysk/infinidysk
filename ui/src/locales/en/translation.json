@@ -1004,8 +1004,9 @@
   },
   "kept": {
     "end": "Stop keeping it",
-    "end_message": "infinidysk no longer waits for the new file. This one stays for now, but a cleanup can remove it once no Arr and no library link uses it. Check in the Arr that the new file plays first.",
     "end_title": "Stop keeping this file?",
+    "end_torrent": "infinidysk no longer waits for the new file. This one stays until a cleanup finds that nothing uses it. Check in the Arr that the new file plays first.",
+    "end_usenet": "infinidysk no longer waits for the new file and deletes this one if no Arr uses it any more. Check in the Arr that the new file plays first.",
     "ended": "The file is no longer kept for its replacement",
     "more_one": "And {{count, number}} more file.",
     "more_other": "And {{count, number}} more files.",

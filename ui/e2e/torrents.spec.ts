@@ -151,6 +151,9 @@ test("what was added leaves the form, and Real-Debrid waits for a choice", async
   const first = await simulator.pack(files("first"));
   await connect(page, "real_debrid");
   await page.goto(PATH);
+  // Held, a torrent is stored and answered at once. The first one after a start would wait for its turn there.
+  await page.getByRole("button", { name: msg("torrents.pause_all") }).click();
+  await expect(page.getByText(msg("torrents.paused.title"), { exact: true })).toBeVisible();
   await page.getByRole("button", { name: msg("torrents.add.button") }).first().click();
   const dialog = page.getByRole("dialog", { name: msg("torrents.add.title") });
   const submit = dialog.getByRole("button", { name: msg("torrents.add.button") });
@@ -166,7 +169,7 @@ test("what was added leaves the form, and Real-Debrid waits for a choice", async
   expect(Math.abs(edge.y + edge.height - footer.y - footer.height)).toBeLessThan(2);
   await submit.click();
   // The line that was pasted twice counts once.
-  await expect(dialog.getByRole("listitem")).toHaveCount(2, { timeout: 15_000 });
+  await expect(dialog.getByRole("listitem")).toHaveCount(2);
   await dialog.getByRole("button", { name: msg("torrents.add.back") }).click();
   await expect(dialog.getByLabel(msg("torrents.add.links"), { exact: true })).toHaveValue("magnet:?xt=urn:btih:broken");
   // The choice belonged to that visit of the dialog.
@@ -367,6 +370,17 @@ test("a file kept for its replacement says so, and a person can end that", async
   await expect(sheet).toContainText("Sonarr");
   await sheet.getByRole("button", { name: msg("kept.end") }).click();
   const confirm = page.getByRole("alertdialog", { name: msg("kept.end_title") });
+  await expect(confirm).toContainText(msg("kept.end_torrent"));
+  // The same for a Usenet file, which goes at once when no Arr has it.
+  await confirm.getByRole("button", { name: msg("common.cancel") }).click();
+  const details = `/api/v1/files/${file!.item_id}`;
+  await page.route(details, async (route) => {
+    const real = (await api(page).get(details)).json<Schemas["FileDetails"]>();
+    await route.fulfill({ json: { ...real, entry: { ...real.entry, source: "usenet", hosted: null } } });
+  });
+  await page.reload();
+  await sheet.getByRole("button", { name: msg("kept.end") }).click();
+  await expect(confirm).toContainText(msg("kept.end_usenet"));
   await confirm.getByRole("button", { name: msg("kept.end") }).click();
   await expect(sheet.getByText(msg("kept.title"))).toHaveCount(0);
   expect(kept).toEqual([]);

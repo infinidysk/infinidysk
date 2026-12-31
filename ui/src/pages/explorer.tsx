@@ -916,7 +916,7 @@ function Details({
                       {t("explorer.action.remove")}
                     </Button>
                   </div>
-                  {file && <KeptFile id={id} />}
+                  {file && <KeptFile id={id} torrent={isTorrent(entry)} />}
                   {entry.hosted && <HostedAccess hosted={entry.hosted} />}
                   {entry.hosted && <HostedFileHealth id={id} down={isDown(entry)} />}
                   {usenet && <FilePin key={id} id={id} />}
