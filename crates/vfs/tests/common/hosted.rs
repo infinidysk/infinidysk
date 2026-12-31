@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use infinidysk_core::torrent::Metainfo;
 use infinidysk_core::{ItemId, ItemKind, JobId};
@@ -50,7 +51,8 @@ pub fn pack(sizes: &[u64]) -> Pack {
 
 impl Library {
     /// Publishes `pack` as `/content/tv/pack`, as a finished job of a client does.
-    pub async fn new(options: Options, limits: ReadLimits, pack: Pack) -> Self {
+    pub async fn new(mut options: Options, limits: ReadLimits, pack: Pack) -> Self {
+        options.timings.appear = Duration::ZERO;
         let fake = FakeDebrid::start(options).await.unwrap();
         let url = |path: &str| format!("{}/{path}", fake.url()).parse().unwrap();
         let endpoints = Endpoints::simulated(url(""), url("rest/1.0/"));
@@ -83,11 +85,10 @@ impl Library {
             let mut item = Item::child(&parent, name, ItemKind::TorrentFile).unwrap();
             item.size = Some(file.size);
             items.push(item.clone());
-            let listed = remote.files.iter().find(|f| f.id == id).unwrap();
             files.push(PublishedFile {
                 item: item.id,
                 index: Some(file.index),
-                path: listed.path.join("/"),
+                path: file.path.join("/"),
                 info_hash: remote.hash,
                 remote_id: remote.id.to_string(),
                 remote_file_id: id.to_string(),

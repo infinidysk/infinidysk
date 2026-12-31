@@ -168,12 +168,18 @@ impl Vfs {
     }
 }
 
-/// The remote file a record names. Its path has to be the one the service lists, because
-/// the account refuses a file that moved.
+/// The remote file a record names. The account refuses a file whose listed path does not
+/// end with this one. One service lists the torrent's top folder and the other does not, so
+/// it stays out.
 fn file_ref(file: TorrentFile) -> FileRef {
-    let parts = file.path.split('/').filter(|part| !part.is_empty());
+    let parts: Vec<&str> = file.path.split('/').collect();
+    let below = parts.get(1..).filter(|below| !below.is_empty());
     FileRef {
-        path: parts.map(str::to_owned).collect(),
+        path: below
+            .unwrap_or(&parts)
+            .iter()
+            .map(|&part| part.to_owned())
+            .collect(),
         hash: file.info_hash,
         remote: file.remote_id.into(),
         file: file.remote_file_id.into(),

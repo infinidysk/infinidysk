@@ -265,9 +265,23 @@ async fn reads_are_written_in_batches_and_not_one_by_one() {
     assert_eq!(saved(&library, &vfs, 0).await, before);
 }
 
-fn fail(library: &Library, starts: Range<u64>, fault: HostFault) {
-    let target = Target::file(&library.pack, 0).starting(starts);
-    library.fake.host().fault(target, When::Always, fault);
+/// Lets the file host deliver the first megabyte of file 0 and nothing after it.
+fn cut(library: &Library) {
+    let requests = |starts| Target::file(&library.pack, 0).starting(starts);
+    let host = library.fake.host();
+    host.fault(requests(0..1), When::Always, HostFault::Truncate(MB));
+    host.fault(requests(1..u64::MAX), When::Always, HostFault::Page);
+}
+
+/// Waits until the requests of `readers` have failed ahead of them.
+async fn until_read_ahead_failed(library: &Library, readers: usize) {
+    let host = library.fake.host();
+    let begun = Instant::now();
+    while host.requests().len() < readers || host.open_transfers() > 0 {
+        assert!(begun.elapsed() < Duration::from_secs(5), "still running");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
 }
 
 /// What `file` still misses.
@@ -282,13 +296,13 @@ fn left(file: &TorrentFile) -> Vec<Range<u64>> {
 async fn only_what_a_player_missed_is_a_fault_until_a_newer_read_covers_it() {
     let library = Library::torbox(&[12 * MB]).await;
     let vfs = library.vfs("/mnt");
-    fail(&library, MB..12 * MB, HostFault::IgnoreRange);
+    cut(&library);
     // Opened first, and still reading when the fault is long known.
     let mut slow = open(&library, &vfs, 0).await.unwrap();
     let mut player = open(&library, &vfs, 0).await.unwrap();
     read(&mut slow, &library, 0, 0..10).await.unwrap();
     read(&mut player, &library, 0, 0..500_000).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    until_read_ahead_failed(&library, 2).await;
     let ahead = saved(&library, &vfs, 0).await;
     assert_eq!(ahead.fault, None, "a range that failed ahead of the player");
 
@@ -304,7 +318,8 @@ async fn only_what_a_player_missed_is_a_fault_until_a_newer_read_covers_it() {
     let [range] = missed.as_slice() else {
         panic!("{missed:?}")
     };
-    assert!(range.start == MB && range.end < 12 * MB, "{range:?}");
+    // Not the rest of the file, which nobody asked for.
+    assert_eq!(*range, MB..2 * MB);
     assert_eq!(faulty.access.presence, Presence::Present);
 
     // The older reader may hold bytes from before the fault.
@@ -365,7 +380,7 @@ async fn a_report_about_another_remote_file_does_not_count() {
     for change in ["remote_id = '99'", "generation = generation + 1"] {
         let library = Library::torbox(&[12 * MB]).await;
         let vfs = library.vfs("/mnt");
-        fail(&library, MB..12 * MB, HostFault::IgnoreRange);
+        cut(&library);
         let mut file = open(&library, &vfs, 0).await.unwrap();
         assert!(read(&mut file, &library, 0, 0..12 * MB).await.is_err());
         // The item is bound anew before the reports are written.
