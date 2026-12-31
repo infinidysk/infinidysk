@@ -1884,9 +1884,9 @@
       "debrid_plan_other": "The plan of {{name}} gives no access. {{count, number}} files cannot be played",
       "debrid_removed_one": "{{count, number}} file cannot be played because its {{service}} account was removed",
       "debrid_removed_other": "{{count, number}} files cannot be played because their {{service}} account was removed",
-      "debrid_token": "{{name}} rejected the API token",
-      "debrid_token_files_one": "{{name}} rejected the API token. {{count, number}} file cannot be played",
-      "debrid_token_files_other": "{{name}} rejected the API token. {{count, number}} files cannot be played",
+      "debrid_token": "The API token of {{name}} does not work",
+      "debrid_token_files_one": "The API token of {{name}} does not work. {{count, number}} file cannot be played",
+      "debrid_token_files_other": "The API token of {{name}} does not work. {{count, number}} files cannot be played",
       "not_mounted": "Not mounted",
       "not_mounted_reason": "Not mounted: <reason>{{reason}}</reason>",
       "provider_paused": "{{name}} is paused for {{seconds}} s after errors",
@@ -3953,11 +3953,6 @@
     "last_call": "Last call {{time}}",
     "locked": "Torrent logins are set by environment variables and cannot be changed here.",
     "logins": "Torrent logins",
-    "no_account": {
-      "action": "Set up debrid",
-      "description": "Torrents need a TorBox or Real-Debrid account. Add one first, then make a login for each Arr here.",
-      "title": "No debrid account yet"
-    },
     "none": "No logins yet. Add one for each Arr, then add infinidysk there as a qBittorrent download client.",
     "password": "Password",
     "policy": {
@@ -4014,7 +4009,8 @@
     "unused": "No Arr uses it yet",
     "used_by": "Used by {{arrs}}",
     "username": "Username",
-    "view": "View the login of {{name}}"
+    "view": "View the login of {{name}}",
+    "without_account": "With a TorBox or Real-Debrid account, Sonarr and Radarr can send torrents here too. Add one under <settings_link>Debrid</settings_link>."
   },
   "torrents": {
     "account_removed": "removed account",
@@ -4070,7 +4066,6 @@
       "policy": "Downloads",
       "refused_client": "Nothing was started. Sonarr and Radarr try another release after a refusal, and do not show this reason.",
       "refused_in_account": "It is in your {{service}} account now. Remove it there only if no file in your library plays from it.",
-      "refused_policy": "This login may not start downloads. You can change that on the <settings_link>Download client</settings_link> page.",
       "seeds": "Seeds",
       "title": "Torrent"
     },
@@ -4097,7 +4092,9 @@
     "progress": "Download progress",
     "remove": {
       "finished": "It leaves this list, and the Arr no longer sees it. Files in your library stay.",
+      "finished_by_hand": "It leaves this list. Files in your library stay.",
       "running": "infinidysk stops working on it, and the Arr no longer sees it. A download that already runs at {{service}} keeps running there until you remove it there.",
+      "running_by_hand": "infinidysk stops working on it. A download that already runs at {{service}} keeps running there until you remove it there.",
       "title": "Remove this torrent?"
     },
     "resume_all": "Resume torrents",

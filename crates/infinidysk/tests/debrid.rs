@@ -465,6 +465,16 @@ async fn an_account_is_added_tested_reconnected_and_removed_over_the_api() {
     );
     let (_, wrong) = test(json!({"service": "torbox", "token": "placeholder-wrong"})).await;
     assert_eq!(wrong["error"], "TorBox rejected this token.");
+    // Without a plan the service still says whose token it is, and refuses the rest.
+    torbox.set_subscribed(false);
+    let (_, unpaid) = test(json!({"service": "torbox", "token": torbox.token()})).await;
+    let why = unpaid["error"].as_str().unwrap();
+    assert!(
+        why.starts_with("The token is right, but this account has no paid plan."),
+        "{why}"
+    );
+    assert_eq!(unpaid["plan"]["paid"], false);
+    torbox.set_subscribed(true);
 
     let (first, second, tv) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let main = json!({"id": first, "name": "main", "service": "torbox", "token": torbox.token()});
@@ -1312,6 +1322,10 @@ async fn a_torrent_is_held_resumed_retried_and_removed() {
     let failed = server.job(&job, is("failed")).await;
     assert_eq!(failed["refused"], false, "it was accepted: {failed}");
     assert_eq!(act("pause").await, 404);
+    let (_, again) = server.add(&fields, &[file]).await;
+    assert_eq!(again[0]["outcome"], "existing");
+    let why = again[0]["error"].as_str().unwrap();
+    assert!(why.starts_with("This torrent failed before."), "{why}");
     for item in torbox.items() {
         torbox.remove_item(&item.id);
     }
@@ -1374,7 +1388,7 @@ async fn the_health_of_hosted_files_is_told_over_the_api() {
     assert_eq!(main["files"]["total"], 2, "{health}");
     assert_eq!(
         health["check_access"],
-        json!({"reads": 8, "bytes": 8_000_000})
+        json!({"max_reads": 8, "max_bytes": 8_000_000})
     );
     let list = server.get("health/hosted/files").await;
     assert_eq!(list, json!({"files": [], "total": 0}));
@@ -1431,7 +1445,7 @@ async fn the_health_of_hosted_files_is_told_over_the_api() {
     assert_eq!(one["state"], "account_down");
     assert_eq!(
         one["summary"],
-        "The account main is switched off. Switch it on to play again."
+        "The account main is disabled. Enable it to play again."
     );
     let main = server.get("health/hosted").await["accounts"][0].clone();
     assert_eq!(main["serves"], false);
@@ -1533,9 +1547,9 @@ async fn a_torrent_whose_account_serves_nothing_says_why_it_waits() {
     waits("All torrents are paused").await;
     // What is wrong with the account comes first: nobody can solve it by resuming.
     server.patch(accounts(false)).await;
-    waits("switched off").await;
+    waits("The account is disabled.").await;
     pause(false).await;
-    waits("switched off").await;
+    waits("The account is disabled.").await;
     server.patch(accounts(true)).await;
     torbox.revoke_token();
     let reconnect = format!("debrid/accounts/{id}/reconnect");
@@ -1577,22 +1591,18 @@ async fn files_that_only_the_service_told_keep_the_folders_that_tell_them_apart(
     let added = results[0]["job"].as_str().unwrap();
     let paths = |job: &Value| [0, 1].map(|i| job["files"][i]["path"].clone());
     // The service never names the torrent, so a folder that both share is one of its own.
-    assert_eq!(
-        paths(&server.job(added, is("completed")).await),
-        [
-            "Season 01/Disc 1/placeholder.S01E01.mkv",
-            "Season 01/Disc 2/placeholder.S01E01.mkv"
-        ]
-    );
-    // Without the account nobody knows that any more.
+    let with_folders = [
+        "Season 01/Disc 1/placeholder.S01E01.mkv",
+        "Season 01/Disc 2/placeholder.S01E01.mkv",
+    ];
+    let done = server.job(added, is("completed")).await;
+    assert_eq!(paths(&done), with_folders);
+    // That stays known without the account.
     let (status, _) = server.patch(json!({"debrid": {"accounts": []}})).await;
     assert_eq!(status, 200);
     assert_eq!(
         paths(&server.get(&format!("torrents/{added}")).await),
-        [
-            "Disc 1/placeholder.S01E01.mkv",
-            "Disc 2/placeholder.S01E01.mkv"
-        ]
+        with_folders
     );
 
     // A body past the limit is no mistake in its fields. The length alone gives it away.

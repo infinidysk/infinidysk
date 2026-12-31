@@ -2494,9 +2494,9 @@ export interface components {
              * Format: int64
              * @description Bytes from it, which count as traffic of the account.
              */
-            bytes: number;
+            max_bytes: number;
             /** @description Requests to the service's file host. */
-            reads: number;
+            max_reads: number;
         };
         /** @description What one check of access did and found. */
         AccessReport: {
@@ -3332,8 +3332,8 @@ export interface components {
              * @description When the listing under way began.
              */
             listing_since?: number | null;
-            /** @description Its name in the settings; empty once removed. */
-            name: string;
+            /** @description Its name in the settings; absent once it left them. */
+            name?: string | null;
             plan?: components["schemas"]["DebridPlan"] | null;
             /** @description Why it is not `ready`, and what to do about it, for a person. */
             reason?: string | null;
@@ -3808,8 +3808,8 @@ export interface components {
             listed_at?: number | null;
             /** Format: int64 */
             listing_since?: number | null;
-            /** @description Its name in the settings; empty once it is removed. */
-            name: string;
+            /** @description Its name in the settings; absent once it left them. */
+            name?: string | null;
             /**
              * Format: int64
              * @description Files nobody has looked at for longer than the routine checks plan.
@@ -3908,8 +3908,8 @@ export interface components {
         HostedFileHealth: {
             /** Format: uuid */
             account: string;
-            /** @description The account's name in the settings; empty once it is removed. */
-            account_name: string;
+            /** @description The account's name in the settings; absent once it left them. */
+            account_name?: string | null;
             action: components["schemas"]["HostedAction"];
             /**
              * Format: int64
@@ -5783,7 +5783,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2cb6b-6493-71b6-ac77-5658bc7f87c9
+             * @default 01a2cbba-2cc4-76b8-986d-1a5f4a0fb037
              */
             id: string;
             /**

@@ -468,7 +468,10 @@ function Discovered({ status }: { status: ArrStatus }) {
                     <span className={cn("text-muted-foreground ml-2 font-mono", c.categories.length > 0 && "break-all")}>{c.categories.join(", ") || t("arr.discovered.no_category")}</span>
                   </span>
                   {c.login ? (
-                    <Badge variant="secondary">{t("arr.discovered.login", { name: logins?.find((l) => l.id === c.login)?.name ?? "–" })}</Badge>
+                    // A long name of the login shortens; its row stays inside the sheet.
+                    <Badge variant="secondary" className="max-w-1/2 shrink">
+                      <span className="truncate">{t("arr.discovered.login", { name: logins?.find((l) => l.id === c.login)?.name ?? "–" })}</span>
+                    </Badge>
                   ) : (
                     <span className="flex shrink-0 items-center gap-1.5">
                       <Badge variant="outline">{t("arr.discovered.login_unknown")}</Badge>

@@ -31,14 +31,14 @@ const GRACE: i64 = LIST_EVERY;
 #[derive(Clone, Copy, Debug, Serialize, ToSchema)]
 pub struct AccessLimits {
     /// Requests to the service's file host.
-    reads: usize,
+    max_reads: usize,
     /// Bytes from it, which count as traffic of the account.
-    bytes: u64,
+    max_bytes: u64,
 }
 
 const LIMITS: AccessLimits = AccessLimits {
-    reads: MAX_READS,
-    bytes: MAX_READS as u64 * MAX_READ,
+    max_reads: MAX_READS,
+    max_bytes: MAX_READS as u64 * MAX_READ,
 };
 
 /// How the files of the debrid accounts are doing.

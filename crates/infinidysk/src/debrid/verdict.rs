@@ -164,8 +164,8 @@ pub(super) fn bytes(ranges: &[ByteRange]) -> u64 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 pub struct HostedFileHealth {
     account: Uuid,
-    /// The account's name in the settings; empty once it is removed.
-    account_name: String,
+    /// The account's name in the settings; absent once it left them.
+    account_name: Option<String>,
     /// Absent when this version does not know the service.
     service: Option<DebridService>,
     pub(super) state: HostedFileState,
@@ -215,7 +215,7 @@ impl Context<'_> {
                 HostedAction::AddAccount,
             ));
         };
-        let name = &account.name;
+        let name = account.name.as_deref().unwrap_or_default();
         let why = account.reason.as_deref().unwrap_or_default();
         let why = why.trim().trim_end_matches('.');
         Some(match account.state {
@@ -236,7 +236,7 @@ impl Context<'_> {
                 HostedAction::Reconnect,
             ),
             DebridState::Disabled => (
-                format!("The account {name} is switched off. Switch it on to play again."),
+                format!("The account {name} is disabled. Enable it to play again."),
                 HostedAction::EnableAccount,
             ),
             DebridState::Removed => (
@@ -275,7 +275,7 @@ impl HostedFileHealth {
         };
         Self {
             account: file.account,
-            account_name: context.account.map_or_default(|a| a.name.clone()),
+            account_name: context.account.and_then(|a| a.name.clone()),
             service: context.account.map(|a| a.service),
             state: state.into(),
             summary,
@@ -405,8 +405,8 @@ pub(super) struct Looks {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 pub struct HostedAccountHealth {
     account: Uuid,
-    /// Its name in the settings; empty once it is removed.
-    name: String,
+    /// Its name in the settings; absent once it left them.
+    name: Option<String>,
     service: DebridService,
     /// Whether the account serves its files now. While it does not, none of them can be read
     /// and `files` says what was known before.
