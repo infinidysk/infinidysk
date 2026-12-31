@@ -139,7 +139,13 @@ impl Maintenance {
         report.newly_unlinked = new;
         // A review accepts its files; the runs it confirmed held already.
         if run.only.is_none()
-            && let Some(why) = hold(new, report.checked, last_kept, changed.as_deref())
+            && let Some(why) = hold(
+                "unlinked",
+                new,
+                report.checked,
+                last_kept,
+                changed.as_deref(),
+            )
         {
             report.reason = Some(why);
             return Err(Stop::Held);
@@ -314,11 +320,12 @@ fn removed_dir(last: &UnlinkedBaseline, dirs: &[crate::config::LibraryDir]) -> O
     ))
 }
 
-/// Why a remove unlinked files run that found `new` newly unlinked files out of `checked`
-/// waits for review, if it does. `last_kept` is how many files the last finished run found
-/// linked; `changed` says why the last run's sightings no longer count. Files earlier runs
-/// or a review accepted do not count, so a run with nothing new never holds.
+/// Why a run that found `new` newly `unused` files (its word for them) out of `checked` waits
+/// for review, if it does. `last_kept` is how many files the last finished run found linked;
+/// `changed` says why the last run's sightings no longer count. Files earlier runs or a review
+/// accepted do not count, so a run with nothing new never holds.
 pub(super) fn hold(
+    unused: &str,
     new: u64,
     checked: u64,
     last_kept: Option<u64>,
@@ -327,20 +334,25 @@ pub(super) fn hold(
     if new == 0 {
         return None;
     }
+    let (are, files) = if new == 1 {
+        ("is", "1 file is".to_owned())
+    } else {
+        ("are", format!("{new} files are"))
+    };
     if let Some(why) = changed {
-        return Some(format!("{why}; {new} files are newly unlinked"));
+        return Some(format!("{why}; {files} newly {unused}"));
     }
     if new * 100 > checked * HOLD_PERCENT {
         return Some(format!(
-            "{new} of the {checked} files checked are newly unlinked, more than \
+            "{new} of the {checked} files checked {are} newly {unused}, more than \
              {HOLD_PERCENT}%"
         ));
     }
     let kept = last_kept?;
     (new > SHRINK_MIN_FILES && new * 100 > kept * SHRINK_PERCENT).then(|| {
         format!(
-            "{new} files are newly unlinked, more than {SHRINK_PERCENT}% of the {kept} the \
-             last run found linked; part of a library folder may be out of view"
+            "{files} newly {unused}, more than {SHRINK_PERCENT}% of the {kept} the last run \
+             found linked; part of a library folder may be out of view"
         )
     })
 }
@@ -351,7 +363,8 @@ mod tests {
 
     #[test]
     fn unlinked_runs_hold_when_the_library_looks_partly_out_of_view() {
-        let held = |new, checked, kept, changed| hold(new, checked, kept, changed).is_some();
+        let held =
+            |new, checked, kept, changed| hold("unlinked", new, checked, kept, changed).is_some();
         let gone = Some("library folder /movies was removed since the last run");
         assert!(!held(0, 10, Some(1000), gone), "nothing new never holds");
         assert!(
@@ -371,6 +384,13 @@ mod tests {
         assert!(!held(100, 2000, Some(1000), None));
         assert!(!held(20, 2000, Some(50), None), "a few files never hold");
         assert!(held(21, 2000, Some(50), None));
+        let one = hold("unused", 1, 1, None, None).expect("all of them");
+        assert!(
+            one.starts_with("1 of the 1 files checked is newly unused"),
+            "{one}"
+        );
+        let one = hold("unused", 1, 9, None, gone).expect("a folder went");
+        assert!(one.ends_with("; 1 file is newly unused"), "{one}");
 
         let dir = |path: &str| crate::config::LibraryDir {
             path: path.to_owned(),

@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use infinidysk_core::{ByteRange, ItemId};
-use infinidysk_db::torrents::{FailedRead, FaultKind, Presence, TorrentFile, VerifiedRead};
+use infinidysk_db::torrents::{
+    FailedRead, FaultKind, HOSTED_RETRY_MS, Presence, TorrentFile, VerifiedRead,
+};
 use infinidysk_db::{Db, Item, now_ms};
 use infinidysk_debrid::{
     self as debrid, Accounts, FileRef, Proof, RangeReader, ReadEvent, ReadEvents, ReadMode,
@@ -443,6 +445,16 @@ impl Reports {
         if let Some((_, at)) = &gathered.lookup {
             self.db.request_torrent_check(item, *at).await?;
             gathered.lookup = None;
+        }
+        // A file that counts as lost plays again. An old link can outlive its file, so only a
+        // lookup can say that it is back.
+        if file.access.presence == Presence::Missing
+            && let Some(read) = gathered.reports.iter().rfind(|r| r.outcome.is_read())
+        {
+            let rested = file.access.checked_at.map_or(0, |at| at + HOSTED_RETRY_MS);
+            self.db
+                .request_torrent_check(item, read.at.max(rested))
+                .await?;
         }
         // While there is no fault to end and no return to prove, one read says it all.
         let mut open = file.fault.is_some() || file.access.presence == Presence::Returned;

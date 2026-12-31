@@ -193,7 +193,7 @@ pub struct MaintenanceReport {
     /// Problems a real run would stop on.
     warnings: Vec<String>,
     /// Files outside the download history when the run started; for dead links, the
-    /// library links and STRM files read.
+    /// library links and STRM files read; for unused torrent files, every torrent file.
     checked: u64,
     /// Files no library pointer leads to; for dead links, links whose download is gone.
     unlinked: u64,

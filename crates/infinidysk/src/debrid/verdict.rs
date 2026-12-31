@@ -331,7 +331,7 @@ fn explain(file: &TorrentFile, state: HostedState, context: Context<'_>) -> (Str
         ),
         HostedState::Unknown => (format!("The last check proved nothing: {reason}."), again),
         HostedState::Unavailable => (
-            format!("{service} says that it cannot serve this file now. That can pass."),
+            format!("{service} says it cannot serve this file right now. This may be temporary."),
             again,
         ),
         HostedState::Returned => (
@@ -488,7 +488,8 @@ fn overall(
         );
     }
     if files.missing > 0 {
-        let text = format!("{service} no longer has {}.", count(files.missing));
+        // Some may be lost after a day of refusals, which is no word that they are gone.
+        let text = format!("{service} no longer serves {}.", count(files.missing));
         return (text, HostedAction::Review);
     }
     if files.read_failed > 0 {
@@ -519,7 +520,10 @@ fn overall(
     }
     let open = files.suspected + files.unavailable + files.unknown;
     if open > 0 {
-        let text = format!("{} not confirmed. infinidysk checks again.", are(open));
+        let text = format!(
+            "{} could not be confirmed yet. infinidysk will check again.",
+            count(open)
+        );
         return (text, HostedAction::Wait);
     }
     if account.listed_at.is_none() {
@@ -532,9 +536,4 @@ fn overall(
         format!("No problem is known with {}.", count(files.total)),
         HostedAction::None,
     )
-}
-
-fn are(files: u64) -> String {
-    let verb = if files == 1 { "is" } else { "are" };
-    format!("{} {verb}", count(files))
 }

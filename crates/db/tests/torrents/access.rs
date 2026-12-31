@@ -4,7 +4,7 @@ use super::{completed, fixtures, torrent};
 use infinidysk_core::{ByteRange, ItemId};
 use infinidysk_db::torrents::{
     AccessCheck, Attention, CheckResult, FailedRead, FaultKind, HOSTED_MISS_GAP_MS,
-    HOSTED_RETRY_MS, HOSTED_UNAVAILABLE_MS, ListedMember, Presence, VerifiedRead,
+    HOSTED_RETRY_MS, HOSTED_UNAVAILABLE_MS, Presence, VerifiedRead,
 };
 use uuid::Uuid;
 
@@ -59,16 +59,13 @@ async fn a_file_is_missing_after_two_lookups_and_back_after_a_read() {
                 .await
                 .expect("listing")
         );
-        let member = ListedMember {
-            remote_id: "remote",
-            remote_file_id: Some("0"),
+        let listed = async |generation| {
+            let files = [(id, generation)];
+            let listed = db.note_torrents_listed(account, 4000, &files, 4001).await;
+            listed.expect("listed")
         };
-        assert_eq!(
-            db.note_torrents_listed(account, 4000, &[member], 4001)
-                .await
-                .expect("listed"),
-            1
-        );
+        assert_eq!(listed(job.generation - 1).await, 0, "bound anew since");
+        assert_eq!(listed(job.generation).await, 1);
         let read = async |started_at| {
             let read = VerifiedRead {
                 generation: job.generation,
@@ -163,13 +160,9 @@ async fn a_listing_only_asks_about_what_it_left_out() {
             .await
             .expect("detach");
         assert_eq!(close().await, 1);
-        let member = |file| ListedMember {
-            remote_id: "remote",
-            remote_file_id: Some(file),
-        };
-        let list = async |started, files: &[&'static str], now| {
-            let members: Vec<_> = files.iter().map(|&f| member(f)).collect();
-            db.note_torrents_listed(account, started, &members, now)
+        let list = async |started, files: &[ItemId], now| {
+            let files: Vec<_> = files.iter().map(|&id| (id, job.generation)).collect();
+            db.note_torrents_listed(account, started, &files, now)
                 .await
                 .expect("listed")
         };
@@ -181,7 +174,7 @@ async fn a_listing_only_asks_about_what_it_left_out() {
         );
         // Started over: the first listing's late pages and end change nothing.
         assert!(db.begin_account_listing(account, 600).await.expect("begin"));
-        assert_eq!(list(500, &["0", "1"], 610).await, 0);
+        assert_eq!(list(500, &[a, b], 610).await, 0);
         assert!(
             !db.save_account_listing(account, 500, "page 3")
                 .await
@@ -193,7 +186,7 @@ async fn a_listing_only_asks_about_what_it_left_out() {
                 .expect("finish"),
             None
         );
-        assert_eq!(list(600, &["0"], 630).await, 1);
+        assert_eq!(list(600, &[a], 630).await, 1);
         assert_eq!(
             db.finish_account_listing(account, 600, 640)
                 .await
@@ -600,12 +593,8 @@ async fn a_listing_keeps_every_wait_and_picks_up_what_was_dropped() {
         db.begin_account_listing(account, 3400)
             .await
             .expect("begin");
-        let member = ListedMember {
-            remote_id: "remote",
-            remote_file_id: Some("2"),
-        };
         let named = db
-            .note_torrents_listed(account, 3400, &[member], 3405)
+            .note_torrents_listed(account, 3400, &[(closed, job.generation)], 3405)
             .await;
         assert_eq!(named.expect("listed"), 1);
         let finished = db.finish_account_listing(account, 3400, 3410).await;
@@ -618,12 +607,8 @@ async fn a_listing_keeps_every_wait_and_picks_up_what_was_dropped() {
         db.begin_account_listing(account, 5000)
             .await
             .expect("begin");
-        let member = ListedMember {
-            remote_id: "remote",
-            remote_file_id: Some("0"),
-        };
         assert_eq!(
-            db.note_torrents_listed(account, 5000, &[member], 5100)
+            db.note_torrents_listed(account, 5000, &[(waits, job.generation)], 5100)
                 .await
                 .expect("listed"),
             1

@@ -4770,7 +4770,7 @@ export interface components {
             /**
              * Format: int64
              * @description Files outside the download history when the run started; for dead links, the
-             *     library links and STRM files read.
+             *     library links and STRM files read; for unused torrent files, every torrent file.
              */
             checked: number;
             /** @description Compact database: each database it looked at, in order. */

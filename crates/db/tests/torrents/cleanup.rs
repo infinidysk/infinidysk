@@ -349,7 +349,7 @@ async fn hosted_cleanup_takes_only_what_every_reference_let_go() {
         .await;
         let id = out.hosted()[0];
         let delete = async |generation, open: bool| {
-            db.delete_settled_torrent_file(id, generation, || open)
+            db.delete_settled_torrent_file(id, generation, 1000, || open)
                 .await
                 .expect("delete")
         };
@@ -373,6 +373,33 @@ async fn hosted_cleanup_takes_only_what_every_reference_let_go() {
             db.torrent_job(done.id).await.expect("query").is_some(),
             "it has a file"
         );
+        assert!(
+            !delete(done.generation, false).await,
+            "nobody found it unused"
+        );
+        let found = async |at| {
+            db.note_unused_torrent_files(&[(id, done.generation)], at, 0)
+                .await
+                .expect("note");
+        };
+        found(1001).await;
+        assert!(
+            !delete(done.generation, false).await,
+            "only later than asked"
+        );
+        // An Arr had it in between, so what was found before does not count.
+        db.note_unused_torrent_files(&[], 1001, 0)
+            .await
+            .expect("note");
+        found(900).await;
+        let arr = Uuid::now_v7();
+        db.record_owner(arr, id, Some(1), "/tv/a.mkv", None)
+            .await
+            .expect("owner");
+        let owner = &db.owners(arr).await.expect("query")[0];
+        db.forget_owner(arr, owner).await.expect("forget");
+        assert!(!delete(done.generation, false).await, "it starts over");
+        found(1000).await;
         assert!(!delete(done.generation - 1, false).await, "another binding");
         assert!(!delete(done.generation, true).await, "a reader has it open");
         assert!(delete(done.generation, false).await);

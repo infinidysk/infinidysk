@@ -306,8 +306,10 @@ impl FileRef {
         }
     }
 
-    /// What the detail of its item says about this file, short of its bytes.
-    pub(crate) fn listed(&self, remote: &Remote) -> Result<FileState, Error> {
+    /// What the detail of its item says about this file, short of its bytes. An entry of a
+    /// [`Page`] says as much where the service lists files. [`Error::Changed`] when the item
+    /// holds something else in its place.
+    pub fn listed(&self, remote: &Remote) -> Result<FileState, Error> {
         if !self.is_in(remote) {
             return Err(Error::Changed);
         }

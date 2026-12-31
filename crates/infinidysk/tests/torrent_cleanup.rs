@@ -450,7 +450,8 @@ async fn only_what_nobody_needs_goes_and_only_with_the_whole_library_in_view() {
         // In history they stay, whatever else let them go.
         let run = async || install.run("run", json!({})).await;
         let report = run().await;
-        assert_eq!(report["report"]["checked"], 0, "{report}");
+        assert_eq!(report["report"]["checked"], 5, "{report}");
+        assert_eq!(report["report"]["unlinked"], 0, "{report}");
         install
             .db
             .prune_torrents(Some(i64::MAX), i64::MAX)
@@ -598,6 +599,9 @@ async fn an_import_is_given_up_only_when_the_arr_knows_nothing_of_it() {
             open
         };
         let run = async |body| install.run("run", body).await;
+        // The entry of the Arr that sent them was replaced by another one since.
+        let replaced = install.db.set_torrent_arr(CLIENT, Uuid::now_v7()).await;
+        assert_eq!(replaced.unwrap(), 3);
         set(json!([])).await;
         let report = run(json!({})).await;
         assert!(warnings(&report).contains("No enabled Arr"), "{report}");
@@ -607,9 +611,15 @@ async fn an_import_is_given_up_only_when_the_arr_knows_nothing_of_it() {
             state.queued = vec![queued.hash.clone()];
             // Its history names the STRM file of the published name.
             let (dropped, kept) = ("/strm/tv/pack/Late.strm", "/tv/Show/S01E01.strm");
-            state.imported = vec![(pack.hash.clone(), dropped.into(), kept.into())];
+            // Another download brought a file that has the name of a member.
+            let other = "/tv/Show/Skipped.mkv";
+            state.imported = vec![
+                (pack.hash.clone(), dropped.into(), kept.into()),
+                ("ff".repeat(20), "/mnt/other/x.mkv".into(), other.into()),
+            ];
             // This one has no history any more.
-            state.files = vec![kept.into(), "/tv/Show/Library.mkv".into()];
+            let library = "/tv/Show/Library.mkv";
+            state.files = vec![kept.into(), other.into(), library.into()];
             state.down = true;
         }
         set(json!([{ "id": arr, "name": "series", "profile": "sonarr",
@@ -619,11 +629,39 @@ async fn an_import_is_given_up_only_when_the_arr_knows_nothing_of_it() {
         assert_eq!(waiting().await, [true; 6], "the Arr did not answer");
         state.lock().unwrap().down = false;
         let report = run(json!({ "dry_run": true })).await;
-        assert!(warnings(&report).contains("1 file waits"), "{report}");
+        assert!(
+            warnings(&report).contains("1 file is still waiting"),
+            "{report}"
+        );
         assert_eq!(waiting().await, [true; 6], "a dry run changes nothing");
         run(json!({})).await;
         assert_eq!(waiting().await, [true, true, false, true, true, true]);
         assert_eq!(install.handoff(skipped).await, HandoffState::Unowned);
+
+        // With nothing to remove a run still remembers the library, and what went out of view
+        // until a person has seen it.
+        let key = "maintenance.torrent_baseline";
+        let links = async || {
+            let config = install.db.config().await.unwrap();
+            let (_, value) = config.into_iter().find(|(k, _)| k == key).unwrap();
+            serde_json::from_str::<Value>(&value).unwrap()["links"].clone()
+        };
+        let folder = lib.display().to_string();
+        assert_eq!(links().await, json!({ &folder: 6 }));
+        let before = json!({ "kept": 1, "links": { "/gone": 9, &folder: 7 } }).to_string();
+        install
+            .db
+            .write_config(&[(key, &before)], &[])
+            .await
+            .unwrap();
+        run(json!({})).await;
+        assert_eq!(links().await, json!({ "/gone": 9, &folder: 6 }));
+        let before = json!({ "kept": 1, "links": { &folder: 6 } }).to_string();
+        install
+            .db
+            .write_config(&[(key, &before)], &[])
+            .await
+            .unwrap();
 
         // No Arr ever had it, so it goes only when a person says so.
         install

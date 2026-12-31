@@ -26,8 +26,7 @@ pub use accounts::{AccountBinding, AccountFiles, AccountState, DebridAccount};
 pub use clients::RefusedTorrents;
 pub use files::{
     Access, AccessCheck, CheckResult, FailedRead, Fault, FaultKind, HOSTED_MISS_GAP_MS,
-    HOSTED_RETRY_MS, HOSTED_UNAVAILABLE_MS, HandoffState, ListedMember, Presence, TorrentFile,
-    VerifiedRead,
+    HOSTED_RETRY_MS, HOSTED_UNAVAILABLE_MS, HandoffState, Presence, TorrentFile, VerifiedRead,
 };
 pub use health::{Attention, HostedCount, HostedState, SettledFile};
 pub use jobs::{
