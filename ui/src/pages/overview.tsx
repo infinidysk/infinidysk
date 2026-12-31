@@ -10,6 +10,7 @@ import { ago, bucketTime, bytes, clock, duration, fixed, longDuration, millis, n
 import type { MessageKey } from "../i18n";
 import { parseImportReport } from "../import-report";
 import { copyText, useSettings } from "../settings";
+import { TO_TITLE } from "../settings-link";
 import { cn } from "@/lib/utils";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -307,7 +308,11 @@ function Attention({ live }: { live?: Live }) {
       <ul className="bg-card divide-y rounded-lg border">
         {items.map((item) => (
           <li key={item.id}>
-            <Link to={item.to} className="hover:bg-muted/50 flex items-center gap-3 px-4 py-2.5">
+            <Link
+              to={item.to}
+              state={item.to.startsWith("/settings/") ? TO_TITLE : undefined}
+              className="hover:bg-muted/50 flex items-center gap-3 px-4 py-2.5"
+            >
               <Status tone={item.tone} className="min-w-0 flex-1 whitespace-normal">
                 <span>{item.text}</span>
               </Status>

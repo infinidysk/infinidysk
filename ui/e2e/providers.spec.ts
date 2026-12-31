@@ -31,6 +31,7 @@ test("a provider that cannot be reached is refused with the reason, and can stil
 
   // An empty list shows the button twice. This is the one beside the section's heading.
   const heading = page.getByRole("heading", { level: 2, name: msg("settings.category.providers.title"), exact: true });
+  await expect(heading).toBeFocused();
   await page.locator("header").filter({ has: heading }).getByRole("button", { name: msg("providers.add") }).click();
   const sheet = page.getByRole("dialog");
   await sheet.getByRole("combobox", { name: msg("providers.sheet.profile") }).click();
