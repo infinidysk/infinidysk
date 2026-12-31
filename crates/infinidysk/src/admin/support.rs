@@ -104,7 +104,8 @@ Timing terms
                  ordering and lock waits and everything before that read.
   hosted         (torrent files) link_asked to link_given or link_refused: the service makes
                  a link. sent to answered: the first byte of its file host. answered to
-                 ended: the transfer. waiting to waited: a read had to wait; summary.causes
+                 ended: the transfer, and the time it paused because enough was read
+                 ahead. waiting to waited: a read had to wait; summary.causes
                  splits that time into link, latency (first byte), transfer and other
                  (a place at the file host, or a pause before the next try).
   no_request_ns  After the first request, time with no read request in the daemon. The

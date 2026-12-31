@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use infinidysk_db::torrents::{HostedCount, HostedState, TorrentList, TorrentQuery, TorrentState};
+use infinidysk_db::torrents::{HostedCount, HostedState, TorrentState};
 use infinidysk_db::{Db, Error};
 use infinidysk_debrid::{Accounts, Service, Usage};
 use serde::Serialize;
@@ -110,49 +110,32 @@ pub(super) async fn export(out: &mut String, db: &Db, settings: &[DebridAccount]
     if settings.is_empty() {
         return;
     }
-    let mut accounts: Vec<Exported> = Vec::with_capacity(settings.len());
-    for a in settings {
-        // Two series with the same labels would spoil the scrape.
+    let export = |a: &DebridAccount| {
+        let (mut name, service) = (escape(&a.name), Service::from(a.service));
+        // Two series with the same labels would spoil the scrape. The end of an id is random,
+        // its start can be a time.
         let twin = |b: &&DebridAccount| (&b.name, b.service) == (&a.name, a.service);
-        let twins = settings[..accounts.len()].iter().filter(twin).count();
-        let number = (twins > 0).then(|| format!(" {}", twins + 1));
-        let (name, service) = (escape(&a.name), Service::from(a.service));
-        let number = number.unwrap_or_default();
+        if settings.iter().filter(twin).count() > 1 {
+            let _ = write!(name, " {}", &a.id.simple().to_string()[24..]);
+        }
         let account = run.get(a.id);
-        accounts.push(Exported {
+        Exported {
             id: a.id,
-            labels: format!("account=\"{name}{number}\",service=\"{service}\""),
+            labels: format!("account=\"{name}\",service=\"{service}\""),
             ready: account.as_ref().is_some_and(|a| a.suspension().is_none()),
             usage: account.map_or_default(|a| a.usage()),
-        });
-    }
+        }
+    };
+    let accounts: Vec<Exported> = settings.iter().map(export).collect();
     write_usage(out, &accounts);
     match counts(db).await {
-        Ok((files, jobs)) => write_counts(out, &accounts, &files, jobs),
+        Ok((files, jobs)) => write_counts(out, &accounts, &files, &jobs),
         Err(error) => tracing::warn!(reason = %error, "could not count torrents for Prometheus"),
     }
 }
 
-/// The files of every account by state, and the jobs in the order of [`JOBS`].
-async fn counts(db: &Db) -> Result<(Vec<HostedCount>, [u64; JOBS.len()]), Error> {
-    let active = TorrentQuery {
-        list: TorrentList::Active,
-        limit: i64::MAX,
-        ..TorrentQuery::default()
-    };
-    let (active, _) = db.torrent_page(&active).await?;
-    // As the Queue filters them: the app of a refused one went on to another release.
-    let failed = TorrentQuery {
-        list: TorrentList::Finished,
-        state: Some(TorrentState::Failed),
-        refused: Some(false),
-        ..TorrentQuery::default()
-    };
-    let (_, failed) = db.torrent_page(&failed).await?;
-    let count = |state| active.iter().filter(|job| job.state == state).count() as u64;
-    let jobs =
-        JOBS.map(|(state, _)| count(state) + u64::from(state == TorrentState::Failed) * failed);
-    Ok((db.hosted_counts().await?, jobs))
+async fn counts(db: &Db) -> Result<(Vec<HostedCount>, Vec<(TorrentState, u64)>), Error> {
+    Ok((db.hosted_counts().await?, db.torrent_counts().await?))
 }
 
 fn write_usage(out: &mut String, accounts: &[Exported]) {
@@ -217,7 +200,7 @@ fn write_counts(
     out: &mut String,
     accounts: &[Exported],
     files: &[HostedCount],
-    jobs: [u64; JOBS.len()],
+    jobs: &[(TorrentState, u64)],
 ) {
     let help = "Files the account serves, by the state that Health shows.";
     family(out, "debrid_files", "gauge", help);
@@ -234,8 +217,12 @@ fn write_counts(
     let help = "Torrents that are not finished, by state, and failed ones in the history. \
                 Refused ones are not counted.";
     family(out, "torrent_jobs", "gauge", help);
-    for ((_, state), n) in JOBS.iter().zip(jobs) {
-        let _ = writeln!(out, "infinidysk_torrent_jobs{{state=\"{state}\"}} {n}");
+    for (state, label) in JOBS {
+        let n = jobs
+            .iter()
+            .find(|(s, _)| *s == state)
+            .map_or(0, |(_, n)| *n);
+        let _ = writeln!(out, "infinidysk_torrent_jobs{{state=\"{label}\"}} {n}");
     }
 }
 
@@ -275,7 +262,12 @@ mod tests {
             files: 3,
             ..gone
         };
-        write_counts(&mut out, &accounts, &[gone, lost], [1, 0, 0, 2, 0, 0, 5]);
+        let jobs = [
+            (TorrentState::Submitted, 1),
+            (TorrentState::Downloading, 2),
+            (TorrentState::Failed, 5),
+        ];
+        write_counts(&mut out, &accounts, &[gone, lost], &jobs);
         assert_eq!(
             out,
             "\
@@ -346,7 +338,20 @@ infinidysk_torrent_jobs{state=\"failed\"} 5
             token: crate::config::Secret("placeholder-token".to_owned()),
             enabled: true,
         };
-        export(&mut out, &db, &[account(1), account(2)], &run).await;
+        // As two that were saved in the same minute.
+        let (first, second) = (
+            0x01a2_cbe5_0000_7000_8000_0000_89ab_cdef,
+            0x01a2_cbe5_0001_7000_8000_0000_0123_4567,
+        );
+        let mut other = account(3);
+        other.name = "other".to_owned();
+        export(
+            &mut out,
+            &db,
+            &[account(first), other, account(second)],
+            &run,
+        )
+        .await;
         let ready: Vec<&str> = out
             .lines()
             .filter_map(|l| l.strip_prefix("infinidysk_debrid_account_ready"))
@@ -354,8 +359,9 @@ infinidysk_torrent_jobs{state=\"failed\"} 5
         assert_eq!(
             ready,
             [
-                "{account=\"a \\\"b\\\"\",service=\"real_debrid\"} 0",
-                "{account=\"a \\\"b\\\" 2\",service=\"real_debrid\"} 0",
+                "{account=\"a \\\"b\\\" 89abcdef\",service=\"real_debrid\"} 0",
+                "{account=\"other\",service=\"real_debrid\"} 0",
+                "{account=\"a \\\"b\\\" 01234567\",service=\"real_debrid\"} 0",
             ]
         );
         assert!(out.ends_with("infinidysk_torrent_jobs{state=\"failed\"} 0\n"));

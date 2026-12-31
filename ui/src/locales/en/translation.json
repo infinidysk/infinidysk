@@ -4158,8 +4158,11 @@
     "dropped_other": "{{count, number}} events from the middle of the read were dropped; totals cover only what was kept.",
     "hosted": {
       "column": "Request",
+      "description": "A bar also holds the time its request paused because enough was read ahead.",
       "not_sent": "Not sent",
+      "reader_hint": "Requests in the stream reader, including waits for the debrid service.",
       "row": "Request {{request}} timings",
+      "seeks": "Seeks",
       "split": "Reads waited {{total}}: {{link}} for a link from the debrid service, {{latency}} for the first byte of a file (latency), {{transfer}} for the transfer and {{other}} for anything else, such as a pause before another try.",
       "title": "Requests for the file"
     },
@@ -4172,7 +4175,7 @@
       "failed": "failed ({{reason}})",
       "failed_server": "failed (<server>{{reason}}</server>)",
       "not_found": "not found",
-      "parked": "stopped while the reader paused",
+      "parked": "stopped early",
       "retrieved": "retrieved",
       "unfinished": "unfinished"
     },

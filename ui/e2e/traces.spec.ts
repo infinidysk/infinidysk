@@ -98,7 +98,8 @@ test("a torrent file lists its requests and splits its waiting time", async ({ s
     read: { path: "/test", size: 9_000_000, served: 9_000_000, delivery: "fuse" },
     providers: ["Usenet provider"],
     summary: {
-      stalls: 1, stall_ns: 4e9, longest_stall_ns: 4e9, first_byte_ns: 4e9, served: 0, attempts: 2, failed: 1, hedges: 0, hedges_won: 0, seeks: 0,
+      stalls: 1, stall_ns: 4e9, longest_stall_ns: 4e9, first_byte_ns: 4e9, served: 0, attempts: 2, failed: 1, hedges: 0, hedges_won: 0, seeks: 3,
+      requests: 1, dropped: 9,
       causes: { budget: 0, permit: 0, connection: 0, pipeline: 0, latency: 1e9, transfer: 5e8, decode: 0, disk: 0, shared: 0, link: 2e9, other: 5e8 },
     },
   };
@@ -114,8 +115,15 @@ test("a torrent file lists its requests and splits its waiting time", async ({ s
     hosted(3, "sent", range),
     hosted(3.5, "answered"),
     hosted(4, "waited", { ns: 4e9 }),
+    // Two short waits 40 ms apart are one, and the next is a second away.
+    hosted(4.5, "waited", { ns: 1e7 }),
+    hosted(4.55, "waited", { ns: 1e7 }),
     hosted(5, "ended", { how: "complete" }),
-    hosted(6, "link_refused", { request: 2, reason: "quota" }),
+    // Nobody knows how long this one took, or what a read after the gap waited for.
+    hosted(5.2, "sent", { ...range, request: 2 }),
+    { at_ns: 5.5e9, type: "dropped", events: 9 },
+    hosted(5.8, "waited", { ns: 2e8 }),
+    hosted(6, "link_refused", { request: 3, reason: "quota" }),
   ];
   await page.route("**/api/v1/traces/1", (route) =>
     route.fulfill({ body: [header, ...events].map((row) => JSON.stringify(row)).join("\n") }),
@@ -132,15 +140,25 @@ test("a torrent file lists its requests and splits its waiting time", async ({ s
     msg("traces.waterfall.phase.link_renewed", { time: "2000 ms" }),
     msg("traces.waterfall.phase.transfer", { time: "1500 ms" }),
     msg("traces.waterfall.stalled", { time: "4000 ms" }),
+    msg("traces.waterfall.stalled", { time: "20 ms" }),
     "failed (link_refused)",
     msg("traces.outcome.retrieved"),
   ]) {
     await expect(first.getByText(text, { exact: true })).toBeVisible();
   }
   await expect(first.getByText(msg("traces.outcome.unfinished"))).toHaveCount(0);
-  const second = page.getByRole("listitem").filter({ has: page.getByRole("button", { name: msg("traces.hosted.row", { request: 2 }) }) });
-  await second.getByRole("button").click();
-  await expect(second).toContainText("failed (quota)");
-  await expect(page.getByText("Usenet provider")).toHaveCount(0);
+  const row = (request: number) =>
+    page.getByRole("listitem").filter({ has: page.getByRole("button", { name: msg("traces.hosted.row", { request }) }) });
+  await row(2).getByRole("button").click();
+  await expect(row(2)).toContainText(msg("traces.waterfall.phase.latency", { time: "0.0 ms" }));
+  await expect(row(2)).toContainText(msg("traces.outcome.unfinished"));
+  await expect(row(2)).not.toContainText("stalled");
+  await row(3).getByRole("button").click();
+  await expect(row(3)).toContainText("failed (quota)");
+  // Nothing on the page speaks of Usenet.
+  await expect(page.getByText(msg("traces.hosted.seeks"), { exact: true })).toBeVisible();
+  for (const word of ["Usenet provider", /segment/i, /hedge/i]) await expect(page.getByRole("main").getByText(word)).toHaveCount(0);
+  await page.getByRole("button", { name: msg("traces.stat.reader_about") }).click();
+  await expect(page.getByText(msg("traces.hosted.reader_hint")).first()).toBeVisible();
   expect(await overflow(page)).toBe(0);
 });

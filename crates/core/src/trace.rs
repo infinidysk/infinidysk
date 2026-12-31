@@ -137,7 +137,7 @@ pub enum HostedStep {
         start: u64,
         end: u64,
     },
-    /// The file host began to answer; next it waits for the transfer.
+    /// The first bytes are here; next it waits for the transfer.
     Answered {
         request: u64,
     },
@@ -163,7 +163,8 @@ pub enum HostedStep {
 #[serde(rename_all = "snake_case")]
 pub enum HostedEnd {
     Complete,
-    /// Given up because there was no room for more, as while the player pauses.
+    /// Ended early: there was no room for more, as while the player pauses, or another
+    /// request needed its place.
     Parked,
     /// Nobody needs it any more: the reader moved, rests or closed.
     Cancelled,
@@ -931,6 +932,9 @@ const fn waiting_after(step: Step) -> Cause {
     }
 }
 
+/// Stands for a segment where [`Summary`] sorts steps: a hosted file has none.
+const HOSTED: (u32, bool) = (u32::MAX, false);
+
 impl HostedStep {
     /// The wait that starts with it, if it ends the one before.
     const fn waiting_after(self) -> Option<Cause> {
@@ -1068,7 +1072,13 @@ impl Summary {
                     ended = true;
                     requests.end(&mut summary, record.at_ns);
                 }
-                Event::Dropped { .. } => requests.cut(),
+                Event::Dropped { .. } => {
+                    requests.cut();
+                    // The steps that followed are gone.
+                    if let Some(timeline) = steps.get_mut(&HOSTED) {
+                        timeline.push((record.at_ns, Cause::Other));
+                    }
+                }
                 Event::Segment {
                     segment,
                     hedge,
@@ -1127,7 +1137,7 @@ impl Summary {
                 Event::Hosted { step } => {
                     // It runs one request at a time, so all of them are one timeline.
                     if let Some(cause) = step.waiting_after() {
-                        let timeline = steps.entry((0, false)).or_default();
+                        let timeline = steps.entry(HOSTED).or_default();
                         timeline.push((record.at_ns, cause));
                     }
                     if let HostedStep::Ended { how, .. } = step {
@@ -1139,7 +1149,7 @@ impl Summary {
                             summary.first_byte_ns.get_or_insert(ns);
                         }
                         summary.stalled(ns);
-                        stalls.push((0, record.at_ns.saturating_sub(ns), record.at_ns));
+                        stalls.push((HOSTED.0, record.at_ns.saturating_sub(ns), record.at_ns));
                     }
                 }
                 Event::Sample {
@@ -1354,7 +1364,8 @@ mod tests {
             hosted(48, sent),
             hosted(68, HostedStep::Answered { request }),
             hosted(75, waited(75, None)),
-            // Nobody waits for the rest of it.
+            // What ended the transfer was not kept.
+            at(95, Event::Dropped { events: 3 }),
             hosted(100, HostedStep::Waiting { offset: 9 }),
             hosted(110, waited(10, Some("timeout"))),
         ];
@@ -1364,8 +1375,8 @@ mod tests {
             Causes {
                 link: 30,
                 latency: 10 + 20,
-                transfer: 7 + 10,
-                other: 5 + 1 + 2,
+                transfer: 7,
+                other: 5 + 1 + 2 + 10,
                 ..Causes::default()
             }
         );
