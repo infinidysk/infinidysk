@@ -830,7 +830,7 @@ async fn a_file_says_which_account_serves_it_until_it_is_removed() {
             &json!("main"),
             &json!("torbox"),
             &json!("ready"),
-            &json!("unchecked")
+            &json!("available")
         )
     );
     let page = server.get("files?kind=torrent_file").await;
