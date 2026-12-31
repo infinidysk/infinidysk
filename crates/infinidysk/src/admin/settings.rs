@@ -380,14 +380,12 @@ async fn write_settings(
         }
         expected = Some(revision);
     }
-    let changing_accounts = settings.debrid != saved.masked().debrid;
     // A bucket change does its network I/O here, before any lock, and then commits only
     // if no other save came between.
     let bucket = admin.repairs.bucket();
     let planned = bucket
         .prepare(&saved_bucket, &settings.par2_bucket, revision)
         .await?;
-    let changing_bucket = planned.is_some();
     let save = async move {
         let bucket = admin.repairs.bucket();
         let transition = match &planned {
@@ -441,13 +439,9 @@ async fn write_settings(
         generated?;
         Ok(Json(view))
     };
-    // After the first durable write a disconnected caller must not leave the
-    // old bucket or a revoked account running with settings that have already changed.
-    if changing_bucket || changing_accounts {
-        tokio::spawn(save).await.map_err(|_| Fail::Internal)?
-    } else {
-        save.await
-    }
+    // After the first durable write a disconnected caller must not leave the old bucket or a
+    // revoked account running with settings that have already changed.
+    tokio::spawn(save).await.map_err(|_| Fail::Internal)?
 }
 
 #[derive(Serialize, ToSchema)]
