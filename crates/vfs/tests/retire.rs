@@ -16,6 +16,7 @@ use infinidysk_vfs::{Delivery, Node, Origin, Vfs};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 #[tokio::test]
+#[allow(clippy::significant_drop_tightening)] // The reader ends with the function.
 async fn retirement_replaces_buffered_bytes_at_the_open_cursor() {
     let db = Db::connect("sqlite::memory:").await.unwrap();
     let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
@@ -253,7 +254,7 @@ async fn linked_file(publisher: bool) -> (Vfs, Item, BlobId, Vec<u8>) {
 #[tokio::test]
 async fn without_a_publisher_or_stored_repairs_reads_skip_publication_admission() {
     let (vfs, item, _, data) = linked_file(false).await;
-    assert!(vfs.coordinated_fence(item.id).is_none());
+    assert!(vfs.coordinated_fence(&item).is_none());
     assert!(vfs.begin_publication(BlobId::new(), &[]).is_err());
     // A held writer would stop every coordinated open and read.
     let _writer = vfs.read_fence(item.id).write().await;

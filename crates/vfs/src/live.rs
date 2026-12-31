@@ -292,6 +292,7 @@ impl LiveReader {
         result
     }
 
+    #[allow(clippy::significant_drop_tightening)] // False positive: the new reader moves into `self`.
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         // A later publication can arm the item as the awaited one ends; wait for it too.
         while self.settle && self.version.blocked() {

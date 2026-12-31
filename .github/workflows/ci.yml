@@ -225,10 +225,13 @@ jobs:
             killing_a_blocked_reader_cancels_only_its_own_request
             committed_repairs_replace_cached_pages_for_both_open_aliases
             a_library_check_does_not_freeze_the_mount_it_checks
+            hosted_files_read_through_the_kernel_byte_for_byte
+            no_byte_of_a_revoked_account_stays_in_the_kernel
+            stalled_hosted_reads_leave_the_rest_of_the_mount_alone
           )
           args=(--ignored --exact --test-threads=1 --color never "${tests[@]}")
           log="$RUNNER_TEMP/fuse.log"
-          cargo test --locked -p infinidysk-mount --lib --test mount -- "${args[@]}" | tee "$log"
+          cargo test --locked -p infinidysk-mount --lib --test mount --test hosted -- "${args[@]}" | tee "$log"
           cargo test --locked -p infinidysk --test repair_mount --test library -- "${args[@]}" | tee -a "$log"
           # A filter that matches nothing can still exit successfully.
           for name in "${tests[@]}"; do
