@@ -5,6 +5,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { Link, useLocation } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
+import { useOutdated } from "../connection";
 import { ago, bytes, duration, pct, stamp } from "../format";
 import { useSettings } from "../settings";
 import { cn } from "@/lib/utils";
@@ -60,6 +61,7 @@ function readSeenThrough() {
 
 function Importing({ id }: { id: string }) {
   const { t } = useTranslation();
+  const outdated = useOutdated();
   // Kept fresh by the `live` server-sent event every 2 s.
   const live = useQuery({
     queryKey: ["live"],
@@ -75,7 +77,7 @@ function Importing({ id }: { id: string }) {
       </span>
     );
   }
-  const eta = progress.eta_ms == null ? null : duration(Math.max(1, Math.round(progress.eta_ms / 1000)));
+  const eta = outdated || progress.eta_ms == null ? null : duration(Math.max(1, Math.round(progress.eta_ms / 1000)));
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -503,7 +505,8 @@ export function Queue() {
   const history = useQuery({
     queryKey: ["history", historyQuery],
     queryFn: () => body(api.GET("/api/v1/history", { params: { query: historyQuery } })),
-    enabled: queue.isSuccess,
+    // Not `isSuccess`: a failed refresh keeps the queue, and with it the filters and the pages of the history.
+    enabled: queue.data !== undefined,
     refetchInterval: filtered ? false : 60_000,
     placeholderData: keepPreviousData,
   });
@@ -529,7 +532,7 @@ export function Queue() {
   const anyHistory = useQuery({
     queryKey: ["history", { limit: 1 }],
     queryFn: () => body(api.GET("/api/v1/history", { params: { query: { limit: 1 } } })),
-    enabled: history.isSuccess && (blank || (canMarkSeen && historyOffset > 0)),
+    enabled: history.data !== undefined && (blank || (canMarkSeen && historyOffset > 0)),
   });
   // Use the server's timestamps so a fast browser clock can't hide future imports.
   const newest = (historyOffset === 0 ? history.data : anyHistory.data)?.[0]?.created_at;

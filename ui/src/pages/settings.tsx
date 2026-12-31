@@ -74,6 +74,7 @@ import {
   inlineLink,
   Loading,
   Locked,
+  NotRefreshed,
   NumberInput,
   OptionCards,
   PageHeader,
@@ -1009,7 +1010,7 @@ export function Settings() {
   return (
     <>
       <PageHeader title={t("settings.title")} description={t("settings.description")} tab={[t(categoryTitles[category.slug]), t("settings.title")]} />
-      {settings.isError && <Failure error={settings.error} />}
+      <NotRefreshed query={settings} className="mb-6" />
       <RestartBanner required={view.restart_required} />
       <div className="grid gap-6 md:grid-cols-[12rem_1fr] md:gap-10">
         <CategoryNav current={category} view={view} />

@@ -33,11 +33,13 @@ import {
   Pager,
   pageWithin,
   Panel,
+  ReadFailure,
   ReleaseName,
   RowActions,
   SelectionBar,
   Status,
   TextConfirmDialog,
+  useReadFailed,
 } from "../ui";
 
 /** `/content/<category>/…/<name>` → name and category. */
@@ -463,6 +465,7 @@ function Attention() {
     placeholderData: keepPreviousData,
   });
   const data = list.data;
+  const failed = useReadFailed(list);
   const total = data?.total ?? 0;
   const inProgress = data?.in_progress ?? 0;
   // Handled files leave the list; once a page empties, show the one before it. Only a settled response
@@ -526,7 +529,7 @@ function Attention() {
   // A failure shows with the last result and the selection, which stay until the next action even when no page could be
   // read.
   // A failed refresh can keep an earlier empty answer; its error still shows.
-  if (data && total === 0 && inProgress === 0 && !outcome && selected.size === 0 && !list.isError) return null;
+  if (data && total === 0 && inProgress === 0 && !outcome && selected.size === 0 && !failed) return null;
   const page = data?.files ?? [];
   const ids = page.map((file) => file.item_id);
   const chosen = [...selected];
@@ -557,7 +560,7 @@ function Attention() {
         {t("health.attention.remove")}
         {deletesUnowned && ` ${t("health.attention.unowned_deleted")}`}
       </p>
-      {list.isError && <Failure error={list.error} className="mb-3" />}
+      <ReadFailure query={list} className="mb-3" />
       {inProgress > 0 && (
         <p className="text-muted-foreground mb-3 tabular-nums">
           {t("health.attention.in_progress", { count: inProgress })}

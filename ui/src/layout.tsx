@@ -43,7 +43,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, body, HttpError } from "./api/client";
 import { authKey, useAuth, Wordmark } from "./auth";
-import { connection, TICK_MS, useConnection } from "./connection";
+import { connection, PROBE_REQUEST_MS, TICK_MS, useConnection } from "./connection";
 import { ConnectionNotice, Reconnecting, SlowRefresh } from "./connection-notice";
 import { buildChannel, num, rate } from "./format";
 import { browserLanguage, languages, type MessageKey, setLanguage, storedLanguage } from "./i18n";
@@ -63,9 +63,6 @@ const pages: { to: string; label: MessageKey; icon: LucideIcon }[] = [
   { to: "/system", label: "layout.nav.system", icon: Terminal },
   { to: "/settings", label: "layout.nav.settings", icon: Settings },
 ];
-
-/** One request that asks for a sample; a server that accepts it but never answers must not stall the next one. */
-const PROBE_REQUEST_MS = 5_000;
 
 /** Refetches whatever the server says changed, and knows when it stops saying anything. Returns "try now". */
 function useLiveUpdates() {
@@ -114,13 +111,15 @@ function useLiveUpdates() {
     // stream also says which lists changed, so while it is silent each answer refreshes them.
     const probe = async () => {
       try {
-        client.setQueryData(["live"], await body(api.GET("/api/v1/live", { signal: AbortSignal.timeout(PROBE_REQUEST_MS) })));
-        refresh.change("reconnect");
-        loadFailed();
-        return true;
+        const sample = await body(api.GET("/api/v1/live", { signal: AbortSignal.timeout(PROBE_REQUEST_MS) }));
+        return () => {
+          client.setQueryData(["live"], sample);
+          refresh.change("reconnect");
+          loadFailed();
+        };
       } catch (error) {
         if (error instanceof HttpError && error.status === 401) void client.invalidateQueries({ queryKey: authKey });
-        return false;
+        throw error;
       }
     };
     connect();
@@ -320,7 +319,7 @@ function Account() {
   const mode = useQuery({
     queryKey: ["settings"],
     queryFn: () => body(api.GET("/api/v1/settings")),
-    enabled: auth.isSuccess && user == null,
+    enabled: auth.data !== undefined && user == null,
   }).data?.settings.auth.mode;
   const name =
     user ??

@@ -30,6 +30,7 @@ import {
   NotRefreshed,
   NumberInput,
   Panel,
+  ReadFailure,
   RowActions,
   SettingGroup,
   SettingsPanel,
@@ -113,7 +114,7 @@ export function BackupsPanel({
   const [failedRestore, setFailedRestore] = useState<string | null>(null);
   const view = useBackups(!!running || !!wait);
   const database = useDatabase();
-  const { pause, error: pauseError } = useCleanupPause("backup_settings");
+  const { pause, query: pauseQuery } = useCleanupPause("backup_settings");
   const v = view.data;
   const busy = !!running || !!wait;
 
@@ -186,6 +187,7 @@ export function BackupsPanel({
 
   return (
     <SettingsSection title={title} description={description} actions={v && !v.unavailable_reason && upload.button}>
+      <NotRefreshed query={view} />
       {/* Nothing shows as available before the server says so. A failed refresh keeps the page. */}
       {!v ? (
         view.isError ? (
@@ -228,7 +230,7 @@ export function BackupsPanel({
             </Alert>
           )}
           {pause && <CleanupPaused pause={pause} here />}
-          {pauseError && <Failure error={pauseError} />}
+          <ReadFailure query={pauseQuery} />
           {failure && <Failure error={failure} />}
           {failure && unmeasured && v && (
             <div className="space-y-2">
@@ -353,8 +355,7 @@ export function BackupsPanel({
             onConfirm={() => dropLegacy.mutate()}
           />
 
-          <NotRefreshed query={jobsView} />
-          {jobsView.isError && !jobsView.data && <Failure error={jobsView.error} />}
+          <ReadFailure query={jobsView} />
           {job && (
             <JobCard
               job={job}
@@ -379,7 +380,6 @@ export function BackupsPanel({
               {t("backups.list.upload_hint")}
             </p>
             {upload.status}
-            <NotRefreshed query={view} />
             {v.backups.length > 0 ? (
               <BackupList backups={v.backups} quota={v.repair_quota_bytes} busy={busy} onRestore={restore} onChanged={done} />
             ) : (

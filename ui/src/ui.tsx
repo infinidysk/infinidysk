@@ -35,7 +35,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { HttpError, type Schemas } from "./api/client";
-import { useConnection } from "./connection";
+import { useConnection, useExpectedRestart } from "./connection";
 import { lastTime } from "./format";
 import type { MessageKey } from "./i18n";
 import { StaleSettings, useSettings } from "./settings";
@@ -125,14 +125,43 @@ export function TryAgain({ query, size = "xs" }: { query: UseQueryResult<unknown
   );
 }
 
+type ReadProps = {
+  query: UseQueryResult<unknown>;
+  /** The first read of a sheet or a dialog, which covers the notice of the page: it also speaks while the server is away. */
+  modal?: boolean;
+  className?: string;
+};
+
+/**
+ * Whether `ReadFailure` has something to say. A section that hides while it has nothing to show stays then: "nothing"
+ * may be an old answer.
+ */
+export function useReadFailed(query: UseQueryResult<unknown>, modal = false) {
+  const { state } = useConnection();
+  // The restart that this tab started says so itself.
+  const restarting = useExpectedRestart();
+  if (query.data === undefined) return query.error !== null;
+  return !restarting && (state === "lost" ? modal : query.error !== null);
+}
+
+/** For a read that failed: the error where there is no data, or `NotRefreshed` above the data it keeps. */
+export function ReadFailure({ query, modal, className }: ReadProps) {
+  if (query.data !== undefined) return <NotRefreshed query={query} modal={modal} className={className} />;
+  return query.error && <Failure error={query.error} className={className} />;
+}
+
 /**
  * Above data that a refresh could not renew: since when it is old, why, and another try. The data stays. Renders nothing
  * while the data is current, and nothing while the whole server is away, which `ConnectionNotice` says once for the page.
+ * Put it before anything that depends on the data, such as an empty state.
  */
-export function NotRefreshed({ query, className }: { query: UseQueryResult<unknown>; className?: string }) {
+export function NotRefreshed({ query, modal, className }: ReadProps) {
+  const { t } = useTranslation();
   const { state } = useConnection();
+  const failed = useReadFailed(query, modal);
   const { error, data, dataUpdatedAt } = query;
-  if (!error || data === undefined || state === "lost") return null;
+  if (!failed || data === undefined) return null;
+  const away = state === "lost" ? (navigator.onLine ? t("connection.lost.title") : t("connection.offline.title")) : undefined;
   return (
     <div role="status" className={cn("flex flex-wrap items-center gap-x-3 gap-y-1 text-xs", className)}>
       <p className="flex min-w-0 items-start gap-1.5">
@@ -141,10 +170,10 @@ export function NotRefreshed({ query, className }: { query: UseQueryResult<unkno
           {/* Server messages are English whatever the UI language; messages built in the browser are translated. */}
           <Trans
             i18nKey="common.not_refreshed"
-            values={{ time: lastTime(dataUpdatedAt), error: error.message }}
+            values={{ time: lastTime(dataUpdatedAt), error: away ?? error?.message }}
             components={{
               since: <span className="font-medium" />,
-              reason: <span className="text-muted-foreground" lang={error instanceof HttpError && error.server ? "en" : undefined} />,
+              reason: <span className="text-muted-foreground" lang={!away && error instanceof HttpError && error.server ? "en" : undefined} />,
             }}
           />
         </span>
@@ -456,7 +485,8 @@ export function EditorSheet({
   const shown = stale && error instanceof StaleSettings ? null : error;
   const closeOnly = readOnly || !!stale;
   // The page shows this too, but the sheet covers it.
-  const refreshError = useSettings().error;
+  const settings = useSettings();
+  const failed = useReadFailed(settings, true);
   // A control loses focus when a save or a change elsewhere disables it. Give it back, or move on to Close.
   const focused = useRef<HTMLElement | null>(null);
   const close = useRef<HTMLButtonElement>(null);
@@ -486,9 +516,9 @@ export function EditorSheet({
               {description && <SheetDescription>{description}</SheetDescription>}
             </SheetHeader>
             <div className="flex-1 space-y-6 overflow-y-auto p-4">{children}</div>
-            {refreshError && (
+            {failed && (
               <div className="border-t p-4">
-                <Failure error={refreshError} />
+                <ReadFailure query={settings} modal />
               </div>
             )}
             {shown || stale ? (

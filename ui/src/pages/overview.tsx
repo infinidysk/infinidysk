@@ -7,7 +7,7 @@ import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { ago, bucketTime, bytes, clock, duration, fixed, lastTime, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
-import { useConnection } from "../connection";
+import { useConnection, useOutdated } from "../connection";
 import type { MessageKey } from "../i18n";
 import { parseImportReport } from "../import-report";
 import { copyText } from "../settings";
@@ -259,6 +259,7 @@ const unknownChecks = {
 function Attention({ live }: { live?: Live }) {
   const { t } = useTranslation();
   const { state } = useConnection();
+  const outdated = useOutdated();
   const checks = {
     health: useQuery({ queryKey: ["health", "summary"], queryFn: () => body(api.GET("/api/v1/health/summary")) }),
     queue: useQuery({ queryKey: ["queue", "paused"], queryFn: () => body(api.GET("/api/v1/queue/paused")) }),
@@ -274,9 +275,10 @@ function Attention({ live }: { live?: Live }) {
   const partialQueues =
     arr?.instances.flatMap((i) => i.queue_issues.flatMap((issue) => (issue.kind === "partial_queue" ? [{ name: i.name, total: issue.total }] : []))) ?? [];
   // The countdown of a pause is only true while samples arrive.
-  const down = state === "stale" || state === "lost" ? [] : (live?.providers.filter((p) => p.open_for_ms != null) ?? []);
-  // Without an answer nobody knows whether all is well, so the list says what it could not check.
-  const unknown = (Object.keys(checks) as (keyof typeof checks)[]).filter((id) => checks[id].isError && !checks[id].data);
+  const down = outdated ? [] : (live?.providers.filter((p) => p.open_for_ms != null) ?? []);
+  // Without an answer nobody knows whether all is well, so the list says what it could not check. An earlier answer is no
+  // proof either, but while the whole server is away the page notice speaks for those.
+  const unknown = (Object.keys(checks) as (keyof typeof checks)[]).filter((id) => checks[id].isError && (!checks[id].data || state !== "lost"));
   const items: { id: string; to: string; tone: Tone; text: ReactNode }[] = [];
   if (actionNeeded > 0) items.push({ id: "action-needed", to: "/health", tone: "warning", text: t("overview.attention.action_needed", { count: actionNeeded }) });
   if (arrIssues > 0) items.push({ id: "arr-issues", to: "/queue#arr-issues", tone: "warning", text: t("overview.attention.arr_issues", { count: arrIssues }) });
@@ -334,7 +336,15 @@ function Attention({ live }: { live?: Live }) {
         {unknown.map((id) => (
           <li key={id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2">
             <Status tone="muted" className="min-w-0 flex-1 whitespace-normal">
-              <span>{t(unknownChecks[id])}</span>
+              <span>
+                {t(unknownChecks[id])}
+                {checks[id].data && (
+                  <>
+                    {" "}
+                    <span className="text-muted-foreground text-xs tabular-nums">{t("connection.last_update", { time: lastTime(checks[id].dataUpdatedAt) })}</span>
+                  </>
+                )}
+              </span>
             </Status>
             <TryAgain query={checks[id]} size="sm" />
           </li>
@@ -617,8 +627,8 @@ export function Tiles({ tiles, flush, old }: { tiles: [ReactNode, ReactNode, Rea
 
 function Now({ live }: { live: Live }) {
   const { t } = useTranslation();
-  const { state, at } = useConnection();
-  const old = state === "stale" || state === "lost";
+  const { at } = useConnection();
+  const old = useOutdated();
   const nearCap = live.article_cap > 0 && live.article_bytes >= live.article_cap * 0.9;
   // The same count as the sidebar's "Connections": busy ones, with the warm ones after them.
   const busy = live.providers.reduce((n, p) => n + p.active, 0);
@@ -657,8 +667,8 @@ function Now({ live }: { live: Live }) {
             </>,
           ],
           // A count or a size per minute: "/ min" is a unit symbol.
-          [t("overview.now.requests"), fixed(live.requests_minute / 60, 1), `${num(live.requests_minute)} / min`],
-          [t("overview.now.throughput"), rate(live.read_bps), `${bytes(live.read_minute)} / min`],
+          [t("overview.now.requests"), old ? "–" : fixed(live.requests_minute / 60, 1), !old && `${num(live.requests_minute)} / min`],
+          [t("overview.now.throughput"), old ? "–" : rate(live.read_bps), !old && `${bytes(live.read_minute)} / min`],
           [
             t("overview.now.article_memory"),
             <span className={cn(nearCap && "text-warning-text")}>{bytes(live.article_bytes)}</span>,
@@ -666,7 +676,7 @@ function Now({ live }: { live: Live }) {
           ],
           [
             t("overview.now.fetch_errors"),
-            <span className={cn(live.failures_minute > 0 && "text-destructive")}>{num(live.failures_minute)}</span>,
+            old ? "–" : <span className={cn(live.failures_minute > 0 && "text-destructive")}>{num(live.failures_minute)}</span>,
             t("overview.now.fetch_errors_hint"),
           ],
         ]}

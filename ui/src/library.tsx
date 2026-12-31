@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils";
 import { api, body, type Schemas } from "./api/client";
 import { ago, day, num } from "./format";
 import type { MessageKey } from "./i18n";
-import { ConfirmButton, Failure } from "./ui";
+import { ConfirmButton, Failure, NotRefreshed, ReadFailure } from "./ui";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -402,7 +402,8 @@ function strmDetail(t: TFunction, c: Compat): string {
 /** Conversion progress and the keys still accepted, below the strategy cards. */
 export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) => void }) {
   const { t } = useTranslation();
-  const v = useLibrary().data;
+  const library = useLibrary();
+  const v = library.data;
   const [details, setDetails] = useState(false);
   const importedId = useId();
   const progressId = useId();
@@ -426,7 +427,7 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
     () => body(api.POST("/api/v1/library/altmount/strm/stop")),
     t("library.toast.altmount_strm_stopped"),
   );
-  if (!v) return null;
+  if (!v) return <ReadFailure query={library} />;
   // One row per imported source that is still accepted; an install may have imported from both.
   const imported = [
     v.decypharr_paths && {
@@ -479,6 +480,7 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
   const key = v.previous_keys.at(-1);
   return (
     <div className="space-y-3">
+      <NotRefreshed query={library} />
       {!v.form_current && !active && v.state !== "cancelled" && (
         <Alert>
           <TriangleAlert className="text-warning-text" />

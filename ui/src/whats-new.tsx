@@ -88,7 +88,7 @@ export function ReleaseNotesDialog({
         </DialogHeader>
         {notes.isPending ? (
           <Loading />
-        ) : notes.isError ? (
+        ) : !notes.data ? (
           <Failure error={notes.error} />
         ) : (
           <div className="space-y-6">
@@ -384,7 +384,7 @@ export function WhatsNewReopenDialog({
   });
   const release = notes.data?.find((r) => r.version === version);
 
-  if (open && (notes.isPending || notes.isError || !release)) {
+  if (open && !release) {
     return (
       <Dialog open={open} onOpenChange={onOpenChange}>
         <DialogContent className="sm:max-w-2xl">
@@ -394,7 +394,7 @@ export function WhatsNewReopenDialog({
           </DialogHeader>
           {notes.isPending ? (
             <Loading />
-          ) : notes.isError ? (
+          ) : !notes.data ? (
             <Failure error={notes.error} />
           ) : (
             <p className="text-muted-foreground text-sm">{t("whats_new.dialog.no_features")}</p>

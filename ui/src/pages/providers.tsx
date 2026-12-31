@@ -71,7 +71,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ago, bytes, duration, gigabytes, mbps, monthDay } from "../format";
 import type { MessageKey } from "../i18n";
-import { Empty, Failure, Field, IconButton, InfoTip, Loading, SettingsSection, Status, type Tone } from "../ui";
+import { Empty, Failure, Field, IconButton, InfoTip, Loading, NotRefreshed, ReadFailure, SettingsSection, Status, type Tone } from "../ui";
 import { active, speedConnections, speedDepth } from "../speed-test";
 import { ProviderProxy } from "./provider-proxy";
 import { blankProvider, ProviderSheet } from "./provider-sheet";
@@ -330,7 +330,9 @@ export function Providers({ title, description }: { title: string; description: 
           <AlertDescription>{t("providers.locked")}</AlertDescription>
         </Alert>
       )}
-      {catalog.isError && <Failure error={catalog.error} />}
+      <NotRefreshed query={catalog} />
+      <ReadFailure query={status} />
+      <ReadFailure query={usage} />
       {save.isError && editing === null && <Failure error={save.error} />}
 
       {providers.length === 0 ? (

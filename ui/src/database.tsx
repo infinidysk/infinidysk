@@ -8,7 +8,7 @@ import { ago, bytes, num, pct, stamp } from "./format";
 import type { MessageKey } from "./i18n";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { ConfirmButton, ConfirmDialog, Failure, Field, IconButton, NotRefreshed, SettingsPanel, SettingsSection, Status, TextConfirmDialog } from "./ui";
+import { ConfirmButton, ConfirmDialog, Failure, Field, IconButton, NotRefreshed, ReadFailure, SettingsPanel, SettingsSection, Status, TextConfirmDialog } from "./ui";
 import { notAPassword } from "./settings";
 import { CleanupPaused, useCleanupPause } from "./par2";
 
@@ -70,11 +70,11 @@ export function DatabasePanel({ title, description }: { title: string; descripti
   const { t } = useTranslation();
   const view = useDatabase();
   const data = view.data;
-  const { pause, error: pauseError } = useCleanupPause("database_settings");
+  const { pause, query: pauseQuery } = useCleanupPause("database_settings");
   return (
     <SettingsSection title={title} description={description}>
       {pause && <CleanupPaused pause={pause} here />}
-      {pauseError && <Failure error={pauseError} />}
+      <ReadFailure query={pauseQuery} />
       {!data ? (
         view.isError ? (
           <Failure error={view.error} />

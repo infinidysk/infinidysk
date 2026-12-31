@@ -10,7 +10,7 @@ import { copyText, uuid } from "../settings";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Failure, Loading } from "../ui";
+import { Failure, Loading, NotRefreshed } from "../ui";
 import { parse, TraceBody } from "./traces";
 
 const AUDIO = /\.(mp3|m4a|aac|flac|ogg|oga|opus|wav)$/i;
@@ -690,7 +690,8 @@ function Diagnostics({
       </div>
       {traced && (
         <div className={cn("rounded-md border p-3", trace.isFetching && "opacity-90")}>
-          {trace.isPending ? <Loading /> : trace.isError ? <Failure error={trace.error} /> : <TraceBody {...trace.data} />}
+          <NotRefreshed query={trace} className="mb-3" />
+          {trace.isPending ? <Loading /> : !trace.data ? <Failure error={trace.error} /> : <TraceBody {...trace.data} />}
         </div>
       )}
     </div>

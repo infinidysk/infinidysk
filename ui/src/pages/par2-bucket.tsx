@@ -17,7 +17,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Failure, Field, inlineLink, Locked, SettingsPanel, Status, type Tone, Toggle } from "../ui";
+import { Failure, Field, inlineLink, Locked, ReadFailure, SettingsPanel, Status, type Tone, Toggle } from "../ui";
 
 type Bucket = Schemas["Par2Bucket"];
 type View = Schemas["SettingsView"];
@@ -371,7 +371,7 @@ export function BucketSettings({
             </span>
           </div>
         )}
-        {statusQuery.isError && <Failure error={statusQuery.error} />}
+        <ReadFailure query={statusQuery} />
         {/* Fetching recovery data is a Maintenance job, not part of these settings. */}
         {status && running && (
           <BucketDetach view={view} status={status} offLocked={fieldLocked("enabled")} dirty={dirty} />

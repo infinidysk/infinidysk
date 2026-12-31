@@ -513,7 +513,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | Metric | `MetricCard`, `ChartMetric` | Metric tiles (`Tiles` in `pages/overview.tsx`) |
 | Form field | `FormItemLayout` | `Field` (stacked, `layout="row"` in settings panels, or `layout="horizontal"` in sheets), `Toggle` (switch row) |
 | Callout | `Admonition` | `Alert` |
-| Error block | `ErrorDisplay` | `Failure` in place of data that never loaded; `NotRefreshed` above data that a refresh could not renew (Live data) |
+| Error block | `ErrorDisplay` | For a read, `ReadFailure`: `Failure` in place of data that never loaded, `NotRefreshed` above data that a refresh could not renew (Live data) |
 | Whole server away | `Banner` | `ConnectionNotice`, `Unreachable` (`ui/src/connection-notice.tsx`) |
 | Loading | `ShimmeringLoader`, `Skeleton` | `Loading`, `Skeleton` |
 | Empty state | `EmptyStatePresentational` | `Empty` |
@@ -873,19 +873,21 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 
 A number on screen is a promise. It is current, or the page says how old it is.
 
-The server sends a `live` sample every 2 s. `ui/src/connection.ts` is the one place that judges their age, and `useConnection` tells every reader. Never show a rate, a live dot, a countdown or a time left without it.
+The server sends a `live` sample every 2 s. `ui/src/connection.ts` is the one place that judges their age. Never show a rate, a live dot, a countdown or a time left without asking it: while `useOutdated` is true they give way to "–", a neutral dot, or nothing. An answer to a request never replaces a newer sample.
 
 | State | When | What shows |
 |---|---|---|
 | `live` | Samples arrive | The values |
-| `stale` | None for 6 s | "Reconnecting…" (`Unplug`, `text-warning-text`) in the live status block, with the time of the last update, and in the top bar below `lg`. On Overview the live dot turns neutral, "Right now" becomes "Last known" with that time, values are muted and rates read "–" |
+| `stale` | None for 6 s | "Reconnecting…" (`Unplug`, `text-warning-text`) in the live status block, with the time of the last update, and in the top bar below `lg`. On Overview the live dot turns neutral, "Right now" becomes "Last known" with that time, values are muted, and a rate or a count per minute reads "–" |
 | `lost` | After 10 s the server does not answer a request either | The page notice as well (`ConnectionNotice`): what is wrong, how old the values are, what to check, and "Try now" |
 | `polling` | The server answers, but its samples do not get through | The values, renewed every 10 s, and "Refreshes every 10 s" with an `InfoTip` in the status block. No notice, because nothing on screen is wrong |
 
-- All of it goes away by itself. A tab that wakes up is `stale` until the next sample and shows no notice.
+- All of it goes away by itself. A tab that wakes up is `stale` until the next sample or answer, also when it was `polling`, and shows no notice.
 - An app that has loaded is never replaced, so what the user typed stays. Only a page that waits for its first answer shows the whole-screen `Unreachable`, and it opens by itself.
-- A restart that this tab started is no outage: `waitForRestart` keeps the notice away, and the dialog shows the progress.
-- **A failed refresh keeps the data.** `NotRefreshed` above it says since when it is old, why, and offers "Try again". Choose by `query.data`, never by `query.isError`: `Failure` takes the place of data only when there is none.
+- A restart that this tab started is no outage: `waitForRestart` keeps the notice and `NotRefreshed` away, and the dialog shows the progress.
+- **A failed refresh keeps the data.** `NotRefreshed` above it says since when it is old, why, and offers "Try again". `Failure` takes the place of data only when there is none. Choose by `query.data`, never by `isError` or `isSuccess`, also where one query waits for another (`enabled`). `ReadFailure` makes the choice.
+- **Say so before the data decides anything.** An empty state or a hidden section may be an old answer, so the notice comes before that branch, and a section that hides while it has nothing to show asks `useReadFailed` first. On Overview a check that failed keeps its row in the attention list, with the time of its last answer.
+- **A sheet or a dialog covers the page notice.** Its first read passes `modal` and then also speaks while the server is away. The other reads in it stay quiet, so it is said once.
 - **Unknown is not zero.** A read that failed never looks like 0, an empty list or "all is well".
 
 ### Charts and metrics
@@ -1201,7 +1203,7 @@ Report one finding per issue with `file:line`, the rule (section › heading), a
 - [ ] Modality: the right dialog for the job; typed confirmation for irreversible bulk deletes; titles and buttons repeat the verb.
 - [ ] Navigation: a URL per view, browser titles, skip link, back links on detail routes.
 - [ ] Feedback matches its scope.
-- [ ] Live values follow `useConnection`; `isError` never hides data that is there; no failed read looks like zero or "all is well".
+- [ ] Live values follow `useOutdated`; `isError` and `isSuccess` never decide over data that is there; a failed refresh is said before an empty state or a hidden section, and in a sheet or dialog; no failed read looks like zero or "all is well".
 
 **Copy**
 
