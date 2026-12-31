@@ -487,6 +487,7 @@ async fn a_library_write_only_excludes_saves_that_change_the_mapping() {
     let f = Fixture::new().await;
     let (mut settings, mapping) = f.library.conversion_settings().await;
     let write = mapping.pin().expect("current library folders");
+    assert!(f.library.parts.discovery.identity.try_write().is_err());
     let mut store = f.library.parts.config.write().await;
     settings.health.auto_repair = !settings.health.auto_repair;
     store.save(settings.clone()).await.unwrap();
@@ -505,8 +506,43 @@ async fn a_library_write_only_excludes_saves_that_change_the_mapping() {
 
 #[tokio::test]
 async fn adding_a_holyarrs_root_during_a_walk_or_target_sync_keeps_the_source() {
+    check_changed_mapping(false).await;
+}
+
+#[tokio::test]
+async fn rediscovering_holyarrs_during_a_walk_or_target_sync_keeps_the_source() {
+    check_changed_mapping(true).await;
+}
+
+async fn legacy_sonarr(f: &Fixture, id: uuid::Uuid, api: Router) -> infinidysk_arr::Arr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let arr = infinidysk_arr::Arr {
+        id,
+        name: "series".into(),
+        profile: infinidysk_arr::Profile::Sonarr,
+        url: format!("http://{}/sonarr", listener.local_addr().unwrap()),
+        api_key: "placeholder-series".into(),
+    };
+    tokio::spawn(async move { axum::serve(listener, api).await });
+    crate::arr::tests::enable_sonarr(&f.library.parts.discovery, &arr).await;
+    arr
+}
+
+async fn check_changed_mapping(rediscover: bool) {
     for during_sync in [false, true] {
         let f = Fixture::with_stall(LIMIT * 3).await;
+        let discovery = &f.library.parts.discovery;
+        let legacy = if rediscover {
+            let api = Router::new().fallback(|| async {
+                axum::Json(serde_json::json!({
+                    "appName": "Sonarr", "version": "4.0",
+                    "instanceName": "HolyArrs", "packageAuthor": "HolyArrs"
+                }))
+            });
+            Some(legacy_sonarr(&f, uuid::Uuid::now_v7(), api).await)
+        } else {
+            None
+        };
         let (source, original) = seed_old_strm(&f).await;
         let target = source.with_extension("");
         let hung = Hung::new(if during_sync { &target } else { &f.tv });
@@ -514,17 +550,25 @@ async fn adding_a_holyarrs_root_during_a_walk_or_target_sync_keeps_the_source() 
         let cancel = tokio_util::sync::CancellationToken::new();
         let reserve = async {
             hung.entered().await;
-            f.holyarrs().await;
-            let settings = f.library.settings().await;
-            assert_eq!(
-                f.library
-                    .parts
-                    .discovery
-                    .holy_roots(&settings)
-                    .await
-                    .unwrap(),
-                std::slice::from_ref(&f.tv)
-            );
+            if let Some(arr) = legacy {
+                let mut ready = discovery.subscribe_passes();
+                let (_tx, rx) = tokio::sync::watch::channel(vec![arr]);
+                tokio::select! {
+                    () = discovery.run(rx) => panic!("discovery stopped"),
+                    result = ready.changed() => result.unwrap(),
+                }
+                assert_eq!(
+                    discovery.status().instances[0].error,
+                    Some(infinidysk_arr::Error::Emulated.to_string())
+                );
+            } else {
+                f.holyarrs().await;
+                let settings = f.library.settings().await;
+                assert_eq!(
+                    discovery.holy_roots(&settings).await.unwrap(),
+                    std::slice::from_ref(&f.tv)
+                );
+            }
             drop(hung);
         };
         let (next, ()) = Box::pin(tokio::time::timeout(LIMIT, async {
@@ -2627,6 +2671,61 @@ async fn check_shared_move(previous: i64) {
     assert_eq!(f.db.owner_file(instance, row.item).await.unwrap(), Some(5));
     assert_eq!(f.db.owner_jobs(row.item).await.unwrap(), [(other, job)]);
     assert_eq!(f.db.owner_file(other, row.item).await.unwrap(), Some(9));
+}
+
+/// A migration can arrive with the file list, the restored details, or
+/// the monitoring response. No later write may use the Sonarr result.
+#[tokio::test]
+async fn a_rescan_cannot_settle_an_owner_that_migrated_to_holyarrs() {
+    use crate::config::{ArrProfile, Secret};
+    for change_at in ["episodefile", "episodefile/bulk", "episode/monitor"] {
+        let f = Fixture::new().await;
+        let instance = uuid::Uuid::now_v7();
+        let row = seed_pending_remap(&f, instance, 5).await;
+        let path = row.target.clone();
+        let lib = Arc::clone(&f.library);
+        let (late, writes) = tokio::sync::watch::channel(false);
+        let api = Router::new().fallback(move |uri: axum::http::Uri| {
+            let (lib, path, late) = (Arc::clone(&lib), path.clone(), late.clone());
+            async move {
+                let endpoint = uri.path().trim_start_matches("/sonarr/api/v3/");
+                if endpoint == change_at {
+                    let mut settings = lib.settings().await;
+                    settings.arr_instances[0].profile = ArrProfile::HolyArrs;
+                    settings.arr_instances[0].api_key = Secret("placeholder-shows".into());
+                    lib.parts.config.write().await.save(settings).await.unwrap();
+                } else if matches!(endpoint, "episodefile/bulk" | "episode/monitor")
+                    && lib.settings().await.arr_instances[0].profile == ArrProfile::HolyArrs
+                {
+                    late.send_replace(true);
+                }
+                axum::Json(match endpoint {
+                    "/sonarr/api" => serde_json::json!({"current":"v3","deprecated":[]}),
+                    "command" => serde_json::json!({"id":7}),
+                    "command/7" => serde_json::json!({"status":"completed"}),
+                    "episodefile" => serde_json::json!([{"id":6,"path":path}]),
+                    "episodefile/bulk" | "episode/monitor" => serde_json::json!({}),
+                    _ => panic!("unexpected request to {uri}"),
+                })
+            }
+        });
+        legacy_sonarr(&f, instance, api).await;
+        f.library.start(Run::default()).await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let next = tokio::time::timeout(LIMIT, f.library.convert(&cancel))
+            .await
+            .unwrap();
+        assert_eq!(next, Next::Later);
+        assert_eq!(f.job().1.as_deref(), Some(super::MAPPING_CHANGED));
+        assert_eq!(
+            f.library.settings().await.arr_instances[0].profile,
+            ArrProfile::HolyArrs
+        );
+        assert!(!*writes.borrow(), "write after {change_at}");
+        assert_eq!(f.db.remap_pending().await.unwrap(), 1);
+        assert_eq!(f.db.owner_file(instance, row.item).await.unwrap(), Some(5));
+        assert_eq!(f.db.conversions().await.unwrap(), [row]);
+    }
 }
 
 #[tokio::test]

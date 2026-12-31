@@ -25,7 +25,7 @@ use infinidysk_webdav::WebDav;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncReadExt as _;
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Notify, RwLock, RwLockReadGuard};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use utoipa::ToSchema;
@@ -661,9 +661,19 @@ impl Library {
         self.parts.config.read().await.settings().clone()
     }
 
-    async fn conversion_settings(&self) -> (Settings, config::LibraryMapping) {
+    async fn conversion_settings(&self) -> (Settings, Mapping) {
         let store = self.parts.config.read().await;
-        (store.settings().clone(), store.library_mapping.clone())
+        let settings = store.settings().clone();
+        let config = store.library_mapping.clone();
+        drop(store);
+        let discovery = &self.parts.discovery;
+        let mapping = Mapping {
+            config,
+            revision: discovery.identity.try_read().ok().map(|id| *id),
+            discovery: Arc::clone(discovery),
+            arrs: crate::app::arr_instances(&settings.arr_instances).into(),
+        };
+        (settings, mapping)
     }
 
     async fn stored<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
@@ -971,6 +981,18 @@ impl Library {
     async fn writing<F: Future>(&self, write: F) -> F::Output {
         let _writing = self.parts.db.write_permit().await;
         write.await
+    }
+
+    /// Wait out a write pause before pinning the mapping. An Arr may
+    /// change while the database is paused or a rescan is in flight.
+    async fn write_mapped<T>(
+        &self,
+        mapping: &Mapping,
+        write: impl Future<Output = Result<T, infinidysk_db::Error>>,
+    ) -> Result<T, String> {
+        let _writing = self.parts.db.write_permit().await;
+        let _pin = mapping.pin().ok_or(MAPPING_CHANGED)?;
+        write.await.map_err(|e| e.to_string())
     }
 
     /// Why library pointers may be between two places now: a conversion runs or left
@@ -1437,7 +1459,7 @@ impl Library {
     async fn convert_once(
         &self,
         settings: &Settings,
-        mapping: config::LibraryMapping,
+        mapping: Mapping,
         run: Option<&Run>,
         imported: &mut Vec<String>,
         cancel: &CancellationToken,
@@ -1574,11 +1596,9 @@ impl Library {
         }
         // What did convert is rescanned while another folder waits; rows that an earlier
         // rescan did not pick up are retried only once the run can finish.
-        if pass.mapping.pin().is_none() {
-            return Err(Stop::Wait(MAPPING_CHANGED.into()));
-        }
+        pass.mapping.check()?;
         let retry = run.is_some() && waiting.is_none();
-        self.remap(settings, &mut pass, retry, cancel).await?;
+        self.remap(&mut pass, retry, cancel).await?;
         if let Some(reason) = waiting {
             return Err(Stop::Wait(reason));
         }
@@ -1936,7 +1956,7 @@ impl Library {
         let target = path.to_string_lossy().into_owned();
         let db = &self.parts.db;
         let mut owned = Vec::new();
-        let arrs = crate::app::arr_instances(&settings.arr_instances);
+        let arrs = &pass.mapping.arrs;
         for (instance, owner) in db
             .item_owners(f.item)
             .await
@@ -2007,13 +2027,10 @@ impl Library {
                 .map_err(|e| Fault::File(format!("could not save the Arr owners: {e}")))?,
             reason: None,
         };
-        if pass.mapping.pin().is_none() {
-            return Err(Fault::Wait(MAPPING_CHANGED.into()));
-        }
         let inserted = self
-            .writing(db.insert_conversion(&c))
+            .write_mapped(&pass.mapping, db.insert_conversion(&c))
             .await
-            .map_err(|e| Fault::Wait(e.to_string()))?;
+            .map_err(Fault::Wait)?;
         if !inserted {
             return Err(Fault::File(format!(
                 "an earlier conversion from {} is still open",
@@ -2189,20 +2206,19 @@ impl Library {
                     .map_err(|e| Fault::Wait(e.to_string()))?;
             }
             for o in &owned {
-                let _pin = pass
-                    .mapping
-                    .pin()
-                    .ok_or_else(|| Fault::Wait(MAPPING_CHANGED.into()))?;
-                self.writing(db.move_owner(
-                    o.instance,
-                    c.item,
-                    o.file_id,
-                    &o.from,
-                    &o.to,
-                    o.media.is_some(),
-                ))
+                self.write_mapped(
+                    &pass.mapping,
+                    db.move_owner(
+                        o.instance,
+                        c.item,
+                        o.file_id,
+                        &o.from,
+                        &o.to,
+                        o.media.is_some(),
+                    ),
+                )
                 .await
-                .map_err(|e| Fault::Wait(e.to_string()))?;
+                .map_err(Fault::Wait)?;
             }
             c.state = MOVED;
             self.writing(db.put_conversion(&c))
@@ -2429,10 +2445,17 @@ impl Library {
                 pending: o.was_pending,
             })
             .collect();
-        let closed = self
-            .writing(self.parts.db.rollback_conversion(c, &owners))
-            .await
-            .map_err(|e| Fault::Wait(e.to_string()))?;
+        let rollback = self.parts.db.rollback_conversion(c, &owners);
+        let closed = if owners.is_empty() {
+            // An unpublished intent can be discarded even after a mapping change.
+            self.writing(rollback)
+                .await
+                .map_err(|e| Fault::Wait(e.to_string()))?
+        } else {
+            self.write_mapped(&pass.mapping, rollback)
+                .await
+                .map_err(Fault::Wait)?
+        };
         if !closed {
             return Err(Fault::Wait(
                 "the library move changed during recovery".to_owned(),
@@ -2446,7 +2469,6 @@ impl Library {
     /// earlier rescan did not pick up are retried only after a full pass.
     async fn remap(
         &self,
-        settings: &Settings,
         pass: &mut Pass,
         retry: bool,
         cancel: &CancellationToken,
@@ -2475,7 +2497,7 @@ impl Library {
             .collect();
         let original_reasons: Vec<Option<String>> =
             rows.iter().map(|(c, _)| c.reason.clone()).collect();
-        let arrs = crate::app::arr_instances(&settings.arr_instances);
+        let arrs = &pass.mapping.arrs;
         let mut groups: BTreeMap<Uuid, BTreeMap<Media, Vec<usize>>> = BTreeMap::new();
         let mut wait = None;
         for (i, (c, owned)) in rows.iter_mut().enumerate() {
@@ -2543,17 +2565,14 @@ impl Library {
             let Some(arr) = arrs.iter().find(|a| a.id == instance) else {
                 // The Arr is gone; nothing will remap its files.
                 for i in medias.into_values().flatten() {
-                    let _pin = pass
-                        .mapping
-                        .pin()
-                        .ok_or_else(|| Stop::Wait(MAPPING_CHANGED.into()))?;
                     let (c, owned) = &mut rows[i];
                     for o in owned.iter_mut().filter(|o| o.instance == instance) {
-                        self.writing(
+                        self.write_mapped(
+                            &pass.mapping,
                             db.move_owner(instance, c.item, o.file_id, &o.to, &o.to, false),
                         )
                         .await
-                        .map_err(|e| Stop::Wait(e.to_string()))?;
+                        .map_err(Stop::Wait)?;
                         o.settled = true;
                     }
                 }
@@ -2630,7 +2649,8 @@ impl Library {
                 }
             };
             let result = if settled && retained.is_none() {
-                self.writing(db.forget_conversion(&c.source)).await
+                self.write_mapped(&pass.mapping, db.forget_conversion(&c.source))
+                    .await
             } else {
                 if let Some(reason) = retained {
                     if blocks_keys {
@@ -2645,10 +2665,11 @@ impl Library {
                     Ok(())
                 } else {
                     c.owners = updated;
-                    self.writing(db.put_conversion(&c)).await
+                    self.write_mapped(&pass.mapping, db.put_conversion(&c))
+                        .await
                 }
             };
-            result.map_err(|e| Stop::Wait(e.to_string()))?;
+            result.map_err(Stop::Wait)?;
         }
         wait.map_or(Ok(()), Err)
     }
@@ -2664,6 +2685,7 @@ impl Library {
     ) -> Result<(), Stop> {
         let http = self.parts.discovery.http();
         let unreachable = |e: infinidysk_arr::Error| Stop::Wait(format!("{}: {e}", arr.name));
+        pass.mapping.check()?;
         let command = arr_library::rescan(http, arr, media)
             .await
             .map_err(unreachable)?;
@@ -2673,6 +2695,7 @@ impl Library {
                 () = cancel.cancelled() => return Err(Stop::Cancelled),
                 () = tokio::time::sleep(RESCAN_POLL) => {}
             }
+            pass.mapping.check()?;
             match arr_library::command_done(http, arr, command)
                 .await
                 .map_err(unreachable)?
@@ -2683,6 +2706,7 @@ impl Library {
                 Some(false) => return Err(Stop::Wait(format!("{}: a rescan failed", arr.name))),
             }
         }
+        pass.mapping.check()?;
         let files = arr_library::files_of(http, arr, media)
             .await
             .map_err(unreachable)?;
@@ -2735,6 +2759,7 @@ impl Library {
                 }
                 // A failed Arr write keeps the owner pending, so Check library can
                 // retry it from the saved details and monitoring.
+                pass.mapping.check()?;
                 if o.details.as_object().is_some_and(|d| !d.is_empty())
                     && let Err(error) =
                         arr_library::restore(http, arr, media, file.id, &o.details).await
@@ -2752,6 +2777,7 @@ impl Library {
         }
         monitor.sort_unstable();
         monitor.dedup();
+        pass.mapping.check()?;
         let monitored = match arr_library::monitor(http, arr, media, &monitor).await {
             Ok(()) => true,
             Err(error) => {
@@ -2769,13 +2795,14 @@ impl Library {
                 continue;
             }
             let took = self
-                .writing(
+                .write_mapped(
+                    &pass.mapping,
                     self.parts
                         .db
                         .settle_owner(arr.id, c.item, o.file_id, &o.to, id),
                 )
                 .await
-                .map_err(|e| Stop::Wait(e.to_string()))?;
+                .map_err(Stop::Wait)?;
             if took {
                 o.settled = true;
                 continue;
@@ -4101,7 +4128,7 @@ fn publish(
     item: ItemId,
     known: &Known,
     owner: (u32, u32),
-    mapping: &config::LibraryMapping,
+    mapping: &Mapping,
 ) -> io::Result<Step> {
     let mut existing = destination(root, path, to, item, known)?;
     if existing == Check::Missing {
@@ -4186,10 +4213,37 @@ impl Kept {
     }
 }
 
+/// A settings edit or a change of identity at the same URL can transfer
+/// a folder to `HolyArrs`. A blocking worker checks both at the actual write.
+#[derive(Clone)]
+struct Mapping {
+    config: config::LibraryMapping,
+    discovery: Arc<Discovery>,
+    revision: Option<Uuid>,
+    arrs: Arc<[Arr]>,
+}
+
+impl Mapping {
+    fn pin(&self) -> Option<(RwLockReadGuard<'_, Uuid>, RwLockReadGuard<'_, bool>)> {
+        let identity = self.discovery.identity.try_read().ok()?;
+        let config = self.config.pin()?;
+        if *identity != self.revision? || self.arrs.iter().any(|a| !self.discovery.eligible(a)) {
+            return None;
+        }
+        Some((identity, config))
+    }
+
+    fn check(&self) -> Result<(), Stop> {
+        self.pin()
+            .map(drop)
+            .ok_or_else(|| Stop::Wait(MAPPING_CHANGED.into()))
+    }
+}
+
 /// State shared by journal recovery, folder walks and late imports in one pass.
 struct Pass {
     folders: Arc<[PathBuf]>,
-    mapping: config::LibraryMapping,
+    mapping: Mapping,
     library_dirs: Vec<config::LibraryDir>,
     known: Arc<Known>,
     arr_files: ArrFiles,
@@ -4201,7 +4255,7 @@ struct Pass {
 }
 
 impl Pass {
-    fn new(settings: &Settings, mapping: config::LibraryMapping, known: Known) -> Self {
+    fn new(settings: &Settings, mapping: Mapping, known: Known) -> Self {
         Self {
             folders: folders(settings).into(),
             mapping,

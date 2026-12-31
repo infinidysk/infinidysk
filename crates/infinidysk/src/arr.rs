@@ -238,7 +238,7 @@ pub(crate) type LinkScan = std::sync::Weak<Mutex<HashSet<infinidysk_core::ItemId
 /// Hold the settings and discovery identity stable through a claim write.
 /// Take these guards after network and filesystem reads.
 struct ClaimWrite<'a> {
-    _identity: RwLockReadGuard<'a, ()>,
+    _identity: RwLockReadGuard<'a, Uuid>,
     store: RwLockReadGuard<'a, ConfigStore>,
     arrs: Vec<Arr>,
 }
@@ -249,9 +249,11 @@ pub struct Discovery {
     probes: Arc<Probes>,
     queue: Arc<Queue>,
     known: Mutex<HashMap<Uuid, Known>>,
-    /// Readers keep identity and category checks stable through deletion.
+    /// Readers keep identity and category checks stable through writes.
+    /// Losing a verified identity invalidates existing conversion snapshots,
+    /// even if the same endpoint is verified again before a worker resumes.
     /// Acquire after `link_lock` and before reading settings.
-    pub(crate) identity: Arc<RwLock<()>>,
+    pub(crate) identity: Arc<RwLock<Uuid>>,
     /// Wakes the webhook worker.
     wake: Notify,
     /// Starts a discovery now.
@@ -372,7 +374,10 @@ impl Discovery {
     /// A worker with a database permit cannot wait behind a settings save.
     pub(crate) fn deletion_guard(
         &self,
-    ) -> Option<(OwnedRwLockReadGuard<()>, OwnedRwLockReadGuard<ConfigStore>)> {
+    ) -> Option<(
+        OwnedRwLockReadGuard<Uuid>,
+        OwnedRwLockReadGuard<ConfigStore>,
+    )> {
         let identity = Arc::clone(&self.identity).try_read_owned().ok()?;
         let store = Arc::clone(&self.config).try_read_owned().ok()?;
         Some((identity, store))
@@ -598,14 +603,18 @@ impl Discovery {
         sab_key: &str,
     ) -> Result<(String, Vec<(SabClient, ArrBinding)>), arr::Error> {
         let status = arr::version(&self.http, arr).await;
-        let identity = self.identity.write().await;
+        let mut identity = self.identity.write().await;
         if let Some(k) = self.lock().get_mut(&arr.id)
             && k.arr == *arr
             && k.sab_key == sab_key
         {
             // An outage is not evidence that the same endpoint changed identity.
-            k.identified = status.is_ok()
+            let identified = status.is_ok()
                 || (k.identified && status.as_ref().is_err_and(arr::Error::is_transient));
+            if k.identified && !identified {
+                *identity = Uuid::new_v4();
+            }
+            k.identified = identified;
         }
         drop(identity);
         let version = status?;
