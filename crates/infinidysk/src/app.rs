@@ -789,6 +789,7 @@ pub(crate) async fn run(
             health: Arc::clone(&health),
             cache: Arc::clone(&cache),
             maintenance: Arc::clone(&maintenance_live),
+            debrid: Arc::clone(debrid.accounts()),
             mount: mount_rx.clone(),
         },
         Arc::clone(&unread),

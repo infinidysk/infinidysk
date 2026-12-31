@@ -231,6 +231,13 @@ impl Accounts {
         accounts.get(&id).cloned()
     }
 
+    /// Every account of the settings, in no order.
+    #[must_use]
+    pub fn all(&self) -> Vec<Account> {
+        let accounts = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
+        accounts.values().cloned().collect()
+    }
+
     /// Makes the accounts those of the settings. An unchanged one keeps running. One that
     /// is gone, disabled or has another token ends its readers at once.
     ///

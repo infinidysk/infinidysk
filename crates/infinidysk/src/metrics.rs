@@ -88,6 +88,7 @@ pub struct Sources {
     pub health: Arc<Health>,
     pub cache: Arc<Cache>,
     pub maintenance: Arc<crate::maintenance::Tracker>,
+    pub debrid: Arc<infinidysk_debrid::Accounts>,
     /// FUSE mount state: the kernel's limits while mounted.
     pub mount: watch::Receiver<Result<Kernel, String>>,
 }
@@ -797,6 +798,8 @@ pub struct Overview {
     rescues: Vec<RescueView>,
     /// Rescues in the window just before this one; none for `all`.
     previous_rescues: Option<u64>,
+    /// Traffic of the debrid accounts, which no other number here contains.
+    debrid: Vec<debrid::DebridTraffic>,
     records: RecordsView,
     catalogue: CatalogueView,
     /// Newest first.
@@ -1388,6 +1391,7 @@ impl Metrics {
         ] {
             t.insert(key.to_owned(), value);
         }
+        debrid::count(&mut t, &self.sources.debrid);
         t
     }
 
@@ -1964,6 +1968,7 @@ impl Metrics {
             workloads: workloads(&sums),
             rescues: rescues(&sums, &name),
             previous_rescues,
+            debrid: debrid::traffic(&sums),
             records: RecordsView {
                 busiest_hour: records.busiest_hour.map(|(at, bytes)| Mark { at, bytes }),
                 busiest_day: records.busiest_day.map(|(at, bytes)| Mark { at, bytes }),

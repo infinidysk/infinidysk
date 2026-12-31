@@ -809,6 +809,91 @@ async fn a_hosted_file_plays_only_while_its_account_serves() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+/// The numbers outlive a token, the account and a restart, and never count as Usenet's.
+#[tokio::test]
+async fn the_history_keeps_the_traffic_of_an_account_apart() {
+    const SIZE: u64 = 3 * hosted::MB;
+    let library = hosted::Library::torbox(&[SIZE]).await;
+    let torbox = &library.fake;
+    library.db.close().await;
+    let home = home();
+    let start = async || {
+        // Nothing listens on the discard port.
+        let dead = "http://127.0.0.1:9";
+        Server::start_on(&home, library.url.clone(), &torbox.url(), dead).await
+    };
+    let account = || {
+        json!({"debrid": {"accounts": [{
+            "id": hosted::ACCOUNT, "name": "main", "service": "torbox", "token": torbox.token(),
+        }]}})
+    };
+    // Plays the file and returns what the account counted since its token is in use.
+    let play = async |server: &Server| {
+        let mut playing = server.play().await;
+        assert_eq!(playing.status(), 200);
+        let mut got = Vec::new();
+        read(&mut playing, &mut got).await.unwrap();
+        assert_eq!(got.len() as u64, SIZE);
+        let usage = server.accounts().await[0]["usage"].clone();
+        usage["served_bytes"].as_u64().unwrap()
+    };
+    // The overview once its history has `served` bytes. A sample comes every 2 s.
+    let history = async |server: &Server, served: u64| {
+        let begun = Instant::now();
+        loop {
+            let overview = server.get("overview?window=1h").await;
+            if overview["debrid"][0]["served_bytes"] == served {
+                return overview;
+            }
+            let told = &overview["debrid"];
+            assert!(
+                begun.elapsed() < Duration::from_secs(10),
+                "{served}: {told}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+
+    let server = start().await;
+    assert_eq!(server.get("overview").await["debrid"], json!([]));
+    assert_eq!(server.patch(account()).await.0, 200);
+    play(&server).await;
+    let first = play(&server).await;
+    assert!(first >= 2 * SIZE, "{first}");
+    history(&server, first).await;
+
+    // The new counters are below the old ones at the next sample, so they count in full.
+    torbox.log_in("placeholder-next", 1);
+    assert_eq!(server.patch(account()).await.0, 200);
+    let fresh = server.accounts().await[0]["usage"]["served_bytes"].clone();
+    assert_eq!(fresh, 0, "the client counts from the new token");
+    let both = first + play(&server).await;
+    let overview = history(&server, both).await;
+    let told = &overview["debrid"][0];
+    assert_eq!(told["account"], json!(hosted::ACCOUNT));
+    assert!(told["fetched_bytes"].as_u64().unwrap() >= SIZE, "{told}");
+    assert!(told["api_requests"].as_u64().unwrap() > 0, "{told}");
+    assert!(told["file_requests"].as_u64().unwrap() > 0, "{told}");
+
+    assert_eq!(
+        server.patch(json!({"debrid": {"accounts": []}})).await.0,
+        200
+    );
+    server.stop().await;
+    let server = start().await;
+    let overview = history(&server, both).await;
+    for usenet in ["totals", "lifetime"] {
+        let numbers = &overview[usenet];
+        assert_eq!(numbers["fetched"], 0, "{numbers}");
+        assert_eq!(numbers["requests"], 0, "{numbers}");
+    }
+    assert_eq!(overview["providers"], json!([]));
+    assert_eq!(overview["records"]["busiest_hour"], Value::Null);
+    assert_eq!(overview["records"]["busiest_day"], Value::Null);
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(home);
+}
+
 /// An app that was refused went on to another release, and can have sent this one again.
 #[tokio::test]
 async fn what_an_app_was_refused_is_not_retried_for_it() {

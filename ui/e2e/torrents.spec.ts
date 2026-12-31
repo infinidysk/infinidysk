@@ -433,14 +433,27 @@ test("an install without Usenet counts what comes from debrid, apart from provid
   await expect(page).toHaveURL(`${PATH}#arr-issues`);
   await expect(page.getByRole("button", { name: msg("queue.issues.downloads") })).toHaveAttribute("aria-expanded", "true");
 
+  // At least the whole file came from the service. The history takes a sample every 2 s.
+  const history = async () => (await api(page).get("/api/v1/overview?window=1h")).json<Schemas["Overview"]>();
+  await expect.poll(async () => (await history()).debrid[0]?.served_bytes ?? 0, { timeout: 10_000 }).toBeGreaterThanOrEqual(4_000_000);
+  const { debrid, totals } = await history();
+  expect(debrid[0]!.fetched_bytes).toBeGreaterThanOrEqual(4_000_000);
+  expect(totals.fetched).toBe(0);
   await page.goto(MAIN.stats.path);
   await settled(page);
-  const account = main.getByRole("table").filter({ hasText: msg("stats.debrid.received") }).getByRole("row", { name: /Main account/ });
+  const accounts = main.getByRole("table").filter({ hasText: msg("stats.debrid.received") });
+  const account = accounts.getByRole("row", { name: /Main account/ });
   await expect(account).toContainText("TorBox");
-  // At least the whole file came from the service.
-  const { usage } = (await api(page).get("/api/v1/debrid/accounts")).json<Schemas["DebridAccountView"][]>()[0]!;
-  expect(usage.fetched_bytes).toBeGreaterThanOrEqual(4_000_000);
-  expect(usage.served_bytes).toBeGreaterThanOrEqual(4_000_000);
+  await expect(account).toContainText(/[1-9][\d.]* MB/);
+  await expect(main.getByText(msg("stats.debrid.description.day"))).toBeVisible();
+  await main.getByRole("radio", { name: "1 h" }).click();
+  await expect(main.getByText(msg("stats.debrid.description.hour"))).toBeVisible();
+
+  // Gone from the settings, it keeps its numbers and has no name.
+  const { revision } = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+  expect((await api(page).patch("/api/v1/settings", { data: { revision, changes: { debrid: { accounts: [] } } } })).status).toBe(200);
+  await page.goto(MAIN.stats.path);
+  await expect(accounts.getByRole("row", { name: msg("stats.debrid.removed") })).toContainText(/[1-9][\d.]* MB/);
 });
 
 test("running and finished torrents page as one list, which stays in view when it gets shorter", async ({ signedIn: page }) => {

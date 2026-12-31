@@ -1,15 +1,80 @@
-//! What the debrid accounts did, for Prometheus. Never part of the numbers of the Usenet
-//! providers: the two are paid and limited apart.
+//! What the debrid accounts did, for Prometheus and the history. Never part of the numbers of
+//! the Usenet providers: the two are paid and limited apart.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use infinidysk_db::torrents::{HostedCount, HostedState, TorrentList, TorrentQuery, TorrentState};
 use infinidysk_db::{Db, Error};
 use infinidysk_debrid::{Accounts, Service, Usage};
+use serde::Serialize;
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{escape, family};
 use crate::config::DebridAccount;
+
+/// What a debrid account did in the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, ToSchema)]
+pub(super) struct DebridTraffic {
+    /// Its id in the settings. One that left them keeps its numbers.
+    account: Uuid,
+    /// Received from the service's file hosts.
+    fetched_bytes: u64,
+    /// Given to players and checks.
+    served_bytes: u64,
+    /// Received and thrown away unread.
+    abandoned_bytes: u64,
+    api_requests: u64,
+    file_requests: u64,
+    /// Reads that had to wait for bytes, and for how long in total.
+    waits: u64,
+    waited_ms: u64,
+}
+
+/// Adds the counters of every account to `totals`, keyed like the store. They start over when
+/// the token changes.
+pub(super) fn count(totals: &mut HashMap<String, u64>, run: &Accounts) {
+    for account in run.all() {
+        let (id, usage) = (account.id(), account.usage());
+        for (field, value) in [
+            ("received", usage.fetched_bytes),
+            ("served", usage.served_bytes),
+            ("unused", usage.abandoned_bytes),
+            ("api", usage.api_requests),
+            ("files", usage.file_requests),
+            ("waits", usage.waits),
+            ("wait_ms", super::ms(usage.waited)),
+        ] {
+            totals.insert(format!("d.{id}.{field}"), value);
+        }
+    }
+}
+
+/// The accounts with a counter in `sums`.
+pub(super) fn traffic(sums: &HashMap<String, u64>) -> Vec<DebridTraffic> {
+    let mut accounts: BTreeMap<Uuid, DebridTraffic> = BTreeMap::new();
+    for (key, value) in sums {
+        let parts = key.strip_prefix("d.").and_then(|k| k.split_once('.'));
+        let Some((Ok(account), field)) = parts.map(|(id, field)| (id.parse::<Uuid>(), field))
+        else {
+            continue;
+        };
+        let traffic = accounts.entry(account).or_default();
+        traffic.account = account;
+        match field {
+            "received" => traffic.fetched_bytes = *value,
+            "served" => traffic.served_bytes = *value,
+            "unused" => traffic.abandoned_bytes = *value,
+            "api" => traffic.api_requests = *value,
+            "files" => traffic.file_requests = *value,
+            "waits" => traffic.waits = *value,
+            "wait_ms" => traffic.waited_ms = *value,
+            _ => {}
+        }
+    }
+    accounts.into_values().collect()
+}
 
 /// The states of Health, by the names its API gives them.
 const FILES: [(HostedState, &str); 8] = [

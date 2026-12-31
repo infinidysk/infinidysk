@@ -3625,10 +3625,17 @@
       "waiting": "Waiting to upload"
     },
     "debrid": {
-      "description": "Traffic since the last start or token change. The time window does not change it.",
+      "description": {
+        "all": "Traffic of each account, all time. Open now does not depend on the time window",
+        "day": "Traffic of each account, last 24 h. Open now does not depend on the time window",
+        "hour": "Traffic of each account, last hour. Open now does not depend on the time window",
+        "month": "Traffic of each account, last 30 days. Open now does not depend on the time window",
+        "week": "Traffic of each account, last 7 days. Open now does not depend on the time window"
+      },
       "file_requests_one": "{{count, number}} for files",
       "file_requests_other": "{{count, number}} for files",
       "received": "Received",
+      "removed": "Removed account",
       "sent_line": "{{size}} sent to players, waited {{time}}",
       "served": "Sent to players",
       "settings": "Debrid settings",
