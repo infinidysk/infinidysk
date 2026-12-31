@@ -161,6 +161,9 @@ test("what was added leaves the form, and Real-Debrid waits for a choice", async
   await dialog.getByRole("radio", { name: msg("torrent_clients.policy.downloads") }).click();
   // On a phone the choices are longer than the screen, and the button stays in view.
   await expect(submit).toBeInViewport({ ratio: 1 });
+  const edge = (await dialog.boundingBox())!;
+  const footer = (await dialog.locator('[data-slot="dialog-footer"]').boundingBox())!;
+  expect(Math.abs(edge.y + edge.height - footer.y - footer.height)).toBeLessThan(2);
   await submit.click();
   // The line that was pasted twice counts once.
   await expect(dialog.getByRole("listitem")).toHaveCount(2, { timeout: 15_000 });

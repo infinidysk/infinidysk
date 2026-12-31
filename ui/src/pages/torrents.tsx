@@ -436,7 +436,8 @@ function Details({ id, onClose }: { id: string; onClose: () => void }) {
                   {job.state === "failed" && !job.refused && job.added_by === "client" && (
                     <p className="text-muted-foreground text-xs">{t("torrents.details.failed_client")}</p>
                   )}
-                  {job.refused && !job.downloads && job.added_by === "client" && (
+                  {/* When the service has it already, its files were the reason and not the permission. */}
+                  {job.refused && !job.downloads && !job.in_account && job.added_by === "client" && (
                     <p className="text-muted-foreground text-xs">
                       <Trans
                         i18nKey="torrents.details.refused_policy"
@@ -524,8 +525,11 @@ const outcomes: Record<Result["outcome"], MessageKey> = {
   invalid: "torrents.add.outcome.invalid",
 };
 
-/** Keeps the buttons of a dialog that scrolls in view. The ground is that of the footer, without what scrolls below it. */
-const inView = "sticky bottom-0 z-10 bg-[color-mix(in_oklch,var(--popover),var(--muted))]";
+/**
+ * Keeps the buttons of a dialog that scrolls in view, down to its edge below the padding. The ground is that of the
+ * footer, without what scrolls below it.
+ */
+const inView = "sticky -bottom-4 z-10 bg-[color-mix(in_oklch,var(--popover),var(--muted))]";
 
 /** Adds magnet links and torrent files to one account, and shows what became of each. */
 function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; settings: Settings; onClose: () => void; onAdded: () => void }) {
