@@ -46,11 +46,20 @@ const actions: Record<Step, MessageKey> = {
   import: "get_started.import.action",
 };
 
-/** What a step says to someone whose files all come from a debrid account. */
-const forTorrents: Partial<Record<Step, { link?: string; why: MessageKey; action?: MessageKey }>> = {
-  client: { why: "get_started.client.why_torrents", action: "get_started.client.action_torrents" },
-  arr: { why: "get_started.arr.why_torrents" },
-  import: { why: "get_started.import.why_torrents", link: "/queue/torrents" },
+/** The same two for someone whose files all come from a debrid account. */
+const torrentReasons: Record<Step, MessageKey> = {
+  provider: "get_started.provider.why",
+  client: "get_started.client.why_torrents",
+  arr: "get_started.arr.why_torrents",
+  mount: "get_started.mount.why",
+  import: "get_started.import.why_torrents",
+};
+const torrentActions: Record<Step, MessageKey> = {
+  provider: "get_started.provider.action",
+  client: "get_started.client.action_torrents",
+  arr: "get_started.arr.action",
+  mount: "get_started.mount.action",
+  import: "get_started.import.action",
 };
 
 /**
@@ -94,7 +103,6 @@ export function GetStarted({ empty }: { empty: boolean }) {
   };
   const list = STEPS.filter((id) => id !== "mount" || mount.enabled);
   const next = list.find((id) => !done[id]);
-  const torrents = debridOnly ? forTorrents : {};
   return (
     <section aria-labelledby="get-started" className="bg-card mb-6 overflow-hidden rounded-lg border">
       <div className="flex items-center gap-3 border-b py-2 pr-2 pl-4">
@@ -129,13 +137,13 @@ export function GetStarted({ empty }: { empty: boolean }) {
             </span>
             <div className="min-w-0 flex-1 basis-56 wrap-anywhere">
               <p className="font-medium">{t(titles[id])}</p>
-              <p className="text-muted-foreground text-xs">{done[id] || t(torrents[id]?.why ?? reasons[id])}</p>
+              <p className="text-muted-foreground text-xs">{done[id] || (debridOnly ? t(torrentReasons[id]) : t(reasons[id]))}</p>
               {!done[id] && notes[id] && <p className="text-muted-foreground text-xs">{notes[id]}</p>}
             </div>
             {!done[id] && (
               // Only the next step has the filled button: one primary action at a time.
               <Button size="sm" variant={id === next ? "default" : "outline"} asChild>
-                <Link to={torrents[id]?.link ?? links[id]}>{t(torrents[id]?.action ?? actions[id])}</Link>
+                <Link to={debridOnly && id === "import" ? "/queue/torrents" : links[id]}>{debridOnly ? t(torrentActions[id]) : t(actions[id])}</Link>
               </Button>
             )}
           </li>
