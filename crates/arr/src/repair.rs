@@ -537,7 +537,7 @@ pub async fn all_imports(http: &reqwest::Client, arr: &Arr) -> Result<Vec<Import
     let size = PAGE.to_string();
     for page in 1_u32.. {
         let page = page.to_string();
-        let found: Page = fetch(s.call(Method::GET, "history").query(&[
+        let found: Page = fetch(s.library_list("history").query(&[
             ("eventType", IMPORTED),
             ("page", &page),
             ("pageSize", &size),

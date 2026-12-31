@@ -998,6 +998,73 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn bulk_arr_reads_outlast_the_default_timeout() {
+        use axum::http::Uri;
+        use axum::{Json, Router};
+        use infinidysk_arr::{all_imports, inventory};
+        use serde_json::json;
+        use tokio::sync::{mpsc, oneshot};
+        use tokio::time::{advance, pause, resume};
+
+        let (reached, mut requests) = mpsc::channel(1);
+        let api = Router::new().fallback(move |uri: Uri| {
+            let reached = reached.clone();
+            async move {
+                let body = match uri.path() {
+                    "/api" => return Json(json!({"current": "v5"})),
+                    "/api/v5/history" => json!({"records": [{
+                        "id": 1, "downloadId": "job",
+                        "data": {"droppedPath": "/in/1.mkv", "importedPath": "/lib/1.mkv"}
+                    }]}),
+                    "/api/v3/system/status" => return Json(json!({"appName": "Radarr"})),
+                    "/api/v3/movie" => return Json(json!([{"id": 2}])),
+                    "/api/v3/moviefile" => json!([{"id": 8, "path": "/lib/8.mkv"}]),
+                    _ => panic!("unexpected Arr request"),
+                };
+                let (release, wait) = oneshot::channel::<()>();
+                reached.send(release).await.unwrap();
+                let _ = wait.await;
+                Json(body)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let instance = |profile| Arr {
+            url: url.clone(),
+            api_key: "placeholder-arr".into(),
+            ..arr(profile)
+        };
+        let reads = async {
+            let imports = all_imports(&http, &instance(Profile::Sonarr))
+                .await
+                .unwrap();
+            assert_eq!(imports[0].imported, "/lib/1.mkv");
+            let files = inventory::files(&http, &instance(Profile::Radarr))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(files[0].id, 8);
+        };
+        tokio::pin!(reads);
+        for seconds in [166, 45] {
+            let release = tokio::select! {
+                next = requests.recv() => next.unwrap(),
+                () = &mut reads => panic!("the bulk request was skipped"),
+            };
+            pause();
+            advance(Duration::from_secs(seconds)).await;
+            resume();
+            release.send(()).unwrap();
+        }
+        reads.await;
+    }
+
     fn known(arr: &Arr, key: &str, clients: &[(&str, ArrBinding)]) -> Known {
         Known {
             arr: arr.clone(),
