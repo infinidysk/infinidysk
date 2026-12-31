@@ -48,7 +48,8 @@ export function DurationSelect<T extends Days>({
     <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
       <Select
         disabled={disabled}
-        value={open ? "custom" : String(value)}
+        // A special value that is typed in as a number still shows by its name.
+        value={open && value !== special?.value ? "custom" : String(value)}
         onValueChange={(chosen) => {
           if (chosen === "custom") {
             const start = value === null || value === special?.value ? (choices[0] ?? min) : value;
@@ -94,6 +95,8 @@ export function DurationSelect<T extends Days>({
             id={id && `${id}-custom`}
             className="w-24 tabular-nums"
             aria-label={t("duration.custom_days")}
+            // A page can show two of these, so the name starts with the setting's.
+            aria-labelledby={id && `${id}-label ${id}-custom`}
             min={min}
             max={max}
             step={1}

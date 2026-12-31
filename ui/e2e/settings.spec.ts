@@ -282,7 +282,7 @@ test("a maintenance job waits after Discard until the settings are read", async 
   network.reads = true;
   await unreadDays(page, 300);
   await discard.click();
-  await expect(customDays(page)).toHaveValue("200");
+  await expect(customDays(page, msg("maintenance.unread.days"))).toHaveValue("200");
   await expect(waits).toBeHidden();
 });
 
@@ -291,10 +291,13 @@ async function chooseDuration(page: Page, label: string, answer: string) {
   await page.getByRole("combobox", { name: label, exact: true }).click();
   await page.getByRole("option", { name: answer }).click();
 }
-/** The number of days beside a list that shows "Custom…". */
-const customDays = (page: Page) => page.getByRole("spinbutton", { name: msg("duration.custom_days"), exact: true });
+/** The number of days beside a list that shows "Custom…". Its name starts with the setting's, because a page can show two. */
+const customDays = (page: Page, label: string) =>
+  page.getByRole("spinbutton", { name: `${label} ${msg("duration.custom_days")}`, exact: true });
 const unreadDays = (page: Page, days: number) =>
-  chooseDuration(page, msg("maintenance.unread.days"), msg("duration.custom")).then(() => customDays(page).fill(String(days)));
+  chooseDuration(page, msg("maintenance.unread.days"), msg("duration.custom")).then(() =>
+    customDays(page, msg("maintenance.unread.days")).fill(String(days)),
+  );
 
 async function openOverview(page: Page) {
   await openNavigation(page);
@@ -335,14 +338,14 @@ test("a maintenance job still waits after leaving the page until the settings ar
   network.reads = true;
   await page.goForward();
   expect(await backToSettings(page)).toBe(200);
-  await expect(customDays(page)).toHaveValue("200");
+  await expect(customDays(page, msg("maintenance.unread.days"))).toHaveValue("200");
   await expect(waits).toBeHidden();
 });
 
 /** Saves 200 days, which the server stores, then leaves the page and comes back while the reply is still on its way. */
 async function returnDuringSave(page: Page, saved: Promise<unknown>) {
   await page.goto("/settings/maintenance");
-  const days = customDays(page);
+  const days = customDays(page, msg("maintenance.unread.days"));
   const waits = page.getByText(msg("maintenance.job.save_first_to_run"));
   await unreadDays(page, 200);
   await page.getByRole("button", { name: msg("settings.save.save") }).click();
@@ -449,7 +452,7 @@ test("a cleared number blocks the save, and a typed 0 is saved", async ({ signed
   await advanced.click();
   const unused = msg("settings.imports.retention");
   const list = page.getByRole("combobox", { name: unused, exact: true });
-  const days = customDays(page);
+  const days = customDays(page, unused);
   const save = page.getByRole("button", { name: msg("settings.save.save") });
   const before = (await savedSettings(page)).queue.nzb_retention_days;
   expect(before).toBeGreaterThan(0);
@@ -473,11 +476,13 @@ test("a cleared number blocks the save, and a typed 0 is saved", async ({ signed
 
   await chooseDuration(page, unused, msg("duration.custom"));
   await days.fill("0");
+  // The list has a name for it, and the number stays for someone who is not done typing.
+  await expect(list).toContainText(msg("settings.imports.retention_none"));
+  await expect(days).toBeFocused();
   await save.click();
   await expect(page.getByText(msg("settings.save.unsaved"))).toBeHidden();
   await expect(days).toHaveValue("0");
   expect((await savedSettings(page)).queue.nzb_retention_days).toBe(0);
-  // The list has a name for it.
   await page.reload();
   await expect(list).toContainText(msg("settings.imports.retention_none"));
   await expect(days).toHaveCount(0);
@@ -531,12 +536,12 @@ test("completed history survives reload and a shorter reset needs confirmation",
   await advanced.click();
   // "Custom…" opens a number, ready to type in. An empty one is not saved, and the page goes to it.
   await chooseDuration(page, history, msg("duration.custom"));
-  await expect(customDays(page)).toBeFocused();
-  await customDays(page).clear();
+  await expect(customDays(page, history)).toBeFocused();
+  await customDays(page, history).clear();
   await save.click();
-  await expect(customDays(page)).toBeFocused();
+  await expect(customDays(page, history)).toBeFocused();
   await page.getByRole("button", { name: msg("settings.save.discard") }).click();
-  await expect(customDays(page)).toHaveCount(0);
+  await expect(customDays(page, history)).toHaveCount(0);
   await expect(days).toContainText(never);
   await page.getByRole("button", { name: msg("common.reset_default") }).click();
   await expect(days).toContainText(thirty);
@@ -545,7 +550,7 @@ test("completed history survives reload and a shorter reset needs confirmation",
   await confirm.getByRole("button", { name: msg("common.cancel") }).click();
   expect((await savedSettings(page)).queue.history_retention_days).toBeNull();
   await chooseDuration(page, history, msg("duration.custom"));
-  await customDays(page).fill("45");
+  await customDays(page, history).fill("45");
   await save.click();
   await expect(confirm).toContainText(msg("settings.imports.shorten_message", { count: 45 }));
   await confirm.getByRole("button", { name: msg("settings.imports.shorten_confirm") }).click();
@@ -555,7 +560,7 @@ test("completed history survives reload and a shorter reset needs confirmation",
   expect((await savedSettings(page)).queue.history_retention_days).toBe(45);
   // A number that is not in the list comes back as the number.
   await page.reload();
-  await expect(customDays(page)).toHaveValue("45");
+  await expect(customDays(page, history)).toHaveValue("45");
 });
 
 test("a refused save opens Advanced settings and moves to the field", async ({ signedIn: page }) => {

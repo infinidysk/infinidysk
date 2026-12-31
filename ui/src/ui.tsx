@@ -373,11 +373,11 @@ function FieldLabel({
   const fields = useContext(AdvancedFields);
   const field = id ? fields[id] : undefined;
   const reset = field?.changed && field.reset;
-  // A group is named by its label. A label belongs to one control, so there it points at none.
-  const labelId = id && (reset || group) ? `${id}-label` : undefined;
   const text = (
     <Label
-      id={labelId}
+      // It names a group, the reset button and a second control of the setting.
+      id={id && `${id}-label`}
+      // A label belongs to one control, so on a group it points at none.
       htmlFor={group ? undefined : id}
       // On a phone the "Set by environment" badge goes below a label that leaves no room for it.
       className="min-w-0 flex-wrap gap-y-1 wrap-anywhere *:data-[slot=badge]:ml-0"
