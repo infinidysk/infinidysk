@@ -313,8 +313,9 @@ impl Torrents {
         if fit.is_empty() {
             if unfit && !sent {
                 return Err(Stop::End(format!(
-                    "This torrent is in the {} account already, with other files selected. \
-                     Remove it there, then try again.",
+                    "This torrent is in the {} account already, with other files selected. If no \
+                     file in your library plays from it, remove it there and try again. \
+                     Otherwise take another release.",
                     service.title()
                 )));
             }
