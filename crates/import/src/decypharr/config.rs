@@ -59,16 +59,18 @@ impl FolderNaming {
     }
 }
 
-/// Recognized media extensions stripped by Decypharr's `internal/utils/regex.go:RemoveExtension`.
-const MEDIA_EXTENSIONS: &[&str] = &[
-    // Video
+/// Decypharr's `internal/utils/regex.go:videoExtensions`.
+const VIDEO_EXTENSIONS: &[&str] = &[
     "webm", "m4v", "3gp", "nsv", "ty", "rm", "rmvb", "ifo", "mov", "qt", "divx", "xvid", "bivx",
     "nrg", "pva", "wmv", "asf", "asx", "ogm", "ogv", "m2v", "avi", "bin", "dat", "dvr-ms", "mpg",
     "mpeg", "mp4", "avc", "vp3", "svq3", "nuv", "viv", "dv", "fli", "flv", "wpl", "vob", "mkv",
-    "mk3d", "ts", "wtv", "m2ts", // Playlist / stream
-    "strm", "m3u", // Audio
-    "mp2", "mp3", "m4a", "m4b", "m4p", "ogg", "oga", "opus", "wma", "wav", "wv", "flac", "ape",
-    "aif", "aiff", "aifc",
+    "mk3d", "ts", "wtv", "m2ts",
+];
+
+/// The rest of the media extensions that its `RemoveExtension` strips.
+const OTHER_MEDIA_EXTENSIONS: &[&str] = &[
+    "strm", "m3u", "mp2", "mp3", "m4a", "m4b", "m4p", "ogg", "oga", "opus", "wma", "wav", "wv",
+    "flac", "ape", "aif", "aiff", "aifc",
 ];
 
 /// Mirrors Decypharr's `utils.RemoveExtension`: strips the final `.ext` only when `ext`
@@ -80,8 +82,9 @@ fn remove_extension(value: &str) -> &str {
         return value;
     };
     let ext = &tail[dot + 1..];
-    if MEDIA_EXTENSIONS
+    if VIDEO_EXTENSIONS
         .iter()
+        .chain(OTHER_MEDIA_EXTENSIONS)
         .any(|known| ext.eq_ignore_ascii_case(known))
     {
         let stripped = &value[..base_start + dot];
@@ -312,6 +315,14 @@ impl Config {
     #[must_use]
     pub fn strm_active(&self) -> bool {
         self.strm.enabled && non_empty(&self.strm.path).is_some()
+    }
+
+    /// Whether that export names a file. It takes every video with an id, also from an entry
+    /// that was downloaded to the local disk.
+    pub(super) fn exports(&self, name: &str, file_id: &str) -> bool {
+        let video = |ext: &str| VIDEO_EXTENSIONS.iter().any(|v| ext.eq_ignore_ascii_case(v));
+        let named = name.rsplit_once('.').is_some_and(|(_, ext)| video(ext));
+        named && !file_id.is_empty() && self.strm_active()
     }
 
     /// Maps configured Usenet providers into the neutral [`Provider`] model, applying
