@@ -2010,7 +2010,7 @@ export interface paths {
         /**
          * Adds magnet links and torrent files, and says for each what became of it.
          * @description Waits up to 20 seconds for the service. A torrent whose result is not known by then is
-         *     `added`, and a later failure shows in its job. Files are listed after links.
+         *     `added`, and a later failure shows in its job.
          */
         post: operations["post_torrents"];
         delete?: never;
@@ -2051,7 +2051,7 @@ export interface paths {
         get: operations["get_torrents_paused"];
         /**
          * Holds or releases all torrent work here. The NZB queue has its own pause, and downloads
-         *     that run at a service go on there.
+         *     that run at a service keep running there.
          */
         put: operations["put_torrents_paused"];
         post?: never;
@@ -2087,7 +2087,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Holds one unfinished job. A download that runs at the service goes on there. */
+        /** Holds one unfinished job. A download that runs at the service keeps running there. */
         post: operations["post_pause"];
         delete?: never;
         options?: never;
@@ -2104,7 +2104,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Lets a held job go on. */
+        /** Resumes a held job. */
         post: operations["post_resume"];
         delete?: never;
         options?: never;
@@ -2122,7 +2122,7 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Starts a failed job again where it can go on, with its account, files and permission.
+         * Starts a failed job again from where it can resume, with its account, files and permission.
          * @description A refused submission starts anew. Its app went on to another release already, so it does
          *     not see the job.
          */
@@ -5009,14 +5009,14 @@ export interface components {
              */
             downloads?: boolean | null;
             /** @description A magnet link. May repeat, and one field may hold several, one on each line. */
-            magnet: string[];
+            magnet?: string[] | null;
             /**
              * @description With exactly one torrent file: the places of the wanted files, separated by commas.
              *     Without it, infinidysk takes what the category needs.
              */
             selection?: string | null;
             /** @description A torrent file of at most 10 MB. May repeat. */
-            torrent: string[];
+            torrent?: string[] | null;
         };
         NotificationDestination: {
             /** @description Allow a self-hosted destination on the LAN or loopback, including plain HTTP. Plain HTTP sends tokens unencrypted; use HTTPS on any network you do not fully trust. */
@@ -5667,7 +5667,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2caf6-ace1-7530-ab7d-fbf641939d62
+             * @default 01a2cb03-828b-70a1-9e95-e3fd3ebc24aa
              */
             id: string;
             /**
@@ -7153,7 +7153,10 @@ export interface components {
              * @description The library file it was published as, while that exists.
              */
             item_id?: string | null;
-            /** @description Its path in the torrent, without the torrent's own name. */
+            /**
+             * @description Its path in the torrent, without the torrent's own name when that is known to be the
+             *     first folder.
+             */
             path: string;
             /** Format: int64 */
             size_bytes: number;
@@ -7202,7 +7205,7 @@ export interface components {
             name: string;
             /** @description Its folder under `/content`, while it exists. */
             path?: string | null;
-            /** @description Held until resumed. A download that runs at the service goes on there. */
+            /** @description Held until resumed. A download that runs at the service keeps running there. */
             paused: boolean;
             /** @description Why it waits, failed or was refused. */
             reason?: string | null;
@@ -7213,7 +7216,8 @@ export interface components {
             refused: boolean;
             /**
              * Format: int64
-             * @description When it is tried again, Unix milliseconds. Absent when it does not wait for a time.
+             * @description When it is tried again, or its account is, Unix milliseconds. Absent when that has no
+             *     time.
              */
             retry_at?: number | null;
             /**
@@ -7224,7 +7228,8 @@ export interface components {
             service?: components["schemas"]["DebridService"] | null;
             /**
              * Format: int64
-             * @description Of the download at the service, in bytes per second.
+             * @description Of the download at the service, in bytes per second. 0 while the job is paused or
+             *     waits, because nobody asks the service then.
              */
             speed_bps: number;
             state: components["schemas"]["TorrentState"];
@@ -7233,6 +7238,11 @@ export interface components {
              * @description 0 while the size is not known.
              */
             total_bytes: number;
+            /**
+             * @description Nothing is done for it now, for `reason`: its account serves nothing, all torrents
+             *     are paused, or it is tried again at `retry_at`. False while it is `paused` itself.
+             */
+            waiting: boolean;
         };
         TorrentPage: {
             torrents: components["schemas"]["TorrentJobView"][];
@@ -11390,6 +11400,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
+            /** @description The request is larger than 100 MB */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
         };
     };
     post_delete: {
@@ -11575,7 +11594,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description The job did not fail, or its account is gone */
+            /** @description The job did not fail, its account is gone, or the same torrent was added again */
             409: {
                 headers: {
                     [name: string]: unknown;
