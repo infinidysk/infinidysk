@@ -717,7 +717,7 @@ async fn check_playback(version: Version, other_hash: bool, db: &Db) {
         let now = 1_800_000_000_000;
         let identity = sha256_hex(&account.name);
         let bound = db
-            .verify_debrid_account(account.id, "test", &identity, now)
+            .verify_debrid_account(account.id, "test", &identity, &identity, now)
             .await;
         assert_eq!(bound.unwrap(), AccountBinding::Bound);
         unlisted += list(db, &accounts, account.id, now).await;

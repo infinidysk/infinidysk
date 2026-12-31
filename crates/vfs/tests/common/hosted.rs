@@ -93,7 +93,7 @@ impl Library {
                 info_hash: remote.hash,
                 remote_id: remote.id.to_string(),
                 remote_file_id: id.to_string(),
-                proof: "verified".to_owned(),
+                proof: Some("verified".to_owned()),
             });
             hosted.push(item);
         }

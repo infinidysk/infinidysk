@@ -359,10 +359,10 @@ impl Rig {
             files: Arc::new(Files(Mutex::new(None))),
         };
         let service = rig.service().as_str();
-        let identity = "0123456789abcdef".repeat(4);
+        let digest = "0123456789abcdef".repeat(4);
         let bound = rig
             .db()
-            .verify_debrid_account(ACCOUNT, service, &identity, now_ms());
+            .verify_debrid_account(ACCOUNT, service, &digest, &digest, now_ms());
         bound.await.unwrap();
         rig
     }

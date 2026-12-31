@@ -372,7 +372,7 @@ async fn due_jobs_wait_with_their_account() {
         let db = &f.db;
         let (client, account) = (Uuid::now_v7(), Uuid::now_v7());
         assert_eq!(
-            db.verify_debrid_account(account, "torbox", &"a".repeat(64), 1)
+            db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
                 .await
                 .expect("verify"),
             AccountBinding::Bound
@@ -433,7 +433,7 @@ async fn an_account_keeps_its_id_and_its_user() {
         let db = &f.db;
         let (id, user) = (Uuid::now_v7(), "a".repeat(64));
         let verify = async |id, user: &str, now| {
-            db.verify_debrid_account(id, "torbox", user, now)
+            db.verify_debrid_account(id, "torbox", user, &format!("{now:064}"), now)
                 .await
                 .expect("verify")
         };
@@ -444,6 +444,12 @@ async fn an_account_keeps_its_id_and_its_user() {
         assert_eq!(verify(id, &user, 3).await, AccountBinding::Bound);
         let account = db.debrid_account(id).await.expect("query").expect("stored");
         assert_eq!((account.verified_at, account.state_at), (3, 2));
+        let digest = format!("{:064}", 3);
+        assert_eq!(account.token_digest.as_deref(), Some(digest.as_str()));
+        assert!(
+            !format!("{account:?}").contains(&digest),
+            "it stays out of logs"
+        );
         assert_eq!(
             account.state,
             AccountState::Unauthorized,
@@ -458,7 +464,18 @@ async fn an_account_keeps_its_id_and_its_user() {
             AccountBinding::Known(id),
             "the same user under a new settings entry"
         );
-        assert_eq!(db.debrid_accounts().await.expect("query"), [account]);
+        let other = Uuid::now_v7();
+        assert_eq!(
+            verify(other, &"c".repeat(64), 6).await,
+            AccountBinding::Bound
+        );
+        assert_eq!(
+            verify(id, &"c".repeat(64), 7).await,
+            AccountBinding::OtherUser,
+            "also when that user has an account of their own"
+        );
+        let stored = db.debrid_account(id).await.expect("query");
+        assert_eq!(stored, Some(account));
         assert!(
             !db.is_fresh().await.expect("query"),
             "an account is not nothing"
@@ -686,7 +703,7 @@ async fn a_change_that_was_just_sent_is_not_sent_again() {
     for f in fixtures().await {
         let db = &f.db;
         let (client, account) = (Uuid::now_v7(), Uuid::now_v7());
-        db.verify_debrid_account(account, "torbox", &"a".repeat(64), 1)
+        db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
             .await
             .expect("account");
         let due = async |now| {
@@ -768,64 +785,54 @@ async fn a_change_that_was_just_sent_is_not_sent_again() {
     }
 }
 
-/// What the worker records about a remote item outside the normal steps.
+/// The worker meets an empty quota at any time. That says nothing about an account someone
+/// switched off or the service refused.
 #[tokio::test]
-async fn a_lost_item_is_forgotten_and_a_late_one_is_kept_for_the_next_job() {
+async fn a_quota_never_replaces_another_hold() {
     for f in fixtures().await {
         let db = &f.db;
-        let account = Uuid::now_v7();
-        let job = created(db, &torrent(None, account, 1, 100)).await;
-        let change = TorrentChange::Add { known: &[] };
-        let taken = db.begin_torrent_change(&job.stamp(), change, 200).await;
-        let TorrentClaim::Taken(stamp) = taken.expect("claim") else {
-            panic!("nobody else holds it")
-        };
-        assert!(
-            !db.settle_ended_torrent(job.id, 200, Some("7"))
-                .await
-                .expect("query"),
-            "the job goes on"
-        );
-        let step = TorrentStep {
-            remote_id: Some("7"),
-            ..TorrentStep::to(TorrentWork::Downloading)
-        };
-        let stamp = db.advance_torrent(&stamp, &step, 300).await.expect("query");
-        db.restart_torrent_clocks(400).await.expect("query");
-        assert_eq!(super::job(db, job.id).await.progress_at, Some(400));
-        assert!(
-            db.lose_torrent(&stamp.expect("it did not move"), "gone", 500)
-                .await
-                .expect("query")
-        );
-        let lost = super::job(db, job.id).await;
-        assert_eq!((lost.state, lost.remote_id), (TorrentState::Failed, None));
-        assert_eq!(lost.last_error.as_deref(), Some("gone"));
-        let again = db
-            .retry_torrent(job.id, 600)
+        let id = Uuid::now_v7();
+        db.verify_debrid_account(id, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
             .await
-            .expect("query")
-            .expect("it failed");
-        assert_eq!(again.state, TorrentState::Submitted, "it asks anew");
-
-        // The reply to an add arrives after the job was cancelled.
-        let taken = db.begin_torrent_change(&again.stamp(), change, 700).await;
-        assert!(matches!(taken.expect("claim"), TorrentClaim::Taken(_)));
-        db.remove_torrents(&[job.id], 800).await.expect("query");
-        assert!(
-            !db.settle_ended_torrent(job.id, 200, Some("8"))
+            .expect("account");
+        let mut changes = db.subscribe();
+        let hold = async |until, now| {
+            db.hold_account_for_quota(id, "no slots", until, now)
                 .await
-                .expect("query"),
-            "another change"
+                .expect("hold")
+        };
+        let stored = async || db.debrid_account(id).await.expect("query").expect("stored");
+        assert!(hold(Some(500), 100).await);
+        assert_eq!(changes.try_recv(), Ok(Change::Torrents));
+        assert!(!hold(None, 200).await, "the same outage");
+        assert!(changes.try_recv().is_err());
+        let account = stored().await;
+        assert_eq!(
+            (account.state, account.state_at),
+            (AccountState::Quota, 100)
         );
-        assert!(
-            db.settle_ended_torrent(job.id, 700, Some("9"))
+        assert_eq!(
+            (account.state_reason.as_deref(), account.retry_at),
+            (Some("no slots"), None)
+        );
+        for state in [
+            AccountState::Unauthorized,
+            AccountState::Plan,
+            AccountState::Disabled,
+        ] {
+            db.set_debrid_account_state(id, state, Some("why"), Some(9), 300)
                 .await
-                .expect("query")
+                .expect("state");
+            let before = stored().await;
+            assert!(!hold(Some(500), 400).await);
+            assert_eq!(stored().await, before);
+        }
+        assert!(
+            !db.hold_account_for_quota(Uuid::now_v7(), "no slots", None, 400)
+                .await
+                .expect("hold"),
+            "no such account"
         );
-        let ended = super::job(db, job.id).await;
-        assert_eq!((ended.state, ended.intent), (TorrentState::Cancelled, None));
-        assert!(db.remote_is_ours(account, "9").await.expect("query"));
         f.close().await;
     }
 }

@@ -232,7 +232,7 @@ async fn publish_torrent(db: &Db, stamp: &TorrentStamp, folder: Item) -> ItemId 
             info_hash: InfoHash([7; 20]),
             remote_id: "remote".to_owned(),
             remote_file_id: name.to_owned(),
-            proof: "etag".to_owned(),
+            proof: Some("etag".to_owned()),
         });
         items.push(item);
     }
@@ -515,7 +515,7 @@ async fn seed(s: &Sqlite) -> Seeded {
         .expect("legacy candidate");
     }
     let account = uuid::Uuid::now_v7();
-    db.verify_debrid_account(account, "torbox", &"a".repeat(64), 1)
+    db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
         .await
         .expect("account");
     let new = torrent(JobId::new(), uuid::Uuid::now_v7(), account, 100);

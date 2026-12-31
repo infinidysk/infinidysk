@@ -1,21 +1,19 @@
 //! The debrid accounts of this installation while it runs.
 //!
 //! [`Debrid`] is built once, before the queue, the file system and the mount, and gives
-//! each of them the two things they need:
-//!
-//! - [`Debrid::accounts`]: the one [`Accounts`] everything opens files and adds torrents
-//!   through.
-//! - [`Debrid::standing`]: which accounts serve and why the others do not. It is a state,
-//!   not a list of events, so whoever looks late or starts late misses nothing.
+//! them the one [`Accounts`] everything opens files and adds torrents through. An account
+//! says itself whether it serves, [`Accounts::suspensions`] tells when one stops, and the
+//! stored state holds its jobs back.
 //!
 //! An account serves only for the provider user its files belong to. A token is *held*,
 //! and serves nothing, until the service names that user: a save asks before it takes a
 //! new token ([`Debrid::confirm`]), and [`Debrid::run`] asks for every other one in the
 //! background. An account the service refuses is suspended and looked at again every hour.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use infinidysk_db::torrents::{AccountBinding, AccountState, DebridAccount};
@@ -24,7 +22,7 @@ use infinidysk_debrid::{
     Account, AccountConfig, Accounts, Endpoints, Error, Profile, ReadLimits, Service, Suspension,
 };
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{Mutex, Notify, watch};
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{info, warn};
@@ -53,25 +51,27 @@ const UNANSWERED: Duration = Duration::from_mins(30);
 const HELD: Duration = Duration::from_mins(1);
 /// The longest a look or a save waits for a service.
 const ANSWER: Duration = Duration::from_secs(20);
-/// A plan can look fine and still be refused. After such a suspension ended by itself, the
-/// same one is the same outage for this long.
-const STEADY: Duration = Duration::from_hours(1);
-
 const OTHER_USER: &str = "This token belongs to a different account. Add it as a new account.";
 const IN_LIST: &str = "This debrid account is already in the list.";
-
-/// Every account in the settings and, while it serves nothing, why. An account that is
-/// absent has been removed: [`Accounts::get`] does not know it either.
-pub type Standing = BTreeMap<Uuid, Option<Suspension>>;
+const SWITCHED_OFF: &str = "The account is switched off. Switch it on in the settings.";
+const REMOVED: &str = "The account is no longer in the settings. Add the same account again to \
+                       restore its files.";
+const UNCONFIRMED: &str = "Waiting for the service to confirm this account";
+const UNPAID: &str = "The account has no plan that allows access. Renew the plan at the service, \
+                      then reconnect.";
 
 /// See the [module](self).
 pub struct Debrid {
     db: Db,
     accounts: Arc<Accounts>,
-    standing: watch::Sender<Arc<Standing>>,
+    /// The setting an environment variable fixes, when one defines the accounts.
+    locked: Option<String>,
     /// Orders everything that changes an account: a save, the end of a look, a suspension.
     /// Never held while a service is asked.
     entries: Mutex<Vec<Entry>>,
+    /// The last [`Entry::version`]. It never starts over, so a late answer cannot fit an
+    /// account that was removed and added again.
+    versions: AtomicU64,
     /// Looks for accounts that are due sooner than the loop planned.
     wake: Notify,
 }
@@ -80,26 +80,26 @@ pub struct Debrid {
 struct Entry {
     config: AccountConfig,
     name: String,
-    /// Counts changes of the token and the switch. A look that began before one says
-    /// nothing about the account after it.
+    /// Changes with the token and the switch. A look that began before says nothing about
+    /// the account after it.
     version: u64,
     /// Nobody confirmed whose token this is, so the account serves nothing.
     held: bool,
+    /// It serves, but the database did not take that, so its jobs still wait.
+    unstored: bool,
     next_look: Instant,
     /// Looks in a row that got no answer, and why the last one did not.
     unanswered: u32,
     silence: Option<String>,
     /// What the service last said about the user, and when.
     profile: Option<(Profile, i64)>,
+    /// The suspension the service caused, until it ends.
     outage: Option<Outage>,
 }
 
-/// A suspension the service caused.
 struct Outage {
     state: AccountState,
     reason: String,
-    /// When it ended by itself. Kept until that proves true, see [`STEADY`].
-    ended: Option<Instant>,
 }
 
 /// A token of a save and the user the service just named for it.
@@ -134,12 +134,13 @@ pub(crate) enum Look {
 }
 
 impl Entry {
-    fn new(config: AccountConfig, name: String) -> Self {
+    fn new(version: u64, config: AccountConfig, name: String) -> Self {
         Self {
             config,
             name,
-            version: 0,
+            version,
             held: true,
+            unstored: false,
             next_look: Instant::now(),
             unanswered: 0,
             silence: None,
@@ -148,15 +149,11 @@ impl Entry {
         }
     }
 
-    /// The outage that lasts, not one that ended and is only watched.
-    fn lasting(&self) -> Option<&Outage> {
-        self.outage.as_ref().filter(|o| o.ended.is_none())
-    }
-
     /// Starts over after its token or switch changed.
-    fn change(&mut self, held: bool) {
-        self.version += 1;
+    fn change(&mut self, version: u64, held: bool) {
+        self.version = version;
         self.held = held;
+        self.unstored = false;
         self.next_look = Instant::now();
         self.unanswered = 0;
         self.silence = None;
@@ -185,15 +182,19 @@ fn account_config(account: &config::DebridAccount) -> AccountConfig {
 /// What the database knows a provider user by. It is as private as the user id, which it
 /// would not take long to find by trying: keep it out of logs, the API and support packs.
 pub(crate) fn identity(service: Service, user_id: &str) -> String {
+    hex_digest(&format!("{service}:{user_id}"))
+}
+
+/// The hex SHA-256 of `text`.
+fn hex_digest(text: &str) -> String {
     use std::fmt::Write as _;
-    Sha256::digest(format!("{service}:{user_id}")).iter().fold(
-        String::with_capacity(64),
-        |mut hex, byte| {
+    Sha256::digest(text)
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
             // Writing to a String cannot fail.
             let _ = write!(hex, "{byte:02x}");
             hex
-        },
-    )
+        })
 }
 
 /// Asks who the account's token belongs to.
@@ -211,6 +212,13 @@ const fn suspension(state: AccountState) -> Option<Suspension> {
     }
 }
 
+/// Whether the service confirmed this very token for the account before.
+// ponytail: stands in for the digest of the confirmed token, which `debrid_accounts` will
+// store. Until then a token from a variable, which can change unseen, never counts.
+fn was_confirmed(row: &DebridAccount, from_variable: bool) -> bool {
+    row.state != AccountState::Disabled && !from_variable
+}
+
 /// Unix milliseconds of `at`, for people and the database.
 fn unix_ms(at: Instant) -> i64 {
     let ahead = at.saturating_duration_since(Instant::now());
@@ -219,45 +227,49 @@ fn unix_ms(at: Instant) -> i64 {
 
 impl Debrid {
     /// Sets the accounts up as they were left, without asking a service. A stored
-    /// suspension holds from here on. `variables`: environment variables define the
-    /// accounts, so a token may have changed without anyone asking whose it is.
+    /// suspension holds from here on, and a token nobody confirmed is held. `locked` is the
+    /// setting an environment variable fixes, when one defines the accounts.
     pub async fn start(
         db: Db,
         settings: &Settings,
-        variables: bool,
+        locked: Option<String>,
         endpoints: Endpoints,
     ) -> anyhow::Result<Self> {
         let preset = settings.performance.preset;
         let accounts = Arc::new(Accounts::new(read_limits(preset), endpoints)?);
         let rows = db.debrid_accounts().await?;
+        let debrid = Self {
+            db,
+            accounts,
+            locked,
+            entries: Mutex::default(),
+            versions: AtomicU64::new(0),
+            wake: Notify::new(),
+        };
         let mut entries: Vec<Entry> = Vec::new();
         for account in &settings.debrid.accounts {
-            let mut entry = Entry::new(account_config(account), account.name.clone());
+            let config = account_config(account);
+            let mut entry = Entry::new(debrid.version(), config, account.name.clone());
             if let Some(row) = rows.iter().find(|row| row.id == account.id) {
-                // A save that switches an account on asks first, as this start does now.
-                entry.held = variables || row.state == AccountState::Disabled;
+                entry.held = !was_confirmed(row, debrid.locked.is_some());
                 entry.outage = suspension(row.state).map(|_| Outage {
                     state: row.state,
                     reason: row.state_reason.clone().unwrap_or_default(),
-                    ended: None,
                 });
             }
             entries.push(entry);
         }
-        let debrid = Self {
-            db,
-            accounts,
-            standing: watch::Sender::default(),
-            entries: Mutex::default(),
-            wake: Notify::new(),
-        };
         debrid.set_up(&entries, |_| true);
         for row in &rows {
             let entry = entries.iter().find(|e| e.config.id == row.id);
-            debrid.settle_switch(row, entry).await?;
+            debrid.settle_switch(row, entry).await;
         }
         *debrid.entries.lock().await = entries;
         Ok(debrid)
+    }
+
+    fn version(&self) -> u64 {
+        self.versions.fetch_add(1, Ordering::Relaxed)
     }
 
     /// The accounts everything shares. Hold on to them, never to one [`Account`] longer
@@ -266,17 +278,10 @@ impl Debrid {
         &self.accounts
     }
 
-    /// Follows which accounts serve. When an account turns up suspended here, its readers
-    /// have already ended and new ones are refused: drop what is cached of its files. When
-    /// it serves again, the same provider user was confirmed: wake its work.
-    pub fn standing(&self) -> watch::Receiver<Arc<Standing>> {
-        self.standing.subscribe()
-    }
-
     /// Makes [`Accounts`] those of `entries`, with the ones that are `fresh` suspended from
     /// the start unless they may serve.
     fn set_up(&self, entries: &[Entry], fresh: impl Fn(Uuid) -> bool) {
-        let waits = |e: &Entry| fresh(e.config.id) && (e.held || e.lasting().is_some());
+        let waits = |e: &Entry| fresh(e.config.id) && (e.held || e.outage.is_some());
         // An account that starts switched off is suspended before anyone can get it.
         self.accounts.apply(
             entries
@@ -292,62 +297,28 @@ impl Debrid {
                 account.suspend(entry.why_held());
             }
         }
-        let ids: Vec<Uuid> = entries.iter().map(|e| e.config.id).collect();
-        self.publish(&ids);
     }
 
-    fn suspension(&self, id: Uuid) -> Option<Suspension> {
-        self.accounts
-            .get(id)
-            .map_or(Some(Suspension::Removed), |account| account.suspension())
-    }
-
-    /// Tells [`Self::standing`] what changed, without waiting for anything.
-    fn announce(&self) {
-        let ids: Vec<Uuid> = self.standing.borrow().keys().copied().collect();
-        self.publish(&ids);
-    }
-
-    fn publish(&self, ids: &[Uuid]) {
-        self.standing.send_if_modified(|standing| {
-            let now: Standing = ids.iter().map(|&id| (id, self.suspension(id))).collect();
-            if now == **standing {
-                return false;
-            }
-            *standing = Arc::new(now);
-            true
-        });
-    }
-
-    /// Stores that an account is switched off or gone from the settings, so its jobs wait.
-    async fn settle_switch(
-        &self,
-        row: &DebridAccount,
-        entry: Option<&Entry>,
-    ) -> Result<(), infinidysk_db::Error> {
+    /// Stores that an account may not work yet or any more, so its jobs wait: it is switched
+    /// off, gone from the settings, or nobody confirmed its token.
+    async fn settle_switch(&self, row: &DebridAccount, entry: Option<&Entry>) {
         let reason = match entry {
-            None => "The account is no longer in the settings",
-            Some(entry) if !entry.config.enabled => "The account is switched off",
-            Some(_) => return Ok(()),
+            None => REMOVED,
+            Some(entry) if !entry.config.enabled => SWITCHED_OFF,
+            Some(entry) if entry.held && entry.outage.is_none() => UNCONFIRMED,
+            Some(_) => return,
         };
         if row.state != AccountState::Disabled || row.state_reason.as_deref() != Some(reason) {
-            self.db
-                .set_debrid_account_state(
-                    row.id,
-                    AccountState::Disabled,
-                    Some(reason),
-                    None,
-                    now_ms(),
-                )
-                .await?;
+            self.store(row.id, AccountState::Disabled, Some(reason), None)
+                .await;
         }
-        Ok(())
     }
 
     /// Asks the services whose tokens `wanted` brings that `current` does not have, before
     /// any of it is saved. An account whose user was here before gets its earlier id, also
     /// in the clients that name it. Refuses a token of another user than the account's, a
-    /// second account of one user, and a token no service vouched for.
+    /// second account of one user, a token no service vouched for, and any change of
+    /// accounts that a variable defines.
     pub(crate) async fn confirm(
         &self,
         current: &Settings,
@@ -356,6 +327,11 @@ impl Debrid {
         let mut checked = wanted.debrid.clone();
         checked.restore(&current.debrid)?;
         checked.check_values()?;
+        if let Some(path) = &self.locked
+            && checked != current.debrid
+        {
+            return Err(config::Error::Locked(path.clone()).into());
+        }
         let new: Vec<(usize, AccountConfig)> = checked
             .new_tokens(&current.debrid)
             .map(|(i, account)| (i, account_config(account)))
@@ -374,7 +350,10 @@ impl Debrid {
         let mut confirmed: Vec<(usize, Confirmed)> = Vec::new();
         for (i, answer, mut account) in answers {
             let refuse = |why: String| Refusal::Token(i, why);
-            let profile = answer.map_err(|error| refuse(unusable(account.service, &error)))?;
+            let profile = answer.map_err(|error| {
+                let why = unusable(account.service, &error);
+                refuse(format!("{why} The settings were not saved."))
+            })?;
             let user = identity(account.service, &profile.user_id);
             let earlier = rows.iter().find(|row| row.identity == user).map(|r| r.id);
             let own = rows.iter().any(|row| row.id == account.id);
@@ -436,7 +415,7 @@ impl Debrid {
                     }
                     entry
                 }
-                None => Entry::new(config.clone(), account.name.clone()),
+                None => Entry::new(self.version(), config.clone(), account.name.clone()),
             };
             entry.config = config;
             fresh.push(id);
@@ -447,10 +426,10 @@ impl Debrid {
                 Some(proof) => self.bind(&entry, proof.profile).await,
                 None => None,
             };
-            if proved.is_some() && entry.lasting().is_some() {
+            if proved.is_some() && entry.outage.is_some() {
                 works_again(&entry);
             }
-            entry.change(proved.is_none());
+            entry.change(self.version(), proved.is_none());
             if let Some(profile) = proved {
                 entry.next_look = Instant::now() + LOOK;
                 entry.answered(profile, now_ms());
@@ -461,18 +440,17 @@ impl Debrid {
             entries.push(entry);
         }
         self.set_up(&entries, |id| fresh.contains(&id));
-        for id in ready {
-            self.resumed(id).await;
+        for entry in entries.iter_mut() {
+            if ready.contains(&entry.config.id) {
+                self.resumed(entry).await;
+            }
         }
         for id in old.into_keys().chain(fresh) {
             let entry = entries.iter().find(|e| e.config.id == id);
-            let settled = match self.db.debrid_account(id).await {
+            match self.db.debrid_account(id).await {
                 Ok(Some(row)) => self.settle_switch(&row, entry).await,
-                Ok(None) => Ok(()),
-                Err(error) => Err(error),
-            };
-            if let Err(error) = settled {
-                not_stored(&error);
+                Ok(None) => {}
+                Err(error) => not_stored(&error),
             }
         }
         drop(entries);
@@ -486,7 +464,13 @@ impl Debrid {
         let user = identity(config.service, &profile.user_id);
         match self
             .db
-            .verify_debrid_account(config.id, config.service.as_str(), &user, now_ms())
+            .verify_debrid_account(
+                config.id,
+                config.service.as_str(),
+                &user,
+                &hex_digest(&config.token),
+                now_ms(),
+            )
             .await
         {
             Ok(AccountBinding::Bound) => Some(profile),
@@ -498,29 +482,35 @@ impl Debrid {
         }
     }
 
-    /// The state is a copy for the job worker and the next start. The account itself has
-    /// changed already, so a failed write is reported and not repeated.
+    /// The state is a copy for the job worker and the next start; the account itself has
+    /// changed already. Returns whether the database took it.
     async fn store(
         &self,
         id: Uuid,
         state: AccountState,
         reason: Option<&str>,
         retry_at: Option<i64>,
-    ) {
-        if let Err(error) = self
-            .db
+    ) -> bool {
+        self.db
             .set_debrid_account_state(id, state, reason, retry_at, now_ms())
             .await
-        {
-            not_stored(&error);
-        }
+            .inspect_err(not_stored)
+            .is_ok()
     }
 
-    /// Stores that the account serves again and lets its jobs go on at once.
-    async fn resumed(&self, id: Uuid) {
-        self.store(id, AccountState::Ready, None, None).await;
-        if let Err(error) = self.db.wake_account_torrents(id).await {
-            not_stored(&error);
+    /// Stores that the account serves again and lets its jobs go on at once. They wait as
+    /// long as the database does not take that, so it is tried again soon.
+    async fn resumed(&self, entry: &mut Entry) {
+        let id = entry.config.id;
+        entry.unstored = !self.store(id, AccountState::Ready, None, None).await
+            || self
+                .db
+                .wake_account_torrents(id)
+                .await
+                .inspect_err(not_stored)
+                .is_err();
+        if entry.unstored {
+            entry.next_look = Instant::now() + HELD;
         }
     }
 
@@ -530,7 +520,6 @@ impl Debrid {
         let mut suspensions = self.accounts.suspensions();
         let mut looks = JoinSet::new();
         loop {
-            self.announce();
             let (due, next) = self.due().await;
             for id in due {
                 let debrid = Arc::clone(&self);
@@ -560,32 +549,23 @@ impl Debrid {
         let mut next: Option<Instant> = None;
         for entry in entries.iter_mut().filter(|e| e.config.enabled) {
             let id = entry.config.id;
-            let state = match self.suspension(id) {
+            let account = self.accounts.get(id);
+            let state = match account.and_then(|a| a.suspension()) {
                 Some(Suspension::Unauthorized) => Some(AccountState::Unauthorized),
                 Some(Suspension::Plan) => Some(AccountState::Plan),
                 _ => None,
             };
             if let Some(state) = state
-                && entry.lasting().is_none()
+                && entry.outage.is_none()
             {
-                let why = suspension(state).map(|s| sentence(&s.to_string()));
-                self.suspend(entry, state, why.unwrap_or_default()).await;
+                let why = refused(entry.config.service, state);
+                self.suspend(entry, state, why).await;
             }
             let now = Instant::now();
-            if let Some(outage) = &entry.outage
-                && let Some(ended) = outage.ended
-            {
-                if now < ended + STEADY {
-                    next = Some(next.map_or(ended + STEADY, |n| n.min(ended + STEADY)));
-                } else {
-                    entry.outage = None;
-                    works_again(entry);
-                }
-            }
             if entry.next_look <= now {
                 // Moved on before the look, so that a look that is lost is repeated.
                 entry.next_look = now + SUSPENDED;
-                if let Some(outage) = entry.lasting() {
+                if let Some(outage) = &entry.outage {
                     let retry = Some(unix_ms(entry.next_look));
                     self.store(id, outage.state, Some(&outage.reason), retry)
                         .await;
@@ -599,18 +579,19 @@ impl Debrid {
     }
 
     /// Asks whose the account's token is and acts on the answer. `asked`: a person wants
-    /// the account back, so it is tried again whatever the plan looks like.
+    /// the account to go on, so its jobs stop waiting even if it served all along.
     pub(crate) async fn look(&self, id: Uuid, asked: bool) -> Look {
-        let version = {
+        let found = {
             let entries = self.entries.lock().await;
             entries
                 .iter()
                 .find(|e| e.config.id == id && e.config.enabled)
-                .map(|e| e.version)
+                .and_then(|e| Some((e.version, self.accounts.get(id)?)))
         };
-        let (Some(version), Some(account)) = (version, self.accounts.get(id)) else {
+        let Some((version, account)) = found else {
             return Look::Outdated;
         };
+        let before = account.suspension();
         let answer = ask(&account).await;
         let mut entries = self.entries.lock().await;
         let Some(entry) = entries
@@ -619,9 +600,14 @@ impl Debrid {
         else {
             return Look::Outdated;
         };
-        let look = self.settle(entry, &account, answer, asked).await;
+        let after = account.suspension();
+        let look = if answer.is_ok() && after.is_some() && after != before {
+            // The answer is older than what suspended the account.
+            Look::Outdated
+        } else {
+            self.settle(entry, &account, answer, asked).await
+        };
         drop(entries);
-        self.announce();
         self.wake.notify_one();
         look
     }
@@ -639,17 +625,22 @@ impl Debrid {
                 Ok(Some(why)) => {
                     entry.answered(profile, now_ms());
                     entry.held = true;
-                    (AccountState::Unauthorized, why.to_owned())
+                    (AccountState::Unauthorized, why)
                 }
                 Err(error) => {
                     not_stored(&error);
                     return Self::silent(entry, "The database did not answer".to_owned());
                 }
             },
-            Err(error @ Error::Unauthorized) => {
-                (AccountState::Unauthorized, sentence(&error.to_string()))
+            Err(Error::Unauthorized) => {
+                let state = AccountState::Unauthorized;
+                (state, refused(entry.config.service, state))
             }
-            Err(Error::Plan(why)) => (AccountState::Plan, why),
+            Err(Error::Plan(words)) => {
+                let service = entry.config.service.title();
+                let why = format!("{} Solve this at {service}, then reconnect.", ended(&words));
+                (AccountState::Plan, why)
+            }
             Err(Error::Throttled { after }) => {
                 let look = Self::silent(entry, sentence(&Error::Throttled { after }.to_string()));
                 entry.next_look = entry.next_look.max(Instant::now() + after);
@@ -669,21 +660,34 @@ impl Debrid {
         &self,
         entry: &Entry,
         profile: &Profile,
-    ) -> Result<Option<&'static str>, infinidysk_db::Error> {
+    ) -> Result<Option<String>, infinidysk_db::Error> {
         let config = &entry.config;
         let user = identity(config.service, &profile.user_id);
         let binding = self
             .db
-            .verify_debrid_account(config.id, config.service.as_str(), &user, now_ms())
+            .verify_debrid_account(
+                config.id,
+                config.service.as_str(),
+                &user,
+                &hex_digest(&config.token),
+                now_ms(),
+            )
             .await?;
         Ok(match binding {
             AccountBinding::Bound => None,
-            AccountBinding::OtherUser => Some(OTHER_USER),
-            // A save would have given it that id. A variable has to name it.
-            AccountBinding::Known(_) => Some(
-                "infinidysk knows this debrid account under another id. Remove it and add it \
-                 again, or give it its earlier id in the environment variable.",
-            ),
+            AccountBinding::OtherUser => Some(OTHER_USER.to_owned()),
+            // A save gives an account its earlier id. A variable has to name it.
+            AccountBinding::Known(id) => Some(match &self.locked {
+                Some(path) => format!(
+                    "infinidysk knows this debrid account under another id. Add \"id\": \"{id}\" \
+                     to its entry in {}.",
+                    config::variable(path)
+                ),
+                None => format!(
+                    "infinidysk knows this debrid account under the id {id}. Remove it and add it \
+                     again."
+                ),
+            }),
         })
     }
 
@@ -695,18 +699,15 @@ impl Debrid {
         profile: Profile,
         asked: bool,
     ) -> Look {
-        let id = entry.config.id;
-        let was_paid = entry.profile.as_ref().is_some_and(|(p, _)| p.paid);
         let paid = profile.paid;
         entry.answered(profile, now_ms());
-        let outage = entry.lasting().map(|o| (o.state, o.reason.clone()));
-        if let Some((AccountState::Plan, why)) = &outage
-            && !paid
-            && !asked
+        if !paid
+            && let Some(outage) = &entry.outage
+            && outage.state == AccountState::Plan
         {
-            let why = why.clone();
-            self.suspend(entry, AccountState::Plan, why.clone()).await;
-            return Look::Suspended(why);
+            self.suspend(entry, AccountState::Plan, UNPAID.to_owned())
+                .await;
+            return Look::Suspended(UNPAID.to_owned());
         }
         if account.suspension().is_some() {
             account.resume();
@@ -714,24 +715,16 @@ impl Debrid {
                 // Only a change of the settings suspends it for good, and that look is next.
                 return Look::Outdated;
             }
-        } else if !asked {
+        } else if !asked && !entry.unstored {
             // It served all along. Leave a quota the job worker noted alone.
             entry.next_look = Instant::now() + LOOK;
             return Look::Serves;
         }
         entry.next_look = Instant::now() + LOOK;
         entry.held = false;
-        self.announce();
-        self.resumed(id).await;
-        if let Some((state, _)) = outage {
-            // A paid plan was refused before, so it may be again at the next request.
-            let doubtful = state == AccountState::Plan && was_paid && !asked;
-            if doubtful && let Some(outage) = &mut entry.outage {
-                outage.ended = Some(Instant::now());
-            } else {
-                entry.outage = None;
-                works_again(entry);
-            }
+        self.resumed(entry).await;
+        if entry.outage.take().is_some() {
+            works_again(entry);
         }
         Look::Serves
     }
@@ -747,16 +740,12 @@ impl Debrid {
         let retry = Some(unix_ms(entry.next_look));
         self.store(entry.config.id, state, Some(&reason), retry)
             .await;
-        entry.outage = Some(Outage {
-            state,
-            reason,
-            ended: None,
-        });
+        entry.outage = Some(Outage { state, reason });
     }
 
     /// Records a look that settled nothing, with one line until the service answers.
     fn silent(entry: &mut Entry, reason: String) -> Look {
-        let wait = if entry.lasting().is_some() {
+        let wait = if entry.outage.is_some() {
             SUSPENDED
         } else if entry.held {
             HELD.saturating_mul(1 << entry.unanswered.min(5))
@@ -779,7 +768,8 @@ impl Entry {
     /// Why it serves nothing before anyone looked at it.
     fn why_held(&self) -> Suspension {
         // No suspension says "not confirmed yet"; this one is about the token too.
-        self.lasting()
+        self.outage
+            .as_ref()
             .and_then(|o| suspension(o.state))
             .unwrap_or(Suspension::Replaced)
     }
@@ -801,13 +791,32 @@ fn sentence(text: &str) -> String {
     first.chain(chars).collect()
 }
 
-/// Why a token was not taken, for the person who typed it.
+/// A service's own words with exactly one period at their end.
+fn ended(text: &str) -> String {
+    format!("{}.", text.trim_end_matches('.'))
+}
+
+/// Why the service refuses an account, and what to do, when it gave no words of its own.
+fn refused(service: Service, state: AccountState) -> String {
+    let service = service.title();
+    match state {
+        AccountState::Unauthorized => {
+            format!("{service} rejected the account's token. Give the account a new one.")
+        }
+        _ => format!(
+            "{service} does not allow this account access. Check the account and its plan at the \
+             service, then reconnect."
+        ),
+    }
+}
+
+/// Why a token does not work, for the person who typed it.
 fn unusable(service: Service, error: &Error) -> String {
     let service = service.title();
     match error {
         Error::Unauthorized => format!("{service} rejected this token."),
-        Error::Plan(why) => why.clone(),
-        error => format!("{service} did not confirm this token, so it was not saved: {error}."),
+        Error::Plan(words) => ended(words),
+        error => ended(&format!("{service} did not confirm this token: {error}")),
     }
 }
 
