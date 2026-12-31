@@ -108,6 +108,7 @@ impl Rig {
             login: Some(LOGIN),
         };
         let mut known = tests::known(&arr.arr, "key", &[]);
+        known.version = Some("4.0.0".to_owned());
         known.clients = usenet.then_some(sab).into_iter().collect();
         known.torrents = torrents.then_some(login).into_iter().collect();
         self.discovery.lock().insert(arr.arr.id, known);

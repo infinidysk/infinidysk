@@ -73,11 +73,14 @@ pub(super) const fn kind(arr: &Arr) -> Option<&'static str> {
 
 impl Discovery {
     /// Whether Arr `arr` signs in as one of our torrent clients, so a torrent can replace
-    /// what it has.
+    /// what it has. One that got a webhook secret counts as such until its clients were read
+    /// since this app started, and while the test of one with our address fails.
     pub(crate) fn has_torrent_client(&self, arr: Uuid) -> bool {
+        let had = self.hook_secrets.has(arr);
         self.lock()
             .get(&arr)
-            .is_some_and(|k| k.torrents.iter().any(|c| c.login.is_some()))
+            .filter(|k| k.version.is_some())
+            .map_or(had, |k| k.torrents.iter().any(|c| had || c.login.is_some()))
     }
 
     /// Whether files that `arr` replaces are held.

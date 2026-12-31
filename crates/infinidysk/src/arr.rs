@@ -417,6 +417,14 @@ impl Discovery {
         })
     }
 
+    /// Reads what earlier runs learned about the Arrs. Until each was asked again, that says
+    /// which of them can replace a file with a torrent.
+    pub async fn restore(&self) {
+        if let Err(error) = self.hook_secrets.restore(self.queue.db()).await {
+            tracing::warn!(reason = %error, "reading the secrets of the Arr webhooks failed");
+        }
+    }
+
     /// Tells the torrent jobs what each category must contain.
     #[must_use]
     pub fn with_torrents(mut self, torrents: Arc<Torrents>) -> Self {

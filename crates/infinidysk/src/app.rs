@@ -667,6 +667,8 @@ pub(crate) async fn run(
         .context("building the Arr client")?
         .with_torrents(Arc::clone(&torrents)),
     );
+    // Before health and the webhooks: both ask which Arrs can get torrents.
+    discovery.restore().await;
     let qbit = Arc::new(crate::qbit::Qbit::new(
         Arc::clone(&torrents),
         Arc::clone(&queue),
