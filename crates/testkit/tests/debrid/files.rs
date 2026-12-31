@@ -167,6 +167,28 @@ async fn a_cut_body_delivers_exactly_the_bytes_before_the_cut() {
         assert_eq!(host.bytes_sent(&pack, 0) - sent, after);
     }
 
+    // A client that reads late still gets every byte before the cut. The worst place for a
+    // cut is near the end of what waits for the client, so find out how much that is.
+    let late = async |cut: Option<u64>| {
+        if let Some(cut) = cut {
+            host.fault(Target::default(), When::Once, HostFault::Truncate(cut));
+        }
+        let sent = host.bytes_sent(&pack, 0);
+        let mut response = client.http.get(&url).send().await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        let held = host.bytes_sent(&pack, 0) - sent;
+        let mut got = 0;
+        while let (Some(_), Ok(Some(chunk))) = (cut, response.chunk().await) {
+            got += chunk.len() as u64;
+        }
+        (held, got)
+    };
+    let (held, _) = late(None).await;
+    assert!(held < 20 * MB, "the count runs ahead of the client");
+    for cut in [held - 200_000, held + 100_000] {
+        assert_eq!(late(Some(cut)).await.1, cut);
+    }
+
     // The link is dead afterwards, but only when it expired.
     assert_eq!(client.read(&url, 0..5).await.status, 206);
     host.fault(Target::default(), When::Once, HostFault::ExpireAfter(500));
