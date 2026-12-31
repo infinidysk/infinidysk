@@ -629,6 +629,45 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/files/{id}/check-access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Asks the service about one hosted file and reads a little of it: what failed before, or
+         *     its head, middle and end. It takes at most 45 seconds and reads no more than
+         *     `check_access` of `GET /health/hosted` says. What it proves is kept, also when it stops
+         *     early.
+         */
+        post: operations["post_check_access"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/files/{id}/hosted": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What is known about access to one hosted file. Asks no service. */
+        get: operations["get_hosted_file"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/files/{id}/nzb": {
         parameters: {
             query?: never;
@@ -811,6 +850,40 @@ export interface paths {
          *     leaves the state between two pages.
          */
         get: operations["get_action_needed_ids"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/hosted": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The accounts with the state of their files: counts, times and one next action each. */
+        get: operations["get_hosted_health"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/hosted/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Hosted files that are lost, failing, in doubt or that the last check said nothing about. */
+        get: operations["get_hosted_files"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2224,6 +2297,38 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description What one Check access may cost at most. */
+        AccessLimits: {
+            /**
+             * Format: int64
+             * @description Bytes from it, which count as traffic of the account.
+             */
+            bytes: number;
+            /** @description Requests to the service's file host. */
+            reads: number;
+        };
+        /** @description What one check of access did and found. */
+        AccessReport: {
+            /** @description The file as it is known now. */
+            health: components["schemas"]["HostedFileHealth"];
+            /**
+             * Format: int64
+             * @description Bytes that failed before and that no verified read has covered yet.
+             */
+            left_bytes: number;
+            /** @description The result in a sentence. */
+            message: string;
+            /** Format: int64 */
+            read_bytes: number;
+            /** @description Test reads that worked, and their bytes. They count as traffic at the service. */
+            reads: number;
+            result: components["schemas"]["AccessResult"];
+        };
+        /**
+         * @description How a check of access ended.
+         * @enum {string}
+         */
+        AccessResult: "works" | "partial" | "read_failed" | "not_there" | "unknown" | "account_down";
         /**
          * @description What to do with files that need action.
          * @enum {string}
@@ -3460,6 +3565,191 @@ export interface components {
         };
         /** @enum {string} */
         HistoryStatus: "completed" | "failed";
+        /** @description How the files of one account are doing. All times are Unix milliseconds. */
+        HostedAccountHealth: {
+            /** Format: uuid */
+            account: string;
+            action: components["schemas"]["HostedAction"];
+            /** @description Why the last routine check failed, until one works again. */
+            failed?: string | null;
+            files: components["schemas"]["HostedFileCounts"];
+            /**
+             * Format: int64
+             * @description When the account's whole list was last read, and when the reading under way began.
+             */
+            listed_at?: number | null;
+            /** Format: int64 */
+            listing_since?: number | null;
+            /** @description Its name in the settings; empty once it is removed. */
+            name: string;
+            /**
+             * Format: int64
+             * @description Files nobody has looked at for longer than the routine checks plan.
+             */
+            overdue: number;
+            /**
+             * Format: int64
+             * @description When it is tried again.
+             */
+            retry_at?: number | null;
+            /**
+             * @description Whether the account serves its files now. While it does not, none of them can be read
+             *     and `files` says what was known before.
+             */
+            serves: boolean;
+            service: components["schemas"]["DebridService"];
+            /** @description The state of its files in a sentence. */
+            summary: string;
+        };
+        /**
+         * @description The one thing to do next.
+         * @enum {string}
+         */
+        HostedAction: "none" | "wait" | "check_access" | "reconnect" | "enable_account" | "add_account" | "review_in_arr" | "review";
+        /** @description Bytes a player or a check waited for and did not get. */
+        HostedFault: {
+            /**
+             * Format: int64
+             * @description When reads first and last failed, Unix milliseconds.
+             */
+            first_at: number;
+            kind: components["schemas"]["HostedFaultKind"];
+            /** Format: int64 */
+            last_at: number;
+            /** @description Where they are. */
+            left: components["schemas"]["HostedRange"][];
+            /**
+             * Format: int64
+             * @description How many of these bytes no verified read has covered since. Absent when it is not
+             *     known which ones failed.
+             */
+            left_bytes?: number | null;
+            /** @description Why the latest of them failed. */
+            reason: string;
+        };
+        /** @enum {string} */
+        HostedFaultKind: "unavailable" | "changed" | "invalid";
+        /** @description How many files of an account are in each state. */
+        HostedFileCounts: {
+            /** Format: int64 */
+            available: number;
+            /** Format: int64 */
+            missing: number;
+            /** Format: int64 */
+            read_failed: number;
+            /** Format: int64 */
+            returned: number;
+            /** Format: int64 */
+            suspected: number;
+            /** Format: int64 */
+            total: number;
+            /** Format: int64 */
+            unavailable: number;
+            /** Format: int64 */
+            unchecked: number;
+            /** Format: int64 */
+            unknown: number;
+        };
+        /** @description What is known about access to one hosted file. All times are Unix milliseconds. */
+        HostedFileHealth: {
+            /** Format: uuid */
+            account: string;
+            /** @description The account's name in the settings; empty once it is removed. */
+            account_name: string;
+            action: components["schemas"]["HostedAction"];
+            /**
+             * Format: int64
+             * @description When the last lookup of this file ended, whatever it proved.
+             */
+            checked_at?: number | null;
+            fault?: components["schemas"]["HostedFault"] | null;
+            /**
+             * Format: int64
+             * @description When the account's list last named the file, or at Real-Debrid its torrent. That
+             *     proves little there: the list also names torrents whose files are dead.
+             */
+            listed_at?: number | null;
+            /**
+             * Format: int64
+             * @description Since when lookups find it absent.
+             */
+            missed_at?: number | null;
+            /**
+             * Format: int64
+             * @description When the next lookup of its own is due. Absent when none is planned.
+             */
+            next_check_at?: number | null;
+            /**
+             * Format: int64
+             * @description When the publication or a lookup last proved that the service has it, or that it does
+             *     not.
+             */
+            proved_at?: number | null;
+            /**
+             * Format: int64
+             * @description When bytes of it were last read and verified, to the hour.
+             */
+            read_ok_at?: number | null;
+            service?: components["schemas"]["DebridService"] | null;
+            state: components["schemas"]["HostedFileState"];
+            /** @description The state in a sentence, with the reason. */
+            summary: string;
+            /**
+             * Format: int64
+             * @description Since when every lookup says that the service cannot serve it.
+             */
+            unavailable_at?: number | null;
+        };
+        HostedFilePage: {
+            /** @description The worst state first. */
+            files: components["schemas"]["HostedFileRow"][];
+            /**
+             * Format: int64
+             * @description How many there are across all pages.
+             */
+            total: number;
+        };
+        /** @description A hosted file with something to tell. */
+        HostedFileRow: {
+            /**
+             * Format: int64
+             * @description Unix milliseconds.
+             */
+            added: number;
+            category?: string | null;
+            health: components["schemas"]["HostedFileHealth"];
+            /** Format: uuid */
+            item_id: string;
+            name: string;
+            /** @description Whether an Arr has it. */
+            owned: boolean;
+            path: string;
+            /** Format: int64 */
+            size_bytes: number;
+        };
+        /**
+         * @description How a hosted file is doing.
+         * @enum {string}
+         */
+        HostedFileState: "available" | "unchecked" | "unknown" | "unavailable" | "returned" | "read_failed" | "suspected" | "missing" | "account_down";
+        /** @description How the files of the debrid accounts are doing. */
+        HostedHealth: {
+            /** @description Every account of the settings, and those that are gone while files still name them. */
+            accounts: components["schemas"]["HostedAccountHealth"][];
+            check_access: components["schemas"]["AccessLimits"];
+            /**
+             * @description Whether routine health checks are on. Without them only playback and Check access
+             *     find out about a file.
+             */
+            routine: boolean;
+        };
+        /** @description Bytes `start` up to but without `end`. */
+        HostedRange: {
+            /** Format: int64 */
+            end: number;
+            /** Format: int64 */
+            start: number;
+        };
         ImportReport: {
             /** @description What the import carried over and left behind. */
             report?: string | null;
@@ -4166,7 +4456,7 @@ export interface components {
          * @description A maintenance job, in the order the window runs them.
          * @enum {string}
          */
-        MaintenanceJob: "backup-database" | "remove-unlinked" | "remove-unread-downloads" | "remove-dead-links" | "compact-database" | "fetch-recovery-data";
+        MaintenanceJob: "backup-database" | "remove-unlinked" | "remove-unused-torrent-files" | "remove-unread-downloads" | "remove-dead-links" | "compact-database" | "fetch-recovery-data";
         MaintenanceJobView: {
             /** @description Runs in every window; `scheduled` cannot be turned off. */
             always_scheduled: boolean;
@@ -5172,7 +5462,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2caaa-10fc-71a4-91fe-8f9dc26245f0
+             * @default 01a2caf0-832b-73e3-b741-bb4c9df0e372
              */
             id: string;
             /**
@@ -8293,6 +8583,91 @@ export interface operations {
             };
         };
     };
+    post_check_access: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessReport"];
+                };
+            };
+            /** @description The file is not from a debrid account */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description This file or enough others are being checked */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_hosted_file: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedFileHealth"];
+                };
+            };
+            /** @description The file is not from a debrid account */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     get_nzb: {
         parameters: {
             query?: never;
@@ -8782,6 +9157,55 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ActionNeededIds"];
+                };
+            };
+        };
+    };
+    get_hosted_health: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedHealth"];
+                };
+            };
+        };
+    };
+    get_hosted_files: {
+        parameters: {
+            query?: {
+                /** @description Files of this account only. */
+                account?: string;
+                /**
+                 * @description Files in this state only. `available`, `unchecked` and `account_down` list nothing:
+                 *     those files are not in trouble of their own.
+                 */
+                state?: "available" | "unchecked" | "unknown" | "unavailable" | "returned" | "read_failed" | "suspected" | "missing" | "account_down";
+                /** @description Default 50, at most 1000. */
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedFilePage"];
                 };
             };
         };

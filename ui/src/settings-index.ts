@@ -825,6 +825,8 @@ export const rows: Record<RowKey, Row | Slug | RowKey | null> = {
     label: "maintenance.jobs.remove_unlinked.title",
     match: ["maintenance.jobs.remove_unlinked.blurb", "maintenance.jobs.remove_unlinked.why", "maintenance.schedule.toggle"],
   },
+  // Its card is there only once a torrent file is.
+  "remove-unused-torrent-files": "maintenance",
   "remove-unread-downloads": {
     category: "maintenance",
     id: "card-remove-unread-downloads",
