@@ -1294,10 +1294,10 @@ impl Task {
             let Some(chunk) = body.chunk(patience).await? else {
                 break;
             };
+            waited += begun.elapsed();
             if !std::mem::replace(&mut answered, true) {
                 self.note(HostedStep::Answered { request: job.id });
             }
-            waited += begun.elapsed();
             got += chunk.len() as u64;
             {
                 let mut state = self.open.lock();
