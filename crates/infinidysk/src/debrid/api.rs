@@ -109,7 +109,8 @@ pub struct DebridAccountView {
     /// Files this account serves. All of them are unavailable unless it is `ready` or
     /// `quota`.
     files: i64,
-    /// Files that `GET /api/v1/health/hosted/files` lists.
+    /// Files a person can do something about: lost, back again, or a read of them failed.
+    /// `GET /api/v1/health/hosted/files` also lists those that only wait for another check.
     troubled_files: i64,
     /// When the last complete listing of the account's content ended.
     pub(super) listed_at: Option<i64>,

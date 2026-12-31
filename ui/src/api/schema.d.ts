@@ -3352,7 +3352,8 @@ export interface components {
             state: components["schemas"]["DebridState"];
             /**
              * Format: int64
-             * @description Files that `GET /api/v1/health/hosted/files` lists.
+             * @description Files a person can do something about: lost, back again, or a read of them failed.
+             *     `GET /api/v1/health/hosted/files` also lists those that only wait for another check.
              */
             troubled_files: number;
             /**
@@ -5783,7 +5784,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2cbba-2cc4-76b8-986d-1a5f4a0fb037
+             * @default 01a2cbe5-77d6-73c2-b310-d88ad292b123
              */
             id: string;
             /**
