@@ -870,8 +870,10 @@ name = "infinidysk-core"
 version = "0.0.0"
 dependencies = [
  "aes",
+ "percent-encoding",
  "postcard",
  "serde",
+ "sha1",
  "thiserror",
  "tokio",
  "uuid",
@@ -898,6 +900,7 @@ version = "0.0.0"
 dependencies = [
  "arbitrary",
  "infinidysk-archive",
+ "infinidysk-core",
  "infinidysk-nntp",
  "infinidysk-par2",
  "infinidysk-queue",
