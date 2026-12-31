@@ -1270,6 +1270,14 @@ impl Health {
                         job_name: job_name.unwrap_or_else(|| dir_name.to_owned()),
                     });
                 }
+                // The other half: nothing has that id now. It is still a file of this Arr.
+                Ok(None) if recorded_file.is_some() => {
+                    transient = false;
+                    failures.push(format!(
+                        "{}: it lists no file under the id this one had",
+                        instance.name
+                    ));
+                }
                 Ok(None) => {}
                 Err(error) => {
                     transient &= error.is_transient();
