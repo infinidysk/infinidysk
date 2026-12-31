@@ -89,14 +89,15 @@
   --border: oklch(0.91 0.006 260);
   --input: oklch(0.89 0.006 260);
   --ring: oklch(0.5 0.19 248);
-  --sidebar: oklch(0.975 0.003 260);
-  --sidebar-foreground: oklch(0.3 0.02 260);
-  --sidebar-primary: oklch(0.5 0.19 248);
-  --sidebar-primary-foreground: oklch(0.99 0 0);
-  --sidebar-accent: oklch(0.94 0.006 260);
-  --sidebar-accent-foreground: oklch(0.2 0.02 260);
-  --sidebar-border: oklch(0.91 0.006 260);
-  --sidebar-ring: oklch(0.5 0.19 248);
+  /* The shell is navy in the light theme too: the color of the logo's tile (#070e1c), lifted off black. */
+  --sidebar: oklch(0.205 0.036 262);
+  --sidebar-foreground: oklch(0.86 0.014 262);
+  --sidebar-primary: oklch(0.7 0.15 248);
+  --sidebar-primary-foreground: oklch(0.165 0.012 260);
+  --sidebar-accent: oklch(0.285 0.042 262);
+  --sidebar-accent-foreground: oklch(0.97 0.004 260);
+  --sidebar-border: oklch(1 0 0 / 8%);
+  --sidebar-ring: oklch(0.7 0.15 248);
 }
 
 /* Near-black with the logo background's blue tint (#070e1c). */
@@ -125,6 +126,10 @@
   --border: oklch(1 0 0 / 9%);
   --input: oklch(1 0 0 / 13%);
   --ring: oklch(0.64 0.18 248);
+}
+
+/* Only the page's own theme sets these: the shell carries `dark` in the light theme as well (`.shell`). */
+html.dark {
   --sidebar: oklch(0.14 0.012 260);
   --sidebar-foreground: oklch(0.8 0.01 260);
   --sidebar-primary: oklch(0.64 0.18 248);
@@ -133,6 +138,19 @@
   --sidebar-accent-foreground: oklch(0.97 0.004 260);
   --sidebar-border: oklch(1 0 0 / 8%);
   --sidebar-ring: oklch(0.64 0.18 248);
+}
+
+/*
+ * Everything on the navy shell takes the dark theme's tokens, because the shell has the `dark` class in both themes.
+ * The muted text and the blue are lighter there: on navy, the dark theme's own miss 4.5:1 on the active row and in the
+ * account initial. A muted fill is navy too, so an open menu button does not turn gray.
+ */
+html:not(.dark) .shell {
+  color-scheme: dark;
+  --muted: var(--sidebar-accent);
+  --muted-foreground: oklch(0.76 0.02 262);
+  --primary: oklch(0.7 0.15 248);
+  --ring: oklch(0.7 0.15 248);
 }
 
 @layer base {
@@ -157,5 +175,101 @@
   button:not(:disabled),
   [role="button"]:not(:disabled) {
     cursor: pointer;
+  }
+}
+
+/*
+ * Windows contrast themes replace every background and drop every shadow. A state that is only a fill, and an edge or a
+ * focus ring that is a shadow, would disappear. Controls take the user's system colors here. Colors that identify data
+ * stay: a `Swatch` and the parts of a `Meter` do so below, a plot with `forced-color-adjust-none` on its container.
+ */
+@media (forced-colors: active) {
+  [data-slot="switch"] {
+    border-color: ButtonText;
+  }
+  [data-slot="switch-thumb"] {
+    forced-color-adjust: none;
+    background: ButtonText;
+  }
+  [data-slot="switch"][data-state="checked"] {
+    forced-color-adjust: none;
+    background: Highlight;
+    border-color: Highlight;
+  }
+  [data-slot="switch"][data-state="checked"] > [data-slot="switch-thumb"] {
+    background: HighlightText;
+  }
+  [data-slot="slider-track"],
+  [data-slot="progress"],
+  [data-slot="meter"] {
+    outline: 1px solid ButtonText;
+    outline-offset: -1px;
+  }
+  [data-slot="slider-range"],
+  [data-slot="progress-fill"],
+  [data-slot="progress-segment"] {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
+  /* An unknown amount. A tint would look like an empty bar, most of all when the segment does not travel. */
+  [data-slot="progress-unknown"] {
+    forced-color-adjust: none;
+    background: repeating-linear-gradient(135deg, Highlight 0 2px, Canvas 2px 6px);
+  }
+  /* The label beside it names the state. */
+  [data-slot="status-dot"] {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+  /* The edges keep shades apart that are close to the background. */
+  [data-slot="swatch"],
+  [data-slot="meter-part"] {
+    forced-color-adjust: none;
+  }
+  [data-slot="swatch"] {
+    outline: 1px solid CanvasText;
+  }
+  [data-slot="meter-part"]:not(:last-child) {
+    border-inline-end: 1px solid CanvasText;
+  }
+  /* An icon takes the color of the text it stands with. Its own was chosen for another background. */
+  svg[stroke="currentColor"] {
+    color: inherit;
+  }
+  /* A transparent border shows here. A button that looks like a link has no box, but the underline of a link. */
+  [data-slot="button"][data-variant="link"] {
+    border-color: Canvas;
+    text-decoration: underline;
+  }
+  /* What is chosen: a segment, a page in a navigation, an option card. With the focus its outline moves outside. An item
+     of an open list fills the row, so there it always stays inside. */
+  :is(
+    [data-slot="toggle-group-item"][data-state="on"],
+    nav [aria-current="page"],
+    [role="radio"][data-state="checked"]:not([data-slot="toggle-group-item"])
+  ):not(:focus-visible),
+  [data-slot="command-item"][data-selected="true"],
+  [data-slot="select-item"][data-highlighted],
+  [role^="menuitem"][data-highlighted] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  /* The other items: `outline-hidden` is a transparent outline, and that shows here. */
+  [data-slot="select-item"]:not([data-highlighted]),
+  [role^="menuitem"]:not([data-highlighted]) {
+    outline: none;
+  }
+  [data-slot="dialog-content"],
+  [data-slot="alert-dialog-content"],
+  [data-slot="sheet-content"],
+  [data-slot="dropdown-menu-content"],
+  [data-slot="select-content"],
+  [data-slot="tooltip-content"] {
+    outline: 1px solid CanvasText;
+  }
+  /* The offset stays the control's own, because one that fills a clipped box has its outline inside. `main` only receives
+     the focus, it is no control. */
+  :focus-visible:not(main) {
+    outline: 2px solid Highlight !important;
   }
 }

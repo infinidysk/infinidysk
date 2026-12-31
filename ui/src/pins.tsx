@@ -5,10 +5,10 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api, body, type Schemas } from "./api/client";
+import { DurationSelect } from "./duration-select";
+import { FieldContext } from "@/lib/field";
 import { bytes, fixed, stamp } from "./format";
 import type { MessageKey } from "./i18n";
 import { Failure, Loading, PAGE, Pager, Panel, ReadFailure, Status, pageWithin } from "./ui";
@@ -35,8 +35,8 @@ const DAY = 86400;
 export function FilePin({ id }: { id: string }) {
   const { t } = useTranslation();
   const client = useQueryClient();
-  const [period, setPeriod] = useState("forever");
-  const [custom, setCustom] = useState("7");
+  /** `null`: until unpinned. */
+  const [days, setDays] = useState<number | null>(null);
   const query = useQuery({
     queryKey: ["pins", "file", id],
     queryFn: () => body(api.GET("/api/v1/files/{id}/pin", { params: { path: { id } } })),
@@ -53,9 +53,7 @@ export function FilePin({ id }: { id: string }) {
     ),
   });
   const value = query.data;
-  const days = Number(period === "custom" ? custom : period);
-  const forever = period === "forever";
-  const valid = forever || (Number.isSafeInteger(days) && days > 0 && days <= 36500);
+  const valid = days === null || (Number.isSafeInteger(days) && days > 0 && days <= 36500);
   const manual = value?.sources.some((s) => s.name === "manual");
   const busy = change.isPending;
   return (
@@ -97,31 +95,25 @@ export function FilePin({ id }: { id: string }) {
             <div className="grid gap-1.5">
               {/* The days field sits between the duration and the button, so Tab reaches the value before the action. */}
               <div className="flex flex-wrap items-center gap-2">
-                <Select disabled={busy} value={period} onValueChange={(p) => { change.reset(); setPeriod(p); }}>
-                  <SelectTrigger aria-label={t("pins.duration")}><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="forever">{t("pins.forever")}</SelectItem>
-                    <SelectItem value="1">{t("pins.days", { count: 1 })}</SelectItem>
-                    <SelectItem value="7">{t("pins.days", { count: 7 })}</SelectItem>
-                    <SelectItem value="30">{t("pins.days", { count: 30 })}</SelectItem>
-                    <SelectItem value="custom">{t("pins.custom")}</SelectItem>
-                  </SelectContent>
-                </Select>
-                {period === "custom" && (
-                  <span className="flex items-center gap-2">
-                    <Input id={`pin-days-${id}`} type="number" className="w-24" min={1} max={36500} value={custom} disabled={busy}
-                      aria-label={t("pins.custom_days")}
-                      aria-invalid={valid ? undefined : true}
-                      aria-describedby={valid ? undefined : `pin-days-${id}-error`}
-                      onChange={(e) => { change.reset(); setCustom(e.target.value); }} />
-                    <span aria-hidden>{t("pins.unit")}</span>
-                  </span>
-                )}
-                <Button size="sm" variant="outline" disabled={!valid || busy} onClick={() => change.mutate({ source: "manual", seconds: forever ? undefined : days * DAY })}>
+                <FieldContext value={valid ? {} : { "aria-invalid": true, "aria-describedby": `pin-days-${id}-error` }}>
+                  <DurationSelect
+                    label={t("pins.duration")}
+                    value={days}
+                    choices={[1, 7, 30]}
+                    special={{ value: null, label: t("pins.forever") }}
+                    max={36500}
+                    disabled={busy}
+                    onChange={(next) => {
+                      change.reset();
+                      setDays(next);
+                    }}
+                  />
+                </FieldContext>
+                <Button size="sm" variant="outline" disabled={!valid || busy} onClick={() => change.mutate({ source: "manual", seconds: days === null ? undefined : days * DAY })}>
                   <Pin />{value.sources.length ? t("pins.keep") : t("pins.pin")}
                 </Button>
               </div>
-              {period === "custom" && !valid && (
+              {!valid && (
                 <p id={`pin-days-${id}-error`} className="text-destructive text-xs">{t("pins.invalid")}</p>
               )}
             </div>

@@ -79,6 +79,21 @@ test("an account is tested, added, renamed and removed, and its token never come
   expect((await savedSettings(page)).debrid.accounts).toEqual([]);
 });
 
+test("the first steps know a debrid account, and speak of torrents when there is no Usenet", async ({ signedIn: page }) => {
+  await page.goto(MAIN.overview.path);
+  const steps = page.getByRole("region", { name: msg("get_started.title") });
+  const debrid = steps.locator(`a[href="${DEBRID.path}"]`);
+  await expect(debrid).toBeVisible();
+  await expect(steps.getByText(msg("get_started.client.why"))).toBeVisible();
+  await store(page, { debrid: { accounts: [account(1, "torbox", "Example account")] } });
+  await page.reload();
+  await expect(steps.getByText("Example account")).toBeVisible();
+  await expect(steps.getByText(msg("get_started.done", { done: 1, total: 4 }))).toBeVisible();
+  await expect(debrid).toHaveCount(0);
+  await expect(steps.getByText(msg("get_started.client.why_torrents"))).toBeVisible();
+  await expect(steps.getByRole("link", { name: msg("get_started.import.action") })).toHaveAttribute("href", "/queue/torrents");
+});
+
 test("a rejected token asks for a new one, and Reconnect brings a plan back", async ({ signedIn: page, simulator }) => {
   await store(page, { debrid: { accounts: [account(1, "torbox", "TorBox")] } });
   await page.goto(DEBRID.path);

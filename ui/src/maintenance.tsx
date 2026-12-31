@@ -6,6 +6,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { api, body, type Schemas } from "./api/client";
 import { recoveryEstimate, recoverySummary } from "./recovery";
+import { DurationSelect } from "./duration-select";
 import { ago, bytes, duration, num, pct, seconds, stamp, wallClock } from "./format";
 import type { MessageKey } from "./i18n";
 import { JobProgress } from "./progress";
@@ -562,8 +563,10 @@ function UnreadScope({
         hint={t("maintenance.unread.days_hint")}
         error={invalid("maintenance.unread_days")}
       >
-        <NumberInput
+        <DurationSelect
           id="unread-days"
+          choices={[7, 30, 90, 365]}
+          fallback={30}
           min={7}
           max={65535}
           disabled={locked("maintenance.unread_days")}

@@ -61,7 +61,7 @@ test("a result opens its page and its closed group, and marks the control", asyn
   await find(page, "retention");
   await results(page).filter({ hasText: msg("settings.imports.history") }).click();
   await expect(page).toHaveURL("/settings/imports#queue-history");
-  await expectLanded(page.getByRole("spinbutton", { name: msg("settings.imports.history"), exact: true }));
+  await expectLanded(page.getByRole("combobox", { name: msg("settings.imports.history"), exact: true }));
   await expect(page.getByText(msg("settings.save.unsaved"))).toBeHidden();
 
   // On the page that is open already, a switch, which a browser does not mark after a click.
@@ -322,7 +322,7 @@ test.describe("on a wide page", () => {
           const controls = main.querySelectorAll<HTMLElement>('input:not([type="file"], [aria-hidden="true"]), textarea, [role="switch"], [role="slider"], [role="checkbox"], [role="radio"], section [role="combobox"], [role="group"]');
           return [...controls]
             .filter((control) => {
-              const own = control.id.replace(/^job-/, "card-").replace(/-instead$/, "");
+              const own = control.id.replace(/^job-/, "card-").replace(/-custom$/, "");
               if (own && !/^(radix-)?_r_/.test(own)) return !known.includes(own);
               for (let up: HTMLElement | null = control; up; up = up.parentElement) if (known.includes(up.id)) return false;
               return true;
@@ -482,7 +482,7 @@ test.describe("on a wide page", () => {
     await expect(label).not.toHaveAttribute("tabindex");
 
     await choose(msg("settings.imports.history"));
-    await expectLanded(page.getByRole("checkbox", { name: msg("settings.imports.history_never") }));
+    await expectLanded(page.getByRole("combobox", { name: msg("settings.imports.history"), exact: true }));
 
     await choose(msg("settings.par2_bucket.endpoint"));
     await expect(page).toHaveURL("/settings/experiments#experiment-par2-bucket");

@@ -55,7 +55,6 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -77,7 +76,6 @@ import {
   Loading,
   Locked,
   NotRefreshed,
-  NumberInput,
   OptionCards,
   PageHeader,
   ReadFailure,
@@ -89,6 +87,7 @@ import {
   Toggle,
   useDiscardGuard,
 } from "../ui";
+import { DurationSelect } from "../duration-select";
 import { ArrInstances } from "./arr";
 import { useDebridOnly } from "../debrid-accounts";
 import { DebridAccounts } from "./debrid";
@@ -849,8 +848,6 @@ export function Settings() {
   const bucketTest = useRef<HTMLButtonElement>(null);
   const saveButton = useRef<HTMLButtonElement>(null);
   const [shortenHistory, setShortenHistory] = useState(false);
-  // Keep the typed period while "Never expire" temporarily replaces it in the draft.
-  const previousHistoryDays = useRef<number | null>(null);
   const [bucketOff, setBucketOff] = useState(false);
   const bucketView = slug === "health" && settings.data ? bucketVisibility(settings.data) : "hidden";
   const bucketEstimate = useBucketEstimate(bucketView === "settings");
@@ -928,7 +925,6 @@ export function Settings() {
     setDraft((d) => (d ? { ...d, [key]: { ...d[key], ...value } } : d));
   const discard = () => {
     setDraft(view.settings);
-    previousHistoryDays.current = null;
     setDiscards((n) => n + 1);
     inFlight.current = [];
     setRefused(null);
@@ -939,11 +935,6 @@ export function Settings() {
   const saved = view.settings;
   const defaults = view.advanced_defaults;
   const historyDays = draft.queue.history_retention_days;
-  const setNeverExpire = (never: boolean) => {
-    const days = previousHistoryDays.current ?? saved.queue.history_retention_days ?? defaults.history_retention_days;
-    previousHistoryDays.current = never && Number.isFinite(historyDays) ? historyDays : null;
-    patch("queue", { history_retention_days: never ? null : days });
-  };
   const secrets = { revision: view.revision, cleared, saving };
   const ssoSaved = saved.auth.oidc.issuer !== "";
   const proven = auth.data?.method === "sso" && auth.data.sso_current;
@@ -980,7 +971,6 @@ export function Settings() {
         // masked) and keeps the edits made since.
         base.current = { ...from, settings: draft };
         inFlight.current = [];
-        if (latest.current === draft) previousHistoryDays.current = null;
         setRefused(null);
         // The save moved the revision, so an earlier test no longer counts.
         bucketCheck.reset();
@@ -1452,42 +1442,33 @@ export function Settings() {
                         </>
                       }
                     >
-                      <div className="flex flex-wrap items-center gap-4">
-                        <NumberInput
-                          id="queue-history"
-                          className="w-24"
-                          min={1}
-                          max={3650}
-                          disabled={locked("queue.history_retention_days") || historyDays == null}
-                          value={historyDays ?? NaN}
-                          onChange={(history_retention_days) => patch("queue", { history_retention_days })}
-                        />
-                        <Label>
-                          <Checkbox
-                            // Takes a link to the days, which are off while this is on (`focusSetting`).
-                            id="queue-history-instead"
-                            checked={historyDays == null}
-                            disabled={locked("queue.history_retention_days")}
-                            onCheckedChange={(never) => setNeverExpire(never === true)}
-                          />
-                          {t("settings.imports.history_never")}
-                        </Label>
-                      </div>
+                      <DurationSelect
+                        id="queue-history"
+                        value={historyDays}
+                        choices={[30, 90, 365]}
+                        special={{ value: null, label: t("settings.imports.history_never") }}
+                        fallback={defaults.history_retention_days}
+                        max={3650}
+                        disabled={locked("queue.history_retention_days")}
+                        onChange={(history_retention_days) => patch("queue", { history_retention_days })}
+                      />
                     </Field>
                     <Field
                       id="queue-retention"
                       layout="row"
                       label={label(t("settings.imports.retention"), "queue.nzb_retention_days")}
                       aside={<InfoTip label={t("settings.imports.retention_about")}>{t("settings.imports.nzb_reuse")}</InfoTip>}
-                      hint={t("settings.imports.nzb_lifetime")}
+                      hint={t("settings.imports.nzb_counted")}
                     >
-                      <NumberInput
+                      <DurationSelect
                         id="queue-retention"
-                        className="w-28"
+                        value={draft.queue.nzb_retention_days}
+                        choices={[7, 30, 90]}
+                        special={{ value: 0, label: t("settings.imports.retention_none") }}
+                        fallback={defaults.nzb_retention_days}
                         min={0}
                         max={3650}
                         disabled={locked("queue.nzb_retention_days")}
-                        value={draft.queue.nzb_retention_days}
                         onChange={(nzb_retention_days) => patch("queue", { nzb_retention_days })}
                       />
                     </Field>
