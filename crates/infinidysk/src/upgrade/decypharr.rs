@@ -18,7 +18,7 @@ fn settings(install: &Install, notes: &mut Vec<String>) -> Settings {
     let config = install.config();
     let mut settings = Settings::default();
     settings.health.unowned_action = UnownedAction::ActionNeeded;
-    if !install.survey.is_mixed_library() && !config.mount_dir().is_empty() {
+    if !install.survey.needs_source_mount() && !config.mount_dir().is_empty() {
         config
             .mount_dir()
             .trim_end_matches('/')
@@ -54,7 +54,35 @@ fn settings(install: &Install, notes: &mut Vec<String>) -> Settings {
         }
     }
     settings.arr_instances = super::arr_instances(config.infer_arrs().0, notes);
+    debrid_settings(install, &mut settings, notes);
     settings
+}
+
+/// The debrid accounts, under the ids that imported files name, and a login for each Arr
+/// that used the old qBittorrent interface. No login may download before someone decides
+/// it, so moving starts nothing at a service.
+fn debrid_settings(install: &Install, _settings: &mut Settings, notes: &mut Vec<String>) {
+    let debrid = &install.survey.debrid;
+    let left = install
+        .config()
+        .debrids
+        .len()
+        .saturating_sub(install.debrid_accounts().len());
+    if left > 0 {
+        notes.push(format!(
+            "{left} debrid accounts were not carried over: their service is not supported, they have no token in config.json, or they repeat another account"
+        ));
+    }
+    let proxied = |d: &infinidysk_import::decypharr::Debrid| !d.proxy.trim().is_empty();
+    if install.config().debrids.iter().any(proxied) {
+        notes.push("Proxies of debrid accounts are not carried over".to_owned());
+    }
+    if debrid.importable().files > 0 {
+        notes.push(format!(
+            "{} files at debrid services are unchecked until infinidysk has looked at the accounts. Nothing was added, selected or deleted there",
+            debrid.importable().files
+        ));
+    }
 }
 
 // Pick a mount that remains safe when the runtime override is removed. The last
@@ -124,7 +152,7 @@ pub(super) async fn import(
     );
     let mut notes = Vec::new();
     let mut saved = settings(&install, &mut notes);
-    if survey.is_mixed_library() {
+    if survey.needs_source_mount() {
         let mount = mixed_mount(old, default_cache_dir, &saved.mount.dir).await?;
         if mount != saved.mount.dir {
             notes.push(format!(
@@ -138,7 +166,7 @@ pub(super) async fn import(
     saved.validate_in(default_cache_dir)?;
     let overrides = config::parse_overrides(vars.iter().cloned())?;
     let effective = config::check_saved_with(&saved, &overrides, default_cache_dir)?;
-    if survey.is_mixed_library() {
+    if survey.needs_source_mount() {
         config::check_mixed_mount(old, &effective.mount.dir).await?;
     } else if old.is_empty() {
         notes.push("Missing Decypharr mount path. Old nzbs links cannot be identified and symlink rollback is unavailable.".into());
@@ -213,7 +241,7 @@ pub(super) async fn import(
             })?,
         ));
     }
-    if survey.is_mixed_library() {
+    if survey.needs_source_mount() {
         set.push((config::DECYPHARR_MIXED_MOUNT, serde_json::to_string(old)?));
     }
     if db.has_legacy_paths().await? {

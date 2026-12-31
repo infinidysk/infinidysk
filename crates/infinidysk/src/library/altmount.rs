@@ -133,10 +133,12 @@ impl AltmountMatcher {
             if vpath.is_empty() || vpath.starts_with(".ids/") || vpath == ".ids" {
                 return None;
             }
-            // /nzbs is native on the new mount. Only old Decypharr symlinks
-            // get this alias, never VFS lookups or unrelated debrid targets.
+            // Every folder at the top of Decypharr's mount (`nzbs`, `torrents`, one for each
+            // account and filter) showed an entry by the same names as `__all__`. Only old
+            // symlinks get this alias, never VFS lookups: /nzbs is native on the new mount.
             if self.decypharr_mount.as_ref() == Some(mount)
-                && let Some(rest) = vpath.strip_prefix("nzbs/")
+                && let Some((group, rest)) = vpath.split_once('/')
+                && !matches!(group, "content" | "completed-symlinks")
                 && let Some(&item) = self.legacy_paths.get(&format!("__all__/{rest}"))
             {
                 return Some(item);
@@ -1962,7 +1964,17 @@ pub async fn rollback_imported(
                 report.skipped_unmapped += 1;
                 continue;
             };
-            let Some(vpath) = pick_virtual_path(vpaths, &path) else {
+            // Decypharr can show one file in several folders, and each path leads to it.
+            let picked = if decypharr {
+                vpaths
+                    .iter()
+                    .find(|p| p.starts_with("__all__/"))
+                    .or(vpaths.first())
+            } else {
+                None
+            };
+            let picked = picked.map(String::as_str);
+            let Some(vpath) = picked.or_else(|| pick_virtual_path(vpaths, &path)) else {
                 report.skipped_ambiguous += 1;
                 warn!(
                     path = %path.display(),
@@ -1972,6 +1984,10 @@ pub async fn rollback_imported(
                 continue;
             };
             match pointer {
+                // The old mount hid this file behind another one; only signed links reach it.
+                Pointer::Link(_) if decypharr && !vpath.starts_with("__all__/") => {
+                    report.skipped_unmapped += 1;
+                }
                 Pointer::Link(old_text) => {
                     needs_old_mount = true;
                     let Some(old_mount) = &old_mount_dir else {
@@ -2907,6 +2923,103 @@ mod tests {
         assert!(!h.db.has_legacy_paths().await.unwrap());
         assert!(!h.vfs.legacy_paths_enabled());
         saver.finish(std::time::Duration::from_secs(5)).await;
+    }
+
+    /// One file of an account, as the Decypharr importer writes it, under two old names.
+    async fn add_hosted(h: &Harness) -> Item {
+        let content = h.db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let folder = Item::child(&content, "500", ItemKind::Directory).unwrap();
+        let mut item = Item::child(&folder, "5.mkv", ItemKind::TorrentFile).unwrap();
+        item.size = Some(5);
+        let job = infinidysk_db::ImportedTorrent {
+            id: infinidysk_core::JobId::new(),
+            info_hash: infinidysk_core::InfoHash([5; 20]),
+            account: uuid::Uuid::from_u128(1),
+            remote_id: "5".into(),
+            category: "tv".into(),
+            name: "500".into(),
+            created_at: 1,
+            finished_at: 1,
+            source: Vec::new(),
+            manifest: Vec::new(),
+            folder,
+            files: vec![infinidysk_db::ImportedTorrentFile {
+                item: item.clone(),
+                path: "5.mkv".into(),
+                remote_file_id: "0".into(),
+                legacy_paths: vec!["__all__/500/5.mkv".into(), "__all__/500.old/5.mkv".into()],
+            }],
+        };
+        h.db.import_torrents(&[job], now_ms()).await.unwrap();
+        item
+    }
+
+    #[tokio::test]
+    async fn decypharr_links_to_debrid_files_rewrite_from_every_folder_and_roll_back() {
+        let h = Harness::new("", Some(Arc::new(AtomicU64::new(0))), None).await;
+        let item = add_hosted(&h).await;
+        let state = serde_json::to_string(&AltmountPaths {
+            mount_dir: h.old_mount_dir.display().to_string(),
+            ..AltmountPaths::default()
+        })
+        .unwrap();
+        h.db.write_config(&[(DECYPHARR_PATHS_KEY, &state)], &[])
+            .await
+            .unwrap();
+        let node = h.vfs.lookup("/__all__/500/5.mkv").await.unwrap();
+        assert!(
+            node.is_some(),
+            "an old path works before any link is rewritten"
+        );
+        let old = |path: &str| h.old_mount_dir.join(path);
+        let links = [
+            ("1.mkv", old("__all__/500/5.mkv")),
+            ("2.mkv", old("torrents/500/5.mkv")),
+            ("3.mkv", old("torbox-main/500.old/5.mkv")),
+            ("4.mkv", PathBuf::from("../altmount-mnt/torrents/500/5.mkv")),
+        ];
+        for (name, target) in &links {
+            symlink(target, h.lib_dir.join(name)).unwrap();
+        }
+        // Not a folder of the old mount, and not a file of the import.
+        let others = [
+            ("5.mkv", old("content/500/5.mkv")),
+            ("6.mkv", old("torrents/500/6.mkv")),
+        ];
+        for (name, target) in &others {
+            symlink(target, h.lib_dir.join(name)).unwrap();
+        }
+        let settings = h.config.read().await.settings().clone();
+        let resolver = PointerResolver::load(&h.db, &settings).await.unwrap();
+        let library = Library::load(Parts {
+            path_source: PathSource::Decypharr,
+            ..h.library.parts
+        })
+        .await;
+        library.sweep_altmount(&CancellationToken::new()).await;
+        let native = PathBuf::from(h.vfs.id_link(item.id));
+        for (name, _) in &links {
+            let link = h.lib_dir.join(name);
+            assert_eq!(fs::read_link(&link).unwrap(), native, "{name}");
+            assert_eq!(resolver.pointed(&link).unwrap(), Some(item.id), "{name}");
+        }
+        for (name, target) in &others {
+            assert_eq!(fs::read_link(h.lib_dir.join(name)).unwrap(), *target);
+        }
+        let opts = RollbackOptions {
+            source: PathSource::Decypharr,
+            ..RollbackOptions::default()
+        };
+        let report = rollback_imported(&h.db, &settings, &opts).await.unwrap();
+        assert_eq!((report.symlinks_restored, report.skipped_ambiguous), (4, 0));
+        for (name, _) in &links {
+            let restored = fs::read_link(h.lib_dir.join(name)).unwrap();
+            assert!(
+                restored == old("__all__/500/5.mkv") || restored == old("__all__/500.old/5.mkv"),
+                "{name}: {}",
+                restored.display()
+            );
+        }
     }
 
     #[tokio::test]
