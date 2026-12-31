@@ -24,6 +24,9 @@ pub struct Magnet {
     /// The display name, which nothing vouches for.
     pub name: Option<String>,
     pub trackers: Vec<String>,
+    /// Trackers were named, but none of them is safe to forward. The torrent may need
+    /// them, so a service that downloads it without them may never finish.
+    pub lost_trackers: bool,
 }
 
 /// Leaves out the name and trackers, which must not reach a log.
@@ -70,10 +73,13 @@ impl Magnet {
                 _ => {}
             }
         }
+        let hash = hash.ok_or(if v2 { Error::V2Only } else { Error::NoHash })?;
+        let (trackers, lost_trackers) = public_trackers(trackers.iter().map(|url| url.as_bytes()));
         Ok(Self {
-            hash: hash.ok_or(if v2 { Error::V2Only } else { Error::NoHash })?,
+            hash,
             name,
-            trackers: public_trackers(trackers.iter().map(AsRef::as_ref)),
+            trackers,
+            lost_trackers,
         })
     }
 
@@ -88,7 +94,7 @@ impl Magnet {
         if let Some(name) = self.name.as_deref().and_then(plain_name) {
             add("&dn=", &name);
         }
-        for tracker in public_trackers(self.trackers.iter().map(String::as_str)) {
+        for tracker in public_trackers(self.trackers.iter().map(String::as_bytes)).0 {
             add("&tr=", &tracker);
         }
         uri
@@ -122,29 +128,37 @@ pub(super) fn plain_name(name: &str) -> Option<String> {
     plain.then(|| name.to_owned())
 }
 
-/// The trackers of `urls` we forward, each once.
-pub(super) fn public_trackers<'a>(urls: impl Iterator<Item = &'a str>) -> Vec<String> {
+/// The trackers of `urls` we forward, each once, and whether every one was lost.
+pub(super) fn public_trackers<'a>(urls: impl Iterator<Item = &'a [u8]>) -> (Vec<String>, bool) {
     let mut kept = Vec::new();
-    for tracker in urls.filter_map(public_tracker) {
+    let mut lost = false;
+    for url in urls.filter(|url| !url.trim_ascii().is_empty()) {
+        match std::str::from_utf8(url).ok().and_then(public_tracker) {
+            None => lost = true,
+            Some(tracker) if kept.contains(&tracker) => {}
+            Some(tracker) => kept.push(tracker),
+        }
         if kept.len() == MAX_TRACKERS {
             break;
         }
-        if !kept.contains(&tracker) {
-            kept.push(tracker);
-        }
     }
-    kept
+    lost &= kept.is_empty();
+    (kept, lost)
 }
 
 /// The tracker as we forward it, or `None` if any part of it could be a passkey. What is
 /// left is a known scheme, a host, a port and `/announce`, so no user info, query,
-/// fragment, escape or other path can pass.
+/// fragment, escape or other path can pass. A UDP tracker often has no path, as the
+/// protocol does not use it.
 fn public_tracker(url: &str) -> Option<String> {
     let (scheme, rest) = url.trim().split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    let authority = rest.strip_suffix("/announce")?.to_ascii_lowercase();
-    let plain = matches!(scheme.as_str(), "udp" | "http" | "https") && is_public_host(&authority);
-    plain.then(|| format!("{scheme}://{authority}/announce"))
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (scheme, authority) = (scheme.to_ascii_lowercase(), authority.to_ascii_lowercase());
+    let plain = match (scheme.as_str(), path) {
+        ("udp" | "http" | "https", "/announce") | ("udp", "" | "/") => true,
+        _ => false,
+    };
+    (plain && is_public_host(&authority)).then(|| format!("{scheme}://{authority}{path}"))
 }
 
 /// Whether `authority` is a plain host with an optional port.
@@ -260,6 +274,8 @@ mod tests {
                 "udp://[2001:db8::1]:80/announce",
             ),
             (" udp://t.example/announce ", "udp://t.example/announce"),
+            ("udp://t.example:6969", "udp://t.example:6969"),
+            ("UDP://T.example:6969/", "udp://t.example:6969/"),
         ] {
             assert_eq!(public_tracker(url).as_deref(), Some(kept), "{url}");
         }
@@ -268,7 +284,13 @@ mod tests {
             "t.example/announce",
             "ftp://t.example/announce",
             "wss://t.example/announce",
-            "udp://t.example",
+            "udp://",
+            "udp://t.example/KEY",
+            "udp://t.example//",
+            "udp://t.example?KEY",
+            "udp://KEY@t.example",
+            "http://t.example",
+            "http://t.example/",
             "http://t.example/KEY/announce",
             "http://t.example/announce/KEY",
             "http://t.example/announce.php",
@@ -338,11 +360,34 @@ mod tests {
     }
 
     #[test]
+    fn it_shows_when_every_tracker_was_lost() {
+        for (query, lost) in [
+            ("", false),
+            ("&tr=&tr.1=%20", false),
+            ("&tr=http://t.example/KEY/announce", true),
+            ("&tr=%FF", true),
+            (
+                "&tr=http://t.example/KEY/announce&tr=udp://t.example:1",
+                false,
+            ),
+            (
+                "&tr=udp://t.example:1&tr=http://t.example/KEY/announce",
+                false,
+            ),
+        ] {
+            let magnet = parse(&format!("xt=V1{query}")).unwrap();
+            assert_eq!(magnet.lost_trackers, lost, "{query}");
+            assert_eq!(magnet.trackers.len(), query.matches("udp").count());
+        }
+    }
+
+    #[test]
     fn a_link_put_together_by_hand_is_filtered_too() {
         let magnet = Magnet {
             hash: HEX.parse().unwrap(),
             name: Some("a&tr=http://t.example/KEY".into()),
             trackers: vec!["http://t.example/announce?KEY".into(), "x&KEY=1".into()],
+            lost_trackers: false,
         };
         assert_eq!(magnet.to_uri(), format!("magnet:?xt=urn:btih:{HEX}"));
         assert!(!format!("{magnet:?}").contains("KEY"));
@@ -380,6 +425,7 @@ mod tests {
             trackers: (0..=MAX_TRACKERS)
                 .map(|i| format!("https://{label}.{label}.{label}.t{i}.example:65535/announce"))
                 .collect(),
+            lost_trackers: false,
         };
         let read = Magnet::parse(&magnet.to_uri()).unwrap();
         assert_eq!(read.name, magnet.name);

@@ -22,6 +22,8 @@ pub struct Metainfo {
     pub name: String,
     /// Without padding files. See [`ManifestFile::index`].
     pub files: Vec<ManifestFile>,
+    /// See [`Magnet::lost_trackers`].
+    pub lost_trackers: bool,
     /// The encoded `info` dictionary exactly as received. Its SHA-1 is `hash`.
     info: Vec<u8>,
     /// The encoded `piece layers` of a hybrid torrent, if they fit its file tree.
@@ -63,17 +65,17 @@ impl Metainfo {
         let tiers = tiers.and_then(Raw::list).into_iter().flatten();
         let tiers = tiers.filter_map(Raw::list).flatten();
         let trackers = announce.into_iter().chain(tiers);
+        let (trackers, lost_trackers) = public_trackers(trackers.filter_map(Raw::bytes));
         Ok(Self {
             hash: InfoHash(Sha1::digest(encoded).into()),
             name,
             files,
+            lost_trackers,
             info: encoded.to_vec(),
             piece_layers: layers
                 .filter(|&layers| info.fits(layers).unwrap_or_default())
                 .map(|layers| layers.encoded().to_vec()),
-            trackers: public_trackers(
-                trackers.filter_map(|url| std::str::from_utf8(url.bytes()?).ok()),
-            ),
+            trackers,
         })
     }
 
@@ -91,6 +93,7 @@ impl Metainfo {
             hash: self.hash,
             name: plain_name(&self.name),
             trackers: self.trackers.clone(),
+            lost_trackers: self.lost_trackers,
         }
     }
 
@@ -716,7 +719,13 @@ mod tests {
         assert!(!parsed.magnet().to_uri().contains(SECRET));
         assert!(!format!("{parsed:?}").contains("example"));
 
-        let bare = Metainfo::parse(&dict([("info", original.clone())])).unwrap();
-        assert_eq!(bare.sanitized(), dict([("info", original)]));
+        let bare = dict([("info", original.clone())]);
+        for (announce, lost) in [("http://t.example/KEY/announce", true), ("", false)] {
+            let input = dict([("announce", secret(announce)), ("info", original.clone())]);
+            let parsed = Metainfo::parse(&input).unwrap();
+            assert_eq!(parsed.lost_trackers, lost, "{announce}");
+            assert_eq!(parsed.magnet().lost_trackers, lost, "{announce}");
+            assert_eq!(parsed.sanitized(), bare);
+        }
     }
 }
