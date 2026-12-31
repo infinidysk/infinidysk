@@ -102,6 +102,10 @@ pub(super) enum AddedBy {
 
 /// One torrent job. `GET /api/v1/files/{id}` tells about the files it published.
 #[derive(Debug, Serialize, ToSchema)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one job"
+)]
 pub(super) struct TorrentJobView {
     id: Uuid,
     name: String,
