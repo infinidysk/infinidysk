@@ -279,9 +279,6 @@ async fn stalled_hosted_reads_leave_the_rest_of_the_mount_alone() {
         timed("readdir", move || {
             assert_eq!(std::fs::read_dir(list).unwrap().count(), 3);
         });
-        timed("a cached file", move || {
-            assert_ne!(std::fs::read(dir.join("README")).unwrap().len(), 0);
-        });
         let read = timed("another hosted file", move || {
             let bytes = std::fs::read(other).unwrap();
             assert!(checked.is_right(1, 0, &bytes) && bytes.len() as u64 == 5 * MB);

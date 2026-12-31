@@ -593,6 +593,12 @@ impl Sessions {
         !self.lock().open.is_empty()
     }
 
+    /// Whether a Usenet file is open. For work that only competes for provider connections,
+    /// which a hosted file does not use.
+    pub fn has_open_usenet(&self) -> bool {
+        self.lock().open.iter().any(|s| s.hosted.is_none())
+    }
+
     /// Time until Health can try a destructive action. Explicit requests skip
     /// startup grace. Open handles and positive reads still protect the file.
     pub fn repair_delay(&self, item: ItemId, manual: bool) -> Option<Duration> {
@@ -895,7 +901,14 @@ impl AsyncRead for Handle {
 #[allow(clippy::significant_drop_tightening)] // False positive: `this` borrows, it drops nothing.
 impl AsyncSeek for Handle {
     fn start_seek(self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
-        Pin::new(&mut self.get_mut().reader).start_seek(position)
+        let this = self.get_mut();
+        // The caller gave up a read that still waited.
+        if this.waiting.take().is_some()
+            && let Some(guard) = &this.session
+        {
+            guard.session.waiting_since.store(0, Ordering::Relaxed);
+        }
+        Pin::new(&mut this.reader).start_seek(position)
     }
 
     fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
