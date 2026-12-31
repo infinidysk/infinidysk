@@ -9,7 +9,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use infinidysk_db::now_ms;
 use infinidysk_db::torrents::{AccountState, DebridAccount};
-use infinidysk_debrid::{Profile, Suspension};
+use infinidysk_debrid::{Account, Profile, Suspension};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -159,7 +159,7 @@ impl Debrid {
             r.state == AccountState::Quota && r.retry_at.is_none_or(|at| at > now_ms())
         });
         let state = if entry.config.enabled {
-            match account.as_ref().and_then(|a| a.suspension()) {
+            match account.as_ref().and_then(Account::suspension) {
                 None if quota.is_some() => DebridState::Quota,
                 None => DebridState::Ready,
                 Some(Suspension::Unauthorized) => DebridState::Unauthorized,
@@ -192,7 +192,7 @@ impl Debrid {
             DebridState::Disabled => Some(AccountState::Disabled),
             DebridState::Checking | DebridState::Removed => None,
         };
-        let usage = account.map(|a| a.usage()).unwrap_or_default();
+        let usage = account.map_or_default(|a| a.usage());
         DebridAccountView {
             id: entry.config.id,
             name: entry.name.clone(),

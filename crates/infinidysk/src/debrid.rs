@@ -292,7 +292,8 @@ impl Debrid {
                 account.suspend(entry.why_held());
             }
         }
-        self.publish(entries.iter().map(|e| e.config.id).collect());
+        let ids: Vec<Uuid> = entries.iter().map(|e| e.config.id).collect();
+        self.publish(&ids);
     }
 
     fn suspension(&self, id: Uuid) -> Option<Suspension> {
@@ -303,11 +304,11 @@ impl Debrid {
 
     /// Tells [`Self::standing`] what changed, without waiting for anything.
     fn announce(&self) {
-        let ids = self.standing.borrow().keys().copied().collect();
-        self.publish(ids);
+        let ids: Vec<Uuid> = self.standing.borrow().keys().copied().collect();
+        self.publish(&ids);
     }
 
-    fn publish(&self, ids: Vec<Uuid>) {
+    fn publish(&self, ids: &[Uuid]) {
         self.standing.send_if_modified(|standing| {
             let now: Standing = ids.iter().map(|&id| (id, self.suspension(id))).collect();
             if now == **standing {
@@ -446,6 +447,9 @@ impl Debrid {
                 Some(proof) => self.bind(&entry, proof.profile).await,
                 None => None,
             };
+            if proved.is_some() && entry.lasting().is_some() {
+                works_again(&entry);
+            }
             entry.change(proved.is_none());
             if let Some(profile) = proved {
                 entry.next_look = Instant::now() + LOOK;
@@ -458,7 +462,7 @@ impl Debrid {
         }
         self.set_up(&entries, |id| fresh.contains(&id));
         for id in ready {
-            self.store(id, AccountState::Ready, None, None).await;
+            self.resumed(id).await;
         }
         for id in old.into_keys().chain(fresh) {
             let entry = entries.iter().find(|e| e.config.id == id);
@@ -508,6 +512,14 @@ impl Debrid {
             .set_debrid_account_state(id, state, reason, retry_at, now_ms())
             .await
         {
+            not_stored(&error);
+        }
+    }
+
+    /// Stores that the account serves again and lets its jobs go on at once.
+    async fn resumed(&self, id: Uuid) {
+        self.store(id, AccountState::Ready, None, None).await;
+        if let Err(error) = self.db.wake_account_torrents(id).await {
             not_stored(&error);
         }
     }
@@ -600,12 +612,7 @@ impl Debrid {
         let (Some(version), Some(account)) = (version, self.accounts.get(id)) else {
             return Look::Outdated;
         };
-        // A routine look waits for everything else the account does.
-        let answer = if asked {
-            ask(&account).await
-        } else {
-            ask(&account.for_health()).await
-        };
+        let answer = ask(&account).await;
         let mut entries = self.entries.lock().await;
         let Some(entry) = entries
             .iter_mut()
@@ -673,10 +680,10 @@ impl Debrid {
         Ok(match binding {
             AccountBinding::Bound => None,
             AccountBinding::OtherUser => Some(OTHER_USER),
-            // Only variables can name an account a save would have given its earlier id.
+            // A save would have given it that id. A variable has to name it.
             AccountBinding::Known(_) => Some(
-                "infinidysk knows this debrid account under another id. Remove it from the \
-                 variables, add it in the settings, or give it the id it had before.",
+                "infinidysk knows this debrid account under another id. Remove it and add it \
+                 again, or give it its earlier id in the environment variable.",
             ),
         })
     }
@@ -710,11 +717,8 @@ impl Debrid {
             // It served all along. Leave a quota the job worker noted alone.
             return Look::Serves;
         }
-        self.store(id, AccountState::Ready, None, None).await;
         self.announce();
-        if let Err(error) = self.db.wake_account_torrents(id).await {
-            not_stored(&error);
-        }
+        self.resumed(id).await;
         if let Some((state, _)) = outage {
             // A paid plan was refused before, so it may be again at the next request.
             let doubtful = state == AccountState::Plan && was_paid && !asked;
@@ -789,10 +793,8 @@ fn not_stored(error: &infinidysk_db::Error) {
 /// An error's text as a sentence of its own.
 fn sentence(text: &str) -> String {
     let mut chars = text.chars();
-    chars
-        .next()
-        .map(|first| first.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
+    let first = chars.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(chars).collect()
 }
 
 /// Why a token was not taken, for the person who typed it.

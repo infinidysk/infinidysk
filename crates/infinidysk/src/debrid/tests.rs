@@ -3,6 +3,8 @@
 use std::io::Write;
 use std::sync::{Mutex as StdMutex, PoisonError};
 
+use infinidysk_core::JobId;
+use infinidysk_db::torrents::{NewTorrentJob, TorrentOrigin, TorrentSubmission};
 use infinidysk_debrid::{FileRef, Lookup, RangeReader, ReadMode, RemoteState};
 use infinidysk_testkit::debrid::{ApiFault, Call, FakeDebrid, Options, Pack, Stage, When};
 use tokio::io::AsyncReadExt as _;
@@ -269,7 +271,7 @@ async fn a_dead_service_delays_nothing_and_is_reported_once() {
     assert_eq!(running.account(MAIN).suspension(), None);
     running
         .save(&mut settings, |s| {
-            s.performance.preset = Preset::MaxPlayback
+            s.performance.preset = Preset::MaxPlayback;
         })
         .await
         .unwrap();
@@ -354,6 +356,71 @@ async fn a_revoked_token_suspends_until_the_same_user_answers() {
     assert_eq!(rig.log.count(&rig.token()), 0);
 }
 
+/// Submits a job to the account and lets it wait for a day.
+async fn waiting_job(db: &Db) -> JobId {
+    let new = NewTorrentJob {
+        id: JobId::new(),
+        created_at: 1,
+        origin: TorrentOrigin::Manual,
+        client: None,
+        arr_instance: None,
+        info_hash: "0123456789abcdef0123456789abcdef01234567".parse().unwrap(),
+        account: MAIN,
+        downloads: false,
+        category: "tv",
+        name: "placeholder-pack",
+        selection: None,
+        total_bytes: 0,
+        source: b"placeholder",
+        change: None,
+    };
+    let TorrentSubmission::Created(job) = db.submit_torrent(&new).await.unwrap() else {
+        panic!("the job is new");
+    };
+    delay(db, job.id).await;
+    job.id
+}
+
+async fn delay(db: &Db, id: JobId) {
+    let stamp = db.torrent_job(id).await.unwrap().unwrap().stamp();
+    let until = now_ms() + 86_400_000;
+    assert!(db.delay_torrent(&stamp, until, "waits", 2).await.unwrap());
+}
+
+async fn is_due(db: &Db, id: JobId) -> bool {
+    let due = db.due_torrents(now_ms(), 10).await.unwrap();
+    due.iter().any(|job| job.id == id)
+}
+
+#[tokio::test]
+async fn jobs_go_on_once_a_new_token_or_a_reconnect_brings_the_account_back() {
+    let rig = Rig::new().await;
+    let (running, mut settings) = with_account(&rig).await;
+    let job = waiting_job(&rig.db).await;
+    assert_eq!(running.debrid.look(MAIN, false).await, Look::Serves);
+    assert!(!is_due(&rig.db, job).await, "a routine look wakes nothing");
+    assert_eq!(running.debrid.look(MAIN, true).await, Look::Serves);
+    assert!(is_due(&rig.db, job).await);
+
+    delay(&rig.db, job).await;
+    rig.torbox.log_in("placeholder-new", 1);
+    assert!(matches!(
+        running.debrid.look(MAIN, false).await,
+        Look::Suspended(_)
+    ));
+    assert!(!is_due(&rig.db, job).await);
+    running
+        .save(&mut settings, |s| {
+            s.debrid.accounts[0].token = Secret("placeholder-new".to_owned());
+        })
+        .await
+        .unwrap();
+    assert_eq!(running.account(MAIN).suspension(), None);
+    assert!(is_due(&rig.db, job).await);
+    assert_eq!(rig.log.count("a debrid account is suspended"), 1);
+    assert_eq!(rig.log.count("the debrid account works again"), 1);
+}
+
 #[tokio::test]
 async fn an_ended_plan_suspends_until_it_is_renewed_or_someone_asks() {
     let rig = Rig::new().await;
@@ -383,7 +450,7 @@ async fn an_ended_plan_suspends_until_it_is_renewed_or_someone_asks() {
         running
             .viewed(MAIN, |v| v.state == DebridState::Plan && v.reason.is_some())
             .await;
-        skip(SUSPENDED - Duration::from_mins(1)).await;
+        skip(Duration::from_mins(59)).await;
         assert_eq!(running.debrid.look(MAIN, false).await, Look::Serves);
     }
     assert_eq!(

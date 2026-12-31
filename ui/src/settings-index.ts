@@ -754,6 +754,10 @@ export const rows: Record<RowKey, Row | Slug | RowKey | null> = {
   },
   "auth.session_key": null,
 
+  // Debrid accounts and torrent clients have no page yet.
+  "debrid.accounts": null,
+  "torrents.clients": null,
+
   // Network
   "network.public_url": {
     category: "network",

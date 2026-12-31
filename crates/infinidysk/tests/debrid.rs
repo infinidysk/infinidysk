@@ -1,0 +1,608 @@
+//! Debrid accounts and torrent clients: how the settings keep them, and a running server
+//! that uses the simulated services.
+#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
+
+use std::io::Read as _;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use infinidysk::app::{Boot, Exit, serve};
+use infinidysk::config::{
+    ConfigStore, DebridAccount, DebridService, Error, MASK, Secret, Settings, TorrentClient,
+};
+use infinidysk_db::Db;
+use infinidysk_testkit::debrid::{ApiFault, Call, FakeDebrid, When};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+fn account(id: u128, service: DebridService) -> DebridAccount {
+    DebridAccount {
+        id: Uuid::from_u128(id),
+        name: format!("account {id}"),
+        service,
+        token: Secret(format!("placeholder-token-{id}")),
+        enabled: true,
+    }
+}
+
+fn client(id: u128, account: Option<u128>) -> TorrentClient {
+    TorrentClient {
+        id: Uuid::from_u128(id),
+        name: format!("client {id}"),
+        username: format!("user {id}"),
+        password: Secret(format!("placeholder-password-{id}")),
+        account: account.map(Uuid::from_u128),
+        downloads: account.map(|_| true),
+    }
+}
+
+/// Two accounts, and a client for each.
+fn two() -> Settings {
+    let mut settings = Settings::default();
+    settings.debrid.accounts = vec![
+        account(1, DebridService::TorBox),
+        account(2, DebridService::RealDebrid),
+    ];
+    settings.torrents.clients = vec![client(11, Some(1)), client(12, Some(2))];
+    settings
+}
+
+async fn store() -> ConfigStore {
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    ConfigStore::load(db, []).await.unwrap()
+}
+
+#[test]
+fn each_bad_field_is_named_by_its_path() {
+    type Change = fn(&mut Settings);
+    let long = |n: usize| "x".repeat(n);
+    let bad: [(&str, Change); 22] = [
+        ("debrid.accounts.1.id", |s| {
+            s.debrid.accounts[1].id = s.debrid.accounts[0].id;
+        }),
+        ("debrid.accounts.0.id", |s| {
+            s.debrid.accounts[0].id = Uuid::nil();
+        }),
+        ("debrid.accounts.0.name", |s| {
+            s.debrid.accounts[0].name = "  ".into();
+        }),
+        ("debrid.accounts.0.name", |s| {
+            s.debrid.accounts[0].name = "a\nb".into();
+        }),
+        ("debrid.accounts.1.name", |s| {
+            s.debrid.accounts[1].name = "x".repeat(101);
+        }),
+        ("debrid.accounts.1.token", |s| {
+            s.debrid.accounts[1].token = Secret::default();
+        }),
+        ("debrid.accounts.1.token", |s| {
+            s.debrid.accounts[1].token = Secret(MASK.into());
+        }),
+        ("debrid.accounts.1.token", |s| {
+            s.debrid.accounts[1].token = Secret("two words".into());
+        }),
+        ("debrid.accounts.1.token", |s| {
+            s.debrid.accounts[1].token = Secret("x".repeat(1001));
+        }),
+        ("debrid.accounts", |s| {
+            s.debrid.accounts = (1..=17)
+                .map(|i| account(i, DebridService::TorBox))
+                .collect();
+        }),
+        ("torrents.clients", |s| {
+            s.torrents.clients = (1..=65).map(|i| client(i, None)).collect();
+        }),
+        ("torrents.clients.1.id", |s| {
+            s.torrents.clients[1].id = s.torrents.clients[0].id;
+        }),
+        ("torrents.clients.0.id", |s| {
+            s.torrents.clients[0].id = Uuid::nil();
+        }),
+        ("torrents.clients.0.name", |s| {
+            s.torrents.clients[0].name = String::new();
+        }),
+        ("torrents.clients.0.username", |s| {
+            s.torrents.clients[0].username = " ".into();
+        }),
+        ("torrents.clients.1.username", |s| {
+            s.torrents.clients[1].username = "USER 11".into();
+        }),
+        ("torrents.clients.1.username", |s| {
+            s.torrents.clients[1].username = "x".repeat(101);
+        }),
+        ("torrents.clients.1.password", |s| {
+            s.torrents.clients[1].password = Secret::default();
+        }),
+        ("torrents.clients.1.password", |s| {
+            s.torrents.clients[1].password = Secret(MASK.into());
+        }),
+        ("torrents.clients.1.password", |s| {
+            s.torrents.clients[1].password = Secret("x".repeat(101));
+        }),
+        ("torrents.clients.1.account", |s| {
+            s.torrents.clients[1].account = Some(Uuid::from_u128(3));
+        }),
+        ("torrents.clients.0.account", |s| s.debrid.accounts.clear()),
+    ];
+    assert!(two().validate().is_ok());
+    for (path, change) in bad {
+        let mut settings = two();
+        change(&mut settings);
+        let error = settings.validate().unwrap_err();
+        assert_eq!(error.path(), Some(path), "{error}");
+        assert!(!error.to_string().contains("placeholder"), "{error}");
+    }
+    let mut settings = two();
+    settings.debrid.accounts[0].name = long(100);
+    settings.debrid.accounts[0].token = Secret(format!(" {}\n", long(1000)));
+    settings.torrents.clients[0].username = " padded ".into();
+    settings.validate().unwrap();
+    assert_eq!(settings.debrid.accounts[0].token, Secret(long(1000)));
+    assert_eq!(settings.torrents.clients[0].username, "padded");
+}
+
+#[tokio::test]
+async fn secrets_survive_a_masked_save_and_stay_with_their_service() {
+    let mut store = store().await;
+    store.save(two()).await.unwrap();
+    let shown = format!("{:?}", store.settings());
+    assert!(!shown.contains("placeholder"), "{shown}");
+    let mut masked = store.settings().masked();
+    let json = serde_json::to_string(&masked).unwrap();
+    assert!(!json.contains("placeholder"), "{json}");
+
+    masked.debrid.accounts.swap(0, 1);
+    masked.torrents.clients[0].name = "renamed".into();
+    store.save(masked.clone()).await.unwrap();
+    let saved = store.settings();
+    assert_eq!(saved.debrid.accounts[0].token.0, "placeholder-token-2");
+    assert_eq!(saved.torrents.clients[0].name, "renamed");
+    assert_eq!(
+        saved.torrents.clients[0].password.0,
+        "placeholder-password-11"
+    );
+
+    // A saved token never goes to the other service.
+    masked.debrid.accounts[0].service = DebridService::TorBox;
+    let error = store.save(masked).await.unwrap_err();
+    assert_eq!(error.path(), Some("debrid.accounts.0.service"));
+}
+
+#[tokio::test]
+async fn a_client_follows_its_account_and_chooses_again() {
+    let mut store = store().await;
+    let mut settings = two();
+    settings.torrents.clients.push(TorrentClient {
+        password: Secret::default(),
+        downloads: Some(true),
+        ..client(13, None)
+    });
+    store.save(settings).await.unwrap();
+    let clients = |store: &ConfigStore| store.settings().torrents.clients.clone();
+    let saved = clients(&store);
+    assert_eq!(saved[0].downloads, Some(true));
+    assert_eq!(
+        saved[2].downloads, None,
+        "there is no account to choose for"
+    );
+    assert_eq!(saved[2].password.0.len(), 32);
+
+    // To another account: the choice was about the first one.
+    let mut next = store.settings().masked();
+    next.torrents.clients[0].account = Some(Uuid::from_u128(2));
+    // A first account may come with its choice.
+    next.torrents.clients[2].account = Some(Uuid::from_u128(1));
+    next.torrents.clients[2].downloads = Some(false);
+    store.save(next).await.unwrap();
+    let saved = clients(&store);
+    assert_eq!(saved[0].account, Some(Uuid::from_u128(2)));
+    assert_eq!(saved[0].downloads, None);
+    assert_eq!(saved[1].downloads, Some(true));
+    assert_eq!(saved[2].downloads, Some(false));
+
+    // An account that goes takes nothing else with it.
+    let mut next = store.settings().masked();
+    next.debrid.accounts.remove(1);
+    store.save(next).await.unwrap();
+    let saved = clients(&store);
+    assert_eq!((saved[0].account, saved[1].account), (None, None));
+    assert_eq!(saved[1].downloads, None);
+    assert_eq!(saved[2].account, Some(Uuid::from_u128(1)));
+
+    let mut next = store.settings().masked();
+    next.torrents.clients[0].account = Some(Uuid::from_u128(2));
+    let error = store.save(next).await.unwrap_err();
+    assert_eq!(error.path(), Some("torrents.clients.0.account"));
+}
+
+#[tokio::test]
+async fn variables_lock_the_lists_and_keep_their_ids() {
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    // Settings of an older version know neither list and gain nothing by loading.
+    let mut store = ConfigStore::load(db.clone(), []).await.unwrap();
+    assert_eq!(store.settings(), &Settings::default());
+    store.save(two()).await.unwrap();
+
+    let accounts = json!([{"name": "main", "service": "torbox", "token": "placeholder-env"}]);
+    let load = async |name: &str, value: Value| {
+        ConfigStore::load(db.clone(), [(name.to_owned(), value.to_string())]).await
+    };
+    let list = load("INFINIDYSK__DEBRID__ACCOUNTS", accounts.clone())
+        .await
+        .unwrap();
+    let object = load("INFINIDYSK__DEBRID", json!({"accounts": accounts}))
+        .await
+        .unwrap();
+    let id = list.settings().debrid.accounts[0].id;
+    assert_eq!(object.settings().debrid.accounts[0].id, id);
+    // Pinned: files name this id across releases.
+    assert_eq!(
+        id,
+        Uuid::new_v5(
+            &uuid::uuid!("13428296-ca9c-44e3-8440-2056062debab"),
+            b"debrid.accounts/name/main",
+        )
+    );
+    // The saved clients lose the accounts the variable hides, but startup goes on.
+    let clients = &list.settings().torrents.clients;
+    assert!(
+        clients
+            .iter()
+            .all(|c| c.account.is_none() && c.downloads.is_none())
+    );
+
+    let mut store = list;
+    assert_eq!(store.locked().collect::<Vec<_>>(), ["debrid.accounts"]);
+    let mut next = store.settings().masked();
+    next.debrid.accounts[0].enabled = false;
+    assert!(matches!(store.save(next).await, Err(Error::Locked(p)) if p == "debrid.accounts"));
+    let mut next = store.settings().masked();
+    next.queue.concurrency = 3;
+    store.save(next).await.unwrap();
+
+    let clients = json!([{"name": "tv", "username": "tv", "password": "placeholder-env"}]);
+    let first = load("INFINIDYSK__TORRENTS__CLIENTS", clients.clone())
+        .await
+        .unwrap();
+    let second = load("INFINIDYSK__TORRENTS__CLIENTS", clients)
+        .await
+        .unwrap();
+    assert_eq!(
+        first.settings().torrents.clients,
+        second.settings().torrents.clients
+    );
+    // A password that changed at every start would lock the app out.
+    let error = load(
+        "INFINIDYSK__TORRENTS__CLIENTS",
+        json!([{"name": "tv", "username": "tv"}]),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(error.path(), Some("torrents.clients.0.password"));
+}
+
+/// A server beside both simulated services.
+struct Server {
+    addr: SocketAddr,
+    cancel: CancellationToken,
+    task: JoinHandle<anyhow::Result<Exit>>,
+    http: reqwest::Client,
+}
+
+fn home() -> PathBuf {
+    let home = std::env::temp_dir().join(format!("infinidysk-debrid-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&home).unwrap();
+    home
+}
+
+impl Server {
+    async fn start(home: &std::path::Path, torbox: &str, real_debrid: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let boot = Boot {
+            listen: addr,
+            database_url: format!("sqlite:{}", home.join("infinidysk.sqlite").display()),
+            database_source: infinidysk::database::Source::Env,
+            uid: 0,
+            gid: 0,
+            trace_minutes: 0,
+            metrics_path: home.join("metrics.sqlite"),
+            log_dir: home.join("logs"),
+            home: home.join("config"),
+            config_dir: home.join("config"),
+            ffprobe: "ffprobe".to_owned(),
+            api_docs: false,
+        };
+        let vars = [
+            ("INFINIDYSK__AUTH__API_KEY", "adminkey".to_owned()),
+            ("INFINIDYSK__MOUNT__FUSE", "false".to_owned()),
+            (
+                infinidysk::debrid::SIMULATOR,
+                format!("torbox={torbox},real_debrid={real_debrid}"),
+            ),
+        ]
+        .map(|(name, value)| (name.to_owned(), value));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move { serve(listener, &boot, vars, cancel).await }
+        });
+        Self {
+            addr,
+            cancel,
+            task,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    async fn send(&self, method: &str, path: &str, body: Value) -> reqwest::Response {
+        let url = format!("http://{}/api/v1/{path}", self.addr);
+        self.http
+            .request(method.parse().unwrap(), url)
+            .header("X-Api-Key", "adminkey")
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// The status and the answer.
+    async fn call(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let response = self.send(method, path, body).await;
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap())
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let (status, body) = self.call("GET", path, Value::Null).await;
+        assert_eq!(status, 200, "{body}");
+        body
+    }
+
+    async fn patch(&self, changes: Value) -> (u16, Value) {
+        let revision = self.get("settings").await["revision"].clone();
+        let body = json!({ "revision": revision, "changes": changes });
+        self.call("PATCH", "settings", body).await
+    }
+
+    async fn accounts(&self) -> Value {
+        self.get("debrid/accounts").await
+    }
+
+    async fn stop(self) {
+        self.cancel.cancel();
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_account_is_added_tested_reconnected_and_removed_over_the_api() {
+    let (torbox, real_debrid) = (
+        FakeDebrid::torbox().await.unwrap(),
+        FakeDebrid::real_debrid().await.unwrap(),
+    );
+    let home = home();
+    let server = Server::start(&home, &torbox.url(), &real_debrid.url()).await;
+    assert_eq!(server.accounts().await, json!([]));
+
+    let test = |body: Value| server.call("POST", "debrid/test", body);
+    let (_, good) = test(json!({"service": "torbox", "token": torbox.token()})).await;
+    assert_eq!(good["error"], Value::Null);
+    assert_eq!(
+        (&good["plan"]["name"], &good["known"]),
+        (&json!("Essential"), &json!(false))
+    );
+    let (_, wrong) = test(json!({"service": "torbox", "token": "placeholder-wrong"})).await;
+    assert_eq!(wrong["error"], "TorBox rejected this token.");
+
+    let (first, second, tv) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let main = json!({"id": first, "name": "main", "service": "torbox", "token": torbox.token()});
+    let (status, saved) = server
+        .patch(json!({
+            "debrid": {"accounts": [main]},
+            "torrents": {"clients": [
+                {"id": tv, "name": "tv", "username": "tv-login", "account": first}
+            ]},
+        }))
+        .await;
+    assert_eq!(status, 200, "{saved}");
+    let settings = &saved["settings"];
+    assert_eq!(settings["debrid"]["accounts"][0]["token"], MASK);
+    assert_eq!(settings["torrents"]["clients"][0]["password"], MASK);
+    assert_eq!(settings["torrents"]["clients"][0]["downloads"], Value::Null);
+    let key = format!("settings/keys/torrents.clients.{tv}.password");
+    let password = server.get(&key).await["value"].as_str().unwrap().to_owned();
+    assert_eq!(password.len(), 32);
+
+    let view = server.accounts().await;
+    assert_eq!(view[0]["state"], "ready", "{view}");
+    assert_eq!(view[0]["plan"]["paid"], true);
+    assert_eq!(
+        (&view[0]["files"], &view[0]["listed_at"]),
+        (&json!(0), &Value::Null)
+    );
+
+    // Nothing about a refused token is saved, and the old one goes on.
+    let retoken = json!({"debrid": {"accounts": [
+        {"id": first, "name": "main", "service": "torbox", "token": "placeholder-wrong"}
+    ]}});
+    let (status, refused) = server.patch(retoken).await;
+    assert_eq!(
+        (status, &refused["path"]),
+        (400, &json!("debrid.accounts.0.token"))
+    );
+    assert_eq!(server.accounts().await[0]["state"], "ready");
+    let (_, saved) = test(json!({"service": "torbox", "token": MASK, "id": first})).await;
+    assert_eq!(
+        (&saved["error"], &saved["known"]),
+        (&Value::Null, &json!(false))
+    );
+
+    // An older document that knows no accounts leaves them alone.
+    let mut old = server.get("settings").await["settings"].clone();
+    old.as_object_mut().unwrap().remove("debrid");
+    old.as_object_mut().unwrap().remove("torrents");
+    let (status, kept) = server.call("PUT", "settings", old).await;
+    assert_eq!(status, 200, "{kept}");
+    assert_eq!(
+        kept["settings"]["debrid"]["accounts"][0]["id"],
+        json!(first)
+    );
+    assert_eq!(server.get(&key).await["value"], json!(password));
+
+    let reconnect = format!("debrid/accounts/{first}/reconnect");
+    let (status, view) = server.call("POST", &reconnect, Value::Null).await;
+    assert_eq!((status, &view["state"]), (200, &json!("ready")));
+    torbox.revoke_token();
+    let (status, _) = server.call("POST", &reconnect, Value::Null).await;
+    assert_eq!(status, 409);
+    let view = server.accounts().await;
+    assert_eq!(view[0]["state"], "unauthorized", "{view}");
+    assert!(view[0]["retry_at"].is_i64() && view[0]["reason"].is_string());
+    torbox.log_in(&torbox.token(), 1);
+    torbox.fault(Call::User, When::Once, ApiFault::Status(502));
+    let (status, _) = server.call("POST", &reconnect, Value::Null).await;
+    assert_eq!(status, 503);
+    let (status, view) = server.call("POST", &reconnect, Value::Null).await;
+    assert_eq!((status, &view["state"]), (200, &json!("ready")));
+    let (status, _) = server
+        .call(
+            "POST",
+            &format!("debrid/accounts/{second}/reconnect"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 404);
+
+    let pack = server
+        .send("POST", "support-pack", json!({"include_traces": false}))
+        .await;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(pack.bytes().await.unwrap())).unwrap();
+    let mut all = String::new();
+    for i in 0..zip.len() {
+        zip.by_index(i).unwrap().read_to_string(&mut all).unwrap();
+    }
+    assert!(all.contains("\"plan\"") && zip.by_name("status/debrid.json").is_ok());
+    for secret in [torbox.token().as_str(), &password, "tv-login"] {
+        assert!(!all.contains(secret), "{secret} is in the support pack");
+    }
+
+    // The same user under a new id is the old account again, for its client too.
+    let (status, gone) = server.patch(json!({"debrid": {"accounts": []}})).await;
+    assert_eq!(status, 200, "{gone}");
+    assert_eq!(
+        gone["settings"]["torrents"]["clients"][0]["account"],
+        Value::Null
+    );
+    assert_eq!(
+        server.accounts().await,
+        json!([]),
+        "it has no files to miss"
+    );
+    let (_, known) = test(json!({"service": "torbox", "token": torbox.token()})).await;
+    assert_eq!(
+        (&known["known"], &known["error"]),
+        (&json!(true), &Value::Null)
+    );
+    let main = json!({"id": second, "name": "main", "service": "torbox", "token": torbox.token()});
+    let (status, back) = server
+        .patch(json!({
+            "debrid": {"accounts": [main]},
+            "torrents": {"clients": [
+                {"id": tv, "name": "tv", "username": "tv-login", "account": second, "downloads": false}
+            ]},
+        }))
+        .await;
+    assert_eq!(status, 200, "{back}");
+    assert_eq!(
+        back["settings"]["debrid"]["accounts"][0]["id"],
+        json!(first)
+    );
+    let client = &back["settings"]["torrents"]["clients"][0];
+    assert_eq!(
+        (&client["account"], &client["downloads"]),
+        (&json!(first), &json!(false))
+    );
+    assert_eq!(server.get(&key).await["value"], json!(password));
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test]
+async fn a_dead_service_holds_up_neither_the_start_nor_other_settings() {
+    let torbox = FakeDebrid::torbox().await.unwrap();
+    // Nothing listens on the discard port.
+    let dead = "http://127.0.0.1:9";
+    let home = home();
+    let server = Server::start(&home, &torbox.url(), dead).await;
+    let id = Uuid::now_v7();
+    let main = json!({"id": id, "name": "main", "service": "torbox", "token": torbox.token()});
+    let (status, saved) = server.patch(json!({"debrid": {"accounts": [main]}})).await;
+    assert_eq!(status, 200, "{saved}");
+    let other = json!({
+        "id": Uuid::now_v7(), "name": "other", "service": "real_debrid", "token": "placeholder-new",
+    });
+    let (status, refused) = server
+        .patch(json!({"debrid": {"accounts": [{"id": id, "name": "main", "service": "torbox"}, other]}}))
+        .await;
+    assert_eq!(
+        (status, &refused["path"]),
+        (400, &json!("debrid.accounts.1.token"))
+    );
+    let why = refused["error"].as_str().unwrap();
+    assert!(
+        why.starts_with("Real-Debrid did not confirm this token"),
+        "{why}"
+    );
+    server.stop().await;
+
+    torbox.fault(Call::User, When::Always, ApiFault::Hang);
+    let begun = Instant::now();
+    let server = Server::start(&home, &torbox.url(), dead).await;
+    assert_eq!(server.accounts().await[0]["state"], "ready");
+    let (status, _) = server.patch(json!({"queue": {"concurrency": 3}})).await;
+    assert_eq!(status, 200);
+    let rename = json!([{"id": id, "name": "renamed", "service": "torbox"}]);
+    let (status, _) = server.patch(json!({"debrid": {"accounts": rename}})).await;
+    assert_eq!(status, 200);
+    let off = json!([{"id": id, "name": "renamed", "service": "torbox", "enabled": false}]);
+    let (status, _) = server.patch(json!({"debrid": {"accounts": off}})).await;
+    assert_eq!(status, 200);
+    assert_eq!(server.accounts().await[0]["state"], "disabled");
+    let (status, _) = server
+        .call(
+            "POST",
+            &format!("debrid/accounts/{id}/reconnect"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 409);
+    assert!(
+        begun.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        begun.elapsed()
+    );
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test]
+async fn an_install_without_accounts_asks_no_service_anything() {
+    let (torbox, real_debrid) = (
+        FakeDebrid::torbox().await.unwrap(),
+        FakeDebrid::real_debrid().await.unwrap(),
+    );
+    let home = home();
+    let server = Server::start(&home, &torbox.url(), &real_debrid.url()).await;
+    let (status, _) = server.patch(json!({"queue": {"concurrency": 3}})).await;
+    assert_eq!(status, 200);
+    assert_eq!(server.accounts().await, json!([]));
+    server.stop().await;
+    assert!(torbox.log().is_empty() && real_debrid.log().is_empty());
+    let _ = std::fs::remove_dir_all(home);
+}

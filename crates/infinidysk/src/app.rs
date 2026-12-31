@@ -529,7 +529,7 @@ pub async fn serve_with_primary(
     #[cfg(debug_assertions)]
     crate::update::hooks::start().await?;
     let vars: Vec<(String, String)> = vars.into_iter().collect();
-    let debrid_endpoints = debrid::endpoints(&vars)?;
+    debrid::endpoints(&vars)?;
     let Opened {
         overrides,
         initial_admin,
@@ -574,12 +574,13 @@ pub async fn serve_with_primary(
     notifications.configure(&settings.notification_destinations);
     // Before the queue, the filesystem and the mount: all of them use its accounts.
     let debrid = Arc::new(
-        Debrid::start(
+        // Boxed to keep the future of `serve` small.
+        Box::pin(Debrid::start(
             db.clone(),
             &settings,
             store.owns_debrid_accounts(),
-            debrid_endpoints,
-        )
+            debrid::endpoints(&vars)?,
+        ))
         .await
         .context("setting up debrid accounts")?,
     );
