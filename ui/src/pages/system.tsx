@@ -1,6 +1,6 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Archive, Cpu, Database, Download, ExternalLink, HardDrive, Info, Loader2, MemoryStick, Search, Tag, type LucideIcon } from "lucide-react";
-import { type CSSProperties, Fragment, useDeferredValue, useEffect, useState, type ReactNode } from "react";
+import { Archive, ArrowUp, Cpu, Database, Download, ExternalLink, HardDrive, Info, Loader2, MemoryStick, Pause, Play, Search, Tag, type LucideIcon } from "lucide-react";
+import { type CSSProperties, Fragment, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
 import { api, body, HttpError, type Schemas } from "../api/client";
@@ -17,7 +17,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Meter } from "../progress";
-import { Empty, Failure, Field, InfoTip, Loading, NotRefreshed, PageHeader, Panel, ReadFailure, Status, Swatch, Toggle } from "../ui";
+import { Empty, Failure, Field, IconButton, InfoTip, Loading, NotRefreshed, PageHeader, Panel, ReadFailure, Status, Swatch, Toggle } from "../ui";
 import { UpdateMethod, UpdateNotice, useUpdate } from "../update";
 import { ReleaseNotesDialog, WhatsNewReopenDialog } from "../whats-new";
 import { ImportReportDialog } from "./overview";
@@ -562,8 +562,51 @@ function DiskCache({ cache: c }: { cache: Schemas["DiskCacheStatus"] }) {
   );
 }
 
+type LogRow = Schemas["Entry"] & { id: string };
+
+/** Entries with an ID that later ones do not change, so a row is never built again and text selected in it stays selected. */
+function withIds(entries: Schemas["Entry"][]): LogRow[] {
+  const seen = new Map<number, number>();
+  return entries.map((e) => {
+    const n = seen.get(e.time) ?? 0;
+    seen.set(e.time, n + 1);
+    return { ...e, id: `${e.time}-${n}` };
+  });
+}
+
+/**
+ * Whether someone reads inside `list`: its first child, a marker, is scrolled out of sight, or some of its text is
+ * selected. `list` is the element and not a ref, because a filter without matches removes it and the next one is another.
+ */
+function useReading(list: HTMLElement | null) {
+  const [scrolled, setScrolled] = useState(false);
+  const [selecting, setSelecting] = useState(false);
+  useEffect(() => {
+    if (!list) return;
+    // Everything below the top bar counts as in sight, however far down. A fling can carry the list's top from below the
+    // window to above it at once, and an observer of the window alone sees no change then.
+    const watch = new IntersectionObserver(([entry]) => setScrolled(!entry!.isIntersecting), { rootMargin: "-48px 0px 1000000px" });
+    watch.observe(list.firstElementChild!);
+    const select = () => {
+      const selection = getSelection();
+      setSelecting(!!selection && !selection.isCollapsed && list.contains(selection.anchorNode));
+    };
+    document.addEventListener("selectionchange", select);
+    return () => {
+      watch.disconnect();
+      document.removeEventListener("selectionchange", select);
+      setScrolled(false);
+      setSelecting(false);
+    };
+  }, [list]);
+  return scrolled || selecting;
+}
+
 function Logs() {
   const { t } = useTranslation();
+  const [paused, setPaused] = useState(false);
+  const section = useRef<HTMLElement>(null);
+  const [list, setList] = useState<HTMLElement | null>(null);
   const [level, setLevel] = useState<Level>("info");
   const [filter, setFilter] = useState("");
   const [limit, setLimit] = useState(LOG_ROWS);
@@ -576,18 +619,41 @@ function Logs() {
     refetchInterval: 3000,
     placeholderData: keepPreviousData,
   });
-  const shown = (logs.data ?? [])
-    .filter((e) => !search || `${e.message} ${e.fields} ${e.target}`.toLowerCase().includes(search))
-    .reverse();
+  const entries = useMemo(() => withIds(logs.data ?? []), [logs.data]);
+  const matches = (e: LogRow) => !search || `${e.message} ${e.fields} ${e.target}`.toLowerCase().includes(search);
+  const hold = useReading(list) || paused;
+  // The entries from when the reading began. The server sends only the newest ones, so it cannot give them again.
+  const [held, setHeld] = useState<{ view: string; entries: LogRow[] }>();
+  const view = `${level} ${task ?? ""}`;
+  useEffect(() => {
+    if (!hold) setHeld(undefined);
+    else if (!logs.isPlaceholderData) setHeld((h) => (h?.view === view ? h : { view, entries }));
+  }, [hold, view, entries, logs.isPlaceholderData]);
+  const still = hold && held?.view === view ? held.entries : undefined;
+  const waiting = useMemo(() => {
+    const last = still?.at(-1);
+    if (!still || !last) return [];
+    const known = new Set(still.map((e) => e.id));
+    return entries.filter((e) => e.time >= last.time && !known.has(e.id));
+  }, [still, entries]).filter(matches).length;
+  const shown = (still ?? entries).filter(matches).reverse();
   const rows = shown.slice(0, limit);
   // Timestamps differ in length ("2:11:25 PM", "12:58:47 PM"). The list is monospace, so the longest one in
   // characters sets one width for all, and the level and message columns line up.
   const stampWidth = `${Math.max(0, ...rows.map((e) => stamp(e.time).length))}ch`;
 
   return (
-    <section>
+    <section ref={section} tabIndex={-1} className="scroll-mt-16 outline-none lg:scroll-mt-4">
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <h2 className="mr-auto font-medium">{t("system.logs.title")}</h2>
+        <IconButton
+          size="icon"
+          variant={paused ? "secondary" : "outline"}
+          label={paused ? t("system.logs.follow") : t("system.logs.pause")}
+          onClick={() => setPaused(!paused)}
+        >
+          {paused ? <Play /> : <Pause />}
+        </IconButton>
         <Select
           value={task ?? "all"}
           onValueChange={(v) =>
@@ -647,10 +713,37 @@ function Logs() {
       ) : shown.length === 0 ? (
         <Empty title={t("system.logs.empty_title")}>{search ? t("system.logs.no_match") : t("system.logs.empty")}</Empty>
       ) : (
-        <>
+        <div ref={setList}>
+        <div aria-hidden className="h-px" />
+        {/* It takes no height, so nothing moves when it shows, and it sits where rows are mostly empty. */}
+        <div className="sticky top-14 z-10 flex h-0 justify-end pr-2 lg:top-2">
+          {/* The number of new entries grows all the time, so only that the list holds is announced. */}
+          <span role="status" className="sr-only">
+            {hold && t("system.logs.held")}
+          </span>
+          {hold && (
+            <div className="bg-popover text-popover-foreground flex h-8 items-center gap-2.5 rounded-lg border pr-1 pl-3 text-xs shadow-md">
+              <Pause className="text-muted-foreground size-3.5" aria-hidden />
+              <span className="tabular-nums">{waiting > 0 ? t("system.logs.new", { count: waiting }) : t("system.logs.held")}</span>
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => {
+                  setPaused(false);
+                  getSelection()?.removeAllRanges();
+                  section.current?.scrollIntoView({ block: "start" });
+                  section.current?.focus({ preventScroll: true });
+                }}
+              >
+                <ArrowUp />
+                {t("system.logs.latest")}
+              </Button>
+            </div>
+          )}
+        </div>
         <ul className="bg-card divide-y rounded-lg border font-mono text-xs">
           {rows.map((e, i) => (
-            <Fragment key={`${e.time}-${i}`}>
+            <Fragment key={e.id}>
               <li className="hover:bg-muted/40 flex flex-wrap gap-x-3 px-3 py-1.5 sm:flex-nowrap">
                 <time
                   className="text-muted-foreground shrink-0 tabular-nums sm:min-w-(--stamp)"
@@ -704,7 +797,7 @@ function Logs() {
             )}
           </div>
         )}
-        </>
+        </div>
       )}
     </section>
   );

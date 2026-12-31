@@ -971,6 +971,7 @@ Imports, repairs, maintenance, conversions, moves, uploads, downloads and tests 
 - Blocks (reports, raw errors, support output): `pre` with `bg-muted/50 rounded-md border p-3 font-mono text-xs whitespace-pre-wrap`, scrolling inside (`max-h-[60vh] overflow-auto`). Offer Copy or Download when users will paste it elsewhere; confirm only after the clipboard write succeeds.
 - Commands users run must work as shown: no pseudo-code, no `$` prompt.
 - Logs: `bg-card divide-y rounded-lg border font-mono text-xs`, one entry per row (`px-3 py-1.5`): time (muted, tabular, one width for all rows so the columns line up), level (uppercase; `warning` for warnings, `destructive` for errors), message, muted context. A filter input and a level segmented control sit above.
+- **A list that fills by itself holds still while someone reads it.** Logs follow new entries only while the top of the list is in view and no text is selected. Scrolled away, the rows on screen stay the same rows, also when the server drops them, and a small bar says "6 new entries" with "Show latest". A button beside the filters pauses and follows by hand. The text filter searches the rows that are held; another level or event type starts from the current entries again.
 - Markdown isn't rendered today; if it is needed, add one shared renderer with GitHub-flavored defaults.
 - Release notes (System › version card › View release notes): the server parses `CHANGELOG.md` into releases, so no markdown renderer is involved. A `sm:max-w-2xl` dialog lists them newest first: the version in mono as an `h3` linking to its GitHub compare view, an outline `Installed` badge on the running one and the date as a caption; each section under a meta-label heading (breaking changes add a `TriangleAlert` in `text-warning-text`); changes as a bulleted list with muted markers, the scope as a muted mono caption before the text, and issue and commit links after it as muted mono captions.
 
@@ -1201,7 +1202,7 @@ Before shipping: every interactive element is keyboard-focusable; unavailable ac
 - No page-level horizontal scrolling; wide content scrolls inside its panel.
 - Dialogs: full width minus 32px, at most `100dvh - 2rem` tall, body scrolls.
 - No hover-only affordances: row actions stay visible; tooltips that carry information open on tap (`InfoTip`).
-- Only the shell and the settings save bar are sticky.
+- Only the shell and the settings save bar are sticky, and in Logs the bar that says how many entries are new.
 
 ## Do's and Don'ts
 
@@ -1267,6 +1268,7 @@ Report one finding per issue with `file:line`, the rule (section › heading), a
 - [ ] Live values follow `useOutdated`; `isError` and `isSuccess` never decide over data that is there; a failed refresh is said before an empty state or a hidden section, and in a sheet or dialog; no failed read looks like zero or "all is well".
 - [ ] Running jobs use `JobProgress`: no hand-drawn bar, no step or time in a tooltip, no numbers in a live region.
 - [ ] Days use `DurationSelect`; no value stands for something else without saying so.
+- [ ] A list that fills by itself holds still while it is read.
 
 **Copy**
 
