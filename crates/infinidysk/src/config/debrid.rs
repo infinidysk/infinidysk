@@ -40,6 +40,15 @@ impl From<DebridService> for infinidysk_debrid::Service {
     }
 }
 
+impl From<infinidysk_debrid::Service> for DebridService {
+    fn from(service: infinidysk_debrid::Service) -> Self {
+        match service {
+            infinidysk_debrid::Service::TorBox => Self::TorBox,
+            infinidysk_debrid::Service::RealDebrid => Self::RealDebrid,
+        }
+    }
+}
+
 /// One login at a debrid service. Its files name `id`, so the id belongs to one provider
 /// user for good: another user is another account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -123,7 +132,7 @@ impl Debrid {
         format!("{ACCOUNTS}.{index}.{field}")
     }
 
-    pub(super) fn check_values(&mut self) -> Result<(), Error> {
+    pub(crate) fn check_values(&mut self) -> Result<(), Error> {
         if self.accounts.len() > MAX_ACCOUNTS {
             return Err(invalid(
                 ACCOUNTS,
