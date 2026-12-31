@@ -5803,3 +5803,212 @@ async fn a_permanent_discovery_failure_uses_the_same_budget_with_or_without_a_cl
         }
     }
 }
+
+async fn hide_for_reconciliation(db: &Db, item: &Item) -> infinidysk_db::HealthStatus {
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Hidden;
+    status.hidden_until = Some(infinidysk_db::now_ms() + 86_400_000);
+    status.repair_attempts = 1;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    status
+}
+
+#[tokio::test]
+async fn a_library_rescan_preserves_the_hidden_repair_until_the_file_id_settles() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Move {
+        Before,
+        DuringLookup,
+        DuringGrab,
+    }
+
+    // Sonarr already reports file 7. The converter still has file 5.
+    async fn move_pointer(db: &Db, id: ItemId) {
+        db.move_owner(
+            uuid::Uuid::nil(),
+            id,
+            Some(5),
+            "/tv/a.mkv",
+            "/tv/a.strm",
+            true,
+        )
+        .await
+        .unwrap();
+    }
+
+    let (articles, len) = mkv("remap");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    for timing in [Move::Before, Move::DuringLookup, Move::DuringGrab] {
+        let (db, item, job) = import(&server, &articles, len).await;
+        let instance = uuid::Uuid::nil();
+        let status = hide_for_reconciliation(&db, &item).await;
+        db.record_owner(instance, item.id, Some(5), "/tv/a.mkv", Some(job))
+            .await
+            .unwrap();
+        let mut instances = Vec::new();
+        if timing == Move::DuringGrab {
+            // The second owner's grab still needs checking after the first
+            // owner has confirmed a replacement.
+            let (log, peer) = fake_sonarr().await;
+            log.1.store(true, Ordering::Relaxed);
+            let mut peer = peer.borrow()[0].clone();
+            peer.id = uuid::Uuid::now_v7();
+            db.record_owner(peer.id, item.id, Some(7), "/other/a.strm", Some(job))
+                .await
+                .unwrap();
+            instances.push(peer);
+            db.begin_waiting_replacement(
+                item.id,
+                &item.path,
+                instance,
+                "episode",
+                &[5],
+                infinidysk_db::now_ms(),
+            )
+            .await
+            .unwrap();
+        }
+        if timing == Move::Before {
+            move_pointer(&db, item.id).await;
+        }
+        let log: Log = Arc::default();
+        let calls = Arc::clone(&log);
+        let moving = db.clone();
+        let arr = serve_arr(axum::Router::new().fallback(move |req: Request| {
+            let calls = Arc::clone(&calls);
+            let moving = moving.clone();
+            async move {
+                let convert = match timing {
+                    Move::Before => false,
+                    Move::DuringLookup => req.uri().path() == "/api/v3/episodefile/7",
+                    Move::DuringGrab => {
+                        req.uri().query().is_some_and(|q| q.contains("episodeId=5"))
+                    }
+                };
+                if convert {
+                    move_pointer(&moving, item.id).await;
+                }
+                sonarr(State(calls), req).await
+            }
+        }))
+        .await;
+        instances.push(arr.borrow()[0].clone());
+        let (_instances_tx, arr) = watch::channel(instances);
+        let (_tx, settings) = watch::channel(Settings::default());
+        let health = Health::new(db.clone(), client(&server), arr, settings)
+            .unwrap()
+            .with_arr_wait(Duration::ZERO);
+        for pending in [true, false] {
+            assert!(health.step().await.unwrap());
+            assert_eq!(
+                db.item_remap_pending(item.id).await.unwrap(),
+                pending,
+                "{timing:?}"
+            );
+            let (_, held) = db
+                .health(item.id)
+                .await
+                .unwrap()
+                .expect("keep the original");
+            assert_eq!(
+                (held.state, held.hidden_until, held.repair_attempts),
+                (
+                    HealthState::Hidden,
+                    status.hidden_until,
+                    status.repair_attempts
+                ),
+                "{timing:?}, pending={pending}"
+            );
+            assert!(held.next_check.unwrap() > infinidysk_db::now_ms());
+            if pending {
+                if timing == Move::Before {
+                    assert_eq!(log.0.lock().unwrap().len(), 0);
+                }
+                assert!(
+                    db.settle_owner(instance, item.id, Some(5), "/tv/a.strm", 7)
+                        .await
+                        .unwrap()
+                );
+                due(&db, &item).await;
+            }
+        }
+        assert!(
+            log.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "GET /api/v3/episodefile/7")
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_recorded_owner_must_confirm_replacement_and_no_link_hold_can_remain() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Peer {
+        Replaced,
+        Original,
+        Unknown,
+        Held,
+    }
+
+    let (articles, len) = mkv("shared");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    for peer in [Peer::Replaced, Peer::Original, Peer::Unknown, Peer::Held] {
+        let (db, item, job) = import(&server, &articles, len).await;
+        hide_for_reconciliation(&db, &item).await;
+        let (log, first) = fake_sonarr().await;
+        let first = first.borrow()[0].clone();
+        log.1.store(true, Ordering::Relaxed);
+        db.record_owner(first.id, item.id, Some(7), "/tv/a.strm", Some(job))
+            .await
+            .unwrap();
+
+        let second = if peer == Peer::Unknown {
+            serve_arr(axum::Router::new().fallback(|| async { Json(json!({"records":[]})) })).await
+        } else {
+            let (log, second) = fake_sonarr().await;
+            log.1.store(peer != Peer::Original, Ordering::Relaxed);
+            second
+        };
+        let mut second = second.borrow()[0].clone();
+        second.id = uuid::Uuid::now_v7();
+        let file = (peer != Peer::Unknown).then_some(7);
+        db.record_owner(second.id, item.id, file, "/other/a.strm", Some(job))
+            .await
+            .unwrap();
+        if peer == Peer::Held {
+            db.record_link_owner(second.id, &item, None, "/other/b.strm", Some(job), true)
+                .await
+                .unwrap();
+            assert!(
+                db.item_claims(item.id)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.hold)
+            );
+        }
+        let (_tx, arr) = watch::channel(vec![first, second]);
+        let (_settings_tx, settings) = watch::channel(Settings::default());
+        let health = Health::new(db.clone(), client(&server), arr, settings)
+            .unwrap()
+            .with_arr_wait(Duration::ZERO);
+        assert!(health.step().await.unwrap());
+        let state = db.health(item.id).await.unwrap().map(|(_, s)| s.state);
+        let expected = match peer {
+            Peer::Replaced => None,
+            Peer::Original => Some(HealthState::Hidden),
+            Peer::Unknown | Peer::Held => Some(HealthState::ActionNeeded),
+        };
+        assert_eq!(state, expected, "{peer:?}");
+        let checks = db.item_checks(item.id, 1).await.unwrap();
+        assert_eq!(
+            checks.iter().any(|c| c.repair == Repair::Replaced),
+            peer == Peer::Replaced
+        );
+    }
+}

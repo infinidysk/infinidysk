@@ -31,6 +31,9 @@ enum Lookup {
     Found {
         arr: Arr,
         owner: Box<arr::Owner>,
+        /// Other instances that also confirmed a replacement. Each may
+        /// have a grab waiting to be linked before the download goes.
+        other_replacements: Vec<(Arr, arr::Owner)>,
         /// The download it came from, when known.
         job: Option<JobId>,
         job_name: String,
@@ -141,6 +144,7 @@ impl Health {
                 owner,
                 job,
                 job_name,
+                ..
             } => (arr, owner, job, job_name),
             Lookup::Failed { message, transient } => {
                 if exhausted && !transient {
@@ -899,7 +903,16 @@ impl Health {
         };
         let instances = self.arr.borrow().clone();
         let claims = self.db.item_claims(item.id).await?;
+        // A conversion can change the Arr file id without replacing the
+        // download. Keep the original deadline until the rescan settles.
+        if claims.iter().any(|claim| claim.pending) {
+            return self.postpone_lookup(item, status).await;
+        }
         let lookup = self.released(writing, self.owner(item, &instances)).await?;
+        // The move may even have started and settled during the lookup.
+        if self.db.item_claims(item.id).await? != claims {
+            return self.postpone_lookup(item, status).await;
+        }
         let again = match &lookup {
             Lookup::Found {
                 arr, owner, job, ..
@@ -916,21 +929,34 @@ impl Health {
         match (again, lookup) {
             (Again::Searched, _) => return Ok(()),
             (Again::Deferred(until), _) => next.next_check = Some(until),
-            (_, Lookup::Found { arr, owner, .. }) if owner.replaced() => {
+            (
+                _,
+                Lookup::Found {
+                    arr,
+                    owner,
+                    other_replacements,
+                    ..
+                },
+            ) if owner.replaced() => {
                 // A file imported while the attempt still waited for the Arr's grab is
                 // linked now, so its outcome is known. A history the Arr could not give
                 // now is read again in an hour; until then the file stays hidden, so its
                 // outcome is not lost with it.
-                match self.end_grab_wait(item, &arr, &owner, writing).await? {
-                    GrabWait::Linked(attempt) => {
-                        self.db.requested_replacement(attempt, now).await?;
+                let mut replaced_by = Vec::new();
+                for (instance, file) in std::iter::once((&arr, owner.as_ref()))
+                    .chain(other_replacements.iter().map(|(a, o)| (a, o)))
+                {
+                    match self.end_grab_wait(item, instance, file, writing).await? {
+                        GrabWait::Linked(attempt) => {
+                            self.db.requested_replacement(attempt, now).await?;
+                        }
+                        GrabWait::Unread(error) if error.is_transient() => {
+                            tracing::debug!(target: TARGET, path = %item.path, arr = %instance.name, "deleting the replaced file waits for the Arr's history");
+                            return self.postpone_lookup(item, status).await;
+                        }
+                        GrabWait::Unread(_) | GrabWait::Unknown => {}
                     }
-                    GrabWait::Unread(error) if error.is_transient() => {
-                        tracing::debug!(target: TARGET, path = %item.path, arr = %arr.name, "deleting the replaced file waits for the Arr's history");
-                        self.db.set_health(item.id, &next, Recheck::None).await?;
-                        return Ok(());
-                    }
-                    GrabWait::Unread(_) | GrabWait::Unknown => {}
+                    replaced_by.push(instance.id);
                 }
                 // Every linked successor reports before the file goes, also one whose
                 // report an earlier step or its webhook did not finish after the link.
@@ -943,7 +969,13 @@ impl Health {
                 };
                 let check = history_row(item, HealthResult::Missing, Repair::Replaced, &message);
                 if self
-                    .finish_delete(item, status, &check, (&instances, claims), Some(&arr))
+                    .finish_delete(
+                        item,
+                        status,
+                        &check,
+                        (&instances, claims),
+                        Some(&replaced_by),
+                    )
                     .await?
                 {
                     tracing::info!(target: TARGET, path = %item.path, arr = %arr.name, "replacement imported and broken file removed");
@@ -1017,11 +1049,7 @@ impl Health {
             return Ok(Again::Deferred(until));
         }
         if self.db.item_remap_pending(item.id).await? {
-            return Ok(if pending.is_some() {
-                Again::Pending
-            } else {
-                Again::No
-            });
+            return Ok(Again::Pending);
         }
         let job = job.map(|j| j.to_string());
         if let Some(attempt) = pending {
@@ -1137,6 +1165,14 @@ impl Health {
         Ok(())
     }
 
+    /// Retry the lookup without consuming a repair attempt or overwriting a newer request.
+    async fn postpone_lookup(&self, item: &Item, status: HealthStatus) -> Result<(), Error> {
+        self.db
+            .postpone_health(item.id, now_ms() + ARR_RETRY_MS, status.repair_request)
+            .await?;
+        Ok(())
+    }
+
     /// Only an unchanged set of claims disproved by this lookup can retire.
     async fn finish_delete(
         &self,
@@ -1144,13 +1180,11 @@ impl Health {
         status: HealthStatus,
         check: &infinidysk_db::HealthCheck,
         (instances, claims): (&[Arr], Vec<infinidysk_db::ArrClaim>),
-        replaced: Option<&Arr>,
+        replaced_by: Option<&[uuid::Uuid]>,
     ) -> Result<bool, Error> {
         use infinidysk_db::CheckedDelete;
         let Some(guard) = (self.guard_deletion)(instances) else {
-            self.db
-                .postpone_health(item.id, now_ms() + ARR_RETRY_MS, status.repair_request)
-                .await?;
+            self.postpone_lookup(item, status).await?;
             return Ok(false);
         };
         // A check in flight must not end an otherwise successful repair.
@@ -1171,7 +1205,7 @@ impl Health {
                         a.id == c.instance
                             && a.profile.repairs()
                             && (self.eligible)(a)
-                            && replaced.is_none_or(|r| r == a)
+                            && replaced_by.is_none_or(|ids| ids.contains(&a.id))
                     })
                 })
         };
@@ -1187,8 +1221,14 @@ impl Health {
         };
         drop(guard);
         if result == CheckedDelete::Protected {
-            self.give_up(item, status, "an Arr may still use this file")
-                .await?;
+            // A late move can invalidate the lookup while linking a grab
+            // or waiting for the delete transaction. Recheck fresh claims.
+            if replaced_by.is_some() && self.db.item_claims(item.id).await? != claims {
+                self.postpone_lookup(item, status).await?;
+            } else {
+                self.give_up(item, status, "an Arr may still use this file")
+                    .await?;
+            }
         }
         Ok(result == CheckedDelete::Deleted)
     }
@@ -1252,11 +1292,20 @@ impl Health {
             };
             match found {
                 Ok(Some(owner)) => {
-                    let (job, job_name) = job.unzip();
                     let replaced = owner.replaced();
+                    if replaced
+                        && let Some(Lookup::Found {
+                            other_replacements, ..
+                        }) = &mut replacement
+                    {
+                        other_replacements.push((instance, owner));
+                        continue;
+                    }
+                    let (job, job_name) = job.unzip();
                     let found = Lookup::Found {
                         arr: instance,
                         owner: Box::new(owner),
+                        other_replacements: Vec::new(),
                         job,
                         job_name: job_name.unwrap_or_else(|| dir_name.to_owned()),
                     };
@@ -1265,7 +1314,7 @@ impl Health {
                     if !replaced {
                         return Ok(found);
                     }
-                    replacement.get_or_insert(found);
+                    replacement = Some(found);
                 }
                 Ok(None) => {}
                 Err(error) => {
