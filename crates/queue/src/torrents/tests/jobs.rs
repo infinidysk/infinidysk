@@ -300,6 +300,43 @@ async fn a_second_submission_gets_the_answer_of_the_first() {
     }
 }
 
+/// Notifications tell about torrents as about NZBs, but not about refused ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn accepted_torrents_are_reported_when_they_end() {
+    for rig in Rig::each(Options::torbox).await {
+        let torrents = rig.boot();
+        let (pack, lost) = (season("Pack"), season("Other Pack"));
+        rig.hold(&pack, FAST);
+        rig.hold(&lost, Supply::Download { rate: 100_000 });
+        refused(&rig, torrents.submit(strict(&pack)).await).await;
+        assert_eq!(*rig.reports.lock().unwrap(), [], "the client was told");
+
+        let good = torrents.submit(grab(&pack)).await.unwrap().job.id;
+        torrents.finish_job(good).await;
+        let link = format!("magnet:?xt=urn:btih:{}", lost.hash());
+        let nameless = NewTorrent {
+            input: Input::Magnet(&link),
+            ..grab(&lost)
+        };
+        let bad = torrents.store(nameless).await;
+        assert_eq!(bad.name, lost.hash());
+        let stop = Stop::End("What the service said.".to_owned());
+        torrents.stopped(&bad, stop, None).await;
+        let stop = Stop::End("It ended already.".to_owned());
+        torrents.stopped(&bad, stop, None).await;
+        let reports = rig.reports.lock().unwrap().clone();
+        let why = "The torrent failed. Its details in Queue say why.";
+        assert_eq!(
+            reports,
+            [
+                (good, "Pack".to_owned(), Ok(3)),
+                (bad.id, "Unnamed import".to_owned(), Err(why))
+            ]
+        );
+        rig.database.close().await;
+    }
+}
+
 /// The add was sent, and the client removed the job before the answer came.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_add_without_an_owner_is_found_for_the_next_job() {

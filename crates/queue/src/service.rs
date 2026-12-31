@@ -141,8 +141,11 @@ pub struct Queue {
 
 type MetadataSink = Box<dyn Fn(BlobId, u64, FileMeta) + Send + Sync>;
 
-/// Committed import details for notifications. The result carries the number of
-/// published files or a short reason without paths, credentials or provider errors.
+/// The name of an import without one that may be told.
+pub(crate) const UNNAMED: &str = "Unnamed import";
+
+/// Committed import details for notifications, of an NZB or a torrent. The result carries the
+/// number of published files or a short reason without paths, credentials or provider errors.
 pub struct ImportReport<'a> {
     pub id: JobId,
     pub name: &'a str,
@@ -394,7 +397,8 @@ impl Queue {
 
     /// Calls `observer` once a job's final result is committed to history: a submission
     /// refused on arrival, or an import that failed or completed. Duplicates, retries,
-    /// requeued stalls and removed jobs call nothing. It runs on the queue's task, so it
+    /// requeued stalls and removed jobs call nothing. Nor do refused torrents: a client that
+    /// may not start downloads is refused nearly every one. It runs on the queue's task, so it
     /// must return at once and never block.
     #[must_use]
     pub fn with_import_observer(
@@ -432,14 +436,18 @@ impl Queue {
         name: Option<&str>,
         result: Result<usize, &'static str>,
     ) {
+        self.report(ImportReport {
+            id: history.id,
+            name: name.unwrap_or(UNNAMED),
+            category: &history.category,
+            total_bytes: history.total_bytes,
+            result,
+        });
+    }
+
+    pub(crate) fn report(&self, report: ImportReport<'_>) {
         if let Some(observer) = &self.observer {
-            observer(ImportReport {
-                id: history.id,
-                name: name.unwrap_or("Unnamed NZB"),
-                category: &history.category,
-                total_bytes: history.total_bytes,
-                result,
-            });
+            observer(report);
         }
     }
 

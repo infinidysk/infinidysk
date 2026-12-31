@@ -398,6 +398,7 @@ impl Torrents {
             return Err(Stop::Stale);
         }
         tracing::info!(job = %job.id, files = count, "torrent completed");
+        self.report(job, Ok(count));
         Ok(())
     }
 

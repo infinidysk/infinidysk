@@ -43,6 +43,7 @@ pub use publish::{Committed, CommittedReader, CommittedStrm, ReadBackError};
 pub use submit::{Input, NewTorrent, SubmitError, Submitted};
 
 use crate::Queue;
+use crate::service::{ImportReport, UNNAMED};
 use select::{Choice, Policy, choose};
 use submit::Asked;
 
@@ -770,11 +771,17 @@ impl Torrents {
                 let answer = asked.and_then(Asked::take);
                 tracing::warn!(job = %job.id, %reason, "torrent job failed");
                 // A change without a clear answer stays recorded, and is looked for after this.
-                if matches!(stop, Stop::Lost(_)) && answer.is_none() {
-                    self.db.lose_torrent(&stamp, reason, now).await?;
+                let failed = if matches!(stop, Stop::Lost(_)) && answer.is_none() {
+                    self.db.lose_torrent(&stamp, reason, now).await?
                 } else {
                     let refused = answer.is_some();
-                    self.db.fail_torrent(&stamp, reason, refused, now).await?;
+                    self.db.fail_torrent(&stamp, reason, refused, now).await?
+                };
+                if failed && answer.is_none() {
+                    self.report(
+                        job,
+                        Err("The torrent failed. Its details in Queue say why."),
+                    );
                 }
                 self.watched().remove(&job.id);
                 if let Some(answer) = answer {
@@ -785,6 +792,20 @@ impl Torrents {
             Stop::Db(error) => return Err(error),
         }
         Ok(())
+    }
+
+    /// Tells how a job that was accepted ended. Not once an admin took it off every list.
+    fn report(&self, job: &TorrentJob, result: Result<usize, &'static str>) {
+        if job.history_visible {
+            let named = !submit::is_unnamed(job);
+            self.queue.report(ImportReport {
+                id: job.id,
+                name: if named { &job.name } else { UNNAMED },
+                category: &job.category,
+                total_bytes: job.total_bytes,
+                result,
+            });
+        }
     }
 
     /// The service answered about a job that waits for it, so what failed before is over.
