@@ -232,6 +232,14 @@ macro_rules! cancel_unpublished {
     };
 }
 
+/// Lets a job with a committed folder go on when it is taken off a list: a pause nobody can
+/// end anymore would keep it publishing, and its folder from every delete, forever.
+macro_rules! resume_published {
+    () => {
+        "paused = CASE WHEN state = 5 AND download_dir IS NOT NULL THEN FALSE ELSE paused END, "
+    };
+}
+
 /// Whether PostgreSQL refused a write because another job took the claim meanwhile.
 fn claim_taken(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(e) if e.constraint() == Some("torrent_jobs_claim"))
@@ -789,8 +797,9 @@ impl Db {
 
     /// Ends the offer of client `client`'s jobs among `ids`, as the client asked; jobs of
     /// another client are left alone. One without a committed folder is cancelled, which
-    /// starts a new generation. Files, owners, history and handoffs stay. Returns the jobs
-    /// it changed, as they are now; again for the same ids, none.
+    /// starts a new generation; one with a folder still finishes, also if it was paused.
+    /// Files, owners, history and handoffs stay. Returns the jobs it changed, as they are
+    /// now; again for the same ids, none.
     pub async fn detach_torrents(
         &self,
         client: Uuid,
@@ -799,6 +808,7 @@ impl Db {
     ) -> Result<Vec<TorrentJob>, Error> {
         const DETACH: &str = concat!(
             "UPDATE torrent_jobs SET client_visible = FALSE, updated_at = $2, ",
+            resume_published!(),
             cancel_unpublished!(),
             " WHERE id = $1 AND client_id = $3 AND client_visible RETURNING ",
             job_columns!()
@@ -823,12 +833,20 @@ impl Db {
     }
 
     /// Takes jobs off every list, as the admin asked: a client no longer sees them and
-    /// history forgets them. One without a committed folder is cancelled. Files, owners and
-    /// handoffs stay. Returns the jobs it found, as they are now.
+    /// history forgets them. One without a committed folder is cancelled. One with a folder
+    /// that was not read back yet still finishes, or ends as failed when its account cannot
+    /// be read from. Files, owners and handoffs stay. Returns the jobs it found, as they are
+    /// now.
     pub async fn remove_torrents(&self, ids: &[JobId], now: i64) -> Result<Vec<TorrentJob>, Error> {
+        // The states in which an account serves reads; it may also be gone.
+        const END_UNREADABLE: &str = "UPDATE torrent_jobs SET state = 7, finished_at = $2 \
+             WHERE id = $1 AND state = 5 AND download_dir IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM debrid_accounts a \
+                 WHERE a.id = account_id AND a.state IN (0, 3))";
         const REMOVE: &str = concat!(
             "UPDATE torrent_jobs SET client_visible = FALSE, history_visible = FALSE, \
              updated_at = $2, ",
+            resume_published!(),
             cancel_unpublished!(),
             " WHERE id = $1 RETURNING ",
             job_columns!()
@@ -837,6 +855,11 @@ impl Db {
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             for id in in_order(ids) {
+                sqlx::query(END_UNREADABLE)
+                    .bind(id)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
                 rows.extend(
                     sqlx::query_as(REMOVE)
                         .bind(id)

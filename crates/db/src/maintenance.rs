@@ -331,7 +331,7 @@ impl Db {
                 .fetch_optional(&mut *tx)
                 .await?;
             let removed = if still.is_some() && seen.is_some() {
-                let removed = delete_subtree!(self, tx, id.0);
+                let (removed, _) = delete_subtree!(self, tx, id.0);
                 tx.commit().await?;
                 removed
             } else {
@@ -367,7 +367,7 @@ impl Db {
                 .await?;
             let mut removed = 0;
             for &dir in &dirs {
-                removed += delete_subtree!(self, tx, dir);
+                removed += delete_subtree!(self, tx, dir).0;
             }
             tx.commit().await?;
             removed
@@ -507,7 +507,7 @@ impl Db {
                 .bind(root.dir.0)
                 .fetch_optional(&mut *tx)
                 .await?;
-            if delete_subtree!(self, tx, root.dir.0) == 0 {
+            if delete_subtree!(self, tx, root.dir.0).0 == 0 {
                 tx.rollback().await?;
                 return Ok(false);
             }

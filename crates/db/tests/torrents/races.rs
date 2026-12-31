@@ -1,10 +1,12 @@
 //! Writers that meet: each pair may end either way, but never in between.
 
 use super::{Publication, category, created, exists, fixtures, job, published, reserved, torrent};
-use infinidysk_db::torrents::{TorrentChange, TorrentClaim, TorrentState};
-use infinidysk_db::{Db, Error, OwnedFile};
+use infinidysk_core::ItemId;
+use infinidysk_db::torrents::{ListedMember, TorrentChange, TorrentClaim, TorrentState};
+use infinidysk_db::{Db, Error, OwnedFile, ReplacementHold};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
@@ -332,5 +334,171 @@ impl OkOrGone for Result<&(), &Error> {
             Err(Error::Sqlx(sqlx::Error::Database(e))) => e.is_foreign_key_violation(),
             Err(_) => false,
         }
+    }
+}
+
+/// The items of a folder are not always stored in the order of their ids, and a delete must
+/// not take their files in another order than a listing does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listing_and_a_delete_do_not_deadlock() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let account = Uuid::now_v7();
+        db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
+            .await
+            .expect("account");
+        let tv = category(db, "tv").await;
+        let names: Vec<String> = (0..60).map(|n| format!("{n}.mkv")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        for n in 1..=ROUNDS {
+            let new = created(db, &torrent(None, account, n, 100)).await;
+            let mut out = Publication::new(&tv, &format!("Pack {n}"), new.id, &names);
+            out.items[1..].reverse();
+            let stamp = reserved(db, &new, out.dir(), 110).await;
+            assert!(
+                db.publish_torrent(&stamp, &out.output(), 120)
+                    .await
+                    .expect("publish")
+            );
+            assert!(db.finish_torrent(&stamp, 130).await.expect("finish"));
+            let started = 1000 * i64::from(n);
+            assert!(
+                db.begin_account_listing(account, started)
+                    .await
+                    .expect("begin")
+            );
+            let members = [ListedMember {
+                remote_id: "remote",
+                remote_file_id: None,
+            }];
+            let (listed, deleted) = tokio::join!(
+                db.note_torrents_listed(account, started, &members, started + 1),
+                db.delete_item(out.dir().id),
+            );
+            listed.expect("no deadlock");
+            deleted.expect("no deadlock");
+        }
+        f.close().await;
+    }
+}
+
+/// Waits until a statement in this database waits for a lock.
+async fn blocked(raw: &sqlx::PgPool) {
+    let waiting = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+         WHERE datname = current_database() AND wait_event_type = 'Lock')";
+    let wait = async {
+        while !sqlx::query_scalar::<_, bool>(waiting)
+            .fetch_one(raw)
+            .await
+            .expect("query")
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .expect("nothing waits");
+}
+
+/// What another connection does between a read and the lock, step by step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owners_and_holds_wait_for_the_item_and_leave_newcomers_alone() {
+    for f in fixtures().await {
+        if f.url.starts_with("sqlite:") {
+            // It has one writer: nothing can come in between.
+            f.close().await;
+            continue;
+        }
+        let db = &f.db;
+        let raw = sqlx::PgPool::connect(&f.url).await.expect("open");
+        let arr = Uuid::now_v7();
+        let new = torrent(Some(Uuid::now_v7()), Uuid::now_v7(), 1, 100);
+        let paths = ["a.mkv", "b.mkv", "c.mkv"];
+        let (_, out) = super::completed(db, &new, "Pack", &paths).await;
+        let [first, newcomer, linked] = out.hosted()[..] else {
+            panic!("three files")
+        };
+        let own = "INSERT INTO arr_owners (instance_id, item_id, path) VALUES ($1, $2, '/tv/x')";
+        let hold_item = async |id: ItemId, how: &str| {
+            let mut tx = raw.begin().await.expect("begin");
+            let sql = format!("SELECT id FROM items WHERE id = $1 {how}");
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(id.0)
+                .execute(&mut *tx)
+                .await
+                .expect("lock");
+            tx
+        };
+        let owned = async || {
+            let mut owned: Vec<ItemId> = db
+                .owners(arr)
+                .await
+                .expect("query")
+                .into_iter()
+                .map(|o| o.item)
+                .collect();
+            owned.sort_unstable_by_key(|id| id.0);
+            owned
+        };
+
+        // The Arr's file at this path goes while another import takes the path over.
+        db.record_owner(arr, first, None, "/tv/x", None)
+            .await
+            .expect("owner");
+        let which = OwnedFile::Path("/tv/x".to_owned());
+        let tx = hold_item(first, "FOR UPDATE").await;
+        let (forgotten, ()) = tokio::join!(db.forget_owners(arr, &which), async {
+            blocked(&raw).await;
+            sqlx::query(own)
+                .bind(arr)
+                .bind(newcomer.0)
+                .execute(&raw)
+                .await
+                .expect("insert");
+            tx.commit().await.expect("commit");
+        });
+        assert_eq!(forgotten.expect("forget"), [first]);
+        assert_eq!(owned().await, [newcomer], "it came later");
+
+        // The same for a link that takes a path.
+        let item = db.item(linked).await.expect("query").expect("stored");
+        let tx = hold_item(linked, "FOR UPDATE").await;
+        let (recorded, ()) = tokio::join!(
+            db.record_link_owner(arr, &item, None, "/tv/x", None),
+            async {
+                blocked(&raw).await;
+                sqlx::query(own)
+                    .bind(arr)
+                    .bind(first.0)
+                    .execute(&raw)
+                    .await
+                    .expect("insert");
+                tx.commit().await.expect("commit");
+            }
+        );
+        assert!(recorded.expect("record"));
+        assert_eq!(owned().await, [first, linked]);
+
+        // A hold waits for whoever changes the owners of its item or closes it.
+        let hold = ReplacementHold {
+            id: Uuid::now_v7(),
+            instance: arr,
+            item: newcomer,
+            file_id: None,
+            path: "/tv/x".to_owned(),
+            job: None,
+            kind: "episode".to_owned(),
+            media: vec![1],
+            reason: "upgrade".to_owned(),
+            created_at: 1,
+        };
+        let tx = hold_item(newcomer, "FOR KEY SHARE").await;
+        let (held, ()) = tokio::join!(db.hold_for_replacement(&hold), async {
+            blocked(&raw).await;
+            tx.commit().await.expect("commit");
+        });
+        assert!(held.expect("hold"));
+        raw.close().await;
+        f.close().await;
     }
 }

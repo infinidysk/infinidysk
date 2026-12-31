@@ -233,8 +233,10 @@ impl Db {
     ///
     /// # Errors
     ///
-    /// [`Error::CommitUnconfirmed`] when the COMMIT failed and the outputs may be saved.
-    /// Any other error means they are not, so what was written on disk may be removed.
+    /// [`Error::CommitUnconfirmed`] when the COMMIT failed and the outputs may be saved. From
+    /// then on an error of any kind proves nothing, and only `false` says that they are not.
+    /// Any other error before that means they are not saved, so what was written on disk may
+    /// be removed.
     pub async fn publish_torrent(
         &self,
         stamp: &TorrentStamp,

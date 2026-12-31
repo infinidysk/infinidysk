@@ -515,7 +515,7 @@ async fn seed(s: &Sqlite) -> Seeded {
         .expect("legacy candidate");
     }
     let account = uuid::Uuid::now_v7();
-    db.verify_debrid_account(account, "torbox", &"a".repeat(64), 1)
+    db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
         .await
         .expect("account");
     let new = torrent(JobId::new(), uuid::Uuid::now_v7(), account, 100);

@@ -8,8 +8,8 @@ use super::{
 use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::torrents::HandoffState;
 use infinidysk_db::{
-    Db, Error, FileQuery, Guarded, Handoff, HealthCheck, HealthResult, HealthState, HealthStatus,
-    Item, Recheck, Repair, ReplacementHold, UnownedDelete,
+    Change, Db, Error, FileQuery, Guarded, Handoff, HealthCheck, HealthResult, HealthState,
+    HealthStatus, Item, Recheck, Repair, ReplacementHold, UnownedDelete,
 };
 use uuid::Uuid;
 
@@ -680,6 +680,43 @@ async fn an_ambiguous_handoff_is_kept() {
         db.delete_item(id).await.expect("delete");
         assert_eq!(db.stale_handoffs().await.expect("query"), [gone]);
         assert!(job(db, done.id).await.client_visible);
+        f.close().await;
+    }
+}
+
+/// Lists of torrents follow a delete that took one of their files, and only such a one.
+#[tokio::test]
+async fn a_delete_of_a_hosted_file_is_announced_to_the_torrent_lists() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let client = Uuid::now_v7();
+        let new = torrent(Some(client), Uuid::now_v7(), 1, 100);
+        let paths = ["a.mkv", "b.mkv", "c.mkv"];
+        let (done, out) = completed(db, &new, "Pack", &paths).await;
+        let [a, b, c] = out.hosted()[..] else {
+            panic!("three files")
+        };
+        db.detach_torrents(client, &[done.id], 200)
+            .await
+            .expect("detach");
+        db.close_torrent_handoffs(&[c]).await.expect("close");
+        let tv = category(db, "tv").await;
+        let (_, nzb) = nzb_download(db, &tv, "nzb-job").await;
+
+        let mut changes = db.subscribe();
+        let mut announced = || {
+            let sent: Vec<Change> = std::iter::from_fn(|| changes.try_recv().ok()).collect();
+            sent.contains(&Change::Torrents)
+        };
+        db.delete_item(a).await.expect("delete");
+        assert!(announced());
+        assert!(db.delete_item_holding(b, 1).await.expect("delete"));
+        assert!(announced());
+        let deleted = db.delete_unowned_exact(c, true, None).await;
+        assert_eq!(deleted.expect("delete"), UnownedDelete::Removed);
+        assert!(announced());
+        db.delete_item(nzb[0].id).await.expect("delete");
+        assert!(!announced(), "no torrent lost anything");
         f.close().await;
     }
 }
