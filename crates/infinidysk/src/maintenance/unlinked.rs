@@ -1,6 +1,7 @@
 //! Remove unlinked files: downloads no library symlink or STRM file leads to.
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use infinidysk_arr::Arr;
@@ -11,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use super::{Maintenance, MaintenanceFile, MaintenanceReport, NO_LIBRARY, Order, Stop, TARGET};
-use crate::config::Settings;
+use crate::config::{LibraryDir, Settings};
 
 /// Fewer distinct pointers than this means the library folders are probably wrong.
 pub(super) const MIN_POINTERS: usize = 5;
@@ -262,7 +263,8 @@ impl Maintenance {
         Ok(problems)
     }
 
-    /// The root folders of `arr` that are not inside a library folder, as sentences.
+    /// The root folders of `arr` that are not inside a library folder, as sentences. A root
+    /// that is a link counts by where it leads, because the walk follows no links.
     pub(super) async fn uncovered_by(
         &self,
         settings: &Settings,
@@ -271,19 +273,16 @@ impl Maintenance {
         let roots = infinidysk_arr::library::root_folders(self.parts.discovery.http(), arr)
             .await
             .map_err(|e| Stop::Reason(format!("{} did not answer: {e}", arr.name)))?;
-        let dirs = &settings.imports.library_dirs;
-        let covered = |root: &str| {
-            dirs.iter()
-                .any(|d| Path::new(root).starts_with(d.arr_path()))
-        };
-        let outside = roots.into_iter().filter(|root| !covered(root));
-        let sentence = |root: String| {
-            format!(
-                "{}'s root folder {root} is not inside a library folder",
-                arr.name
-            )
-        };
-        Ok(outside.map(sentence).collect())
+        let (dirs, name) = (settings.imports.library_dirs.clone(), arr.name.clone());
+        // File work, as the walk: a share that hangs must hold up nothing else.
+        tokio::task::spawn_blocking(move || {
+            let outside = roots.iter().filter_map(|root| uncovered(&dirs, root));
+            outside
+                .map(|why| format!("{name}'s root folder {why}"))
+                .collect()
+        })
+        .await
+        .map_err(|e| Stop::Reason(format!("checking the root folders failed: {e}")))
     }
 
     /// The last finished remove unlinked files run's baseline. A database error stops the
@@ -309,8 +308,40 @@ enum Last {
     Unreadable(serde_json::Error),
 }
 
+/// Why the Arr's root folder `root` is not inside a library folder, starting with its path.
+/// One that cannot be resolved here is judged by its path alone.
+fn uncovered(dirs: &[LibraryDir], root: &str) -> Option<String> {
+    let local: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|dir| crate::library::local(std::slice::from_ref(dir), root))
+        .collect();
+    if !dirs
+        .iter()
+        .any(|d| Path::new(root).starts_with(d.arr_path()))
+    {
+        return Some(format!("{root} is not inside a library folder"));
+    }
+    let walked: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|dir| fs::canonicalize(&dir.path).ok())
+        .collect();
+    let real: Vec<PathBuf> = local
+        .iter()
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .collect();
+    let inside = |path: &PathBuf| walked.iter().any(|dir| path.starts_with(dir));
+    if walked.is_empty() || real.iter().any(inside) {
+        return None;
+    }
+    let real = real.first()?.display();
+    Some(format!(
+        "{root} leads to {real}, which is not inside a library folder. Add {real} as a library \
+         folder"
+    ))
+}
+
 /// A library folder `last` walked that is no longer set, as a reason to hold.
-fn removed_dir(last: &UnlinkedBaseline, dirs: &[crate::config::LibraryDir]) -> Option<String> {
+fn removed_dir(last: &UnlinkedBaseline, dirs: &[LibraryDir]) -> Option<String> {
     let gone = last
         .library_dirs
         .iter()
@@ -392,7 +423,7 @@ mod tests {
         let one = hold("unused", 1, 9, None, gone).expect("a folder went");
         assert!(one.ends_with("; 1 file is newly unused"), "{one}");
 
-        let dir = |path: &str| crate::config::LibraryDir {
+        let dir = |path: &str| LibraryDir {
             path: path.to_owned(),
             arr_path: String::new(),
         };
@@ -406,5 +437,42 @@ mod tests {
             removed_dir(&last, &[dir("/movies"), dir("/tv"), dir("/new")]),
             None
         );
+    }
+
+    #[test]
+    fn a_root_folder_counts_by_where_it_leads() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |path: &str| tmp.path().join(path);
+        for dir in ["media/movies", "media/.pool/anime", "disk2/tv"] {
+            fs::create_dir_all(at(dir)).unwrap();
+        }
+        symlink(at("disk2/tv"), at("media/tv")).unwrap();
+        symlink(at("media/.pool/anime"), at("media/anime")).unwrap();
+        symlink(at("media"), at("alias")).unwrap();
+        let dir = |path: &str, arr_path: &str| LibraryDir {
+            path: at(path).display().to_string(),
+            arr_path: arr_path.to_owned(),
+        };
+        let media = [dir("media", "/data")];
+        for inside in ["/data", "/data/movies", "/data/anime", "/data/not-there"] {
+            assert_eq!(uncovered(&media, inside), None, "{inside}");
+        }
+        assert_eq!(
+            uncovered(&media, "/other").as_deref(),
+            Some("/other is not inside a library folder")
+        );
+        let real = fs::canonicalize(at("disk2/tv")).unwrap();
+        let why = uncovered(&media, "/data/tv").expect("nobody walks it");
+        let advice = format!("Add {} as a library folder", real.display());
+        assert!(
+            why.starts_with("/data/tv leads to") && why.ends_with(&advice),
+            "{why}"
+        );
+        // The advice helps, and so does a library folder that is a link itself.
+        let both = [dir("media", "/data"), dir("disk2/tv", "")];
+        assert_eq!(uncovered(&both, "/data/tv"), None);
+        assert_eq!(uncovered(&[dir("alias", "/data")], "/data/movies"), None);
+        assert_eq!(uncovered(&[dir("away", "/data")], "/data/movies"), None);
     }
 }
