@@ -113,7 +113,7 @@ export function GetStarted({ empty }: { empty: boolean }) {
               {done[id] ? <Check className="size-3" aria-hidden /> : <span aria-hidden>{i + 1}</span>}
               {done[id] && <span className="sr-only">{t("get_started.step_done")}</span>}
             </span>
-            <div className="min-w-0 flex-1 basis-56">
+            <div className="min-w-0 flex-1 basis-56 wrap-anywhere">
               <p className="font-medium">{t(titles[id])}</p>
               <p className="text-muted-foreground text-xs">{done[id] || t(reasons[id])}</p>
               {!done[id] && notes[id] && <p className="text-muted-foreground text-xs">{notes[id]}</p>}
