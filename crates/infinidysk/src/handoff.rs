@@ -277,12 +277,12 @@ impl Writer {
                     Ok(false) => {}
                     Err(_) => continue,
                 }
-                checked.push(h.path);
+                checked.push(h);
             }
             (checked, removed)
         })
         .await;
-        let Ok((paths, removed)) = swept else {
+        let Ok((checked, removed)) = swept else {
             return;
         };
         if removed > 0 {
@@ -291,7 +291,8 @@ impl Writer {
                 "removed handed-off files not imported by an Arr"
             );
         }
-        if let Err(error) = db.forget_handoffs(&paths).await {
+        // Only the rows as they were read: a new job may have taken a path over since.
+        if let Err(error) = db.forget_exact_handoffs(&checked).await {
             warn!(reason = %error, "could not forget the removed handoff files");
         }
     }
