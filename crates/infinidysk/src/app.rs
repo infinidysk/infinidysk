@@ -56,7 +56,7 @@ const DRAIN: Duration = Duration::from_secs(5);
 /// cut, leaving room inside [`DRAIN`] for terminated playback connections to drop their
 /// readers while unrelated HTTP responses keep their full drain budget.
 const SHUTDOWN_WRITE_GRACE: Duration = Duration::from_secs(2);
-/// How often stale query planner statistics are refreshed, starting at startup.
+/// How often stale query planner statistics are refreshed after the refresh at startup.
 const OPTIMIZE_EVERY: Duration = Duration::from_hours(6);
 /// Where infinidysk keeps its files when `INFINIDYSK_CONFIG_DIR` is unset: the image's volume.
 const DEFAULT_HOME: &str = "/config";
@@ -441,9 +441,10 @@ pub struct DatabaseUnreachable(String);
 ///    import of a C# install. It can end `serve` before anything else starts.
 /// 2. `load_settings`, then the repair jobs a crash interrupted are settled, also when
 ///    repairs are off.
-/// 3. `start_providers`: provider usage and its task, the NNTP client, the saved repair
-///    articles, the task that keeps idle connections warm.
-/// 4. The database statistics task.
+/// 3. The database statistics, before any task writes. When `cancel` fired by then,
+///    `serve` ends here. Then `start_providers`: provider usage and its task, the NNTP
+///    client, the saved repair articles, the task that keeps idle connections warm.
+/// 4. The task that refreshes the database statistics later.
 /// 5. The segment cache.
 /// 6. The queue, restored, with its rules and categories. It does not run yet.
 /// 7. The virtual filesystem and the handoff writer.
@@ -547,6 +548,16 @@ pub async fn serve_with_primary(
     db.resume_par2(infinidysk_db::now_ms())
         .await
         .context("settling interrupted repair jobs")?;
+    // After a migration adds an index, SQLite reads every index of that table here and
+    // holds the write lock. On a large library that can take longer than `BUSY_TIMEOUT`,
+    // and a startup write that times out ends the process. So nothing else may write yet.
+    if let Err(error) = db.optimize().await {
+        warn!(reason = %error, "could not refresh database statistics");
+    }
+    if cancel.is_cancelled() {
+        db.close().await;
+        return Ok(Exit::Stopped);
+    }
 
     let Providers {
         quotas,
@@ -1270,10 +1281,11 @@ async fn start_providers(
 }
 
 /// Starts the task that refreshes stale query planner statistics every
-/// [`OPTIMIZE_EVERY`], the first time at once.
+/// [`OPTIMIZE_EVERY`]. Startup has just refreshed them, so the first time is later.
 fn spawn_optimize(db: Db, cancel: CancellationToken) -> JoinHandle<()> {
     spawn_named("db-optimize", async move {
-        let mut tick = tokio::time::interval(OPTIMIZE_EVERY);
+        let first = tokio::time::Instant::now() + OPTIMIZE_EVERY;
+        let mut tick = tokio::time::interval_at(first, OPTIMIZE_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
