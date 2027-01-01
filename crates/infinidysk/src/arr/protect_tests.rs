@@ -956,30 +956,31 @@ async fn a_wrong_owner_never_takes_the_file_in_use() {
 /// lists it under another id and another name, only the link tells that it is still there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_listed_anew_is_found_by_its_link() {
-    // An Arr without torrents holds nothing, and keeps the file all the same.
-    for rig in Rig::all(Profile::Sonarr).await {
-        let arr = &rig.arr;
-        rig.know(arr, true, false);
-        let library = rig.full_library(arr).await;
-        let one = rig.usenet("one", 1).await;
-        Rig::link(&library, "1.mkv", &one, 1);
-        rig.import(arr, &one, 1, 1, &[1], &[]).await;
-        assert!(rig.reconcile(arr).await);
-        // Somebody renamed it on disk, and the Arr found it.
-        move_file(arr, |name| library.join(name), 1, "by hand.mkv");
-        let held = arr.lib().files.remove(&1).unwrap();
-        arr.lib().files.insert(77, held);
-        assert!(rig.reconcile(arr).await);
-        assert!(rig.exists(&one, 1).await);
-        assert_eq!(rig.owners(arr, &one).await, [Some(77)]);
-        // Taken out of the Arr with its files left, it stays as long as they do.
-        arr.remove(77);
-        assert!(rig.reconcile(arr).await);
-        assert!(rig.exists(&one, 1).await);
-        std::fs::remove_file(library.join("by hand.mkv")).unwrap();
-        assert!(rig.reconcile(arr).await);
-        assert!(!rig.exists(&one, 1).await, "nothing leads to it");
-        rig.close().await;
+    for torrents in [false, true] {
+        for rig in Rig::all(Profile::Sonarr).await {
+            let arr = &rig.arr;
+            rig.know(arr, true, torrents);
+            let library = rig.full_library(arr).await;
+            let one = rig.usenet("one", 1).await;
+            Rig::link(&library, "1.mkv", &one, 1);
+            rig.import(arr, &one, 1, 1, &[1], &[]).await;
+            assert!(rig.reconcile(arr).await);
+            // Somebody renamed it on disk, and the Arr found it.
+            move_file(arr, |name| library.join(name), 1, "by hand.mkv");
+            let held = arr.lib().files.remove(&1).unwrap();
+            arr.lib().files.insert(77, held);
+            assert!(rig.reconcile(arr).await);
+            assert!(rig.exists(&one, 1).await);
+            assert_eq!(rig.owners(arr, &one).await, [Some(77)]);
+            // Taken out of the Arr with its files left, it stays as long as they do.
+            arr.remove(77);
+            assert!(rig.reconcile(arr).await);
+            assert!(rig.exists(&one, 1).await);
+            std::fs::remove_file(library.join("by hand.mkv")).unwrap();
+            assert!(rig.reconcile(arr).await);
+            assert!(!rig.exists(&one, 1).await, "nothing leads to it");
+            rig.close().await;
+        }
     }
     for rig in Rig::all(Profile::Sonarr).await {
         let arr = &rig.arr;
