@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use infinidysk_core::Par2Proof;
+use infinidysk_core::{Par2Proof, media};
 use infinidysk_nntp::Body;
 
 use super::articles::fetch;
@@ -22,6 +22,8 @@ pub(super) struct Par2 {
     /// cleared the set there. Descriptions of one set that disagree are left out.
     pub(super) by_id: HashMap<(Option<infinidysk_par2::Id>, infinidysk_par2::Id), usize>,
     pub(super) parity: Vec<bool>,
+    /// Every set seen was described in full, so `files` lists all the files they protect.
+    pub(super) complete: bool,
     /// Files whose interior bodies already contradict uniform placement.
     pub(super) nonuniform: HashSet<usize>,
     /// Prefix hashes completed by reading more than one article for metadata.
@@ -31,7 +33,9 @@ pub(super) struct Par2 {
 /// Files described by every PAR2 index file of the release, with their set's slice size;
 /// the smallest recovery volume stands in when no index file describes any. A volume is also
 /// read, past its recovery slices, while its set has not described a file of that set in
-/// `repaired`: the set may have lost its index.
+/// `repaired`, or while its set is not described in full and the files read so far show a
+/// part of it or a file of an unknown kind lost its first article: an index may be lost or
+/// cut short.
 pub(super) async fn read_par2(
     job: &Job,
     nzb: &Nzb,
@@ -65,6 +69,17 @@ pub(super) async fn read_par2(
     let mut by_id: HashMap<_, usize> = HashMap::new();
     let (mut articles, mut bytes) = (0, 0);
     let mut skipped = Vec::new();
+    // The sets seen, and those of which one PAR2 file described every file.
+    let (mut sets, mut full) = (HashSet::new(), HashSet::new());
+    // A file whose first article is lost and whose name says nothing needs the whole list.
+    let unknown_lost = nzb.files.iter().zip(firsts).any(|(file, first)| {
+        let name = file.name();
+        first.is_none()
+            && names::classify(name) == Kind::Plain
+            && media::kind(name).is_none()
+            && !names::is_sidecar(name)
+            && !job.blocks(name)
+    });
     for i in candidates {
         let vol = nzb.files[i].name().to_ascii_lowercase().contains(".vol");
         let Some((data, file_size, start)) = par2(i) else {
@@ -74,7 +89,13 @@ pub(super) async fn read_par2(
             data.get(32..48) == Some(&set[..]) && !by_id.contains_key(&(Some(*set), *file))
         });
         let wanted: Vec<_> = wanted.map(|(_, file)| *file).collect();
-        if vol && !files.is_empty() && wanted.is_empty() {
+        let partial = data
+            .get(32..48)
+            .and_then(|set| infinidysk_par2::Id::try_from(set).ok())
+            .filter(|set| {
+                !full.contains(set) && (unknown_lost || by_id.keys().any(|(s, _)| *s == Some(*set)))
+            });
+        if vol && !files.is_empty() && wanted.is_empty() && partial.is_none() {
             skipped.push(i);
             continue;
         }
@@ -82,9 +103,10 @@ pub(super) async fn read_par2(
         let mut reader = infinidysk_par2::Reader::default();
         let limit = PAR2_MAX_BYTES.min(PAR2_TOTAL_BYTES - bytes);
         if !reader.push_bounded(&data, limit) {
+            let set = par2_prefix_set(&data, nzb.files[i].segments.len() > 1, max_size);
+            sets.extend(set);
             if names::classify(nzb.files[i].name()) != Kind::Par2 {
-                parity[i] =
-                    par2_prefix_set(&data, nzb.files[i].segments.len() > 1, max_size).is_some();
+                parity[i] = set.is_some();
             }
             continue;
         }
@@ -109,7 +131,9 @@ pub(super) async fn read_par2(
                 };
                 index.slice_size != 0 && wanted.iter().all(|&id| whole(id))
             };
-            if (reader.reached_recovery() && (wanted.is_empty() || described()))
+            if (reader.reached_recovery()
+                && (wanted.is_empty() || described())
+                && partial.is_none_or(|set| reader.verification_set(set).is_ok()))
                 || reader.buffered() >= limit
             {
                 break;
@@ -173,10 +197,18 @@ pub(super) async fn read_par2(
             split_hashes.insert(i, infinidysk_par2::hash_16k(&prefix));
         }
         let has_unread = segments_read < posting.len();
-        parity[i] = reader.volume_set(0).is_some()
-            || truncated_header_set(&data, reader.buffered(), has_unread, max_size).is_some();
+        let set = reader
+            .volume_set(0)
+            .or_else(|| truncated_header_set(&data, reader.buffered(), has_unread, max_size));
+        parity[i] = set.is_some();
+        sets.extend(set);
         bytes += admitted;
         let index = reader.index();
+        full.extend(
+            index
+                .set_id
+                .filter(|&set| reader.verification_set(set).is_ok()),
+        );
         for f in index.files {
             let key = (index.set_id, f.id);
             if let Some(&at) = by_id.get(&key) {
@@ -230,10 +262,14 @@ pub(super) async fn read_par2(
             file.0 = None;
         }
     }
+    // A set ID cleared above marks a description that was contradicted or left unread.
+    let complete =
+        !files.is_empty() && files.iter().all(|f| f.0.is_some()) && sets.is_subset(&full);
     Ok(Par2 {
         files,
         by_id,
         parity,
+        complete,
         nonuniform,
         split_hashes,
     })
