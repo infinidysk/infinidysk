@@ -28,6 +28,7 @@ impl Volume {
             starts,
             crypt: None,
             slices: Vec::new(),
+            disputed: false,
         }
     }
 

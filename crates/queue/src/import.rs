@@ -442,6 +442,8 @@ struct Volume {
     crypt: Option<Crypt>,
     /// Set instead of `crypt` when the parts hold several CBC chains.
     slices: Vec<Chain>,
+    /// Its NZB entry lists a part number twice, so it can mix the articles of two uploads.
+    disputed: bool,
 }
 
 /// One slice of a sliced file as the importer reads it.
@@ -1242,7 +1244,8 @@ async fn plan(
             layout => layout,
         };
         match layout {
-            Ok((volume, head)) => {
+            Ok((mut volume, head)) => {
+                volume.disputed = nzb.files[i].segments.iter().any(|s| s.disputed);
                 // The first read can have had another signature than the proved bytes.
                 if let Some(head) = head {
                     inputs[i].kind = proved_kind(&inputs[i].name, &head);

@@ -917,3 +917,67 @@ async fn a_rar4_volume_without_an_end_header_must_hold_its_whole_member() {
     );
     assert_eq!(db.children(ItemId::CONTENT).await.unwrap(), []);
 }
+
+/// Some indexers list each volume several times, also as one entry with two uploads.
+#[tokio::test]
+async fn rar_volumes_listed_more_than_once_import_once() {
+    const LEN: usize = 120_000;
+    let [data, changed] = [1025, 1026].map(|seed| noisy_mkv(seed, LEN));
+    // Two uploads of one set, then other content under the same names and sizes.
+    let files: Vec<_> = [&data, &data, &changed]
+        .into_iter()
+        .flat_map(|data| (1..).zip(rar5_set("Clip.Data.mkv", data, 4)))
+        .map(|(n, volume)| (format!("clip.part{n}.rar"), volume))
+        .collect();
+    let (xml, articles) = post_files(&files, 20_000);
+    let xml = String::from_utf8(xml).unwrap();
+    let entries = xml.lines().filter(|line| line.starts_with("<file"));
+    let entries: Vec<_> = entries.collect();
+    let [a, b, c] = [0, 4, 8].map(|i| &entries[i..i + 4]);
+    // One entry per volume with two uploads. It uses the first article of `a` and the
+    // others of `b`.
+    let mixed = |a: &[&str], b: &[&str]| -> String {
+        let mix = |(a, b): (&&str, &&str)| {
+            let (_, b) = b.split_once("<segments>").unwrap();
+            let (b, _) = b.split_once("</segments>").unwrap();
+            a.replacen("</segment>", &format!("</segment>{b}"), 1)
+        };
+        a.iter().zip(b).map(mix).collect()
+    };
+    let (ab, ac) = (mixed(a, b), mixed(a, c));
+    let lacking = [a[0], a[1], a[1], a[3]].concat();
+    let [a, b, c] = [a, b, c].map(<[_]>::concat);
+
+    for (listing, whole) in [
+        ([&a[..], &a].concat(), true),
+        ([&a[..], &b].concat(), true),
+        ([&ab[..], &a, &b].concat(), true),
+        ([&ac[..], &a, &ac].concat(), true),
+        // The same names and sizes do not make two uploads one.
+        ([&a[..], &c].concat(), false),
+        // A set that also lacks a volume fails at once, without a repair.
+        (lacking, false),
+    ] {
+        let (server, queue) = setup(articles.clone()).await;
+        queue.enable_par2();
+        let xml = format!("<nzb>{listing}</nzb>");
+        let history = run(&queue, queue.db(), xml.as_bytes()).await;
+        if !whole {
+            assert_eq!(
+                history.fail_message.as_deref(),
+                Some("Clip.Data.mkv: RAR continuation is ambiguous across volumes")
+            );
+            continue;
+        }
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{:?}",
+            history.fail_message
+        );
+        let expected = [("Clip.Data.mkv".to_owned(), LEN as u64)];
+        assert_eq!(published(queue.db()).await, expected);
+        let vfs = vfs_on(&server, queue.db());
+        check_reads(&vfs, "Clip.Data.mkv", &data, LEN / 4).await;
+    }
+}
