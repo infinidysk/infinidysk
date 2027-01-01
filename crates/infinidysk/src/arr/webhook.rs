@@ -524,9 +524,8 @@ async fn release(db: &Db, arr: &Arr, which: OwnedFile) -> Result<(), Failure> {
 }
 
 /// Releases `files`, which `arr` deleted or replaced. A file goes only when its id and path
-/// both fit what we recorded, so one without an id (Radarr's replaced files) never does: a
-/// repeated delivery can name the path of the file that took its place. Daily reconciliation
-/// decides about the others.
+/// both fit what we recorded, so one without an id never does. Daily reconciliation decides
+/// about the others.
 async fn release_files(db: &Db, arr: &Arr, files: Vec<File>) -> Result<(), Failure> {
     for File { id, path, .. } in files {
         if let Some(id) = id {

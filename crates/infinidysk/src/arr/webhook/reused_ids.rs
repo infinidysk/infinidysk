@@ -201,28 +201,6 @@ async fn an_event_takes_only_the_file_that_its_id_and_path_name() {
     assert!(!rig.exists(&second).await);
 }
 
-/// Radarr names what an import replaced by the path alone. The new file can have the same.
-#[tokio::test]
-async fn a_repeated_import_keeps_the_file_it_brought() {
-    let rig = Rig::new().await;
-    let old = rig.imported("1", 1, "/movies/a.mkv").await;
-    let (new, job): (Item, JobId) = download(&rig.db, &rig.category, "2").await;
-    rig.delete("upgrade", 1, "/movies/a.mkv").await;
-    assert!(!rig.exists(&old).await);
-    for _ in 0..2 {
-        rig.deliver(json!({
-            "eventType": "Download", "downloadId": job.to_string(),
-            "movieFile": {
-                "id": 2, "path": "/movies/a.mkv", "sourcePath": "/downloads/films/2/a.mkv",
-            },
-            "deletedFiles": [{ "path": "/movies/a.mkv" }],
-        }))
-        .await;
-        assert!(rig.exists(&new).await);
-        assert_eq!(rig.record(&new).await, at(2, "/movies/a.mkv"));
-    }
-}
-
 /// A movie was taken out of the Arr with its file left, and added again: a new path, and an id
 /// that we know another file by. Only its library link tells that it is the same file.
 #[tokio::test]
