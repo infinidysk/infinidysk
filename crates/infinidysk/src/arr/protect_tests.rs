@@ -1376,8 +1376,8 @@ async fn an_id_that_moved_takes_no_file_whose_place_another_has() {
         let job = rig.usenet("files", 3).await;
         for n in 1..=3_u8 {
             Rig::link(&library, &format!("{n}.mkv"), &job, n.into());
-            let (n, media) = (i64::from(n), [n.into()]);
-            rig.import(arr, &job, n as usize, n, &media, &[]).await;
+            let file = i64::from(n);
+            rig.import(arr, &job, n.into(), file, &[file], &[]).await;
         }
         {
             let mut lib = arr.lib();
