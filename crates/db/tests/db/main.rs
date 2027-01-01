@@ -300,9 +300,7 @@ async fn exercise(db: &Db) {
         .expect("schedule deferred repair");
     assert_eq!(due(false).await, [] as [ItemId; 0]);
     assert_eq!(
-        db.due_health_work(101, false, 10)
-            .await
-            .expect("due repair")[0]
+        db.due_health_work(101, false, 1).await.expect("due repair")[0]
             .0
             .id,
         file.id

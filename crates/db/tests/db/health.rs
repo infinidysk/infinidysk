@@ -328,7 +328,14 @@ async fn due_repairs_run_before_new_checks_and_later_work_waits_in_the_schedule(
         files.push(file);
         blobs.push((blob, b"metadata".as_slice()));
     }
+    files[1].release_date = Some(i64::MAX);
     db.insert(&files, &blobs).await.expect("insert");
+
+    // All files are unchecked with no due date. The newest posting wins.
+    let first = db.due_health_work(10, true, 1).await.expect("unchecked");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0.id, files[1].id);
+
     for (index, state, next_check, reason) in [
         (1, HealthState::Repairing, 1, Recheck::None),
         (2, HealthState::Hidden, 2, Recheck::None),
@@ -359,8 +366,10 @@ async fn due_repairs_run_before_new_checks_and_later_work_waits_in_the_schedule(
 
     let due = ids(db.due_health_work(10, true, 10).await.expect("due"));
     let schedule = ids(db.health_schedule(10, true, 10).await.expect("schedule"));
+    let next = ids(db.due_health_work(10, true, 1).await.expect("next"));
 
     assert_eq!(due, [4, 1, 2, 7, 0, 3].map(|index| files[index].id));
+    assert_eq!(next, &due[..1]);
     assert_eq!(
         schedule,
         [4, 1, 2, 7, 0, 3, 8, 5, 6].map(|index| files[index].id)
