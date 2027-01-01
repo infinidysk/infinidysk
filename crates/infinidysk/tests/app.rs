@@ -3156,23 +3156,30 @@ async fn webhooks(addr: SocketAddr, found: &Value, database_url: &str) {
         .await
         .unwrap();
 
-    let deliver = |auth: &str, body: Value| {
+    let deliver_to = |base: &str, auth: &str, body: Value| {
         let body = body.to_string();
         format!(
-            "POST /api/v1/arr/{id}/webhook HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+            "POST {base}/api/v1/arr/{id}/webhook HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
              Authorization: Basic {auth}\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\n\r\n{body}",
             body.len()
         )
     };
+    let deliver = |auth: &str, body: Value| deliver_to("", auth, body);
     // infinidysk:sabkey, infinidysk:wrong
     let (ok, wrong) = ("aW5maW5pZHlzazpzYWJrZXk=", "aW5maW5pZHlzazp3cm9uZw==");
     let test = json!({ "eventType": "Test" });
-    assert_eq!(
-        status(addr, &deliver(wrong, test.clone())).await,
-        "HTTP/1.1 401 Unauthorized"
-    );
-    assert_eq!(status(addr, &deliver(ok, test)).await, "HTTP/1.1 200 OK");
+    // An Arr whose client has the URL base `/sabnzbd` sends below it.
+    for base in ["", "/sabnzbd"] {
+        assert_eq!(
+            status(addr, &deliver_to(base, wrong, test.clone())).await,
+            "HTTP/1.1 401 Unauthorized"
+        );
+        assert_eq!(
+            status(addr, &deliver_to(base, ok, test.clone())).await,
+            "HTTP/1.1 200 OK"
+        );
+    }
     let imported = json!({
         "eventType": "Download", "downloadId": job.to_string(),
         "episodeFile": { "id": 9, "path": "/lib/S/e.mkv", "sourcePath": "/mnt/tv/job/e.mkv" },

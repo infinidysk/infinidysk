@@ -566,6 +566,101 @@ async fn removes_only_files_no_library_link_points_to() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// A Sonarr with the root folder `/tv/shows/en` and nothing in its library.
+async fn fake_linked_sonarr(req: Request) -> Json<Value> {
+    Json(match req.uri().path() {
+        "/api/v3/system/status" => json!({ "appName": "Sonarr", "version": "4.0.0" }),
+        "/api/v3/rootfolder" => json!([{ "path": "/tv/shows/en" }]),
+        _ if req.method() == axum::http::Method::GET => json!([]),
+        _ => json!({}),
+    })
+}
+
+/// The walk follows no links, so files used behind a root folder's link look unlinked. The
+/// job stops before it removes any, also when the link leads to an empty mount point. Once
+/// the root folder is inside the library folder, the job cleans up.
+#[tokio::test]
+async fn a_root_folder_behind_a_link_stops_the_unlinked_cleanup() {
+    let root = std::env::temp_dir().join(format!("infinidysk-linked-root-{}", ItemId::new()));
+    let (lib, mount, disk) = (root.join("lib"), root.join("mnt"), root.join("disk"));
+    for dir in [&lib, &mount.join(".ids"), &disk.join("en")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    std::os::unix::fs::symlink(&disk, lib.join("shows")).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sonarr = listener.local_addr().unwrap();
+    let fake = axum::Router::new().fallback(fake_linked_sonarr);
+    tokio::spawn(async move { axum::serve(listener, fake).await });
+
+    let (addr, server, cancel) = start(&root, &[]).await;
+    let (_, view) = admin(addr, "GET", "/api/v1/settings", "").await;
+    let mut settings = view["settings"].clone();
+    settings["arr_instances"] = json!([{
+        "id": ItemId::new().0, "name": "series", "profile": "sonarr",
+        "url": format!("http://{sonarr}"), "api_key": "placeholder-sonarr",
+    }]);
+    settings["imports"]["library_dirs"] = json!([{ "path": lib, "arr_path": "/tv" }]);
+    settings["health"]["enabled"] = json!(false);
+    let (code, body) = admin(addr, "PUT", "/api/v1/settings", &settings.to_string()).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+
+    // Five files are linked in the library folder, `used` behind the link, `unused` nowhere.
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        root.join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let names = [
+        "a.mkv", "b.mkv", "c.mkv", "d.mkv", "e.mkv", "f.mkv", "g.mkv",
+    ];
+    let (job, files) = download(&db, "old", &names).await;
+    db.delete_history(&[job]).await.unwrap();
+    let (used, unused) = (&files[5], &files[6]);
+    let link = |item: &Item, dir: &Path| {
+        let target = format!("{}/{}", mount.display(), item.id.ids_path());
+        std::os::unix::fs::symlink(target, dir.join(&item.name)).unwrap();
+    };
+    for item in &files[..5] {
+        link(item, &lib);
+    }
+    link(used, &disk.join("en"));
+    // An earlier run saw both unlinked, so this one would remove them.
+    let due = [used.id, unused.id];
+    let earlier = infinidysk_db::now_ms() - 21 * HOUR_MS;
+    db.note_unlinked(&due, &due, earlier, 0).await.unwrap();
+    let exists = async |item: &Item| db.item_by_path(&item.path).await.unwrap().is_some();
+
+    let stops_naming = async |folder: &Path| {
+        let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
+        assert_eq!(report["outcome"], "stopped", "{report}");
+        let reason = format!(
+            "series's root folder /tv/shows/en leads into {}, which is not inside a library folder",
+            fs::canonicalize(folder).unwrap().display()
+        );
+        assert_eq!(report["reason"], reason, "{report}");
+        assert!(exists(used).await && exists(unused).await);
+    };
+    stops_naming(&disk.join("en")).await;
+    let away = root.join("away");
+    fs::rename(&disk, &away).unwrap();
+    fs::create_dir(&disk).unwrap();
+    stops_naming(&disk).await;
+
+    fs::remove_file(lib.join("shows")).unwrap();
+    fs::rename(&away, lib.join("shows")).unwrap();
+    let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(report["outcome"], "finished", "{report}");
+    assert_eq!(report["removed"], 1, "{report}");
+    assert!(exists(used).await && !exists(unused).await);
+
+    db.close().await;
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(root);
+}
+
 /// After an upgrade the app mounts elsewhere than the C# install did, and library links
 /// still lead into the C# mount folder the stored settings name. They stay ours; a link
 /// into an unrelated folder does not.

@@ -33,12 +33,13 @@ const MAX_BODY: usize = 4_000_000;
 /// files of the same series.
 const REASSIGN_SETTLE: Duration = Duration::from_secs(30);
 
+/// An Arr whose client has the URL base `/sabnzbd` sends below it, as its SAB calls do:
+/// [`base`] keeps the URL base, which can also be the path of a reverse proxy.
 pub fn router(discovery: Arc<Discovery>) -> Router {
+    let hook = post(receive).layer(DefaultBodyLimit::max(MAX_BODY));
     Router::new()
-        .route(
-            "/api/v1/arr/{id}/webhook",
-            post(receive).layer(DefaultBodyLimit::max(MAX_BODY)),
-        )
+        .route("/api/v1/arr/{id}/webhook", hook.clone())
+        .route("/sabnzbd/api/v1/arr/{id}/webhook", hook)
         .with_state(discovery)
 }
 

@@ -364,6 +364,46 @@ macro_rules! select_health {
     };
 }
 
+// 3 = suspect, 4 = repairing, 5 = hidden, 7 = ignored. A suspect file's
+// confirming re-check is repair work, so it runs with routine checks off.
+macro_rules! health_work_sql {
+    ($candidates:literal) => {
+        concat!(
+            select_health!(
+                "WHERE kind <> $1 AND meta_blob IS NOT NULL AND ( \
+                    (recheck_requested > 0 AND health_state NOT IN (4, 5)) \
+                    OR (COALESCE(next_health_check, 0) <= $2 \
+                        AND (recheck_requested = -1 OR health_state IN (3, 4, 5) \
+                            OR ($3 AND health_state <> 7))))"
+            ),
+            $candidates,
+            " ORDER BY CASE WHEN COALESCE(next_health_check, 0) > $5 \
+                    AND (recheck_requested <= 0 OR health_state IN (4, 5)) THEN 5 \
+                WHEN recheck_requested = 2 THEN 0 \
+                WHEN health_state IN (4, 5) \
+                    OR (health_state = 3 AND COALESCE(next_health_check, 0) <= $5) THEN 1 \
+                WHEN health_state = 0 THEN 2 WHEN recheck_requested = 1 THEN 3 ELSE 4 END, \
+                COALESCE(next_health_check, 0), COALESCE(release_date, created_at) DESC \
+             LIMIT $4"
+        )
+    };
+}
+
+// Within a (HealthState, Recheck) pair, a later check cannot become eligible
+// first or outrank an earlier one. Only the first file can win a one-row query.
+// Keep both VALUES lists in sync with the stored enum values.
+const NEXT_HEALTH_WORK: &str = health_work_sql!(
+    " AND id IN ( \
+        WITH states(state) AS (VALUES (0), (1), (2), (3), (4), (5), (6), (7)), \
+             reasons(reason) AS (VALUES (-1), (0), (1), (2)) \
+        SELECT (SELECT w.id FROM items w \
+                WHERE w.kind <> 1 AND w.meta_blob IS NOT NULL \
+                  AND w.health_state = states.state AND w.recheck_requested = reasons.reason \
+                ORDER BY COALESCE(w.next_health_check, 0), \
+                         COALESCE(w.release_date, w.created_at) DESC LIMIT 1) \
+        FROM states CROSS JOIN reasons)"
+);
+
 /// Adds a [`HealthCheck`] to the history; [`bind_health_check!`] binds it.
 pub(crate) const INSERT_HEALTH_CHECK: &str = "INSERT INTO health_checks \
     (id, created_at, item_id, path, result, repair, message, path_folded) \
@@ -467,8 +507,6 @@ impl Db {
         self.health_work(i64::MAX, now, routine, limit).await
     }
 
-    // ponytail: never-checked rows are not in the `next_health_check` index; a scan is
-    // fine at library scale and polls are rare.
     async fn health_work(
         &self,
         until: i64,
@@ -476,22 +514,11 @@ impl Db {
         routine: bool,
         limit: i64,
     ) -> Result<Vec<(Item, HealthStatus)>, Error> {
-        // 3 = suspect, 4 = repairing, 5 = hidden, 7 = ignored. A suspect file's
-        // confirming re-check is repair work, so it runs with routine checks off.
-        let sql = select_health!(
-            "WHERE kind <> $1 AND meta_blob IS NOT NULL AND ( \
-                (recheck_requested > 0 AND health_state NOT IN (4, 5)) \
-                OR (COALESCE(next_health_check, 0) <= $2 \
-                    AND (recheck_requested = -1 OR health_state IN (3, 4, 5) OR ($3 AND health_state <> 7)))) \
-             ORDER BY CASE WHEN COALESCE(next_health_check, 0) > $5 \
-                    AND (recheck_requested <= 0 OR health_state IN (4, 5)) THEN 5 \
-                WHEN recheck_requested = 2 THEN 0 \
-                WHEN health_state IN (4, 5) \
-                    OR (health_state = 3 AND COALESCE(next_health_check, 0) <= $5) THEN 1 \
-                WHEN health_state = 0 THEN 2 WHEN recheck_requested = 1 THEN 3 ELSE 4 END, \
-                COALESCE(next_health_check, 0), COALESCE(release_date, created_at) DESC \
-             LIMIT $4"
-        );
+        let sql = if limit == 1 {
+            NEXT_HEALTH_WORK
+        } else {
+            health_work_sql!("")
+        };
         let rows: Vec<HealthWorkRow> = on!(self, pool => sqlx::query_as(sql)
             .bind(ItemKind::Directory as i16)
             .bind(until)
@@ -1476,6 +1503,31 @@ mod tests {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
         plan.into_iter().map(|row| row.3).collect()
+    }
+
+    #[tokio::test]
+    async fn next_health_work_reads_one_index_entry_per_state_and_reason() {
+        let steps = plan(
+            NEXT_HEALTH_WORK,
+            &[ItemKind::Directory as i64, 10, 1, 1, 10],
+        )
+        .await;
+        let keys = "INDEX items_health_work (health_state=? AND recheck_requested=?)";
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.starts_with("SEARCH w ") && step.ends_with(keys)),
+            "{steps:?}"
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.starts_with("SEARCH items ") && step.ends_with("(id=?)")),
+            "{steps:?}"
+        );
+        // Only the final sort across the 32 candidates may need a temporary tree.
+        let sorts = steps.iter().filter(|step| step.contains("TEMP B-TREE"));
+        assert!(sorts.count() <= 1, "{steps:?}");
     }
 
     #[tokio::test]

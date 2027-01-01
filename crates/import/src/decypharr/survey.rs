@@ -457,7 +457,11 @@ pub(super) fn survey_blocking(
                 entry_file.size
             };
 
-            if rec.entry.action.eq_ignore_ascii_case("download") {
+            // The library has copies of these files, so only the export still streams any. It
+            // uses the entry's folder. The index can still list one from an earlier naming.
+            if rec.entry.action.eq_ignore_ascii_case("download")
+                && !(expected_folder == folder && config.exports(filename, &entry_file.id))
+            {
                 s.record_skip(Skip::LocalDownload, file_size);
                 if let Some(m) = &mut manifest {
                     m.skip(folder, filename, Skip::LocalDownload.reason());
@@ -1345,6 +1349,78 @@ mod tests {
                 reason: "corrupt entry protobuf",
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_local_download_comes_along_where_the_strm_export_streams_it() {
+        use prost::Message as _;
+
+        let dir = std::env::temp_dir().join(format!("infinidysk-local-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("db")).unwrap();
+        std::fs::create_dir_all(dir.join("usenet/meta")).unwrap();
+        let meta = "usenet/meta/nzo-2.meta";
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/decypharr/v272");
+        std::fs::copy(fixture.join(meta), dir.join(meta)).unwrap();
+
+        // The export names videos with an ID only.
+        let files: HashMap<_, _> = [(r"sub\2.mkv", "a2"), ("3.srt", "a3"), ("4.mkv", "")]
+            .map(|(name, id)| {
+                let file = proto::FileProto {
+                    name: name.to_owned(),
+                    id: id.to_owned(),
+                    info_hash: "nzo-2".to_owned(),
+                    ..proto::FileProto::default()
+                };
+                (name.to_owned(), file)
+            })
+            .into();
+        let entry = EntryProto {
+            protocol: "nzb".to_owned(),
+            info_hash: "nzo-2".to_owned(),
+            name: "101".to_owned(),
+            action: "download".to_owned(),
+            files: files.clone(),
+            ..EntryProto::default()
+        };
+        write_test_store(
+            &dir.join("db/entries.db"),
+            &[("nzo-2", &entry.encode_to_vec())],
+        );
+        // The entry had another folder under an earlier naming, which stays listed.
+        let [now, earlier] = ["101", "102"].map(|name| {
+            let item = proto::EntryItemProto {
+                name: name.to_owned(),
+                files: files.clone(),
+                ..proto::EntryItemProto::default()
+            };
+            item.encode_to_vec()
+        });
+        write_test_store(
+            &dir.join("db/items.db"),
+            &[("101", &now), ("102", &earlier)],
+        );
+
+        for (export, streamed) in [(true, 1), (false, 0)] {
+            let config = serde_json::json!({"strm": {
+                "enabled": export, "path": "/export", "secret": "placeholder-secret"
+            }});
+            std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+            let install = super::super::prepare(&dir, |_| {}).await.unwrap();
+            assert_eq!(install.survey.importable_files(), streamed);
+            let skipped = BTreeMap::from([(Skip::LocalDownload, 6 - streamed)]);
+            assert_eq!(install.survey.skipped, skipped);
+
+            let db = infinidysk_db::Db::connect("sqlite::memory:").await.unwrap();
+            let client = infinidysk_nntp::Client::new([]);
+            let imported = install.apply(&db, &client, |_| {}).await.unwrap();
+            assert_eq!(imported.files, streamed);
+            assert_eq!(imported.skipped_count, 6 - streamed);
+            install.install_streams(&db).await.unwrap();
+            let streams = db.decypharr_streams().await.unwrap();
+            let ids: Vec<_> = streams.iter().map(|(id, _, _)| id.as_str()).collect();
+            assert_eq!(ids, ["nzo-2/a2"][..usize::from(export)]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
