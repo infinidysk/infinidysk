@@ -1365,6 +1365,42 @@ async fn an_event_never_takes_a_file_by_an_id_that_moved() {
     }
 }
 
+/// The same, while a third file has taken the place of the one in use. The events before the
+/// torrent login leave its record behind: they follow a rename by id and path together.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_that_moved_takes_no_file_whose_place_another_has() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        rig.know(arr, true, false);
+        let library = rig.map_library().await;
+        let job = rig.usenet("files", 3).await;
+        for n in 1..=3_u8 {
+            Rig::link(&library, &format!("{n}.mkv"), &job, n.into());
+            let (n, media) = (i64::from(n), [n.into()]);
+            rig.import(arr, &job, n as usize, n, &media, &[]).await;
+        }
+        {
+            let mut lib = arr.lib();
+            let (a, b) = (lib.files[&1].clone(), lib.files[&2].clone());
+            lib.files.insert(1, b);
+            lib.files.insert(2, a);
+        }
+        for (id, to) in [(2, "moved.mkv"), (3, "1.mkv")] {
+            let event = move_file(arr, |name| library.join(name), id, to);
+            rig.deliver(arr, &event).await;
+        }
+        rig.know(arr, true, true);
+        let held = arr.lib().files[&1].clone();
+        std::fs::remove_file(library.join("2.mkv")).unwrap();
+        arr.remove(1);
+        rig.deliver(arr, &deleted(arr, 1, &held, "manual")).await;
+        assert!(rig.exists(&job, 1).await, "in use");
+        assert!(rig.reconcile(arr).await);
+        assert!(rig.exists(&job, 1).await && rig.exists(&job, 3).await);
+        rig.close().await;
+    }
+}
+
 /// The Arr renames a file again after we missed a rename, while nothing can be read here. Its id
 /// is still right.
 #[tokio::test(flavor = "multi_thread")]
