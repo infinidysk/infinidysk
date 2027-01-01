@@ -569,8 +569,8 @@ function Attention() {
           t("health.attention.repair_on")
         ) : (
           <Trans
-            i18nKey="health.attention.repair_off"
-            components={{ link: <Link to="/settings/health" className="text-foreground underline underline-offset-4" /> }}
+            i18nKey="health.attention.repair_disabled"
+            components={{ settings_link: <Link to="/settings/health" className="text-foreground underline underline-offset-4" /> }}
           />
         )}{" "}
         {t("health.attention.remove")}

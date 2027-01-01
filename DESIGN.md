@@ -1098,6 +1098,7 @@ English is the source. Its text lives in one catalog, `ui/src/locales/en/transla
 
 - A wording fix keeps the key.
 - A changed fact, number, action or consequence gets a new key, and the old key goes. Every other language then shows the new English text until someone translates it. When in doubt, use a new key: English text on a translated page is safe, a stale translation of what gets deleted is not.
+- A renamed tag gets a new key: a translation with the old tag would show it as text, without the element.
 - A rename that keeps the meaning: `npx i18next-cli rename-key <old> <new>`.
 
 **Other languages**
@@ -1123,7 +1124,7 @@ English is the source. Its text lives in one catalog, `ui/src/locales/en/transla
 **Checks**
 
 - `tsc` (part of `npm run build`) fails on a key that is not in the English catalog.
-- `npm run i18n` runs in CI after the build and writes nothing. `i18next-cli extract --ci --dry-run` fails when code uses a key the catalog lacks, when the catalog holds a key no code uses, and when the keys are not sorted. `i18next-cli lint` fails on text outside the catalog in the converted files, and on a `t()` call whose values do not match the placeholders. Text that is right as it is (the product name, a technical placeholder) takes the comment `i18next-instrument-ignore-next-line`, with the reason. `ui/tests/catalog.test.ts` fails when an English text is its own message ID, with or without the plural suffix.
+- `npm run i18n` runs in CI after the build and writes nothing. `i18next-cli extract --ci --dry-run` fails when code uses a key the catalog lacks, when the catalog holds a key no code uses, and when the keys are not sorted. `i18next-cli lint` fails on text outside the catalog in the converted files, and on a `t()` call whose values do not match the placeholders. Text that is right as it is (the product name, a technical placeholder) takes the comment `i18next-instrument-ignore-next-line`, with the reason. `ui/tests/catalog.test.ts` fails when an English text is its own message ID, with or without the plural suffix, and when a tag such as `<link>` would lose its text.
 - `npx i18next-cli extract` without the flags sorts the catalog and removes unused keys. It also adds a key the catalog lacks, with the ID as its text; `npm run i18n` fails until you write the English text.
 - To see what is not converted, run `localStorage.setItem("language", "cimode")` in the browser console and reload. Converted text shows its ID; text that still reads English is not converted, or comes from the server. `localStorage.removeItem("language")` undoes it.
 
