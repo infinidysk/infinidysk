@@ -108,6 +108,12 @@ impl Owner {
         })
     }
 
+    /// Whether the file the Arr holds for the media is at `path`.
+    #[must_use]
+    pub fn is_at(&self, path: &str) -> bool {
+        self.current.as_ref().is_some_and(|f| f.path == path)
+    }
+
     /// Whether the Arr holds a file for the media, ours or another.
     #[must_use]
     pub const fn holds_file(&self) -> bool {
@@ -615,7 +621,7 @@ pub async fn all_imports(http: &reqwest::Client, arr: &Arr) -> Result<Vec<Import
     let size = PAGE.to_string();
     for page in 1_u32.. {
         let page = page.to_string();
-        let found: Page = fetch(s.call(Method::GET, "history").query(&[
+        let found: Page = fetch(s.library_list("history").query(&[
             ("eventType", IMPORTED),
             ("page", &page),
             ("pageSize", &size),

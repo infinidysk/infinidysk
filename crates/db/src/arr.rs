@@ -40,8 +40,8 @@ impl UnownedDelete {
 /// Which of an Arr instance's library files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnedFile {
-    /// Matched by file id, falling back to `path` only when the owner's file id was
-    /// cleared (such as after an in-place `manualOverride`).
+    /// Matched by file id and path together. An Arr with a new or restored database numbers
+    /// its files anew, and paths are used again, so either alone can be another file's.
     File {
         id: i64,
         path: String,
@@ -487,8 +487,7 @@ impl Db {
                 match which {
                     OwnedFile::File { id, path } => sqlx::query_scalar(concat!(
                         $start,
-                        " AND instance_id = $2 \
-                         AND (file_id = $3 OR (file_id IS NULL AND path = $4))",
+                        " AND instance_id = $2 AND file_id = $3 AND path = $4",
                         $end
                     ))
                     .bind($item)
@@ -566,9 +565,49 @@ impl Db {
         Ok(cleared > 0)
     }
 
+    /// Moves the file of Arr `instance` from `previous` to `path`: the owner with `file_id`, or
+    /// else one at `previous` whose file id was cleared. That owner keeps no file id: only a
+    /// lookup that checks the Arr's import history may give it the new one, since another
+    /// download may have imported the file now at its path. An owner with another file name
+    /// has the id from an earlier numbering. Only its folder may differ: no event tells when a
+    /// title's folder moves.
+    pub async fn rename_owner(
+        &self,
+        instance: Uuid,
+        file_id: Option<i64>,
+        previous: &str,
+        path: &str,
+    ) -> Result<(), Error> {
+        // One statement, so the cleared owner moves only while no owner holds the id.
+        const BY_FILE: &str = "UPDATE arr_owners SET path = $4, remap_pending = FALSE \
+                               WHERE path <> $4 AND instance_id = $1 AND ((file_id = $2 \
+                               AND substr(path, length(path) - length($5) + 1) = $5) \
+                               OR (file_id IS NULL AND path = $3 \
+                               AND NOT EXISTS (SELECT 1 FROM arr_owners o \
+                               WHERE o.instance_id = $1 AND o.file_id = $2)))";
+        const BY_PATH: &str = "UPDATE arr_owners SET path = $3, remap_pending = FALSE \
+                               WHERE path <> $3 AND instance_id = $1 AND path = $2";
+        // With its separator, so a longer name that ends in this one does not count.
+        let name = &previous[previous.rfind(['/', '\\']).unwrap_or(0)..];
+        on!(self, pool => {
+            match file_id {
+                Some(id) => sqlx::query(BY_FILE)
+                    .bind(instance)
+                    .bind(id)
+                    .bind(previous)
+                    .bind(path)
+                    .bind(name),
+                None => sqlx::query(BY_PATH).bind(instance).bind(previous).bind(path),
+            }
+            .execute(pool)
+            .await?;
+        });
+        Ok(())
+    }
+
     /// Gives exactly `owner` of Arr `instance` another file id and path; `false` when it
     /// changed since it was read.
-    pub async fn refit_owner(
+    pub async fn rewrite_owner(
         &self,
         instance: Uuid,
         owner: &ArrOwner,
@@ -636,7 +675,9 @@ impl Db {
             .collect())
     }
 
-    /// The files of Arr `instance` that `which` names, with the download each came from.
+    /// The files of Arr `instance` that `which` names, with the download each came from. For a
+    /// [`OwnedFile::File`] also those that only its id fits, and at its path one without an id:
+    /// the caller has to tell which of them it is.
     pub async fn owners_named(
         &self,
         instance: Uuid,
@@ -746,6 +787,53 @@ impl Db {
                 .rows_affected()
         });
         Ok(updated > 0)
+    }
+
+    /// Gives `owner` of Arr `instance` the library file `file_id` at `path`, whose link leads
+    /// to its item, unless it changed since it was read or a library conversion still waits
+    /// for it or for `path`. Another owner can hold the id from an earlier numbering. One
+    /// recorded for this very file loses it, so that no event takes both. Returns whether
+    /// `owner` took the file.
+    pub async fn refit_owner(
+        &self,
+        instance: Uuid,
+        owner: &ArrOwner,
+        file_id: i64,
+        path: &str,
+    ) -> Result<bool, Error> {
+        const TAKE: &str = "UPDATE arr_owners SET file_id = $5, path = $6 \
+                            WHERE instance_id = $1 AND item_id = $2 AND file_id IS NOT DISTINCT \
+                            FROM $3 AND path = $4 AND remap_pending = FALSE \
+                            AND NOT EXISTS (SELECT 1 FROM arr_owners \
+                              WHERE instance_id = $1 AND remap_pending AND path = $6)";
+        const CLEAR: &str = "UPDATE arr_owners SET file_id = NULL WHERE instance_id = $1 \
+                             AND item_id <> $2 AND file_id = $3 AND path = $4";
+        let taken = on!(self, pool => {
+            let mut tx = pool.begin().await?;
+            let taken = sqlx::query(TAKE)
+                .bind(instance)
+                .bind(owner.item.0)
+                .bind(owner.file_id)
+                .bind(&owner.path)
+                .bind(file_id)
+                .bind(path)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                > 0;
+            if taken {
+                sqlx::query(CLEAR)
+                    .bind(instance)
+                    .bind(owner.item.0)
+                    .bind(file_id)
+                    .bind(path)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            taken
+        });
+        Ok(taken)
     }
 
     /// Every Arr file that is `item`, with its instance.

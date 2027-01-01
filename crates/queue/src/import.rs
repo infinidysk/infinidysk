@@ -44,7 +44,7 @@ use outputs::name;
 pub(crate) use outputs::{
     Candidate, filter, in_sample_folder, is_named_sample, numbered, require, unique,
 };
-use par2::{proof, read_par2};
+use par2::{Par2, proof, read_par2};
 
 pub use inspect::{
     Access, ArchiveSet, ArchiveType, Encrypted, Failure, FailureKind, Inspected, Inspection,
@@ -220,6 +220,8 @@ struct Input {
     kind: Kind,
     ids: Vec<String>,
     first: Option<First>,
+    /// Hash of the first 16 KB, when they were read.
+    hash_16k: Option<infinidysk_par2::Id>,
     proof: Option<Par2Proof>,
 }
 
@@ -443,6 +445,8 @@ struct Volume {
     crypt: Option<Crypt>,
     /// Set instead of `crypt` when the parts hold several CBC chains.
     slices: Vec<Chain>,
+    /// Its NZB entry lists a part number twice, so it can mix the articles of two uploads.
+    disputed: bool,
 }
 
 /// One slice of a sliced file as the importer reads it.
@@ -1018,6 +1022,7 @@ async fn plan(
                 kind,
                 ids: file.segments.iter().map(|s| s.id.clone()).collect(),
                 first,
+                hash_16k,
                 proof: matched.and_then(|(set_id, slice_size, f, agreed)| {
                     agreed.then(|| proof(set_id, slice_size, f)).flatten()
                 }),
@@ -1232,7 +1237,7 @@ async fn plan(
     .await;
     let layouts_at = started.elapsed();
     let mut volumes: BTreeMap<usize, Volume> = BTreeMap::new();
-    let mut dropped_missing = None;
+    let mut lost_files = Vec::new();
     for (&i, layout) in wanted.iter().zip(layouts) {
         let sizeless = inputs[i].first.as_ref().is_some_and(|b| b.file_size == 0);
         let layout = match layout {
@@ -1242,23 +1247,19 @@ async fn plan(
             layout => layout,
         };
         match layout {
-            Ok((volume, head)) => {
+            Ok((mut volume, head)) => {
+                volume.disputed = nzb.files[i].segments.iter().any(|s| s.disputed);
                 // The first read can have had another signature than the proved bytes.
                 if let Some(head) = head {
                     inputs[i].kind = proved_kind(&inputs[i].name, &head);
                 }
                 volumes.insert(i, volume);
             }
-            // A sidecar may go missing; media files and archive volumes fail the release.
+            // Media files and archive volumes fail the release. Others may be spare.
             Err(error @ Error::Missing(_))
                 if inputs[i].kind == Kind::Plain && media::kind(&inputs[i].name).is_none() =>
             {
-                tracing::warn!(file = %inputs[i].name, reason = %error, "dropping file");
-                // Keep the cause for repair and for an inner NZB whose
-                // earlier read exposed a misplaced article.
-                if job.repair || remeasure.contains(&i) {
-                    dropped_missing.get_or_insert(error);
-                }
+                lost_files.push((i, error));
             }
             Err(error) => return Err(error),
         }
@@ -1296,6 +1297,26 @@ async fn plan(
             return Err(Error::Missing(
                 "PAR2 cannot identify a repaired first article.".into(),
             ));
+        }
+    }
+    // Without the whole list, nothing shows that a file is spare.
+    let needed = !par2.complete
+        || !lost_files.is_empty() && {
+            let held = |i: &usize| lost_files.iter().all(|(lost, _)| lost != i);
+            let held: Vec<&Input> = (0..inputs.len()).filter(held).map(|i| &inputs[i]).collect();
+            lacks_described(job, &held, &par2)
+        };
+    let mut dropped_missing = None;
+    for (i, error) in lost_files {
+        let name = &inputs[i].name;
+        if needed && !names::is_sidecar(name) {
+            return Err(error);
+        }
+        tracing::warn!(file = %name, reason = %error, "dropping file");
+        // Keep the cause for repair and for an inner NZB whose
+        // earlier read exposed a misplaced article.
+        if job.repair || remeasure.contains(&i) {
+            dropped_missing.get_or_insert(error);
         }
     }
     // Set only now: a layout that failed above fails this step.
@@ -1347,6 +1368,18 @@ async fn plan(
             0 => rar_set(job, vols, set, !name.is_empty()).await?,
             1 => sevenzip_set(job, vols, &numbers, set).await?,
             _ => {
+                // The numbers cannot show that the last part is missing, but PAR2 can name it.
+                let first = numbers[0].min(1);
+                if !numbers.iter().copied().eq((first..).take(numbers.len()))
+                    || par2.files.iter().any(|(_, _, f)| {
+                        matches!(names::classify(&f.name), Kind::Split { set, volume }
+                            if set == name && !numbers.contains(&volume))
+                    })
+                {
+                    return Err(Error::Missing(format!(
+                        "{name}: split parts are missing or listed twice"
+                    )));
+                }
                 let origin = Origin {
                     source: sources[members[0].1],
                     set,
@@ -1366,10 +1399,29 @@ async fn plan(
     Ok((outputs, dropped_missing))
 }
 
-/// Imports `nzb` into `category`. Non-media files with missing articles are left out;
-/// missing media data, broken archives and media of the wrong kind fail the import.
-/// Obfuscated names are replaced using `release`. Encrypted archives open with
-/// `password`. Every provider request is counted in `progress`. At a 100 % sample,
+/// Whether the PAR2 files describe a file that none of the `held` inputs is, and that can be
+/// media or an archive volume.
+fn lacks_described(job: &Job, held: &[&Input], par2: &Par2) -> bool {
+    // By content first: two sets can give one file two names, or two files one name.
+    let is = |input: &Input, f: &infinidysk_par2::File| {
+        input
+            .hash_16k
+            .map_or(input.name == f.name, |hash| hash == f.hash_16k)
+    };
+    par2.files.iter().any(|(_, _, f)| {
+        let spare = match names::classify(&f.name) {
+            Kind::Par2 => true,
+            Kind::Plain => job.blocks(&f.name) || names::is_sidecar(&f.name),
+            Kind::Rar { .. } | Kind::SevenZip { .. } | Kind::Split { .. } => false,
+        };
+        !spare && !held.iter().any(|input| is(input, f))
+    })
+}
+
+/// Imports `nzb` into `category`. Spare files with missing articles are left out; a lost
+/// file that can be media, missing media data, broken archives and media of the wrong kind
+/// fail the import. Obfuscated names are replaced using `release`. Encrypted archives open
+/// with `password`. Every provider request is counted in `progress`. At a 100 % sample,
 /// `verifier` runs each output's first health check, returned by output index.
 /// A job holding only an NZB file returns that file instead, as SABnzbd queues it.
 #[allow(

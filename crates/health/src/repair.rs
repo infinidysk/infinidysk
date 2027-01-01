@@ -1235,8 +1235,10 @@ impl Health {
                 own.or_else(|| recorded_jobs.first())
                     .map(|&(_, job)| (job, dir_name.to_owned()))
             });
-            let own = owners.iter().find(|(arr, _)| *arr == instance.id);
-            let recorded_file = own.and_then(|(_, own)| own.file_id);
+            let own = owners
+                .iter()
+                .find_map(|(arr, own)| (*arr == instance.id).then_some(own));
+            let recorded_file = own.and_then(|own| own.file_id);
             let found = match &job {
                 Some((job, _)) => {
                     let job_id = job.to_string();
@@ -1244,23 +1246,17 @@ impl Health {
                 }
                 None => Ok(None),
             };
-            // Without the download in its history, the file id we recorded names the media.
-            let by_id = matches!(found, Ok(None));
-            let found = match (found, recorded_file) {
-                (Ok(None), Some(file)) => arr::owner_of_file(&self.http, &instance, file).await,
-                (found, _) => found,
+            // Without the download in its history, the file we recorded names the media. An Arr
+            // with a new or restored database numbers its files anew: a repair by the id alone
+            // would delete another file.
+            let found = match (found, own, recorded_file) {
+                (Ok(None), Some(own), Some(file)) => {
+                    let named = arr::owner_of_file(&self.http, &instance, file).await;
+                    named.map(|owner| owner.filter(|owner| owner.is_at(&own.path)))
+                }
+                (found, ..) => found,
             };
             match found {
-                // An Arr with a new or restored database numbers its files anew. Then a repair
-                // by that id would delete another file.
-                Ok(Some(owner)) if by_id && own.is_none_or(|(_, o)| o.path != owner.file().1) => {
-                    // Only the daily look can put that right, so it is no outage to wait for.
-                    transient = false;
-                    failures.push(format!(
-                        "{}: it lists another file under the id this one had",
-                        instance.name
-                    ));
-                }
                 Ok(Some(owner)) => {
                     let (job, job_name) = job.unzip();
                     return Ok(Lookup::Found {
@@ -1270,11 +1266,11 @@ impl Health {
                         job_name: job_name.unwrap_or_else(|| dir_name.to_owned()),
                     });
                 }
-                // The other half: nothing has that id now. It is still a file of this Arr.
-                Ok(None) if recorded_file.is_some() => {
+                // We recorded it as a file of this Arr, so it is not unowned.
+                Ok(None) if own.is_some() => {
                     transient = false;
                     failures.push(format!(
-                        "{}: it lists no file under the id this one had",
+                        "{}: it lists no file with this one's id and path",
                         instance.name
                     ));
                 }

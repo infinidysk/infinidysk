@@ -173,7 +173,7 @@ Next steps in the docs:
 
 Addon routes, search, indexers, Prowlarr, Watchtower, Preflight, Warden, debrid services other than TorBox and Real-Debrid, and a BitTorrent client of our own are not in 2.x yet. The [feature comparison](https://www.infinidysk.com/v2/whats-new/#feature-comparison) has the full list.
 
-Compressed archives cannot be streamed. infinidysk detects them and fails the import with a clear reason.
+Compressed archives cannot be streamed. infinidysk detects them and fails the import with a clear reason. Compressed subtitles beside a stored video are left out.
 
 ## Reporting problems
 

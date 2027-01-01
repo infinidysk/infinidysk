@@ -108,6 +108,23 @@ pub fn is_blocked(name: &str, extra: &[String]) -> bool {
         || extra.iter().any(|g| glob(g, name))
 }
 
+/// Whether a file of this name is a subtitle.
+pub fn is_subtitle(name: &str) -> bool {
+    const SUBTITLES: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"];
+    ext(name).is_some_and(|(_, e)| SUBTITLES.iter().any(|s| e.eq_ignore_ascii_case(s)))
+}
+
+/// Whether the extension of `name` says that the file only comes with media: a subtitle,
+/// text, an image, a playlist or checksums.
+pub fn is_sidecar(name: &str) -> bool {
+    const SIDECARS: &[&str] = &[
+        "smi", "lrc", "txt", "log", "rtf", "htm", "html", "xml", "json", "jpg", "jpeg", "png",
+        "gif", "bmp", "webp", "tbn", "cue", "m3u", "m3u8", "pls", "md5", "ffp", "accurip",
+    ];
+    is_subtitle(name)
+        || ext(name).is_some_and(|(_, e)| SIDECARS.iter().any(|s| e.eq_ignore_ascii_case(s)))
+}
+
 /// Case-insensitive match of `name` against `pattern`, where `*` is any run of characters
 /// and `?` one character.
 pub fn glob(pattern: &str, name: &str) -> bool {

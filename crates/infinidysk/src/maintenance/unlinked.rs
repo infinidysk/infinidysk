@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 
 use infinidysk_arr::Arr;
 use infinidysk_core::ItemId;
@@ -57,7 +58,10 @@ impl Maintenance {
         }
         self.library_settled().await?;
         // A real run stops at the first one.
-        for problem in self.uncovered_roots(&settings, !run.dry_run).await? {
+        for problem in self
+            .uncovered_roots(&settings, !run.dry_run, cancel)
+            .await?
+        {
             if !run.dry_run {
                 return Err(Stop::Reason(problem));
             }
@@ -245,16 +249,17 @@ impl Maintenance {
         Ok(())
     }
 
-    /// The root folders of enabled Arrs that are not inside a library folder, as sentences;
-    /// only the first one when `first`.
+    /// The root folders of enabled Arrs that the walk may not read, as sentences; only the
+    /// first one when `first`.
     pub(super) async fn uncovered_roots(
         &self,
         settings: &Settings,
         first: bool,
+        cancel: &CancellationToken,
     ) -> Result<Vec<String>, Stop> {
         let mut problems = Vec::new();
         for arr in crate::app::arr_instances(&settings.arr_instances) {
-            problems.extend(self.uncovered_by(settings, &arr).await?);
+            problems.extend(self.uncovered_by(settings, &arr, cancel).await?);
             if first && !problems.is_empty() {
                 problems.truncate(1);
                 break;
@@ -263,26 +268,29 @@ impl Maintenance {
         Ok(problems)
     }
 
-    /// The root folders of `arr` that are not inside a library folder, as sentences. A root
-    /// that is a link counts by where it leads, because the walk follows no links.
+    /// The root folders of `arr` that the walk may not read, as sentences.
     pub(super) async fn uncovered_by(
         &self,
         settings: &Settings,
         arr: &Arr,
+        cancel: &CancellationToken,
     ) -> Result<Vec<String>, Stop> {
         let roots = infinidysk_arr::library::root_folders(self.parts.discovery.http(), arr)
             .await
             .map_err(|e| Stop::Reason(format!("{} did not answer: {e}", arr.name)))?;
         let (dirs, name) = (settings.imports.library_dirs.clone(), arr.name.clone());
-        // File work, as the walk: a share that hangs must hold up nothing else.
-        tokio::task::spawn_blocking(move || {
+        let look = tokio::task::spawn_blocking(move || {
             let outside = roots.iter().filter_map(|root| uncovered(&dirs, root));
             outside
                 .map(|why| format!("{name}'s root folder {why}"))
                 .collect()
-        })
-        .await
-        .map_err(|e| Stop::Reason(format!("checking the root folders failed: {e}")))
+        });
+        let looked = tokio::select! {
+            looked = look => looked,
+            // A disk that hangs must not keep maintenance busy for good.
+            () = cancel.cancelled() => return Err(Stop::Cancelled),
+        };
+        looked.map_err(|e| Stop::Reason(format!("checking the root folders failed: {e}")))
     }
 
     /// The last finished remove unlinked files run's baseline. A database error stops the
@@ -308,50 +316,51 @@ enum Last {
     Unreadable(serde_json::Error),
 }
 
-/// Why the Arr's root folder `root` is not inside a library folder, starting with its path.
-/// One that is missing here is judged by its path alone.
+/// Why the walk may not read the Arr's root folder `root`, starting with its path. The walk
+/// does not enter linked folders, so a root counts by where it leads, and a missing one by
+/// where the last part of its path that is there leads: in every library folder that can
+/// hold it.
 fn uncovered(dirs: &[LibraryDir], root: &str) -> Option<String> {
-    let local: Vec<PathBuf> = dirs
-        .iter()
-        .filter_map(|dir| crate::library::local(std::slice::from_ref(dir), root))
-        .collect();
-    if !dirs
-        .iter()
-        .any(|d| Path::new(root).starts_with(d.arr_path()))
-    {
-        return Some(format!("{root} is not inside a library folder"));
-    }
     let walked: Vec<PathBuf> = dirs
         .iter()
         .filter_map(|dir| fs::canonicalize(&dir.path).ok())
         .collect();
-    let real: Vec<PathBuf> = local
-        .iter()
-        .filter_map(|path| fs::canonicalize(path).ok())
-        .collect();
-    let inside = |path: &PathBuf| walked.iter().any(|dir| path.starts_with(dir));
-    if walked.is_empty() || real.iter().any(inside) {
-        return None;
+    let mut inside = false;
+    for dir in dirs {
+        let Some(local) = crate::library::local(std::slice::from_ref(dir), root) else {
+            continue;
+        };
+        inside = true;
+        let there = local
+            .ancestors()
+            .take_while(|at| at.starts_with(&dir.path))
+            .find(|at| {
+                let looked = at.symlink_metadata();
+                !looked.is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            });
+        let Some(there) = there else {
+            return Some(format!(
+                "{root} cannot be checked: library folder {} is missing",
+                dir.path
+            ));
+        };
+        match fs::canonicalize(there) {
+            Ok(real) if walked.iter().any(|dir| real.starts_with(dir)) => {}
+            Ok(real) => {
+                return Some(format!(
+                    "{root} leads into {}, which is not inside a library folder",
+                    real.display()
+                ));
+            }
+            Err(error) => {
+                return Some(format!(
+                    "{root} leads through {}, which infinidysk cannot follow: {error}",
+                    there.display()
+                ));
+            }
+        }
     }
-    let Some(real) = real.first() else {
-        // The walk passes a link out of its folders by, so whatever is used behind it looks
-        // unlinked. The link can also lead to an empty mount point.
-        let link = local
-            .iter()
-            .flat_map(|path| path.ancestors())
-            .filter(|at| dirs.iter().any(|d| at.starts_with(&d.path)))
-            .find(|at| at.is_symlink() && !fs::canonicalize(at).is_ok_and(|to| inside(&to)))?;
-        return Some(format!(
-            "{root} leads through the link {} to a folder that infinidysk does not see. Mount the \
-             disk behind the link in this container too",
-            link.display()
-        ));
-    };
-    let real = real.display();
-    Some(format!(
-        "{root} leads to {real}, which is not inside a library folder. Add {real} as a library \
-         folder"
-    ))
+    (!inside).then(|| format!("{root} is not inside a library folder"))
 }
 
 /// A library folder `last` walked that is no longer set, as a reason to hold.
@@ -458,49 +467,39 @@ mod tests {
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();
         let at = |path: &str| tmp.path().join(path);
-        for dir in ["media/movies", "media/.pool/anime", "disk2/tv"] {
+        for dir in ["media/movies", "media/.pool/anime", "disk/tv", "other"] {
             fs::create_dir_all(at(dir)).unwrap();
         }
-        symlink(at("disk2/tv"), at("media/tv")).unwrap();
         symlink(at("media/.pool/anime"), at("media/anime")).unwrap();
+        symlink(at("disk/tv"), at("media/tv")).unwrap();
+        symlink(at("unmounted/tv"), at("media/shows")).unwrap();
         symlink(at("media"), at("alias")).unwrap();
         let dir = |path: &str, arr_path: &str| LibraryDir {
             path: at(path).display().to_string(),
             arr_path: arr_path.to_owned(),
         };
-        let media = [dir("media", "/data")];
-        for inside in ["/data", "/data/movies", "/data/anime", "/data/not-there"] {
-            assert_eq!(uncovered(&media, inside), None, "{inside}");
-        }
-        assert_eq!(
-            uncovered(&media, "/other").as_deref(),
-            Some("/other is not inside a library folder")
-        );
-        let real = fs::canonicalize(at("disk2/tv")).unwrap();
-        let why = uncovered(&media, "/data/tv").expect("nobody walks it");
-        let advice = format!("Add {} as a library folder", real.display());
-        assert!(
-            why.starts_with("/data/tv leads to") && why.ends_with(&advice),
-            "{why}"
-        );
-        // The advice helps, and so does a library folder that is a link itself.
-        let both = [dir("media", "/data"), dir("disk2/tv", "")];
-        assert_eq!(uncovered(&both, "/data/tv"), None);
-        assert_eq!(uncovered(&[dir("alias", "/data")], "/data/movies"), None);
-        assert_eq!(uncovered(&[dir("away", "/data")], "/data/movies"), None);
-        // Only the Arr has the disk the link leads to. A missing folder alone says nothing.
-        symlink(at("disk3/tv"), at("media/shows")).unwrap();
-        for lost in ["/data/shows", "/data/shows/en"] {
-            let why = uncovered(&media, lost).expect("nobody walks it");
-            let link = format!("{lost} leads through the link {}/shows to", media[0].path);
-            assert!(why.starts_with(&link), "{why}");
-        }
-        // Here the disk is an empty mount point.
-        fs::create_dir(at("disk4")).unwrap();
-        symlink(at("disk4"), at("media/more")).unwrap();
-        assert!(uncovered(&media, "/data/more/tv").is_some());
-        for missing in ["/data/movies/not-there", "/data/anime/not-there"] {
-            assert_eq!(uncovered(&media, missing), None, "{missing}");
+        // A library folder may be a link itself.
+        for dirs in [[dir("media", "/data")], [dir("alias", "/data")]] {
+            for root in ["/data", "/data/movies/", "/data/anime", "/data/anime/new"] {
+                assert_eq!(uncovered(&dirs, root), None, "{root}");
+            }
+            for root in ["/data/shows/", "/data/shows/en"] {
+                let why = uncovered(&dirs, root).expect("the link leads nowhere");
+                let through = format!("{root} leads through {}/shows, which", dirs[0].path);
+                assert!(why.starts_with(&through), "{why}");
+            }
+            for root in ["/other", "/data/../other"] {
+                let why = uncovered(&dirs, root);
+                assert_eq!(why, Some(format!("{root} is not inside a library folder")));
+            }
+            assert!(uncovered(&dirs, "/data/tv").is_some());
+            let both = [dirs[0].clone(), dir("disk/tv", "")];
+            assert_eq!(uncovered(&both, "/data/tv"), None);
+            // The Arr can mean either folder, also when only one of them is there.
+            for other in ["other", "gone"] {
+                let shared = [dir(other, "/data"), dirs[0].clone()];
+                assert!(uncovered(&shared, "/data/tv").is_some(), "{other}");
+            }
         }
     }
 }

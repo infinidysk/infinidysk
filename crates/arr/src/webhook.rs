@@ -9,7 +9,7 @@ use crate::{Api, Arr, Error, Profile, Session, fetch, library, send};
 /// A library file an Arr reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct File {
-    /// Absent where the Arr sends none (Sportarr, Radarr's replaced files).
+    /// Absent where the Arr sends none (Sportarr).
     pub id: Option<i64>,
     pub path: String,
     /// Where it was imported from, when the Arr says.

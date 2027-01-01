@@ -17,8 +17,9 @@ use tracing::{info, warn};
 
 use super::gate::{Gated, Gates, folder_of};
 use super::{
-    GRACE_MS, HOUR_MS, LegacyView, Library, Pointer, SWEEP_PACE, Sweep, Target, dir_exists,
-    folders, holds, link_item, mount_dirs, mount_up, parse_strm, put, resolve_link, try_stored,
+    Confirmed, FORM_KEY, GRACE_MS, HOUR_MS, LegacyView, Library, Pointer, SWEEP_PACE, Sweep,
+    Target, dir_exists, folders, holds, link_item, mount_dirs, mount_dirs_of, mount_up, parse_strm,
+    put, resolve_link, try_stored,
 };
 use crate::config::{ConfigStore, LibraryDir, Settings};
 use crate::confined::{Publish, Root};
@@ -296,7 +297,8 @@ pub(crate) struct PointerResolver {
 
 impl PointerResolver {
     pub(crate) async fn load(db: &Db, settings: &Settings) -> Result<Self, String> {
-        let mut dirs = mount_dirs(db, settings).await;
+        let confirmed: Option<Confirmed> = try_stored(db, FORM_KEY).await?;
+        let mut dirs = mount_dirs_of(confirmed.unwrap_or_default(), settings);
         let source = PathSource::from_config(&db.config().await.map_err(|e| e.to_string())?);
         let paths_state: Option<AltmountPaths> = try_stored(db, source.key()).await?;
         let strm_state: Option<AltmountStrm> = try_stored(db, source.strm_key()).await?;
@@ -375,12 +377,9 @@ impl PointerResolver {
     }
 
     /// The item pointed to by `path`, checking native pointers first and then active
-    /// imported symlinks / STRM files.
+    /// imported symlinks / STRM files. A missing `path` is an error too.
     pub(crate) fn pointed(&self, path: &Path) -> io::Result<Option<ItemId>> {
-        let meta = match fs::symlink_metadata(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            other => other?,
-        };
+        let meta = fs::symlink_metadata(path)?;
         if let Some(item) = super::pointed(path, &meta, &self.mount_dirs)? {
             return Ok(Some(item));
         }
