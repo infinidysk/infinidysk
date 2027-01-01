@@ -408,20 +408,14 @@ impl Discovery {
                 replaced,
                 media,
             } => {
-                for file in &replaced {
-                    release(db, arr, which(file.id, &file.path)).await?;
-                }
+                release_files(db, arr, replaced).await?;
                 let job = download_id.and_then(|d| Uuid::parse_str(&d).ok());
                 if let Some(job) = job {
                     self.adopt(db, arr, JobId(job), files, media.as_ref())
                         .await?;
                 }
             }
-            Event::Deleted(files) => {
-                for file in &files {
-                    release(db, arr, which(file.id, &file.path)).await?;
-                }
-            }
+            Event::Deleted(files) => release_files(db, arr, files).await?,
             Event::Reassigned { files, within } => {
                 let mut cleared = false;
                 for file in &files {
@@ -530,14 +524,16 @@ async fn release(db: &Db, arr: &Arr, which: OwnedFile) -> Result<(), Failure> {
     Ok(())
 }
 
-fn which(id: Option<i64>, path: &str) -> OwnedFile {
-    match id {
-        Some(id) => OwnedFile::File {
-            id,
-            path: path.to_owned(),
-        },
-        None => OwnedFile::Path(path.to_owned()),
+/// Releases `files`, which `arr` deleted or replaced. A file goes only when its id and path
+/// both fit what we recorded, so one without an id never does. Daily reconciliation decides
+/// about the others.
+async fn release_files(db: &Db, arr: &Arr, files: Vec<File>) -> Result<(), Failure> {
+    for File { id, path, .. } in files {
+        if let Some(id) = id {
+            release(db, arr, OwnedFile::File { id, path }).await?;
+        }
     }
+    Ok(())
 }
 
 /// Where a SAB client reaches us.
@@ -582,5 +578,7 @@ mod tests {
 mod holyarrs;
 #[cfg(test)]
 mod replacement;
+#[cfg(test)]
+mod reused_ids;
 #[cfg(test)]
 mod sportarr;

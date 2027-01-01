@@ -832,7 +832,9 @@ async fn fake_sonarr() -> (Log, watch::Receiver<Vec<Arr>>) {
     let log: Log = Arc::default();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let unknown = axum::routing::get(axum::http::StatusCode::NOT_FOUND);
     let app = axum::Router::new()
+        .route("/api/v3/episodefile/9", unknown)
         .fallback(sonarr)
         .with_state(Arc::clone(&log));
     tokio::spawn(async move { axum::serve(listener, app).await });
@@ -1500,8 +1502,12 @@ async fn carried_over_file_is_repaired_through_its_recorded_download() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn carried_over_file_without_a_download_is_replaced_by_search() {
+/// Repairs a file that was adopted from a library link, so its Arr's file id `id` is known and no
+/// download. `recorded` is where we know it. What became of it, and what the Arr was asked.
+async fn repair_carried(
+    id: Option<i64>,
+    recorded: &str,
+) -> (infinidysk_db::HealthStatus, Vec<String>) {
     let (articles, len) = mkv("g");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (source, item, _) = import(&server, &articles, len).await;
@@ -1526,16 +1532,13 @@ async fn carried_over_file_without_a_download_is_replaced_by_search() {
     }
     let blobs: Vec<_> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
     db.insert(&items, &blobs).await.unwrap();
-    // Adopted from a library link: the Arr's file id, no download.
-    db.record_owner(
-        uuid::Uuid::nil(),
-        item.id,
-        Some(7),
-        "/tv/Show/S01E01.strm",
-        None,
-    )
-    .await
-    .unwrap();
+    db.record_owner(uuid::Uuid::nil(), item.id, id, recorded, None)
+        .await
+        .unwrap();
+    // The Arrs were asked for their files before, so one that none of them has is unowned.
+    db.write_config(&[(infinidysk_health::BACKFILLED_KEY, "1")], &[])
+        .await
+        .unwrap();
     let (log, arr) = fake_sonarr().await;
     let (_settings_tx, settings) = watch::channel(Settings::default());
     let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
@@ -1543,9 +1546,16 @@ async fn carried_over_file_without_a_download_is_replaced_by_search() {
     assert!(health.request_repair(item.id).await.unwrap());
     assert!(health.step().await.unwrap());
     let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    let asked = log.0.lock().unwrap().clone();
+    (status, asked)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn carried_over_file_without_a_download_is_replaced_by_search() {
+    let (status, asked) = repair_carried(Some(7), "/tv/Show/S01E01.strm").await;
     assert_eq!(status.state, HealthState::Hidden);
     assert_eq!(
-        log.0.lock().unwrap().clone(),
+        asked,
         [
             "GET /api",
             "GET /api/v3/episodefile/7",
@@ -1556,6 +1566,23 @@ async fn carried_over_file_without_a_download_is_replaced_by_search() {
             "POST /api/v3/command",
         ]
     );
+}
+
+/// An Arr with a new database numbers its files anew. The id we recorded is then of another
+/// file, which nothing is wrong with, or of none, which does not make ours unowned. Nor does
+/// an id that a reassignment cleared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_never_deletes_a_file_because_its_id_moved() {
+    for id in [Some(7), Some(9), None] {
+        let (status, asked) = repair_carried(id, "/tv/Show/S01E09.strm").await;
+        assert!(
+            asked.iter().all(|call| call.starts_with("GET ")),
+            "{asked:?}"
+        );
+        // A failed attempt, not an outage to wait for.
+        assert_eq!(status.state, HealthState::Repairing);
+        assert_eq!(status.repair_attempts, 1);
+    }
 }
 
 /// Answers like Lidarr or Chaptarr (`/api/v1`) or Whisparr v3 (`/api/v3`) for one file

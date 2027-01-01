@@ -108,6 +108,12 @@ impl Owner {
         })
     }
 
+    /// Whether the file the Arr holds for the media is at `path`.
+    #[must_use]
+    pub fn is_at(&self, path: &str) -> bool {
+        self.current.as_ref().is_some_and(|f| f.path == path)
+    }
+
     /// Whether the Arr holds a file for the media, ours or another.
     #[must_use]
     pub const fn holds_file(&self) -> bool {

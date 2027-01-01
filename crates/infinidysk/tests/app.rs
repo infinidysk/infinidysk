@@ -3194,8 +3194,8 @@ async fn webhooks(addr: SocketAddr, found: &Value, database_url: &str) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     // Reassigning an episode in place (manualOverride) keeps the item and clears the old
-    // file id; a rename under the new id moves the path, and a manual delete under that
-    // id matches by path.
+    // file id; a rename under the new id moves the path. A manual delete under that id takes
+    // the item once a lookup gave its owner the id: a path alone can be another file's.
     let overridden = json!({
         "eventType": "EpisodeFileDelete", "deleteReason": "manualOverride",
         "episodeFile": { "id": 9, "path": "/lib/S/e.mkv" },
@@ -3229,6 +3229,8 @@ async fn webhooks(addr: SocketAddr, found: &Value, database_url: &str) {
         None,
         "a rename gives a cleared owner no id without checking the import history"
     );
+    let owner = db.owners(series_id).await.unwrap().remove(0);
+    assert!(db.refile_owner(series_id, &owner, 12).await.unwrap());
     let deleted = json!({
         "eventType": "EpisodeFileDelete", "deleteReason": "manual",
         "episodeFile": { "id": 12, "path": "/lib/S/e1-e2.mkv" },
