@@ -61,15 +61,20 @@ pub struct UnreadMember {
     pub kept: bool,
 }
 
-/// Ids of every item in a download that history still lists, or that a torrent job
-/// published.
-macro_rules! in_history {
-    () => {
-        "(WITH RECURSIVE kept (id) AS ( \
-            SELECT download_dir FROM history WHERE download_dir IS NOT NULL \
-            UNION ALL SELECT download_dir FROM torrent_jobs WHERE download_dir IS NOT NULL \
-            UNION ALL SELECT i.id FROM items i JOIN kept ON i.parent_id = kept.id) \
-         SELECT id FROM kept)"
+/// Whether item `$id` is in no download that history still lists or a torrent job
+/// published. Not `NOT IN`: PostgreSQL 17 cannot turn that into a join, and can read the
+/// whole list again for every item once it expects the list to outgrow its memory limit.
+macro_rules! outside_history {
+    ($id:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM (WITH RECURSIVE kept (id) AS ( \
+                SELECT download_dir FROM history WHERE download_dir IS NOT NULL \
+                UNION ALL SELECT download_dir FROM torrent_jobs WHERE download_dir IS NOT NULL \
+                UNION ALL SELECT i.id FROM items i JOIN kept ON i.parent_id = kept.id) \
+             SELECT id FROM kept) listed WHERE listed.id = ",
+            $id,
+            ")"
+        )
     };
 }
 
@@ -110,8 +115,8 @@ const EMPTY_DIRS_OUTSIDE_HISTORY: &str = concat!(
          OR (r.reserved_parent = d.parent_id AND r.reserved_name_folded = d.name_folded)) \
      AND NOT ",
     held!("d.id"),
-    " AND id NOT IN ",
-    in_history!(),
+    " AND ",
+    outside_history!("d.id"),
     " LIMIT 500"
 );
 
@@ -208,9 +213,9 @@ impl Db {
         const SQL: &str = concat!(
             select_items!(
                 "WHERE kind NOT IN (1, 4) AND path LIKE '/content/%' AND created_at < $1 \
-                 AND id NOT IN (SELECT item_id FROM replacement_holds) AND id NOT IN "
+                 AND id NOT IN (SELECT item_id FROM replacement_holds) AND "
             ),
-            in_history!(),
+            outside_history!("items.id"),
             " ORDER BY path"
         );
         let rows: Vec<ItemRow> =

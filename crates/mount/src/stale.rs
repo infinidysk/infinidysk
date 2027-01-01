@@ -98,7 +98,8 @@ fn inspect(dir: &Path, probing: &OnceLock<Vec<u8>>) -> io::Result<Target> {
     };
     let _ = probing.set(id);
     match fstatfs(&fd) {
-        Err(Errno::ENOTCONN) => {}
+        // Linux 7.2 to 7.3.7 give the second one when the server ended during its handshake.
+        Err(Errno::ENOTCONN | Errno::ECONNREFUSED) => {}
         Ok(_) => {
             return Err(io::Error::other(
                 "an active infinidysk mount already uses this directory",

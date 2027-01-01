@@ -134,8 +134,8 @@ pub struct ArchiveSet {
     /// them.
     pub depth: usize,
     pub encryption: Encrypted,
-    /// `Some(false)` once a member is compressed or encrypted with a scheme older than
-    /// AES; `Some(true)` once every member was checked.
+    /// `Some(false)` once a member other than a subtitle is compressed or encrypted with a
+    /// scheme older than AES; `Some(true)` once every member was checked.
     stream: Option<bool>,
     /// The password is absent or wrong.
     pub(super) locked: bool,
@@ -421,8 +421,9 @@ impl Job {
     }
 
     /// A member of `set` that cannot be imported: no usable password, or content that
-    /// cannot be streamed. An import fails with `error`; an inspection lists the member
-    /// from its header, keeps the first such error and goes on.
+    /// cannot be streamed. A subtitle that cannot be streamed is left out. For any other
+    /// member an import fails with `error`; an inspection lists the member from its header,
+    /// keeps the first such error and goes on.
     pub(super) fn unreadable(
         &self,
         set: Option<usize>,
@@ -430,6 +431,10 @@ impl Job {
         name: &str,
         size: Option<u64>,
     ) -> Result<(), Error> {
+        if matches!(error, Error::Unsupported(_)) && names::is_subtitle(name) {
+            tracing::warn!(target: "infinidysk_queue::import", member = %name, reason = %error, "leaving out archive member");
+            return Ok(());
+        }
         let Some(run) = &self.inspection else {
             return Err(error);
         };

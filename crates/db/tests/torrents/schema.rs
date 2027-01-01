@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 /// The migrations of the last build without torrents.
 fn older(known: &Migrator) -> Migrator {
-    let migrations: Vec<_> = known.iter().filter(|m| m.version < 31).cloned().collect();
-    assert_eq!(migrations.len(), 30);
+    let migrations: Vec<_> = known.iter().filter(|m| m.version < 32).cloned().collect();
+    assert_eq!(migrations.len(), 31);
     Migrator {
         migrations: Cow::Owned(migrations),
         ..Migrator::DEFAULT
@@ -39,7 +39,7 @@ async fn an_older_build_refuses_the_new_schema() {
             }
         };
         assert!(
-            matches!(refused, Err(MigrateError::VersionMissing(31))),
+            matches!(refused, Err(MigrateError::VersionMissing(32))),
             "{refused:?}"
         );
         f.close().await;
@@ -66,7 +66,7 @@ async fn an_older_database_upgrades_in_place() {
     let before = check_file(&path, || false).await.expect("check");
     assert_eq!(
         (before.schema_version, before.failure()),
-        (30, None),
+        (31, None),
         "an old backup"
     );
     let db = Db::connect(&url).await.expect("upgrade");

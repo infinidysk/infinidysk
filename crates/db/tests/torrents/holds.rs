@@ -72,7 +72,7 @@ async fn an_owner_becomes_one_hold() {
         // An owner that changed since it was read is not the one the event meant.
         let read = owner(db, other, old).await;
         let moved = db
-            .refit_owner(other, &read, Some(7), "/tv/new name.mkv")
+            .rewrite_owner(other, &read, Some(7), "/tv/new name.mkv")
             .await;
         assert!(moved.expect("rename"));
         let late = db.hold_owner(other, &read, None, &why(&[1], 7)).await;

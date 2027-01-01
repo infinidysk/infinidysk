@@ -11,7 +11,7 @@ use infinidysk_db::{
     Recheck, Rejection, Repair, SubtreeStats, UnownedDelete,
 };
 use items::listing_changes_follow_committed_writes;
-use maintenance::{adoption_during_cleanup_keeps_the_item, unlinked, unread_jobs};
+use maintenance::{adoption_during_cleanup_keeps_the_item, outside_history, unlinked, unread_jobs};
 use media_probe::media_probes;
 use replacements::{
     repair_requests, replacement_cap, replacement_charges, replacement_links,
@@ -300,9 +300,7 @@ async fn exercise(db: &Db) {
         .expect("schedule deferred repair");
     assert_eq!(due(false).await, [] as [ItemId; 0]);
     assert_eq!(
-        db.due_health_work(101, false, 10)
-            .await
-            .expect("due repair")[0]
+        db.due_health_work(101, false, 1).await.expect("due repair")[0]
             .0
             .id,
         file.id
@@ -807,12 +805,9 @@ async fn exercise(db: &Db) {
     db.move_owner(a, ep.id, Some(7), "/tv/S/e.mkv", "/tv/S/e.mkv", true)
         .await
         .expect("pending");
-    let of_a = async || db.owners(a).await.expect("query").remove(0);
-    let read = of_a().await;
-    let moved = db.refit_owner(a, &read, Some(7), "/tv/S/f.mkv").await;
-    assert!(moved.expect("rename"));
-    let late = db.refit_owner(a, &read, None, "/tv/S/x.mkv").await;
-    assert!(!late.expect("rename"), "it changed since it was read");
+    db.rename_owner(a, Some(7), "/tv/S/e.mkv", "/tv/S/f.mkv")
+        .await
+        .expect("rename");
     assert!(!db.item_remap_pending(ep.id).await.expect("renamed"));
     let forget = |arr, which| async move { db.forget_owners(arr, &which).await.expect("forget") };
     assert_eq!(forget(a, OwnedFile::Path("/tv/S/e.mkv".into())).await, []);
@@ -831,7 +826,7 @@ async fn exercise(db: &Db) {
         .await,
         []
     );
-    // An in-place override clears the file id while keeping ownership; a delete under the
+    // An in-place override clears the file id while keeping ownership; a rename under the
     // new id still matches by path.
     db.move_owner(a, ep.id, Some(7), "/tv/S/f.mkv", "/tv/S/f.mkv", true)
         .await
@@ -843,8 +838,11 @@ async fn exercise(db: &Db) {
         "nothing left to clear"
     );
     assert_eq!(db.owner_file(a, ep.id).await.expect("query"), None);
-    let moved = db.refit_owner(a, &of_a().await, None, "/tv/S/g.mkv").await;
-    assert!(moved.expect("rename after override"));
+    db.rename_owner(a, Some(12), "/tv/S/f.mkv", "/tv/S/g.mkv")
+        .await
+        .expect("rename after override");
+    // The rename moves the path but gives no id: another download may have imported the
+    // file, and only a lookup that checks the import history may give it.
     let cleared = ArrOwner {
         item: ep.id,
         file_id: None,
@@ -856,12 +854,16 @@ async fn exercise(db: &Db) {
         std::slice::from_ref(&cleared)
     );
     assert!(db.refile_owner(a, &cleared, 12).await.expect("refile"));
-    assert!(db.clear_owner_file(a, 12).await.expect("clear"));
+    // A rename for an unknown id never hijacks an owner that still holds its own id.
+    db.rename_owner(a, Some(13), "/tv/S/g.mkv", "/tv/S/h.mkv")
+        .await
+        .expect("rename mismatch");
+    assert_eq!(db.owners(a).await.expect("query")[0].path, "/tv/S/g.mkv");
     assert_eq!(
         forget(
             a,
             OwnedFile::File {
-                id: 14,
+                id: 12,
                 path: "/tv/S/g.mkv".into()
             }
         )
@@ -1180,6 +1182,7 @@ async fn exercise(db: &Db) {
     );
     assert!(db.item(content.id).await.expect("query").is_some());
     unlinked(db).await;
+    outside_history(db).await;
     unread_jobs(db).await;
     first_checks(db).await;
     files_that_need_action(db).await;
@@ -1196,6 +1199,7 @@ async fn sqlite_storage_round_trips() {
     let db = Db::connect(&url).await.expect("connect");
     exercise(&db).await;
     library::shared_link(&db).await;
+    library::reused_file_ids(&db).await;
     library::conversion_rollback(&db, &url).await;
     adoption_during_cleanup_keeps_the_item(&db, &url).await;
     let names = unicode_names(&db).await;
@@ -1260,6 +1264,7 @@ async fn postgres_storage_round_trips() {
     let db = Db::connect(&url).await.expect("connect");
     exercise(&db).await;
     library::shared_link(&db).await;
+    library::reused_file_ids(&db).await;
     library::conversion_rollback(&db, &url).await;
     adoption_during_cleanup_keeps_the_item(&db, &url).await;
     let names = unicode_names(&db).await;

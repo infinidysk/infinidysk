@@ -241,7 +241,9 @@ impl Maintenance {
             for arr in asked {
                 let work = match work.entry(arr.id) {
                     Entry::Occupied(known) => known.into_mut(),
-                    Entry::Vacant(new) => new.insert(self.arr_work(settings, arr, walked).await?),
+                    Entry::Vacant(new) => {
+                        new.insert(self.arr_work(settings, arr, walked, cancel).await?)
+                    }
                 };
                 match work {
                     Ok(work) => {
@@ -280,6 +282,7 @@ impl Maintenance {
         settings: &Settings,
         arr: &Arr,
         walked: bool,
+        cancel: &CancellationToken,
     ) -> Result<Result<ArrWork, String>, Stop> {
         let http = self.parts.discovery.http();
         let read = async {
@@ -312,7 +315,7 @@ impl Maintenance {
                 arr.name
             ))
         } else {
-            match self.uncovered_by(settings, arr).await {
+            match self.uncovered_by(settings, arr, cancel).await {
                 Ok(problems) => problems.into_iter().next(),
                 Err(Stop::Reason(why)) => Some(why),
                 Err(stop) => return Err(stop),
@@ -366,7 +369,7 @@ impl Maintenance {
             return Ok(Err(NO_LIBRARY.to_owned()));
         }
         let walked = async {
-            if let Some(problem) = self.uncovered_roots(settings, true).await?.pop() {
+            if let Some(problem) = self.uncovered_roots(settings, true, cancel).await?.pop() {
                 return Err(Stop::Reason(problem));
             }
             let walk = async |folders: &[LibraryDir], strm: bool| {

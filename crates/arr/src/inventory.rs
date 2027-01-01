@@ -34,7 +34,7 @@ pub async fn files(http: &reqwest::Client, arr: &Arr) -> Result<Option<Vec<Libra
         let ids = ids(&fetch::<Vec<Value>>(s.library_list("movie")).await?)?;
         for batch in ids.chunks(BATCH) {
             let query: Vec<(&str, i64)> = batch.iter().map(|id| ("movieId", *id)).collect();
-            let found = fetch::<Vec<Value>>(s.call(Method::GET, "moviefile").query(&query));
+            let found = fetch::<Vec<Value>>(s.library_list("moviefile").query(&query));
             files.extend(parse(&found.await?)?);
         }
         return Ok(Some(files));

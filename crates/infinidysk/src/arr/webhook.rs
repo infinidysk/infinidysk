@@ -45,12 +45,13 @@ const PROVE_MAX: Duration = Duration::from_hours(6);
 /// Deliveries of one instance applied before the others are looked at again.
 const TURN: usize = 100;
 
+/// An Arr whose client has the URL base `/sabnzbd` sends below it, as its SAB calls do:
+/// [`base`] keeps the URL base, which can also be the path of a reverse proxy.
 pub fn router(discovery: Arc<Discovery>) -> Router {
+    let hook = post(receive).layer(DefaultBodyLimit::max(MAX_BODY));
     Router::new()
-        .route(
-            "/api/v1/arr/{id}/webhook",
-            post(receive).layer(DefaultBodyLimit::max(MAX_BODY)),
-        )
+        .route("/api/v1/arr/{id}/webhook", hook.clone())
+        .route("/sabnzbd/api/v1/arr/{id}/webhook", hook)
         .with_state(discovery)
 }
 
@@ -586,18 +587,23 @@ impl Discovery {
 
     /// The records of `arr` that an event says are gone, because it deleted or replaced `file`.
     /// See [`Discovery::apply`] for the rule. A record that only the id fits loses that id: it
-    /// is another file's now, or nobody can tell.
+    /// is another file's now, or nobody can tell. Every Arr with torrents names the id.
     pub(super) async fn let_go(
         &self,
         arr: &Arr,
         file: &File,
         links: &Links<'_>,
     ) -> Result<Vec<(ArrOwner, Option<JobId>)>, Failure> {
+        let Some(id) = file.id else {
+            return Ok(Vec::new());
+        };
         let db = links.db;
         let mut gone = Vec::new();
-        let records = db.owners_named(arr.id, &which(file.id, &file.path)).await?;
+        let records = db
+            .owners_named(arr.id, &which(Some(id), &file.path))
+            .await?;
         for (owner, job) in records {
-            let by_id = file.id.is_some() && owner.file_id == file.id;
+            let by_id = owner.file_id == Some(id);
             if by_id && owner.path == file.path {
                 gone.push((owner, job));
                 continue;
@@ -606,35 +612,16 @@ impl Discovery {
             if owner.remap_pending {
                 continue;
             }
-            let lost = match links.at(&owner.path).await? {
-                Pointer::Leads(item) if item == owner.item => false,
-                Pointer::Leads(_) if file.id.is_some() => true,
-                // Radarr names what it replaced by the path alone. That can be a newer file
-                // which moved on before we got to this event, and it can have a new id by now.
-                // So its Arr is asked only where no library folder can show the link.
-                _ if file.id.is_none() && !links.has_folders() => {
-                    self.is_unlisted(arr, &owner).await?
-                }
-                _ => false,
-            };
-            if lost {
+            let now = links.at(&owner.path).await?;
+            if matches!(now, Pointer::Leads(item) if item != owner.item) {
                 gone.push((owner, job));
             } else if by_id {
                 let _writing = db.write_permit().await;
-                db.refit_owner(arr.id, &owner, None, &owner.path).await?;
-                tracing::info!(arr = %arr.name, item = %owner.item, file = file.id, "kept a file whose id its Arr uses for another one now");
+                db.rewrite_owner(arr.id, &owner, None, &owner.path).await?;
+                tracing::info!(arr = %arr.name, item = %owner.item, file = id, "kept a file whose id its Arr uses for another one now");
             }
         }
         Ok(gone)
-    }
-
-    /// Whether `arr` no longer lists the file of `owner`, at any path: it can have moved since.
-    async fn is_unlisted(&self, arr: &Arr, owner: &ArrOwner) -> Result<bool, Failure> {
-        let (Some(kind), Some(id)) = (protect::kind(arr), owner.file_id) else {
-            return Ok(false);
-        };
-        let path = arr_library::file_path(&self.http, arr, kind, id).await?;
-        Ok(path.is_none())
     }
 
     /// Lets go of `file`, which `arr` deleted, and deletes its item if nobody owns it anymore.
@@ -670,7 +657,7 @@ impl Discovery {
         for (owner, _) in &records {
             if file.id.is_none() || owner.file_id == file.id {
                 let _writing = db.write_permit().await;
-                db.refit_owner(arr.id, owner, owner.file_id, &file.path)
+                db.rewrite_owner(arr.id, owner, owner.file_id, &file.path)
                     .await?;
                 fitted = true;
             }
@@ -703,11 +690,11 @@ impl Discovery {
             } else if owner.path == previous {
                 if now == Pointer::Unmapped {
                     let _writing = db.write_permit().await;
-                    db.refit_owner(arr.id, &owner, None, &file.path).await?;
+                    db.rewrite_owner(arr.id, &owner, None, &file.path).await?;
                 }
             } else if links.at(&owner.path).await? == here {
                 let _writing = db.write_permit().await;
-                db.refit_owner(arr.id, &owner, None, &owner.path).await?;
+                db.rewrite_owner(arr.id, &owner, None, &owner.path).await?;
             }
         }
         Ok(())
@@ -724,10 +711,10 @@ impl Discovery {
     ///
     /// An event takes a file at once only when its id and its path both fit our record. An Arr
     /// with a new or restored database numbers its files anew, events get lost, and paths are
-    /// used again, so either alone can be another file. Then the library link at the path of
-    /// the record decides. While no link can be seen or read, nothing is let go: the daily look
-    /// decides, see [`Discovery::reconcile`]. A folder the Arr deleted with its files is the
-    /// exception, as it names no file.
+    /// used again, so either alone can be another file. For an Arr with torrents the library
+    /// link at the path of the record decides then. For the others, and while no link can be
+    /// seen or read, nothing is let go: the daily look decides, see [`Discovery::reconcile`]. A
+    /// folder the Arr deleted with its files is the exception, as it names no file.
     pub(super) async fn apply(&self, db: &Db, arr: &Arr, body: &[u8]) -> Result<(), Failure> {
         let event = webhook::parse(body).map_err(|e| Failure::Drop(e.to_string()))?;
         if arr.profile == arr::Profile::HolyArrs {
@@ -766,16 +753,8 @@ impl Discovery {
             }
             return Ok(());
         }
-        let protects = match event {
-            Event::Imported { .. }
-            | Event::FolderDeleted(_)
-            | Event::Deleted {
-                reason: DeleteReason::Upgrade,
-                ..
-            } => self.protects(db, arr).await?,
-            // Nothing is let go for these.
-            _ => false,
-        };
+        // An Arr without torrents keeps the rules of the releases before them.
+        let protects = self.protects(db, arr).await?;
         let links = self.links(db).await;
         match event {
             Event::Test | Event::Ignored => {}
@@ -796,9 +775,8 @@ impl Discovery {
                     self.supersede(arr, &replaced, media.as_ref(), false, &links)
                         .await?;
                 } else {
-                    for file in &replaced {
-                        self.release(arr, file, &links).await?;
-                    }
+                    let _writing = db.write_permit().await;
+                    release_files(db, arr, replaced).await?;
                 }
                 if let (Some(job), Some(download)) = (job, &download_id) {
                     self.adopt(arr, job, download, files, media.as_ref(), &links)
@@ -819,10 +797,14 @@ impl Discovery {
                     .await?;
             }
             // A delete by hand, or our own repair's: that one held its item before it asked.
-            Event::Deleted { files, .. } => {
+            Event::Deleted { files, .. } if protects => {
                 for file in &files {
                     self.release(arr, file, &links).await?;
                 }
+            }
+            Event::Deleted { files, .. } => {
+                let _writing = db.write_permit().await;
+                release_files(db, arr, files).await?;
             }
             Event::Reassigned { files, within } => {
                 let mut cleared = false;
@@ -842,18 +824,20 @@ impl Discovery {
                     self.drop_holds_under(db, arr, &folder).await?;
                 }
                 let _writing = db.write_permit().await;
-                for item in db.forget_owners(arr.id, &OwnedFile::Under(folder)).await? {
-                    if db.delete_unowned(item).await? {
-                        tracing::info!(arr = %arr.name, item = %item, "deleted a file its Arr deleted");
-                    }
-                }
+                release(db, arr, OwnedFile::Under(folder)).await?;
             }
             Event::Reconcile => self.request_reconcile(arr.id),
             Event::Renamed(moves) => {
                 // An owner whose id a reassignment cleared moves without taking the id;
                 // the rebind lookup or daily reconciliation checks the import history first.
                 for (file, previous) in moves {
-                    self.renamed(arr, &file, &previous, &links).await?;
+                    if protects {
+                        self.renamed(arr, &file, &previous, &links).await?;
+                        continue;
+                    }
+                    let _writing = db.write_permit().await;
+                    db.rename_owner(arr.id, file.id, &previous, &file.path)
+                        .await?;
                 }
             }
         }
@@ -1063,6 +1047,28 @@ pub(super) fn which(id: Option<i64>, path: &str) -> OwnedFile {
     }
 }
 
+/// Forgets `arr`'s files matching `which` and deletes the items nobody owns anymore.
+async fn release(db: &Db, arr: &Arr, which: OwnedFile) -> Result<(), Failure> {
+    for item in db.forget_owners(arr.id, &which).await? {
+        if db.delete_unowned(item).await? {
+            tracing::info!(arr = %arr.name, item = %item, "deleted a file its Arr deleted");
+        }
+    }
+    Ok(())
+}
+
+/// Releases `files`, which `arr` deleted or replaced. A file goes only when its id and path
+/// both fit what we recorded, so one without an id never does. Daily reconciliation decides
+/// about the others.
+async fn release_files(db: &Db, arr: &Arr, files: Vec<File>) -> Result<(), Failure> {
+    for File { id, path, .. } in files {
+        if let Some(id) = id {
+            release(db, arr, OwnedFile::File { id, path }).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Where the verified clients of an Arr reach us, without the path of an API.
 fn roots(found: &Found) -> BTreeSet<String> {
     let mut roots: BTreeSet<String> = found
@@ -1076,7 +1082,7 @@ fn roots(found: &Found) -> BTreeSet<String> {
     let torrents = roots.clone();
     for (c, _) in found.sab.iter().filter(|(_, b)| *b == ArrBinding::Verified) {
         let base = base(c.use_ssl, &c.host, c.port, &c.url_base);
-        // The SAB API also answers below `/sabnzbd`, SABnzbd's own default.
+        // The SAB API also answers below `/sabnzbd`.
         let root = match base.strip_suffix("/sabnzbd") {
             Some(root) if torrents.contains(root) => root.to_owned(),
             _ => base,
@@ -1139,5 +1145,7 @@ mod tests {
 mod holyarrs;
 #[cfg(test)]
 mod replacement;
+#[cfg(test)]
+mod reused_ids;
 #[cfg(test)]
 mod sportarr;

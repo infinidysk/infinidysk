@@ -73,14 +73,6 @@ impl From<&HeldFile> for ArrOwner {
 /// The items library links lead to, each with its file.
 pub(super) type Linked = HashMap<ItemId, LibraryFile>;
 
-/// What was found at the paths of some library files, each by its index.
-struct LinksRead {
-    linked: Vec<(usize, ItemId)>,
-    /// Nothing is there.
-    absent: Vec<usize>,
-    unreadable: usize,
-}
-
 /// What the library folders show of the files an Arr lists.
 #[derive(Default)]
 struct View {
@@ -97,22 +89,35 @@ enum Verdict {
     Hold(Vec<ArrOwner>),
 }
 
-/// Owned files absent from the library: neither their file id nor their path is in it. A path
-/// whose file is one of `taken`, see [`Discovery::taken`], is another owner's, so it stands for
-/// no other.
-fn missing(owners: &[ArrOwner], files: &[LibraryFile], taken: &HashSet<i64>) -> Vec<ArrOwner> {
+/// Owned files absent from the library: neither their file id nor their path is in it.
+fn missing(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<ArrOwner> {
     let ids: HashSet<i64> = files.iter().map(|f| f.id).collect();
-    let paths: HashMap<&str, i64> = files.iter().map(|f| (f.path.as_str(), f.id)).collect();
+    let paths: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
     owners
         .iter()
         .filter(|o| {
-            !o.file_id.is_some_and(|id| ids.contains(&id))
-                && paths
-                    .get(o.path.as_str())
-                    .is_none_or(|now| taken.contains(now))
+            !o.file_id.is_some_and(|id| ids.contains(&id)) && !paths.contains(o.path.as_str())
         })
         .cloned()
         .collect()
+}
+
+/// As [`missing`], for an Arr with torrents: a path whose file is one of `taken`, see
+/// [`Discovery::taken`], is another owner's, so it stands for no other.
+fn missing_beside(
+    owners: &[ArrOwner],
+    files: &[LibraryFile],
+    taken: &HashSet<i64>,
+) -> Vec<ArrOwner> {
+    let ids: HashSet<i64> = files.iter().map(|f| f.id).collect();
+    let paths: HashMap<&str, i64> = files.iter().map(|f| (f.path.as_str(), f.id)).collect();
+    let listed = |o: &ArrOwner| {
+        o.file_id.is_some_and(|id| ids.contains(&id))
+            || paths
+                .get(o.path.as_str())
+                .is_some_and(|now| !taken.contains(now))
+    };
+    owners.iter().filter(|o| !listed(o)).cloned().collect()
 }
 
 /// Owners whose file id the Arr lists at another path: it renamed the file, or it has a new or
@@ -260,9 +265,8 @@ fn adoptable<'a>(
         .collect()
 }
 
-/// Holds when more than 5 % of the owned items would go.
-fn judge(owners: &[ArrOwner], files: &[LibraryFile], taken: &HashSet<i64>) -> Verdict {
-    let gone = missing(owners, files, taken);
+/// Holds `gone` when it is more than 5 % of the owned items.
+fn judge(owners: &[ArrOwner], gone: Vec<ArrOwner>) -> Verdict {
     let owned = owners.iter().map(|o| o.item).collect::<BTreeSet<_>>().len();
     let items = gone.iter().map(|o| o.item).collect::<BTreeSet<_>>().len();
     if items.saturating_mul(100) > owned.saturating_mul(5) {
@@ -474,39 +478,44 @@ impl Discovery {
         if files.is_empty() {
             return Err("it listed no files".to_owned());
         }
-        let taken = self.taken(db, arr, &files, protects).await?;
-        let mut linked = None;
-        let mut unseen = false;
-        let mut doubtful = missing(&owners, &files, &taken);
-        doubtful.extend(shifted(&owners, &files));
-        // No Arr loses a file that its library links lead to, whatever it lists it as.
-        if protects || !doubtful.is_empty() {
+        // An Arr without torrents keeps the rules of the releases before them.
+        let (gone, linked, unseen) = if protects {
+            let taken = self.taken(db, arr, &files).await?;
+            let mut doubtful = missing_beside(&owners, &files, &taken);
+            doubtful.extend(shifted(&owners, &files));
             let Some(view) = self.view(db, arr, &files, &doubtful).await? else {
                 return Ok(false);
             };
             self.put_right(db, arr, &mut owners, &doubtful, &view.linked)
                 .await
                 .map_err(|e| e.to_string())?;
-            unseen = !doubtful.is_empty()
+            let unseen = !doubtful.is_empty()
                 && unrecorded(db, arr, &[view.absent, view.outside].concat())
                     .await
                     .map_err(|e| e.to_string())?;
-            linked = Some(view.linked);
-        }
-        // A hold looks at that link by itself.
-        if !protects {
-            let gone = missing(&owners, &files, &taken);
-            let (left, unreadable) = self.left_behind(&gone).await?;
-            owners.retain(|o| !left.contains(&o.item));
-            unseen |= unreadable;
-        }
+            // A hold looks at the link an Arr left behind by itself.
+            let gone = missing_beside(&owners, &files, &taken);
+            (gone, Some(view.linked), unseen)
+        } else {
+            if !self.follow_links(arr, &mut owners, &files).await? {
+                return Ok(false);
+            }
+            let mut gone = missing(&owners, &files);
+            let Some(left) = self.left_behind(&gone).await? else {
+                return Ok(false);
+            };
+            gone.retain(|o| !left.contains(&o.item));
+            (gone, None, false)
+        };
         // Each kind by itself: many hosted files must not make a loss of Usenet files small.
-        let hosted = db.hosted_owned(arr.id).await.map_err(|e| e.to_string())?;
-        let (hosted, usenet): (Vec<ArrOwner>, Vec<ArrOwner>) =
-            owners.into_iter().partition(|o| hosted.contains(&o.item));
+        let ids = db.hosted_owned(arr.id).await.map_err(|e| e.to_string())?;
+        let split = |owners: Vec<ArrOwner>| -> (Vec<ArrOwner>, Vec<ArrOwner>) {
+            owners.into_iter().partition(|o| ids.contains(&o.item))
+        };
+        let ((hosted, usenet), (hosted_gone, usenet_gone)) = (split(owners), split(gone));
         let (mut held, mut owned) = (Vec::new(), 0);
-        for owners in [usenet, hosted] {
-            let verdict = match judge(&owners, &files, &taken) {
+        for (owners, gone) in [(usenet, usenet_gone), (hosted, hosted_gone)] {
+            let verdict = match judge(&owners, gone) {
                 // The Arr can have a new record of one of them.
                 Verdict::Delete(gone) if unseen && !gone.is_empty() => Verdict::Hold(gone),
                 verdict => verdict,
@@ -528,8 +537,7 @@ impl Discovery {
                 }
             }
         }
-        self.settle_reconciled(db, arr, linked.filter(|_| protects))
-            .await?;
+        self.settle_reconciled(db, arr, linked).await?;
         if held.is_empty() {
             self.set_held(arr.id, None).await?;
             return Ok(true);
@@ -595,6 +603,89 @@ impl Discovery {
             .map_err(|failure| failure.to_string())
     }
 
+    /// Corrects the `owners` that `files` does not list by id and path together, but whose
+    /// items library links still lead to: the Arr moved the file, or gave its id to another one
+    /// after it got a new or restored database. Returns whether those still missing are gone:
+    /// not while a link, or a listed file no owner is known for, cannot be seen.
+    async fn follow_links(
+        &self,
+        arr: &Arr,
+        owners: &mut [ArrOwner],
+        files: &[LibraryFile],
+    ) -> Result<bool, String> {
+        let listed: HashSet<(Option<i64>, &str)> =
+            files.iter().map(|f| (Some(f.id), &*f.path)).collect();
+        let fits = |o: &ArrOwner| listed.contains(&(o.file_id, &*o.path));
+        if owners.iter().all(fits) {
+            return Ok(true);
+        }
+        let db = self.queue.db();
+        let settings = self.config.read().await.settings().clone();
+        let dirs = &settings.imports.library_dirs;
+        let paths: Vec<(usize, PathBuf)> = files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| Some((i, library::local(dirs, &f.path)?)))
+            .collect();
+        if paths.is_empty() {
+            return Ok(true);
+        }
+        let (linked, absent, unreadable) = self.read_links(&settings, paths, true, false).await?;
+        let linked: HashMap<ItemId, usize> = linked.into_iter().map(|(i, id)| (id, i)).collect();
+        let mut corrected = 0;
+        for owner in owners.iter_mut().filter(|o| !fits(o)) {
+            let Some(file) = linked.get(&owner.item).map(|i| &files[*i]) else {
+                continue;
+            };
+            let _writing = db.write_permit().await;
+            if db
+                .refit_owner(arr.id, owner, file.id, &file.path)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                corrected += 1;
+            }
+            // One that changed since it was read is not missing either.
+            (owner.file_id, owner.path) = (Some(file.id), file.path.clone());
+        }
+        if corrected > 0 {
+            tracing::info!(arr = %arr.name, files = corrected, "followed library links to files the Arr lists differently now");
+        }
+        if missing(owners, files).is_empty() {
+            return Ok(true);
+        }
+        if unreadable > 0 {
+            return Ok(false);
+        }
+        let known = db.owners(arr.id).await.map_err(|e| e.to_string())?;
+        let known: HashSet<(Option<i64>, &str)> =
+            known.iter().map(|o| (o.file_id, &*o.path)).collect();
+        let unknown = |(i, _): &&(usize, PathBuf)| {
+            let file = &files[*i];
+            !known.contains(&(Some(file.id), &*file.path))
+        };
+        if let Some((_, local)) = absent.iter().find(unknown) {
+            tracing::warn!(arr = %arr.name, path = %local.display(), "kept files the Arr no longer lists; one it lists is missing here");
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Those of `gone` that the link at their own library path still leads to: an Arr can let
+    /// go of a title and leave its files there. `None` while one of the links cannot be read.
+    async fn left_behind(&self, gone: &[ArrOwner]) -> Result<Option<HashSet<ItemId>>, String> {
+        let settings = self.config.read().await.settings().clone();
+        let dirs = &settings.imports.library_dirs;
+        let own = |(i, o): (usize, &ArrOwner)| Some((i, library::local(dirs, &o.path)?));
+        let paths: Vec<(usize, PathBuf)> = gone.iter().enumerate().filter_map(own).collect();
+        if paths.is_empty() {
+            return Ok(Some(HashSet::new()));
+        }
+        let (linked, _, unreadable) = self.read_links(&settings, paths, true, false).await?;
+        let linked = linked.into_iter().filter(|(i, id)| gone[*i].item == *id);
+        Ok((unreadable == 0).then(|| linked.map(|(_, id)| id).collect()))
+    }
+
     /// What the library folders show of `files`. Empty, and nothing is read, while nothing is
     /// `gone` and no hold needs to know. `None` when a link or a library folder cannot be read
     /// now: that is no reason to let go of anything.
@@ -624,27 +715,12 @@ impl Discovery {
         if candidates.is_empty() {
             return Ok(Some(view));
         }
-        let read = self.read_links(&settings, candidates, true, false).await?;
-        let linked = read.linked.into_iter();
+        let (linked, absent, unreadable) =
+            self.read_links(&settings, candidates, true, false).await?;
+        let linked = linked.into_iter();
         view.linked = linked.map(|(i, item)| (item, files[i].clone())).collect();
-        view.absent = read.absent.into_iter().map(|i| files[i].clone()).collect();
-        Ok((read.unreadable == 0).then_some(view))
-    }
-
-    /// Those of `gone` that the link at their own library path still leads to: an Arr can let go
-    /// of a title and leave its files in the library. Also whether such a path cannot be read.
-    async fn left_behind(&self, gone: &[ArrOwner]) -> Result<(HashSet<ItemId>, bool), String> {
-        let settings = self.config.read().await.settings().clone();
-        let dirs = &settings.imports.library_dirs;
-        let own = |(i, o): (usize, &ArrOwner)| Some((i, library::local(dirs, &o.path)?));
-        let candidates: Vec<_> = gone.iter().enumerate().filter_map(own).collect();
-        if candidates.is_empty() {
-            return Ok(Default::default());
-        }
-        let read = self.read_links(&settings, candidates, true, false).await?;
-        let linked = read.linked.into_iter();
-        let left = linked.filter(|(i, item)| gone[*i].item == *item);
-        Ok((left.map(|(_, item)| item).collect(), read.unreadable > 0))
+        view.absent = absent.into_iter().map(|(i, _)| files[i].clone()).collect();
+        Ok((unreadable == 0).then_some(view))
     }
 
     /// Records the library files that lead to `doubtful` owners, whose own file id and path the
@@ -691,19 +767,14 @@ impl Discovery {
 
     /// The ids of those of `files` whose path several owners name, and whose link leads to the
     /// one that has the id. Without the link nobody knows which of them it is: a record can
-    /// have taken the id of a file that is another's. None for an Arr that can get no torrents:
-    /// its rules stay as they were released.
+    /// have taken the id of a file that is another's.
     async fn taken(
         &self,
         db: &Db,
         arr: &Arr,
         files: &[LibraryFile],
-        protects: bool,
     ) -> Result<HashSet<i64>, String> {
         let mut taken = HashSet::new();
-        if !protects {
-            return Ok(taken);
-        }
         let mut at: HashMap<String, Vec<ArrOwner>> = HashMap::new();
         for owner in db.owners(arr.id).await.map_err(|e| e.to_string())? {
             at.entry(owner.path.clone()).or_default().push(owner);
@@ -824,7 +895,8 @@ impl Discovery {
     }
 
     /// A link proves which item is at a path, including after a rename or upgrade.
-    /// For a webhook it must also belong to the reported job.
+    /// For a webhook it must also belong to the reported job. Never call it with a write
+    /// permit: it takes one around each write, and waits for `link_lock` first.
     pub(super) async fn adopt_pointers(
         &self,
         arr: &Arr,
@@ -856,9 +928,7 @@ impl Discovery {
             return Ok(Adoption::default());
         }
         let db = self.queue.db();
-        let LinksRead {
-            linked, unreadable, ..
-        } = self
+        let (linked, _, unreadable) = self
             .read_links(&settings, candidates, job.is_none(), holy)
             .await?;
         // Re-read the pointers on every pass, but avoid writing the whole library daily.
@@ -954,21 +1024,22 @@ impl Discovery {
         })
     }
 
-    /// Reads the library files `candidates`. With `check_dirs`, a library folder that holds one
-    /// of them and is empty or cannot be listed counts as unreadable.
+    /// The items that `candidates` lead to, those of them that are missing, and how many paths
+    /// or library folders could not be read.
     async fn read_links(
         &self,
         settings: &crate::config::Settings,
         candidates: Vec<(usize, PathBuf)>,
         check_dirs: bool,
         permanent: bool,
-    ) -> Result<LinksRead, String> {
+    ) -> Result<(Vec<(usize, ItemId)>, Vec<(usize, PathBuf)>, usize), String> {
         let resolver = library::PointerResolver::load(self.queue.db(), settings).await?;
         let dirs = settings.imports.library_dirs.clone();
         tokio::task::spawn_blocking(move || {
             let roots: Vec<PathBuf> = dirs.iter().map(|d| PathBuf::from(&d.path)).collect();
             let mut failed_dirs = Vec::new();
             if check_dirs {
+                // An empty folder of another Arr says nothing about this one.
                 let used = |d: &&crate::config::LibraryDir| {
                     let mut paths = candidates.iter().map(|(_, local)| local);
                     paths.any(|local| local.starts_with(&d.path))
@@ -995,9 +1066,10 @@ impl Discovery {
                 };
                 match result {
                     Ok(Some(id)) => linked.push((i, id)),
-                    // It answers the same for a path where nothing is.
-                    Ok(None) if std::fs::symlink_metadata(&local).is_err() => absent.push(i),
                     Ok(None) => {}
+                    Err(e) if !permanent && e.kind() == std::io::ErrorKind::NotFound => {
+                        absent.push((i, local));
+                    }
                     Err(reason) => {
                         unreadable += 1;
                         if let Some((_, _, count)) = failed_dirs
@@ -1014,11 +1086,7 @@ impl Discovery {
             for (path, reason, unreadable_pointers) in failed_dirs {
                 tracing::warn!(%path, %reason, unreadable_pointers, "could not confirm the library folder is populated");
             }
-            LinksRead {
-                linked,
-                absent,
-                unreadable,
-            }
+            (linked, absent, unreadable)
         })
         .await
         .map_err(|e| e.to_string())
@@ -1051,9 +1119,7 @@ impl Discovery {
         if candidates.is_empty() {
             return Ok(Adoption::default());
         }
-        let LinksRead {
-            linked, unreadable, ..
-        } = self.read_links(&settings, candidates, true, false).await?;
+        let (linked, _, unreadable) = self.read_links(&settings, candidates, true, false).await?;
         let mut adopted = 0;
         for (i, id) in linked {
             if owned_items.contains(&id) {
@@ -1120,6 +1186,15 @@ impl Discovery {
         })
     }
 
+    /// The whole library; `None` when there is none to compare against.
+    async fn library(&self, arr: &Arr) -> Result<Option<Vec<LibraryFile>>, String> {
+        match inventory::files(&self.http, arr).await {
+            Ok(Some(files)) if files.is_empty() => Err("it listed no files".to_owned()),
+            Ok(files) => Ok(files),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     /// Runs held for the user, oldest first.
     pub async fn held(&self) -> Vec<HeldReconcile> {
         match self.queue.db().config().await {
@@ -1135,8 +1210,9 @@ impl Discovery {
         }
     }
 
-    /// Deletes the reviewed files of a held run that the Arr still lacks and whose
-    /// ownership is unchanged. `Ok(None)` when nothing is held for `instance` at `at_ms`.
+    /// Deletes the reviewed files of a held run that the Arr still lacks, that no library
+    /// link leads to and whose ownership is unchanged. `Ok(None)` when nothing is held for
+    /// `instance` at `at_ms`.
     pub async fn confirm_held(&self, instance: Uuid, at_ms: i64) -> Result<Option<usize>, String> {
         let Some(held) = self
             .held()
@@ -1151,31 +1227,33 @@ impl Discovery {
             .get(&instance)
             .map(|k| k.arr.clone())
             .ok_or("the instance is not enabled")?;
-        let files = inventory::files(&self.http, &arr)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or("its profile cannot list library files")?;
-        if files.is_empty() {
-            return Err("it listed no files".to_owned());
-        }
-        let reviewed: Vec<ArrOwner> = held.files.iter().map(ArrOwner::from).collect();
+        let Some(files) = self.library(&arr).await? else {
+            return Err("its profile cannot list library files".to_owned());
+        };
+        let unreadable = "a file of its library cannot be read here";
+        let mut reviewed: Vec<ArrOwner> = held.files.iter().map(ArrOwner::from).collect();
         let db = self.queue.db();
-        let protects = self.protects(db, &arr).await.map_err(|e| e.to_string())?;
-        let taken = self.taken(db, &arr, &files, protects).await?;
-        let mut gone = missing(&reviewed, &files, &taken);
-        let view = self.view(db, &arr, &files, &gone).await?;
-        let View { linked, absent, .. } = view.ok_or("a library link cannot be read now")?;
-        let (left, _) = self.left_behind(&gone).await?;
-        gone.retain(|o| !linked.contains_key(&o.item) && !left.contains(&o.item));
-        let unseen = unrecorded(db, &arr, &absent).await;
-        if !gone.is_empty() && unseen.map_err(|e| e.to_string())? {
-            return Err(
-                "it lists files that cannot be found in the library folders now".to_owned(),
-            );
-        }
-        let deleted = if protects {
+        let deleted = if self.protects(db, &arr).await.map_err(|e| e.to_string())? {
+            let taken = self.taken(db, &arr, &files).await?;
+            let mut gone = missing_beside(&reviewed, &files, &taken);
+            let view = self.view(db, &arr, &files, &gone).await?;
+            let View { linked, absent, .. } = view.ok_or(unreadable)?;
+            let left = self.left_behind(&gone).await?.ok_or(unreadable)?;
+            gone.retain(|o| !linked.contains_key(&o.item) && !left.contains(&o.item));
+            let unseen = unrecorded(db, &arr, &absent).await;
+            if !gone.is_empty() && unseen.map_err(|e| e.to_string())? {
+                return Err(
+                    "it lists files that cannot be found in the library folders now".to_owned(),
+                );
+            }
             self.let_all_go(db, &arr, &gone, linked).await?
         } else {
+            if !self.follow_links(&arr, &mut reviewed, &files).await? {
+                return Err(unreadable.to_owned());
+            }
+            let mut gone = missing(&reviewed, &files);
+            let left = self.left_behind(&gone).await?.ok_or(unreadable)?;
+            gone.retain(|o| !left.contains(&o.item));
             forget(db, &arr, &gone).await.map_err(|e| e.to_string())?
         };
         self.drop_held(instance, at_ms).await?;
@@ -1395,23 +1473,19 @@ mod tests {
         let owners: Vec<ArrOwner> = (0..20).map(owner).collect();
         let present: Vec<LibraryFile> = (1..20).map(file).collect();
         assert_eq!(
-            judge(&owners, &present, &HashSet::new()),
+            judge(&owners, missing(&owners, &present)),
             Verdict::Delete(vec![owners[0].clone()]),
             "one in twenty is allowed"
         );
         assert!(matches!(
-            judge(&owners[..19], &present[..18], &HashSet::new()),
+            judge(&owners[..19], missing(&owners[..19], &present[..18])),
             Verdict::Hold(_)
         ));
         let by_path = ArrOwner {
             file_id: None,
             ..owner(5)
         };
-        assert_eq!(
-            missing(&[by_path], &present, &HashSet::new()),
-            [],
-            "matched by path"
-        );
+        assert_eq!(missing(&[by_path], &present), [], "matched by path");
     }
 
     #[test]
@@ -1507,7 +1581,7 @@ mod tests {
             LibraryFile { id: 10, ..file(3) },
             LibraryFile { id: 11, ..file(4) },
         ];
-        assert_eq!(missing(&owners, &library, &HashSet::new()), []);
+        assert_eq!(missing(&owners, &library), []);
         assert_eq!(moved(&owners, &library), [(1, 9), (2, 10)]);
     }
 

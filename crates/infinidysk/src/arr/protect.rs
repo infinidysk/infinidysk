@@ -48,11 +48,6 @@ pub(super) struct Links<'a> {
 }
 
 impl Links<'_> {
-    /// Whether any library folder is set.
-    pub(super) fn has_folders(&self) -> bool {
-        !self.settings.imports.library_dirs.is_empty()
-    }
-
     /// What `path`, as an Arr names it, holds.
     pub(super) async fn at(&self, path: &str) -> Result<Pointer, Failure> {
         let Some(local) = library::local(&self.settings.imports.library_dirs, path) else {
@@ -65,7 +60,7 @@ impl Links<'_> {
         let resolver = Arc::clone(self.resolver.get_or_try_init(load).await?);
         let read = tokio::task::spawn_blocking(move || match resolver.pointed(&local) {
             Ok(Some(item)) => Pointer::Leads(item),
-            // It answers the same for a path where nothing is.
+            // A link that leads nowhere is not ours either, but shows nothing.
             Ok(None) if std::fs::metadata(&local).is_ok_and(|m| m.is_file()) => Pointer::Foreign,
             Ok(None) | Err(_) => Pointer::Unreadable,
         });

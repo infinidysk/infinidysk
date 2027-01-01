@@ -1407,6 +1407,7 @@ async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_
             DROP TABLE replacement_attempts;
             ALTER TABLE search_reservations DROP COLUMN reservation_id;
             DROP TABLE unlinked_files;
+            DROP INDEX items_health_work;
             DROP INDEX items_parent_folded;
             DROP INDEX items_unfolded;
             DROP INDEX history_unfolded;

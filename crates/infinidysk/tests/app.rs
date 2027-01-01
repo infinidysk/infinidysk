@@ -1818,6 +1818,47 @@ async fn an_old_auto_tune_request_changes_no_saved_depth() {
     server.await.unwrap().unwrap();
 }
 
+/// After a migration adds an index, `SQLite` analyses the whole table and holds the write
+/// lock. On a large library that outlasts the busy timeout, and a startup write that times
+/// out ends the process. So the statistics are complete before startup tasks write.
+#[tokio::test]
+async fn statistics_are_refreshed_before_startup_tasks_write() {
+    use sqlx::Connection as _;
+
+    let path = std::env::temp_dir().join(format!("infinidysk-app-{}.sqlite", ItemId::new()));
+    let url = format!("sqlite:{}", path.display());
+    let db = infinidysk_db::Db::connect(&url).await.unwrap();
+    db.close().await;
+    let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    // As right after the migration, only the new index has no statistics. Startup deletes
+    // expired pins, and that write notes whether the index has them yet.
+    sqlx::raw_sql(
+        "ANALYZE;
+         DELETE FROM sqlite_stat1 WHERE idx = 'items_health_work';
+         INSERT INTO cache_pins (item_id, source, expires_at) SELECT id, 'test', 1 FROM items LIMIT 1;
+         CREATE TABLE seen (analyzed INTEGER NOT NULL);
+         CREATE TRIGGER note_statistics AFTER DELETE ON cache_pins BEGIN
+             INSERT INTO seen SELECT EXISTS (
+                 SELECT 1 FROM sqlite_stat1 WHERE idx = 'items_health_work');
+         END;",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let (addr, cancel, server, _) = launch_at(path, None, [], false).await;
+    let (code, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let seen: Vec<i64> = sqlx::query_scalar("SELECT analyzed FROM seen")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(seen, [1]);
+    conn.close().await.unwrap();
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
 /// The test status previews every saved provider at the current settings revision, with
 /// block consent and the tightest quota of entries that likely share an account. It
 /// dials nothing: the providers point at a port that refuses.
@@ -3230,23 +3271,30 @@ async fn webhooks(addr: SocketAddr, found: &Value, database_url: &str) {
         .await
         .unwrap();
 
-    let deliver = |auth: &str, body: Value| {
+    let deliver_to = |base: &str, auth: &str, body: Value| {
         let body = body.to_string();
         format!(
-            "POST /api/v1/arr/{id}/webhook HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+            "POST {base}/api/v1/arr/{id}/webhook HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
              Authorization: Basic {auth}\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\n\r\n{body}",
             body.len()
         )
     };
+    let deliver = |auth: &str, body: Value| deliver_to("", auth, body);
     // infinidysk:sabkey, infinidysk:wrong
     let (ok, wrong) = ("aW5maW5pZHlzazpzYWJrZXk=", "aW5maW5pZHlzazp3cm9uZw==");
     let test = json!({ "eventType": "Test" });
-    assert_eq!(
-        status(addr, &deliver(wrong, test.clone())).await,
-        "HTTP/1.1 401 Unauthorized"
-    );
-    assert_eq!(status(addr, &deliver(ok, test)).await, "HTTP/1.1 200 OK");
+    // An Arr whose client has the URL base `/sabnzbd` sends below it.
+    for base in ["", "/sabnzbd"] {
+        assert_eq!(
+            status(addr, &deliver_to(base, wrong, test.clone())).await,
+            "HTTP/1.1 401 Unauthorized"
+        );
+        assert_eq!(
+            status(addr, &deliver_to(base, ok, test.clone())).await,
+            "HTTP/1.1 200 OK"
+        );
+    }
     let imported = json!({
         "eventType": "Download", "downloadId": job.to_string(),
         "episodeFile": { "id": 9, "path": "/lib/S/e.mkv", "sourcePath": "/mnt/tv/job/e.mkv" },
