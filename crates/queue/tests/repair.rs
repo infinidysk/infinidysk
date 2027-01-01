@@ -4886,7 +4886,7 @@ async fn an_unrecognized_repaired_file_fails_the_import_unless_it_is_a_sidecar()
     clip[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
     // An article under 16 KB cannot match the PAR2 prefix, so the archive's damaged start
     // must not make it a sidecar.
-    for (name, size) in [("b.mkv", 20_000), ("b.bin", 20_000), ("b.rar", 10_000)] {
+    for (name, size) in [("b.mkv", 20_000), ("b.srt", 20_000), ("b.rar", 10_000)] {
         let clip = post("c", "clip.mkv", &clip, size);
         let posted = post("b", "abc123", &bytes, size);
         let changed = post("b", "abc123", &altered, size);
@@ -4945,7 +4945,7 @@ async fn an_unrecognized_repaired_file_fails_the_import_unless_it_is_a_sidecar()
                 &omitted(&[key]),
             )
             .await;
-            if intact || name == "b.bin" {
+            if intact || name == "b.srt" {
                 let Ok(Imported::Files { outputs, .. }) = result else {
                     panic!("neither a lost sidecar nor an intact file should fail the import");
                 };

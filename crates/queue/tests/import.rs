@@ -21,6 +21,8 @@ use simd_yenc::crc32;
 mod adjacent;
 #[path = "import/downloads.rs"]
 mod downloads;
+#[path = "import/lost_files.rs"]
+mod lost_files;
 
 fn fixture(path: &str) -> Vec<u8> {
     std::fs::read(format!("{}/../{path}", env!("CARGO_MANIFEST_DIR"))).expect("fixture exists")
