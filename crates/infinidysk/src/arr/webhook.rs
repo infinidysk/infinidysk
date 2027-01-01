@@ -217,7 +217,6 @@ impl Discovery {
                 }
             };
             let (id, instance, body) = next;
-            let writing = db.write_permit().await;
             let arr = instances
                 .borrow()
                 .iter()
@@ -232,7 +231,6 @@ impl Discovery {
                 Err(Failure::Retry(reason)) => {
                     tracing::warn!(reason, "applying an Arr webhook delivery failed; retrying");
                     self.delivered(instance, Some(reason));
-                    drop(writing);
                     retry = (retry * 2).clamp(RETRY_MIN, RETRY_MAX);
                     tokio::time::sleep(retry).await;
                     continue;
@@ -244,6 +242,7 @@ impl Discovery {
             };
             retry = Duration::ZERO;
             self.delivered(instance, error);
+            let _writing = db.write_permit().await;
             if let Err(error) = db.drop_arr_event(id).await {
                 tracing::warn!(reason = %error, "removing an applied Arr webhook delivery failed");
             }
@@ -400,6 +399,7 @@ impl Discovery {
             }
             return Ok(());
         }
+        let _writing = db.write_permit().await;
         match event {
             Event::Test | Event::Ignored => {}
             Event::Imported {

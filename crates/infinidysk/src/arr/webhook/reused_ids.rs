@@ -5,28 +5,34 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::http::Uri;
 use axum::{Json, Router};
 use infinidysk_arr::{Arr, Profile};
-use infinidysk_core::{ItemId, ItemKind};
-use infinidysk_db::{Db, HealthStatus, Item};
+use infinidysk_core::{ItemId, ItemKind, JobId};
+use infinidysk_db::{Db, HealthStatus, HistoryEntry, Item, JobStatus};
 use infinidysk_nntp::Client;
 use infinidysk_queue::Queue;
+use infinidysk_stream::Budget;
+use infinidysk_vfs::Vfs;
 use serde_json::{Value, json};
-use tokio::sync::RwLock;
+use tokio::net::TcpListener;
+use tokio::sync::{RwLock, watch};
+use tokio::time::{advance, pause, resume, timeout};
 use uuid::Uuid;
 
 use super::sportarr::download;
-use crate::arr::{Discovery, Probes};
-use crate::config::{ConfigStore, LibraryDir};
+use crate::arr::{ArrBinding, DiscoveredClient, Discovery, Probes};
+use crate::config::{ConfigStore, LibraryDir, Settings};
+use crate::handoff::Writer;
 
 /// The files the simulated Arr lists, by id and path.
 type Listed = Arc<Mutex<Vec<(i64, &'static str)>>>;
 
 struct Rig {
     db: Db,
-    discovery: Discovery,
+    discovery: Arc<Discovery>,
     arr: Arr,
     listed: Listed,
     category: Item,
@@ -51,7 +57,7 @@ async fn radarr(listed: Listed) -> Arr {
             })
         }
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
     Arr {
@@ -92,6 +98,7 @@ impl Rig {
         let queue = Arc::new(Queue::new(db.clone(), Arc::new(Client::new([]))));
         let config = Arc::new(RwLock::new(store));
         let discovery = Discovery::new(config, Arc::new(Probes::default()), queue).unwrap();
+        let discovery = Arc::new(discovery);
         let listed = Listed::default();
         let arr = radarr(Arc::clone(&listed)).await;
         assert!(discovery.discover(std::slice::from_ref(&arr)).await);
@@ -274,4 +281,72 @@ async fn a_confirmed_loss_spares_what_a_library_link_leads_to() {
     assert_eq!(rig.record(&back).await, at(8, "/movies/d.mkv"));
     assert!(rig.exists(&left).await);
     assert!(!rig.exists(&gone).await);
+}
+
+/// A repair that is published waits for the write permits that are out, and everything else then
+/// waits for the repair. So nobody keeps one for as long as an Arr takes to answer.
+#[tokio::test]
+async fn an_arr_that_does_not_answer_holds_up_no_other_writes() {
+    let rig = Rig::new().await;
+    rig.imported("1", 5, "/movies/a.mkv").await;
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let arr = Arr {
+        url: format!("http://{}", silent.local_addr().unwrap()),
+        ..rig.arr.clone()
+    };
+    // Takes the next request, and hangs up once a pause got its turn.
+    let asked = async |by: &str| {
+        let request = timeout(Duration::from_secs(20), silent.accept()).await;
+        let request = request.expect(by).unwrap();
+        let paused = timeout(Duration::from_secs(5), rig.db.pause_writes());
+        assert!(paused.await.is_ok(), "{by}");
+        drop(request);
+    };
+
+    let client = Arc::new(Client::new([]));
+    let vfs = Vfs::new(rig.db.clone(), client, Budget::new(1), 0, "/mnt/test");
+    let handoff = Writer::new(Arc::new(vfs), (0, 0), &Settings::default());
+    let (_days, days) = watch::channel(None);
+    let (_arrs, arrs) = watch::channel(vec![arr.clone()]);
+    let checks = tokio::spawn(crate::cleanup::run(
+        rig.db.clone(),
+        days,
+        Arc::clone(&rig.discovery),
+        arrs,
+        Arc::new(handoff),
+    ));
+    asked("the daily check").await;
+    rig.discovery.request_reconcile(arr.id);
+    asked("a requested check").await;
+    pause();
+    advance(Duration::from_hours(1)).await;
+    resume();
+    asked("the retry").await;
+    checks.abort();
+
+    let finished = HistoryEntry {
+        id: JobId::new(),
+        created_at: 1,
+        file_name: "1.nzb".to_owned(),
+        job_name: "1".to_owned(),
+        category: "films".to_owned(),
+        status: JobStatus::Completed,
+        total_bytes: 1,
+        download_seconds: 1,
+        fail_message: None,
+        download_dir: None,
+        nzb_blob: None,
+        storage: None,
+    };
+    rig.db.add_history(&finished, &[], &[]).await.unwrap();
+    if let Some(known) = rig.discovery.lock().get_mut(&arr.id) {
+        known.arr = arr;
+        known.clients = vec![DiscoveredClient {
+            name: "sab".to_owned(),
+            categories: vec![("films".to_owned(), &[][..])],
+            uncategorized: false,
+            binding: ArrBinding::Verified,
+        }];
+    }
+    tokio::join!(rig.discovery.refresh(&rig.db), asked("a refresh"));
 }

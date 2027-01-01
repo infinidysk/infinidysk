@@ -269,6 +269,7 @@ impl Discovery {
         if !pending.is_empty() && daily.is_empty() {
             let now = now_ms().to_string();
             let key = infinidysk_health::BACKFILLED_KEY;
+            let _writing = self.queue.db().write_permit().await;
             if let Err(error) = self.queue.db().write_config(&[(key, &now)], &[]).await {
                 tracing::warn!(reason = %error, "could not record the Arr reconciliation");
                 *daily = pending;
@@ -379,6 +380,7 @@ impl Discovery {
         for &(i, id) in &moves {
             // A skipped write leaves the owner as stored: changed since it was read,
             // or waiting for a library conversion to restore it.
+            let _writing = db.write_permit().await;
             if db
                 .refile_owner(arr.id, &owners[i], id)
                 .await
@@ -492,6 +494,7 @@ impl Discovery {
             let Some(file) = linked.get(&owner.item).map(|i| &files[*i]) else {
                 continue;
             };
+            let _writing = db.write_permit().await;
             if db
                 .refit_owner(arr.id, owner, file.id, &file.path)
                 .await
@@ -572,6 +575,7 @@ impl Discovery {
                 {
                     break;
                 }
+                let _writing = db.write_permit().await;
                 if db
                     .adopt_owner(arr.id, item.id, file_id, &import.imported, job)
                     .await
@@ -618,7 +622,8 @@ impl Discovery {
     }
 
     /// A link proves which item is at a path, including after a rename or upgrade.
-    /// For a webhook it must also belong to the reported job.
+    /// For a webhook it must also belong to the reported job. Never call it with a write
+    /// permit: it takes one around each write, and waits for `link_lock` first.
     pub(super) async fn adopt_pointers(
         &self,
         arr: &Arr,
@@ -697,6 +702,7 @@ impl Discovery {
                     "found a HolyArrs link outside the configured categories"
                 );
             }
+            let _writing = db.write_permit().await;
             if db
                 .record_link_owner(arr.id, &item, file.id, &file.path, job)
                 .await
@@ -725,6 +731,7 @@ impl Discovery {
                         tracing::warn!(path = %local.display(), "kept the owner of a previous library path in an unavailable library folder");
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let _writing = db.write_permit().await;
                         db.forget_owners(arr.id, &OwnedFile::Path(old.path.clone()))
                             .await
                             .map_err(|e| e.to_string())?;
@@ -865,6 +872,7 @@ impl Discovery {
                 continue;
             }
             let file = &files[i];
+            let _writing = db.write_permit().await;
             if db
                 .adopt_owner(arr.id, id, file.id, &file.path, None)
                 .await
@@ -968,6 +976,7 @@ impl Discovery {
 
     async fn write_held(&self, held: &[HeldReconcile]) -> Result<(), String> {
         let db = self.queue.db();
+        let _writing = db.write_permit().await;
         let result = if held.is_empty() {
             db.write_config(&[], &[HELD_KEY]).await
         } else {
@@ -1019,6 +1028,7 @@ fn content_paths(dropped: &str, categories: &[String]) -> Vec<(String, String)> 
 async fn forget(db: &Db, arr: &Arr, gone: &[ArrOwner]) -> Result<usize, infinidysk_db::Error> {
     let mut deleted = 0;
     for owner in gone {
+        let _writing = db.write_permit().await;
         if let Some(item) = db.forget_owner(arr.id, owner).await?
             && db.delete_unowned(item).await?
         {
