@@ -956,30 +956,31 @@ async fn a_wrong_owner_never_takes_the_file_in_use() {
 /// lists it under another id and another name, only the link tells that it is still there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_listed_anew_is_found_by_its_link() {
-    // An Arr without torrents holds nothing, and keeps the file all the same.
-    for rig in Rig::all(Profile::Sonarr).await {
-        let arr = &rig.arr;
-        rig.know(arr, true, false);
-        let library = rig.full_library(arr).await;
-        let one = rig.usenet("one", 1).await;
-        Rig::link(&library, "1.mkv", &one, 1);
-        rig.import(arr, &one, 1, 1, &[1], &[]).await;
-        assert!(rig.reconcile(arr).await);
-        // Somebody renamed it on disk, and the Arr found it.
-        move_file(arr, |name| library.join(name), 1, "by hand.mkv");
-        let held = arr.lib().files.remove(&1).unwrap();
-        arr.lib().files.insert(77, held);
-        assert!(rig.reconcile(arr).await);
-        assert!(rig.exists(&one, 1).await);
-        assert_eq!(rig.owners(arr, &one).await, [Some(77)]);
-        // Taken out of the Arr with its files left, it stays as long as they do.
-        arr.remove(77);
-        assert!(rig.reconcile(arr).await);
-        assert!(rig.exists(&one, 1).await);
-        std::fs::remove_file(library.join("by hand.mkv")).unwrap();
-        assert!(rig.reconcile(arr).await);
-        assert!(!rig.exists(&one, 1).await, "nothing leads to it");
-        rig.close().await;
+    for torrents in [false, true] {
+        for rig in Rig::all(Profile::Sonarr).await {
+            let arr = &rig.arr;
+            rig.know(arr, true, torrents);
+            let library = rig.full_library(arr).await;
+            let one = rig.usenet("one", 1).await;
+            Rig::link(&library, "1.mkv", &one, 1);
+            rig.import(arr, &one, 1, 1, &[1], &[]).await;
+            assert!(rig.reconcile(arr).await);
+            // Somebody renamed it on disk, and the Arr found it.
+            move_file(arr, |name| library.join(name), 1, "by hand.mkv");
+            let held = arr.lib().files.remove(&1).unwrap();
+            arr.lib().files.insert(77, held);
+            assert!(rig.reconcile(arr).await);
+            assert!(rig.exists(&one, 1).await);
+            assert_eq!(rig.owners(arr, &one).await, [Some(77)]);
+            // Taken out of the Arr with its files left, it stays as long as they do.
+            arr.remove(77);
+            assert!(rig.reconcile(arr).await);
+            assert!(rig.exists(&one, 1).await);
+            std::fs::remove_file(library.join("by hand.mkv")).unwrap();
+            assert!(rig.reconcile(arr).await);
+            assert!(!rig.exists(&one, 1).await, "nothing leads to it");
+            rig.close().await;
+        }
     }
     for rig in Rig::all(Profile::Sonarr).await {
         let arr = &rig.arr;
@@ -1361,6 +1362,42 @@ async fn an_event_never_takes_a_file_by_an_id_that_moved() {
                 }
             }
         }
+    }
+}
+
+/// The same, while a third file has taken the place of the one in use. The events before the
+/// torrent login leave its record behind: they follow a rename by id and path together.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_that_moved_takes_no_file_whose_place_another_has() {
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        rig.know(arr, true, false);
+        let library = rig.map_library().await;
+        let job = rig.usenet("files", 3).await;
+        for n in 1..=3_u8 {
+            Rig::link(&library, &format!("{n}.mkv"), &job, n.into());
+            let (n, media) = (i64::from(n), [n.into()]);
+            rig.import(arr, &job, n as usize, n, &media, &[]).await;
+        }
+        {
+            let mut lib = arr.lib();
+            let (a, b) = (lib.files[&1].clone(), lib.files[&2].clone());
+            lib.files.insert(1, b);
+            lib.files.insert(2, a);
+        }
+        for (id, to) in [(2, "moved.mkv"), (3, "1.mkv")] {
+            let event = move_file(arr, |name| library.join(name), id, to);
+            rig.deliver(arr, &event).await;
+        }
+        rig.know(arr, true, true);
+        let held = arr.lib().files[&1].clone();
+        std::fs::remove_file(library.join("2.mkv")).unwrap();
+        arr.remove(1);
+        rig.deliver(arr, &deleted(arr, 1, &held, "manual")).await;
+        assert!(rig.exists(&job, 1).await, "in use");
+        assert!(rig.reconcile(arr).await);
+        assert!(rig.exists(&job, 1).await && rig.exists(&job, 3).await);
+        rig.close().await;
     }
 }
 

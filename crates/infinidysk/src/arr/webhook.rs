@@ -612,13 +612,15 @@ impl Discovery {
             if owner.remap_pending {
                 continue;
             }
-            let now = links.at(&owner.path).await?;
-            if matches!(now, Pointer::Leads(item) if item != owner.item) {
-                gone.push((owner, job));
-            } else if by_id {
+            if by_id {
                 let _writing = db.write_permit().await;
                 db.rewrite_owner(arr.id, &owner, None, &owner.path).await?;
                 tracing::info!(arr = %arr.name, item = %owner.item, file = id, "kept a file whose id its Arr uses for another one now");
+                continue;
+            }
+            let now = links.at(&owner.path).await?;
+            if matches!(now, Pointer::Leads(item) if item != owner.item) {
+                gone.push((owner, job));
             }
         }
         Ok(gone)
@@ -712,9 +714,10 @@ impl Discovery {
     /// An event takes a file at once only when its id and its path both fit our record. An Arr
     /// with a new or restored database numbers its files anew, events get lost, and paths are
     /// used again, so either alone can be another file. For an Arr with torrents the library
-    /// link at the path of the record decides then. For the others, and while no link can be
-    /// seen or read, nothing is let go: the daily look decides, see [`Discovery::reconcile`]. A
-    /// folder the Arr deleted with its files is the exception, as it names no file.
+    /// link decides about a record at that path which has no id. In every other case, and while
+    /// no link can be seen or read, nothing is let go: the daily look decides, see
+    /// [`Discovery::reconcile`]. A folder the Arr deleted with its files is the exception, as it
+    /// names no file.
     pub(super) async fn apply(&self, db: &Db, arr: &Arr, body: &[u8]) -> Result<(), Failure> {
         let event = webhook::parse(body).map_err(|e| Failure::Drop(e.to_string()))?;
         if arr.profile == arr::Profile::HolyArrs {

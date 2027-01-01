@@ -479,7 +479,7 @@ impl Discovery {
             return Err("it listed no files".to_owned());
         }
         // An Arr without torrents keeps the rules of the releases before them.
-        let (gone, linked, unseen) = if protects {
+        let (mut gone, linked, unseen) = if protects {
             let taken = self.taken(db, arr, &files).await?;
             let mut doubtful = missing_beside(&owners, &files, &taken);
             doubtful.extend(shifted(&owners, &files));
@@ -493,20 +493,18 @@ impl Discovery {
                 && unrecorded(db, arr, &[view.absent, view.outside].concat())
                     .await
                     .map_err(|e| e.to_string())?;
-            // A hold looks at the link an Arr left behind by itself.
             let gone = missing_beside(&owners, &files, &taken);
             (gone, Some(view.linked), unseen)
         } else {
             if !self.follow_links(arr, &mut owners, &files).await? {
                 return Ok(false);
             }
-            let mut gone = missing(&owners, &files);
-            let Some(left) = self.left_behind(&gone).await? else {
-                return Ok(false);
-            };
-            gone.retain(|o| !left.contains(&o.item));
-            (gone, None, false)
+            (missing(&owners, &files), None, false)
         };
+        let Some(left) = self.left_behind(&gone).await? else {
+            return Ok(false);
+        };
+        gone.retain(|o| !left.contains(&o.item));
         // Each kind by itself: many hosted files must not make a loss of Usenet files small.
         let ids = db.hosted_owned(arr.id).await.map_err(|e| e.to_string())?;
         let split = |owners: Vec<ArrOwner>| -> (Vec<ArrOwner>, Vec<ArrOwner>) {
