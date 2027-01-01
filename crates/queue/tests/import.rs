@@ -787,6 +787,66 @@ async fn an_incomplete_non_media_rar_member_is_left_out() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_compressed_subtitle_is_left_out_and_other_compressed_members_fail() {
+    const STORED: u8 = 0x30;
+    const PACKED: u8 = 0x33;
+    let rar = |members: &[(&str, &[u8], u8)]| {
+        let chunks: Vec<_> = members
+            .iter()
+            .map(|&(name, data, method)| Rar4Chunk {
+                name,
+                total: data.len(),
+                data,
+                split_before: false,
+                split_after: false,
+                method,
+                encrypted: false,
+            })
+            .collect();
+        rar4_volume(0, true, &chunks)
+    };
+    let clip = mkv(40_000, 5);
+    let video = ("Clip.A.mkv", &clip[..], STORED);
+    let subs = rar(&[
+        ("Subs/Clip.A.idx", &[7; 900], PACKED),
+        ("Subs/Clip.A.SUB", &[8; 900], PACKED),
+    ]);
+    let beside = |name| vec![("a.rar", rar(&[(name, &[9; 900], PACKED), video]))];
+    let cases = [
+        (
+            vec![("a.rar", rar(&[video])), ("a.subs.rar", subs.clone())],
+            None,
+        ),
+        (beside("Clip.A.srt"), None),
+        (
+            vec![("a.rar", rar(&[video, ("subs.rar", &subs, STORED)]))],
+            None,
+        ),
+        (beside("Clip.B.mkv"), Some("Clip.B.mkv: compressed RAR")),
+        // Nothing says what this is.
+        (beside("k3j9x0q2"), Some("k3j9x0q2: compressed RAR")),
+        (
+            vec![("a.subs.rar", subs)],
+            Some("No importable files found."),
+        ),
+    ];
+    for (files, failure) in cases {
+        let (report, history, db) = inspect_then_import(&files).await;
+        let message = history.fail_message;
+        assert_eq!(report.failure.map(|f| f.message), message);
+        if let Some(failure) = failure {
+            assert!(
+                message.as_ref().unwrap().starts_with(failure),
+                "{message:?}"
+            );
+        } else {
+            assert_eq!(history.status, JobStatus::Completed, "{message:?}");
+            assert_eq!(published(&db).await, [("Clip.A.mkv".to_owned(), 40_000)]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rar_volumes_whose_posts_claim_wrong_sizes_import() {
     let vols = rar5_set("Clip.mkv", &mkv(100_000, 5), 3);
     let posted: Vec<_> = vols
