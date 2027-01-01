@@ -598,7 +598,7 @@ async fn a_root_folder_behind_a_link_stops_the_unlinked_cleanup() {
     let mut settings = view["settings"].clone();
     settings["arr_instances"] = json!([{
         "id": ItemId::new().0, "name": "series", "profile": "sonarr",
-        "url": format!("http://{sonarr}"), "api_key": "k",
+        "url": format!("http://{sonarr}"), "api_key": "placeholder-sonarr",
     }]);
     settings["imports"]["library_dirs"] = json!([{ "path": lib, "arr_path": "/tv" }]);
     settings["health"]["enabled"] = json!(false);
