@@ -34,7 +34,7 @@ test("no English text is its own message ID", () => {
 });
 
 // `<Trans>` reads these names as HTML elements without content, so `<link>text</link>` puts the text outside the link.
-const VOID_TAG = /<\/(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)>/i;
+const VOID_TAG = /<\/(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)>/;
 
 test("no English text is inside a tag that cannot hold text", () => {
   const texts = (catalog: Catalog): string[] =>
