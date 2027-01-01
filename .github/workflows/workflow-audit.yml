@@ -39,7 +39,7 @@ jobs:
       # No version: the pinned install-action commit names the zizmor release and its
       # checksum, so Dependabot moves both together. No fallback: a tool that the pinned
       # commit does not name fails the step instead of coming from somewhere else.
-      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: zizmor
           fallback: none
