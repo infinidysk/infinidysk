@@ -11,7 +11,7 @@ use infinidysk_db::{
     Recheck, Rejection, Repair, SubtreeStats, UnownedDelete,
 };
 use items::listing_changes_follow_committed_writes;
-use maintenance::{adoption_during_cleanup_keeps_the_item, unlinked, unread_jobs};
+use maintenance::{adoption_during_cleanup_keeps_the_item, outside_history, unlinked, unread_jobs};
 use media_probe::media_probes;
 use replacements::{
     repair_requests, replacement_cap, replacement_charges, replacement_links,
@@ -1177,6 +1177,7 @@ async fn exercise(db: &Db) {
     );
     assert!(db.item(content.id).await.expect("query").is_some());
     unlinked(db).await;
+    outside_history(db).await;
     unread_jobs(db).await;
     first_checks(db).await;
     files_that_need_action(db).await;

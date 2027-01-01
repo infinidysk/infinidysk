@@ -54,13 +54,19 @@ pub struct UnreadMember {
     pub other_history: bool,
 }
 
-/// Ids of every item in a download that history still lists.
-macro_rules! in_history {
-    () => {
-        "(WITH RECURSIVE kept (id) AS ( \
-            SELECT download_dir FROM history WHERE download_dir IS NOT NULL \
-            UNION ALL SELECT i.id FROM items i JOIN kept ON i.parent_id = kept.id) \
-         SELECT id FROM kept)"
+/// Whether item `$id` is in no download that history still lists. Not `NOT IN`: PostgreSQL 17
+/// cannot turn that into a join, and can read the whole list again for every item once it
+/// expects the list to outgrow its memory limit.
+macro_rules! outside_history {
+    ($id:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM (WITH RECURSIVE kept (id) AS ( \
+                SELECT download_dir FROM history WHERE download_dir IS NOT NULL \
+                UNION ALL SELECT i.id FROM items i JOIN kept ON i.parent_id = kept.id) \
+             SELECT id FROM kept) listed WHERE listed.id = ",
+            $id,
+            ")"
+        )
     };
 }
 
@@ -91,8 +97,8 @@ const NOTE_UNLINKED: &str = "INSERT INTO unlinked_files (item_id, first_seen_at,
 /// lists.
 const EMPTY_DIRS_OUTSIDE_HISTORY: &str = concat!(
     "SELECT id FROM items d WHERE kind = 1 AND path LIKE '/content/%/%' AND created_at < $1 \
-     AND NOT EXISTS (SELECT 1 FROM items c WHERE c.parent_id = d.id) AND id NOT IN ",
-    in_history!(),
+     AND NOT EXISTS (SELECT 1 FROM items c WHERE c.parent_id = d.id) AND ",
+    outside_history!("d.id"),
     " LIMIT 500"
 );
 
@@ -169,10 +175,8 @@ impl Db {
     /// in path order: what the unlinked-file cleanup may remove.
     pub async fn files_outside_history(&self, before: i64) -> Result<Vec<Item>, Error> {
         const SQL: &str = concat!(
-            select_items!(
-                "WHERE kind <> 1 AND path LIKE '/content/%' AND created_at < $1 AND id NOT IN "
-            ),
-            in_history!(),
+            select_items!("WHERE kind <> 1 AND path LIKE '/content/%' AND created_at < $1 AND "),
+            outside_history!("items.id"),
             " ORDER BY path"
         );
         let rows: Vec<ItemRow> =
