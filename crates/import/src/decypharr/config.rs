@@ -319,9 +319,14 @@ impl Config {
 
     /// The folders at the top of Decypharr's mount that showed entries again, by the same
     /// names as `__all__`, without those that have one of [`OWN_NAMES`]. `nzbs` is not among
-    /// them either: it is a folder of our own.
+    /// them either: it is a folder of our own. None while Decypharr keeps its downloads below
+    /// the same path: there a folder of that name can be a category with local copies.
     #[must_use]
     pub fn mount_groups(&self) -> Vec<String> {
+        let mount = self.mount_dir();
+        if !mount.is_empty() && Path::new(&self.download_folder).starts_with(mount) {
+            return Vec::new();
+        }
         let mut groups: Vec<String> = ["torrents", "__bad__"]
             .into_iter()
             .chain(self.named_groups())
@@ -642,6 +647,11 @@ mod tests {
             ["__bad__", "new", "old", "torbox", "torrents"]
         );
         assert!(cfg("", old).has_own_names());
+        let mut local = cfg("/data/", "");
+        for (folder, clear) in [("/data", false), ("/data/links", false), ("/mnt", true)] {
+            folder.clone_into(&mut local.download_folder);
+            assert_eq!(local.mount_groups().is_empty(), !clear, "{folder}");
+        }
     }
 
     #[test]
