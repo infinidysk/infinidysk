@@ -488,6 +488,8 @@ async fn an_old_item_without_its_files_is_not_used() {
         assert_eq!(rig.fake.calls(Call::Add), 0);
         // The second time it is the item of an earlier job.
         for _ in 0..2 {
+            // Two adds of one process are 20 seconds apart.
+            let torrents = rig.boot();
             let id = torrents.submit(grab(&pack)).await.unwrap().job.id;
             let job = torrents.finish_job(id).await;
             assert_eq!(job.state, TorrentState::Completed, "{job:?}");

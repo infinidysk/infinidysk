@@ -379,16 +379,21 @@ async fn missing_links_are_waited_for() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_the_service_failed_to_store_ends_the_job() {
     for rig in Rig::each(Options::real_debrid).await {
-        let torrents = rig.boot();
         let pack = season("Pack");
         rig.hold(&pack, Supply::Cached);
         rig.fake.shape(&pack, Shape::NotStored);
-        let id = torrents.store(grab(&pack)).await.id;
-        let job = torrents.finish_job(id).await;
-        assert_eq!(job.state, TorrentState::Failed);
-        assert_eq!(job.remote_id, None, "trying again adds it again");
-        let reason = job.last_error.unwrap();
-        assert!(reason.contains("failed to fetch"), "{reason}");
+        let id = rig.boot().store(grab(&pack)).await.id;
+        for tries in 1..=2 {
+            // Two adds of one process are 20 seconds apart.
+            let torrents = rig.boot();
+            let job = torrents.finish_job(id).await;
+            assert_eq!(job.state, TorrentState::Failed);
+            let reason = job.last_error.unwrap();
+            assert!(reason.contains("failed to fetch"), "{reason}");
+            // Trying again adds it again, as the broken item is of no use.
+            assert_eq!(rig.fake.created().len(), tries);
+            torrents.retry(id).await.unwrap().expect("it failed");
+        }
         rig.database.close().await;
     }
 }

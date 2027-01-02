@@ -42,8 +42,6 @@ pub(crate) const RATES: Rates = Rates {
 };
 /// Items per page when the whole list is read.
 const LIST: u64 = 1000;
-/// Items read to find a new one in the list. The newest come first.
-const NEWEST: u64 = 100;
 const TOTAL: HeaderName = HeaderName::from_static("x-total-count");
 /// Most links asked about to find a file whose link is not in its place, or to prove that
 /// it is lost.
@@ -284,20 +282,26 @@ async fn info(api: Api<'_>, id: &RemoteId) -> Result<Option<(Remote, Vec<String>
         .map(|remote| Some((remote, links)))
 }
 
+/// Whether a finished item lacks links, so that its entry in the list decides. When the
+/// service fails to store a file, its link never comes. The item's own page can go on to say
+/// "downloaded" then, and only the list says "error".
+fn lacks_links(remote: &Remote, links: &[String]) -> bool {
+    let chosen = remote.files.iter().filter(|f| f.selected).count();
+    remote.state == RemoteState::Complete && links.len() < chosen
+}
+
 pub(crate) async fn lookup(api: Api<'_>, id: &RemoteId) -> Result<Lookup, Error> {
     let Some((mut remote, links)) = info(api, id).await? else {
         return Ok(Lookup::Gone);
     };
-    let chosen = remote.files.iter().filter(|f| f.selected).count();
-    if remote.state == RemoteState::Complete && links.len() < chosen {
-        // When the service fails to store a file, its link never comes. The item's own page
-        // goes on to say "downloaded" then, and only the list says "error".
-        let (newest, _) = list(api, 0, NEWEST).await?;
-        let mut newest = newest.into_iter().filter_map(|entry| entry.remote);
-        if let Some(listed) = newest.find(|r| r.id == *id)
-            && matches!(listed.state, RemoteState::Failed(_))
+    if lacks_links(&remote, &links) {
+        // The newest come first.
+        let (listed, _) = list(api, 0, LIST).await?;
+        let mut listed = listed.into_iter().filter_map(|entry| entry.remote);
+        if let Some(entry) = listed.find(|entry| entry.id == *id)
+            && matches!(entry.state, RemoteState::Failed(_))
         {
-            remote.state = listed.state;
+            remote.state = entry.state;
         }
     }
     Ok(Lookup::Found(remote))
@@ -336,9 +340,12 @@ pub(crate) async fn find(api: Api<'_>, hash: InfoHash) -> Result<Vec<Remote>, Er
     let mut found = Vec::new();
     for entry in listed.into_iter().filter_map(|l| l.remote) {
         if entry.is(hash)
-            && let Lookup::Found(remote) = lookup(api, &entry.id).await?
+            && let Some((mut remote, links)) = info(api, &entry.id).await?
             && remote.is(hash)
         {
+            if lacks_links(&remote, &links) && matches!(entry.state, RemoteState::Failed(_)) {
+                remote.state = entry.state;
+            }
             found.push(remote);
         }
     }
