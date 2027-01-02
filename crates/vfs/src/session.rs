@@ -14,7 +14,7 @@ use infinidysk_core::trace::{Event, Reply, Trace};
 use infinidysk_core::wait::{Watch, age, now_ns};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 
-use crate::Reader;
+use crate::{Hosted, Reader};
 
 /// Finished traced reads kept for inspection.
 const KEPT_TRACES: usize = 20;
@@ -76,6 +76,8 @@ pub struct Session {
     pub player: Option<String>,
     pub opened_at: SystemTime,
     pub size: u64,
+    /// The account that serves the file; `None` for a Usenet file.
+    pub hosted: Option<Hosted>,
     pub trace: Option<Arc<Trace>>,
     served: AtomicU64,
     pos: AtomicU64,
@@ -591,6 +593,12 @@ impl Sessions {
         !self.lock().open.is_empty()
     }
 
+    /// Whether a Usenet file is open. For work that only competes for provider connections,
+    /// which a hosted file does not use.
+    pub fn has_open_usenet(&self) -> bool {
+        self.lock().open.iter().any(|s| s.hosted.is_none())
+    }
+
     /// Time until Health can try a destructive action. Explicit requests skip
     /// startup grace. Open handles and positive reads still protect the file.
     pub fn repair_delay(&self, item: ItemId, manual: bool) -> Option<Duration> {
@@ -650,6 +658,18 @@ impl Sessions {
         size: u64,
         origin: Origin,
     ) -> Option<Guard> {
+        self.start_from(item, path, size, origin, None)
+    }
+
+    /// [`start`](Self::start) for a file that `hosted` may serve.
+    pub(crate) fn start_from(
+        self: &Arc<Self>,
+        item: ItemId,
+        path: String,
+        size: u64,
+        origin: Origin,
+        hosted: Option<Hosted>,
+    ) -> Option<Guard> {
         let mut inner = self.lock();
         if inner.sealed {
             return None;
@@ -670,6 +690,7 @@ impl Sessions {
             player: origin.player,
             opened_at: SystemTime::now(),
             size,
+            hosted,
             trace,
             served: AtomicU64::new(0),
             pos: AtomicU64::new(0),
@@ -777,6 +798,14 @@ impl Handle {
     /// The caller reads no further than `end`, so read-ahead stops there.
     pub fn set_end(&mut self, end: u64) {
         self.reader.set_end(end);
+    }
+
+    /// From now on a read of a hosted file that waits fails at `until`. The reader of a
+    /// Usenet file has no such limit.
+    pub fn set_deadline(&mut self, until: tokio::time::Instant) {
+        if let Reader::Hosted(reader) = &mut self.reader {
+            reader.set_deadline(Some(until));
+        }
     }
 
     /// Reads up to `max` bytes as a [`bytes::Bytes`] chunk (zero-copy for segment and

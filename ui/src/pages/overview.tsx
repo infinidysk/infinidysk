@@ -1,19 +1,21 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRight, CircleAlert, Copy, Info, Star, X } from "lucide-react";
 import type { TFunction } from "i18next";
-import { type PointerEvent, type ReactNode, memo, useLayoutEffect, useRef, useState } from "react";
+import { type PointerEvent, type ReactNode, memo, useId, useLayoutEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
-import { ago, bucketTime, bytes, clock, duration, fixed, lastTime, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
 import { useConnection, useOutdated } from "../connection";
+import { serviceNames, troubledFiles } from "../debrid";
+import { useDebridAccounts, useDebridOnly, useTorrentsPaused } from "../debrid-accounts";
+import { ago, bucketTime, bytes, clock, duration, fixed, lastTime, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
 import { GetStarted } from "../get-started";
 import type { MessageKey } from "../i18n";
 import { parseImportReport } from "../import-report";
 import { type Live, useLive } from "../live-sample";
 import { Meter } from "../progress";
-import { copyText } from "../settings";
+import { copyText, TO_TITLE, useSettings } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -37,6 +39,14 @@ const historyIntro = {
   "7d": "overview.history.description.week",
   "30d": "overview.history.description.month",
   all: "overview.history.description.all",
+} as const satisfies Record<Window, MessageKey>;
+/** Without Usenet, Stats has no providers, workloads or rescues to send anyone to. */
+const historyIntroReads = {
+  "1h": "overview.history.description_reads.hour",
+  "24h": "overview.history.description_reads.day",
+  "7d": "overview.history.description_reads.week",
+  "30d": "overview.history.description_reads.month",
+  all: "overview.history.description_reads.all",
 } as const satisfies Record<Window, MessageKey>;
 /** Speed per bucket of a measured length ("15 min", "2 h"). */
 const perUnit: Record<Window, MessageKey> = {
@@ -89,6 +99,29 @@ export const series = [
     aloud: "overview.series.health_aloud",
     tip: "overview.series.health_tip",
     color: "var(--color-primary)",
+  },
+] as const;
+
+/** Thin lines across a bar: what came from a debrid service, where Usenet is solid. They show on a bar 2 px wide too. */
+const lined = (color: string) =>
+  `repeating-linear-gradient(0deg, ${color} 0 1px, color-mix(in oklab, ${color} 45%, transparent) 1px 3px)`;
+// The chart reads `aloud` and `tip` from here as well:
+// t("overview.sources.usenet_aloud") t("overview.sources.usenet_tip") t("overview.sources.debrid_aloud")
+// t("overview.sources.debrid_tip")
+const sources = [
+  {
+    key: "usenet",
+    label: "overview.sources.usenet",
+    aloud: "overview.sources.usenet_aloud",
+    tip: "overview.sources.usenet_tip",
+    fill: "var(--color-muted-foreground)",
+  },
+  {
+    key: "debrid",
+    label: "overview.sources.debrid",
+    aloud: "overview.sources.debrid_aloud",
+    tip: "overview.sources.debrid_tip",
+    fill: lined("var(--color-muted-foreground)"),
   },
 ] as const;
 
@@ -157,6 +190,8 @@ export function Overview() {
   // Kept fresh by the `live` server-sent event; the request only fills the first paint.
   const live = useLive();
   const history = useHistory(span);
+  const debridOnly = useDebridOnly();
+  const statsLink = <Link to="/stats" className="text-foreground relative underline underline-offset-2 after:absolute after:-inset-y-1 after:inset-x-0" />;
 
   return (
     <>
@@ -208,14 +243,11 @@ export function Overview() {
             <div>
               <h2 className="font-medium">{t("overview.history.title")}</h2>
               <p className="text-muted-foreground text-xs">
-                <Trans
-                  i18nKey={historyIntro[span]}
-                  components={{
-                    stats: (
-                      <Link to="/stats" className="text-foreground relative underline underline-offset-2 after:absolute after:-inset-y-1 after:inset-x-0" />
-                    ),
-                  }}
-                />
+                {debridOnly ? (
+                  <Trans i18nKey={historyIntroReads[span]} components={{ stats: statsLink }} />
+                ) : (
+                  <Trans i18nKey={historyIntro[span]} components={{ stats: statsLink }} />
+                )}
               </p>
             </div>
             <WindowPicker value={span} onChange={setSpan} />
@@ -252,6 +284,8 @@ const unknownChecks = {
   queue: "overview.attention.unknown.queue",
   mount: "overview.attention.unknown.mount",
   arrs: "overview.attention.unknown.arrs",
+  debrid: "overview.attention.unknown.debrid",
+  torrents: "overview.attention.unknown.torrents",
 } as const satisfies Record<string, MessageKey>;
 
 /** What needs a decision now; each row links to where it is fixed. Renders nothing when all is well. */
@@ -264,11 +298,19 @@ function Attention({ live }: { live?: Live }) {
     queue: useQuery({ queryKey: ["queue", "paused"], queryFn: () => body(api.GET("/api/v1/queue/paused")) }),
     mount: useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }),
     arrs: useQuery({ queryKey: ["arr-status"], queryFn: () => body(api.GET("/api/v1/arr/status")), refetchInterval: 30_000 }),
+    // Neither runs on an install that uses no torrents.
+    debrid: useDebridAccounts(),
+    torrents: useTorrentsPaused(),
   };
   const summary = checks.health.data;
   const paused = checks.queue.data?.paused;
   const status = checks.mount.data;
   const arr = checks.arrs.data;
+  const settings = useSettings().data?.settings;
+  const accounts = checks.debrid;
+  const torrentsPaused = checks.torrents.data?.paused;
+  // The notices about the Arrs are on both tabs. Without Usenet, the first one has nothing else to show.
+  const queuePage = useDebridOnly() ? "/queue/torrents" : "/queue";
   const actionNeeded = summary?.find((s) => s.state === "action_needed")?.files ?? 0;
   const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.filter((issue) => issue.kind === "download").length, 0) ?? 0;
   const partialQueues =
@@ -279,12 +321,36 @@ function Attention({ live }: { live?: Live }) {
   // proof either, but while the whole server is away the page notice speaks for those.
   const unknown = (Object.keys(checks) as (keyof typeof checks)[]).filter((id) => checks[id].isError && (!checks[id].data || state !== "lost"));
   const items: { id: string; to: string; tone: Tone; text: ReactNode }[] = [];
+  // One row for an account, however many files it holds.
+  const troubled = troubledFiles(accounts.data);
+  for (const a of accounts.data ?? []) {
+    const { name, files: count } = a;
+    const text =
+      a.state === "removed"
+        ? t("overview.attention.debrid_removed", { service: serviceNames[a.service], count })
+        : a.state === "unauthorized"
+          ? count > 0
+            ? t("overview.attention.debrid_token_files", { name, count })
+            : t("overview.attention.debrid_token", { name })
+          : a.state === "plan"
+            ? count > 0
+              ? t("overview.attention.debrid_plan", { name, count })
+              : t("overview.attention.debrid_no_access", { name })
+            : // The first look after a start takes a moment. Only one without an answer is a problem.
+              a.state === "checking" && a.unanswered
+              ? count > 0
+                ? t("overview.attention.debrid_checking", { name, count })
+                : t("overview.attention.debrid_no_answer", { name })
+              : null;
+    if (text) items.push({ id: `debrid-${a.id}`, to: "/settings/debrid", tone: "destructive", text });
+  }
   if (actionNeeded > 0) items.push({ id: "action-needed", to: "/health", tone: "warning", text: t("overview.attention.action_needed", { count: actionNeeded }) });
-  if (arrIssues > 0) items.push({ id: "arr-issues", to: "/queue#arr-issues", tone: "warning", text: t("overview.attention.arr_issues", { count: arrIssues }) });
+  if (troubled > 0) items.push({ id: "torrent-files", to: "/health", tone: "warning", text: t("overview.attention.torrent_files", { count: troubled }) });
+  if (arrIssues > 0) items.push({ id: "arr-issues", to: `${queuePage}#arr-issues`, tone: "warning", text: t("overview.attention.arr_needs_you", { count: arrIssues }) });
   for (const q of partialQueues) {
     items.push({
       id: `partial-${q.name}`,
-      to: "/queue",
+      to: queuePage,
       tone: "warning",
       text: q.total != null ? t("overview.attention.queue_too_long", { name: q.name }) : t("overview.attention.queue_maybe_too_long", { name: q.name }),
     });
@@ -298,6 +364,7 @@ function Attention({ live }: { live?: Live }) {
     });
   }
   if (paused) items.push({ id: "queue-paused", to: "/queue", tone: "warning", text: t("overview.attention.queue_paused") });
+  if (torrentsPaused) items.push({ id: "torrents-paused", to: "/queue/torrents", tone: "warning", text: t("overview.attention.torrents_paused") });
   if (status?.mount.enabled && !status.mount.mounted) {
     const reason = status.mount.reason;
     items.push({
@@ -315,40 +382,74 @@ function Attention({ live }: { live?: Live }) {
   if (status?.backup_warning) {
     items.push({ id: "backup", to: "/settings/backups", tone: "warning", text: <span lang="en">{status.backup_warning}</span> });
   }
-  if (items.length === 0 && unknown.length === 0) return null;
+  // Only once the settings say so: a failed read is no reason to send anyone there.
+  const empty = !!settings && settings.providers.length === 0 && settings.debrid.accounts.length === 0;
+  if (items.length === 0 && unknown.length === 0) return empty ? <Start /> : null;
   return (
-    <section aria-labelledby="attention" className="mb-6">
-      <h2 id="attention" className="sr-only">
-        {t("overview.attention.title")}
-      </h2>
-      <ul className="bg-card divide-y rounded-lg border">
-        {items.map((item) => (
-          <li key={item.id}>
-            <Link to={item.to} className="hover:bg-muted/50 flex items-center gap-3 px-4 py-2.5">
-              <Status tone={item.tone} className="min-w-0 flex-1 whitespace-normal">
-                <span>{item.text}</span>
+    <>
+      {empty && <Start />}
+      <section aria-labelledby="attention" className="mb-6">
+        <h2 id="attention" className="sr-only">
+          {t("overview.attention.title")}
+        </h2>
+        <ul className="bg-card divide-y rounded-lg border">
+          {items.map((item) => (
+            <li key={item.id}>
+              <Link
+                to={item.to}
+                state={item.to.startsWith("/settings/") ? TO_TITLE : undefined}
+                className="hover:bg-muted/50 flex items-center gap-3 px-4 py-2.5"
+              >
+                <Status tone={item.tone} className="min-w-0 flex-1 whitespace-normal">
+                  <span>{item.text}</span>
+                </Status>
+                <ChevronRight className="text-muted-foreground size-4 shrink-0" aria-hidden />
+              </Link>
+            </li>
+          ))}
+          {unknown.map((id) => (
+            <li key={id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2">
+              <Status tone="muted" className="min-w-0 flex-1 whitespace-normal">
+                <span>
+                  {t(unknownChecks[id])}
+                  {checks[id].data && (
+                    <>
+                      {" "}
+                      <span className="text-muted-foreground text-xs tabular-nums">{t("connection.last_update", { time: lastTime(checks[id].dataUpdatedAt) })}</span>
+                    </>
+                  )}
+                </span>
               </Status>
-              <ChevronRight className="text-muted-foreground size-4 shrink-0" aria-hidden />
-            </Link>
-          </li>
-        ))}
-        {unknown.map((id) => (
-          <li key={id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2">
-            <Status tone="muted" className="min-w-0 flex-1 whitespace-normal">
-              <span>
-                {t(unknownChecks[id])}
-                {checks[id].data && (
-                  <>
-                    {" "}
-                    <span className="text-muted-foreground text-xs tabular-nums">{t("connection.last_update", { time: lastTime(checks[id].dataUpdatedAt) })}</span>
-                  </>
-                )}
-              </span>
-            </Status>
-            <TryAgain query={checks[id]} size="sm" />
-          </li>
-        ))}
-      </ul>
+              <TryAgain query={checks[id]} size="sm" />
+            </li>
+          ))}
+        </ul>
+      </section>
+    </>
+  );
+}
+
+/** A new install plays nothing yet. Either source is enough, and both work side by side. */
+function Start() {
+  const { t } = useTranslation();
+  return (
+    <section aria-labelledby="start" className="mb-6 rounded-lg border border-dashed px-6 py-8 text-center">
+      <h2 id="start" className="font-medium">
+        {t("overview.start.title")}
+      </h2>
+      <p className="text-muted-foreground mx-auto mt-1 max-w-prose text-pretty">{t("overview.start.description")}</p>
+      <div className="mt-4 flex flex-wrap justify-center gap-2">
+        <Button variant="outline" asChild>
+          <Link to="/settings/providers" state={TO_TITLE}>
+            {t("overview.start.usenet")}
+          </Link>
+        </Button>
+        <Button variant="outline" asChild>
+          <Link to="/settings/debrid" state={TO_TITLE}>
+            {t("overview.start.debrid")}
+          </Link>
+        </Button>
+      </div>
     </section>
   );
 }
@@ -589,6 +690,8 @@ export function Card({ title, description, action, children, sub }: { title: Rea
 
 // The 5-tile grid stretches its last tile so no row ends in an empty cell.
 const grids: Record<number, string> = {
+  2: "grid-cols-2",
+  3: "grid-cols-2 sm:grid-cols-3 [&>:last-child]:col-span-2 sm:[&>:last-child]:col-span-1",
   4: "grid-cols-2 sm:grid-cols-4",
   5: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 [&>:last-child]:col-span-2 lg:[&>:last-child]:col-span-1",
   6: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-6",
@@ -608,8 +711,12 @@ function TilesSkeleton({ n, tall, flush }: { n: number; tall?: boolean; flush?: 
   );
 }
 
+/** A label, its value, and an optional hint and sparkline. */
+type Tile = [ReactNode, ReactNode, ReactNode?, ReactNode?];
+const present = (tiles: (Tile | false)[]) => tiles.filter((tile) => tile !== false);
+
 /** `flush` drops the outer border for tiles inside a card, which is already raised. `old` mutes values that were true a while ago. */
-export function Tiles({ tiles, flush, old }: { tiles: [ReactNode, ReactNode, ReactNode?, ReactNode?][]; flush?: boolean; old?: boolean }) {
+export function Tiles({ tiles, flush, old }: { tiles: Tile[]; flush?: boolean; old?: boolean }) {
   return (
     <dl className={cn("bg-border grid gap-px overflow-hidden", !flush && "rounded-lg border", grids[tiles.length])}>
       {tiles.map(([label, value, hint, spark], i) => (
@@ -628,6 +735,9 @@ function Now({ live }: { live: Live }) {
   const { t } = useTranslation();
   const { at } = useConnection();
   const old = useOutdated();
+  const accounts = useDebridAccounts().data ?? [];
+  const debridOnly = useDebridOnly();
+  const failures = live.failures_minute + live.debrid_failures_minute;
   const nearCap = live.article_cap > 0 && live.article_bytes >= live.article_cap * 0.9;
   // The same count as the sidebar's "Connections": busy ones, with the warm ones after them.
   const busy = live.providers.reduce((n, p) => n + p.active, 0);
@@ -654,12 +764,13 @@ function Now({ live }: { live: Live }) {
       <Tiles
         flush
         old={old}
-        tiles={[
+        // Connections, requests for articles and their memory stay at zero without Usenet, so they say nothing there.
+        tiles={present([
           [
             // It counts open files: a paused player keeps one open at 0 B/s.
             t("overview.now.open_files"),
             num(live.reads.length),
-            <>
+            !debridOnly && <>
               {t("overview.now.busy_connections", { count: busy })}
               {warm > 0 && (
                 <span className="block whitespace-nowrap sm:inline">
@@ -670,19 +781,20 @@ function Now({ live }: { live: Live }) {
             </>,
           ],
           // A count or a size per minute: "/ min" is a unit symbol.
-          [t("overview.now.requests"), old ? "–" : fixed(live.requests_minute / 60, 1), !old && `${num(live.requests_minute)} / min`],
+          !debridOnly && [t("overview.now.requests"), old ? "–" : fixed(live.requests_minute / 60, 1), !old && `${num(live.requests_minute)} / min`],
           [t("overview.now.throughput"), old ? "–" : rate(live.read_bps), !old && `${bytes(live.read_minute)} / min`],
-          [
+          accounts.length > 0 && [t("overview.now.from_debrid"), old ? "–" : rate(live.debrid_bps), !old && `${bytes(live.debrid_minute)} / min`],
+          !debridOnly && [
             t("overview.now.article_memory"),
             <span className={cn(nearCap && !old && "text-warning-text")}>{bytes(live.article_bytes)}</span>,
             live.article_cap > 0 ? t("overview.now.article_cap", { size: bytes(live.article_cap) }) : undefined,
           ],
           [
             t("overview.now.fetch_errors"),
-            old ? "–" : <span className={cn(live.failures_minute > 0 && "text-destructive")}>{num(live.failures_minute)}</span>,
+            old ? "–" : <span className={cn(failures > 0 && "text-destructive")}>{num(failures)}</span>,
             t("overview.now.fetch_errors_hint"),
           ],
-        ]}
+        ])}
       />
       {live.reads.length === 0 ? (
         <p className="text-muted-foreground mt-4 border-t pt-4">{t("overview.now.empty")}</p>
@@ -709,7 +821,7 @@ function Now({ live }: { live: Live }) {
                   <div className="text-muted-foreground text-xs whitespace-normal wrap-anywhere">
                     {r.delivery === "fuse" ? "FUSE" : "WebDAV"} · <Client client={r.client} /> · {t("overview.now.opened", { ago: ago(r.opened_at) })}
                   </div>
-                  <Sources sources={r.sources} old={old} />
+                  {r.hosted ? <HostedSource hosted={r.hosted} accounts={accounts} /> : <Sources sources={r.sources} old={old} />}
                 </TableCell>
                 <TableCell className="hidden md:table-cell">
                   <div className="flex items-center gap-2">
@@ -731,6 +843,13 @@ function Now({ live }: { live: Live }) {
       )}
     </Card>
   );
+}
+
+/** Which debrid account serves a read. It serves all of it, so there is no share to tell. */
+function HostedSource({ hosted, accounts }: { hosted: Schemas["LiveHosted"]; accounts: Schemas["DebridAccountView"][] }) {
+  const service = hosted.service in serviceNames ? serviceNames[hosted.service as Schemas["DebridService"]] : hosted.service;
+  const name = accounts.find((a) => a.id === hosted.account)?.name;
+  return <div className="mt-0.5 text-xs">{name && name !== service ? `${name} (${service})` : service}</div>;
 }
 
 /** Which providers fetched a read's articles: share of articles and their current rate. */
@@ -758,8 +877,15 @@ const Windowed = memo(function Windowed({ history: h, span }: { history: History
   const { t } = useTranslation();
   const totals = h.totals;
   const p = h.points;
-  const checks = totals.healthy + totals.unhealthy + totals.inconclusive;
-  const imports = totals.imports + totals.import_failures;
+  const debridOnly = useDebridOnly();
+  // Torrents and their files count here like NZBs and theirs.
+  const hosted = (key: keyof Point["debrid"]) => p.reduce((n, x) => n + x.debrid[key], 0);
+  const unhealthy = totals.unhealthy + hosted("unhealthy");
+  const inconclusive = totals.inconclusive + hosted("inconclusive");
+  const checks = totals.healthy + totals.unhealthy + totals.inconclusive + hosted("checks");
+  const nzbs = totals.imports + totals.import_failures;
+  const torrents = hosted("imports");
+  const failed = totals.import_failures + hosted("import_failures");
   // Health checks and backup providers miss by design; playback misses are the ones a viewer feels.
   const play = h.workloads.find((w) => w.workload === "stream");
   const trend = (values: number[], color: string, opts: { max?: number; bars?: boolean } = {}) => (
@@ -768,9 +894,10 @@ const Windowed = memo(function Windowed({ history: h, span }: { history: History
   const ratio = (part: number, whole: number) => (whole > 0 ? part / whole : 0);
   return (
     <>
-      <Activity history={h} span={span} />
+      <Activity history={h} span={span} debridOnly={debridOnly} />
       <Tiles
-        tiles={[
+        // Without Usenet there are no articles to miss or to cache.
+        tiles={present([
           [
             t("overview.totals.reads"),
             num(totals.reads),
@@ -791,7 +918,7 @@ const Windowed = memo(function Windowed({ history: h, span }: { history: History
               : t("overview.totals.seeks", { count: totals.seeks }),
             trend(p.map((x) => x.stalls), "var(--color-warning)", { bars: true }),
           ],
-          [
+          !debridOnly && [
             <span className="inline-flex items-center gap-1">
               {t("overview.totals.misses")}
               <InfoTip label={t("overview.totals.misses_about")}>{t("overview.totals.misses_tip")}</InfoTip>
@@ -801,38 +928,40 @@ const Windowed = memo(function Windowed({ history: h, span }: { history: History
           ],
           [
             t("overview.totals.imports"),
-            num(totals.imports),
+            num(totals.imports + torrents),
             [
-              imports > 0 && t("overview.totals.import_avg", { time: duration(Math.round(totals.import_ms / imports / 1000)) }),
-              totals.import_failures > 0 && t("overview.totals.import_failed", { count: totals.import_failures }),
+              // A torrent has no time here: most of it is the service's.
+              nzbs > 0 && torrents === 0 && t("overview.totals.import_avg", { time: duration(Math.round(totals.import_ms / nzbs / 1000)) }),
+              nzbs > 0 && torrents > 0 && t("overview.totals.torrents", { count: torrents }),
+              failed > 0 && t("overview.totals.import_failed", { count: failed }),
               totals.import_retries > 0 && t("overview.totals.import_retried", { count: totals.import_retries }),
-              totals.import_failures === 0 && totals.import_retries === 0 && t("overview.totals.imported", { size: bytes(totals.import_bytes) }),
+              failed === 0 && totals.import_retries === 0 && t("overview.totals.imported", { size: bytes(totals.import_bytes + hosted("import_bytes")) }),
             ]
               .filter(Boolean)
               .join(" · "),
-            trend(p.map((x) => x.imports + x.import_failures), "var(--color-chart-imports)", { bars: true }),
+            trend(p.map((x) => x.imports + x.import_failures + x.debrid.imports + x.debrid.import_failures), "var(--color-chart-imports)", { bars: true }),
           ],
           [
             t("overview.totals.checks"),
             num(checks),
             checks > 0
               ? [
-                  t("overview.totals.unhealthy", { count: totals.unhealthy }),
-                  totals.inconclusive > 0 && t("overview.totals.inconclusive", { count: totals.inconclusive }),
-                  t("overview.totals.repaired", { count: totals.repaired }),
+                  t("overview.totals.unhealthy", { count: unhealthy }),
+                  inconclusive > 0 && t("overview.totals.inconclusive", { count: inconclusive }),
+                  !debridOnly && t("overview.totals.repaired", { count: totals.repaired }),
                 ]
                   .filter(Boolean)
                   .join(" · ")
               : t("overview.totals.none_run"),
-            trend(p.map((x) => x.checks), "var(--color-primary)", { bars: true }),
+            trend(p.map((x) => x.checks + x.debrid.checks), "var(--color-primary)", { bars: true }),
           ],
-          [
+          !debridOnly && [
             t("overview.totals.cache"),
             share(totals.cache_hits, totals.cache_hits + totals.cache_misses),
             t("overview.totals.cache_hint"),
             trend(p.map((x) => ratio(x.cache_hits, x.cache_hits + x.cache_misses)), "var(--color-primary)", { max: 1 }),
           ],
-        ]}
+        ])}
       />
     </>
   );
@@ -853,7 +982,15 @@ const nice = (v: number) => {
 
 type Point = History["points"][number];
 
-const Activity = memo(function Activity({ history: h, span }: { history: History; span: Window }) {
+/** The swatch of a fill: a small bar, since a dot would not show its lines. */
+const bar = "h-3.5 rounded-[1px]";
+
+/** What came in a bucket for one use from one source. The points name the uses of both alike. */
+const part = (p: Point, source: (typeof sources)[number], s: (typeof series)[number]) => (source.key === "usenet" ? p : p.debrid)[s.bytes];
+const from = (p: Point, source: (typeof sources)[number]) => series.reduce((n, s) => n + part(p, source, s), 0);
+const errorsOf = (p: Point, of: readonly (typeof sources)[number][]) => of.reduce((n, s) => n + (s.key === "usenet" ? p : p.debrid).errors, 0);
+
+const Activity = memo(function Activity({ history: h, span, debridOnly }: { history: History; span: Window; debridOnly: boolean }) {
   const { t } = useTranslation();
   const [hover, setHover] = useState<number | null>(null);
   const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set());
@@ -870,15 +1007,24 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
   const last = points.length - 1;
   // The last bucket is still filling, so its rates cover only the time it has run.
   const secs = (i: number) => (i === last ? Math.min(h.bucket_ms, Math.max(1000, h.at - points[i]!.ts)) : h.bucket_ms) / 1000;
+  const sum = (of: (p: Point) => number) => points.reduce((n, p) => n + of(p), 0);
+  // The fill tells the sources apart. With one of them there is nothing to tell.
+  const marked = sum((p) => from(p, sources[1])) > 0 && (!debridOnly || sum((p) => from(p, sources[0])) > 0);
   const shown = series.filter((s) => !hidden.has(s.key));
-  const peak = Math.max(0, ...points.map((p, i) => shown.reduce((sum, s) => sum + p[s.bytes], 0) / secs(i)));
+  // Another window may have one source only: what was hidden before has no button there to bring it back.
+  const shownSources = sources.filter((s) => !marked || !hidden.has(s.key));
+  /** What the legend left of a bucket, for one use. */
+  const use = (p: Point, s: (typeof series)[number]) => shownSources.reduce((n, source) => n + part(p, source, s), 0);
+  const peak = Math.max(0, ...points.map((p, i) => shown.reduce((n, s) => n + use(p, s), 0) / secs(i)));
   const top = peak > 0 ? nice(peak) : 0;
-  const worst = Math.max(0, ...points.map((p) => p.errors));
-  const sum = (key: "errors" | (typeof series)[number]["bytes"]) => points.reduce((s, p) => s + p[key], 0);
-  const errors = sum("errors");
-  const peakFetch = Math.max(totals.peak_fetch_bps, ...points.map((p) => p.peak_fetch_bps));
+  const failed = (p: Point) => errorsOf(p, shownSources);
+  const worst = Math.max(0, ...points.map(failed));
+  const errors = sum((p) => errorsOf(p, sources));
+  const downloaded = (p: Point) => sources.reduce((n, source) => n + from(p, source), 0);
+  const peakFetch = Math.max(totals.peak_fetch_bps, ...points.map((p) => p.peak_download_bps));
   const peakRead = Math.max(0, ...points.map((p) => p.peak_bps));
-  const empty = points.every((p) => p.fetched === 0 && p.errors === 0);
+  const empty = points.every((p) => downloaded(p) === 0 && errorsOf(p, sources) === 0);
+  const id = useId();
   const at = hover == null ? undefined : points[hover];
   const fade = (i: number) => (hover != null && i !== hover ? 0.35 : 1) * (i === last ? 0.5 : 1);
   const toggle = (key: string) =>
@@ -905,15 +1051,30 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
   /** One bucket's bars from the bottom up, 1 px apart. */
   const stack = (p: Point, i: number) => {
     let base = LABEL + BARS;
-    return shown.map((s) => {
-      const gap = base < LABEL + BARS ? 1 : 0;
-      const height = top > 0 ? (p[s.bytes] / secs(i) / top) * BARS - gap : 0;
-      // Thinner than half a pixel would only smudge.
-      if (height < 0.5) return null;
-      base -= height + gap;
-      return <rect key={s.key} x={i + 0.15} y={base} width={0.7} height={height} fill={s.color} />;
-    });
+    return shown.flatMap((s) =>
+      shownSources.map((source) => {
+        const gap = base < LABEL + BARS ? 1 : 0;
+        const height = top > 0 ? (part(p, source, s) / secs(i) / top) * BARS - gap : 0;
+        // Thinner than half a pixel would only smudge.
+        if (height < 0.5) return null;
+        base -= height + gap;
+        const fill = marked && source.key === "debrid" ? `url(#${id}-${s.key})` : s.color;
+        return <rect key={s.key + source.key} x={i + 0.15} y={base} width={0.7} height={height} fill={fill} />;
+      }),
+    );
   };
+  const legend = (key: string, label: string, mark: ReactNode, total: number) => (
+    <button
+      key={key}
+      type="button"
+      aria-pressed={!hidden.has(key)}
+      onClick={() => toggle(key)}
+      className={cn("hover:bg-muted inline-flex items-center gap-1.5 rounded-md px-2 py-1.5", hidden.has(key) && "text-muted-foreground line-through")}
+    >
+      {mark}
+      {label} · <span className="tabular-nums">{bytes(total, true)}</span>
+    </button>
+  );
 
   return (
     <Card
@@ -924,7 +1085,7 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
         <dl className="grid w-full grid-cols-2 gap-x-6 gap-y-2 sm:flex sm:w-auto sm:gap-x-8 sm:text-right">
           {(
             [
-              ["fetched", t("overview.activity.downloaded"), totals.fetched, peakFetch],
+              ["fetched", t("overview.activity.downloaded"), sum(downloaded), peakFetch],
               ["served", t("overview.activity.served"), totals.served, peakRead],
             ] as const
           ).map(([id, label, total, fastest]) => (
@@ -937,26 +1098,28 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
         </dl>
       }
     >
-      <div className="-mx-2 mb-2 flex flex-wrap items-center text-xs">
-        {series.map((s) => {
-          const off = hidden.has(s.key);
-          return (
-            <button
-              key={s.key}
-              type="button"
-              aria-pressed={!off}
-              onClick={() => toggle(s.key)}
-              className={cn("hover:bg-muted inline-flex items-center gap-1.5 rounded-md px-2 py-1.5", off && "text-muted-foreground line-through")}
-            >
-              <Swatch color={s.color} className={off ? "opacity-40" : undefined} />
-              {t(s.label)} · <span className="tabular-nums">{bytes(sum(s.bytes), true)}</span>
-            </button>
-          );
-        })}
-        <span className="inline-flex items-center gap-1.5 px-2 py-1.5">
-          <Swatch color="var(--destructive)" />
-          {t("overview.activity.errors")} · <span className={cn("tabular-nums", errors > 0 && "text-destructive")}>{num(errors)}</span>
-        </span>
+      <div className="-mx-2 mb-2 flex flex-wrap items-center gap-x-4 text-xs">
+        <div className="flex flex-wrap items-center">
+          {series.map((s) =>
+            legend(
+              s.key,
+              t(s.label),
+              <Swatch color={s.color} className={cn(hidden.has(s.key) && "opacity-40")} />,
+              sum((p) => sources.reduce((n, source) => n + part(p, source, s), 0)),
+            ),
+          )}
+          <span className="inline-flex items-center gap-1.5 px-2 py-1.5">
+            <Swatch color="var(--destructive)" />
+            {t("overview.activity.errors")} · <span className={cn("tabular-nums", errors > 0 && "text-destructive")}>{num(errors)}</span>
+          </span>
+        </div>
+        {marked && (
+          <div className="flex flex-wrap items-center">
+            {sources.map((s) =>
+              legend(s.key, t(s.label), <Swatch color={s.fill} className={cn(bar, hidden.has(s.key) && "opacity-40")} />, sum((p) => from(p, s))),
+            )}
+          </div>
+        )}
       </div>
       <div
         ref={plot}
@@ -976,11 +1139,22 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
         }}
       >
         <svg viewBox={`0 0 ${n} ${HEIGHT}`} preserveAspectRatio="none" className="block w-full" style={{ height: HEIGHT }} aria-hidden>
+          {/* `lined` for the bars: a unit of the plot is one bucket wide and one pixel high. */}
+          {marked && (
+            <defs>
+              {series.map((s) => (
+                <pattern key={s.key} id={`${id}-${s.key}`} width={1} height={3} patternUnits="userSpaceOnUse">
+                  <rect width={1} height={3} fill={s.color} opacity={0.45} />
+                  <rect width={1} height={1} fill={s.color} />
+                </pattern>
+              ))}
+            </defs>
+          )}
           {[LABEL, LABEL + BARS / 2, LABEL + BARS].map((y) => (
             <line key={y} x1={0} x2={n} y1={y} y2={y} stroke="var(--color-border)" vectorEffect="non-scaling-stroke" />
           ))}
           {points.map((p, i) => {
-            const lane = p.errors > 0 ? Math.max(2, (p.errors / worst) * LANE) : 0;
+            const lane = failed(p) > 0 ? Math.max(2, (failed(p) / worst) * LANE) : 0;
             return (
               <g key={p.ts} opacity={fade(i)}>
                 {stack(p, i)}
@@ -1000,8 +1174,11 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
             hover != null &&
             t(hover === last ? "overview.activity.aloud_so_far" : "overview.activity.aloud", {
               time: start(at.ts),
-              rates: shown.map((s) => t(s.aloud, { rate: rate(at[s.bytes] / secs(hover)) })).join(", "),
-              count: at.errors,
+              rates: [
+                ...shown.map((s) => t(s.aloud, { rate: rate(use(at, s) / secs(hover)) })),
+                ...(marked ? shownSources.map((s) => t(s.aloud, { rate: rate(shown.reduce((n, x) => n + part(at, s, x), 0) / secs(hover)) })) : []),
+              ].join(", "),
+              count: failed(at),
             })}
         </span>
         {at && hover != null && (
@@ -1016,14 +1193,21 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
             {shown.map((s) => (
               <div key={s.key} className="flex items-center gap-2">
                 <Swatch color={s.color} />
-                {t(s.tip, { rate: rate(at[s.bytes] / secs(hover)) })}
+                {t(s.tip, { rate: rate(use(at, s) / secs(hover)) })}
               </div>
             ))}
-            {at.errors > 0 && <div className="text-destructive">{t("overview.activity.tip_errors", { count: at.errors })}</div>}
+            {marked &&
+              shownSources.map((s) => (
+                <div key={s.key} className="flex items-center gap-2">
+                  <Swatch color={s.fill} className={bar} />
+                  {t(s.tip, { rate: rate(shown.reduce((n, x) => n + part(at, s, x), 0) / secs(hover)) })}
+                </div>
+              ))}
+            {failed(at) > 0 && <div className="text-destructive">{t("overview.activity.tip_errors", { count: failed(at) })}</div>}
             <div className="text-muted-foreground mt-1">
-              {at.peak_fetch_bps > 0
-                ? t("overview.activity.tip_downloaded_peak", { size: bytes(at.fetched), rate: rate(at.peak_fetch_bps) })
-                : t("overview.activity.tip_downloaded", { size: bytes(at.fetched) })}
+              {at.peak_download_bps > 0
+                ? t("overview.activity.tip_downloaded_peak", { size: bytes(downloaded(at)), rate: rate(at.peak_download_bps) })
+                : t("overview.activity.tip_downloaded", { size: bytes(downloaded(at)) })}
             </div>
             <div className="text-muted-foreground">
               {at.peak_bps > 0

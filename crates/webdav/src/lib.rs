@@ -753,8 +753,30 @@ fn failed(error: &infinidysk_vfs::Error) -> Response {
     if matches!(error, infinidysk_vfs::Error::ShuttingDown) {
         return shutting_down_response();
     }
-    tracing::warn!(reason = %error, "webdav request failed");
+    if error.is_account_suspended() {
+        // The account's status says so once, for all of its files.
+        tracing::debug!(reason = %error, "webdav request refused");
+    } else {
+        tracing::warn!(reason = %error, "webdav request failed");
+    }
+    if matches!(error, infinidysk_vfs::Error::Hosted(_)) {
+        return hosted_unavailable(error);
+    }
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+/// A hosted file that cannot be served now. The file stays, so this is never a 404. The
+/// body says why, which the player of the UI shows. A time is named only when asking again
+/// then can help.
+fn hosted_unavailable(error: &infinidysk_vfs::Error) -> Response {
+    let mut response = (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response();
+    if let Some(after) = error.retry_after() {
+        // Whole seconds, and never too early.
+        let seconds = (after.as_secs() + u64::from(after.subsec_nanos() > 0)).max(1);
+        let headers = response.headers_mut();
+        headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    response
 }
 
 /// Whether `headers` carry the credentials `auth` asks for.
@@ -1053,7 +1075,11 @@ where
         match inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(data))) => Poll::Ready(Some(Ok(data))),
             Poll::Ready(Some(Err(error))) => {
-                tracing::warn!(reason = %error, "webdav read failed mid-stream");
+                if infinidysk_vfs::Error::is_suspended_read(&error) {
+                    tracing::debug!(reason = %error, "webdav read refused mid-stream");
+                } else {
+                    tracing::warn!(reason = %error, "webdav read failed mid-stream");
+                }
                 this.inner = None;
                 this.wait = None;
                 Poll::Ready(Some(Err(error)))
@@ -1162,7 +1188,7 @@ async fn get(
     // here: they are zero-filled and reported to health.
     let fence = match node {
         Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item) => {
-            vfs.coordinated_fence(item.id)
+            vfs.coordinated_fence(item)
         }
         _ => None,
     };
@@ -1173,8 +1199,15 @@ async fn get(
         chunk = body::chunk(&mut reader, &mut remaining, fence.as_ref()) => match chunk {
             Ok(first) => first,
             Err(error) => {
-                tracing::warn!(reason = %error, "webdav read failed before the response started");
-                return shutting_down_response();
+                if infinidysk_vfs::Error::is_suspended_read(&error) {
+                    tracing::debug!(reason = %error, "webdav read refused");
+                } else {
+                    tracing::warn!(reason = %error, "webdav read failed before the response started");
+                }
+                return match infinidysk_vfs::Error::of_read(error) {
+                    error @ infinidysk_vfs::Error::Hosted(_) => hosted_unavailable(&error),
+                    _ => shutting_down_response(),
+                };
             }
         },
     };

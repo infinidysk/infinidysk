@@ -4,7 +4,7 @@ Rules for AI agents working on **infinidysk 2.x**, the from-scratch Rust rewrite
 
 ## What this project is
 
-A Usenet-backed virtual filesystem. It imports NZBs from Sonarr/Radarr through a **SABnzbd-compatible API** and serves the media through a **native FUSE mount** and **WebDAV**, streaming directly from Usenet providers without downloading files to disk.
+A Usenet-backed virtual filesystem. It imports NZBs from Sonarr/Radarr through a **SABnzbd-compatible API** and serves the media through a **native FUSE mount** and **WebDAV**, streaming directly from Usenet providers without downloading files to disk. With a debrid account (TorBox or Real-Debrid) it also serves torrents: Sonarr and Radarr send them through a **qBittorrent-compatible API**, and the files are streamed from the service.
 
 Target: a single Rust binary (tokio, axum, rustls, `infinidysk-fuse`, sqlx on SQLite + PostgreSQL) with an embedded React + Vite SPA, shipped as a Linux x64/arm64 Docker image on `ubuntu:26.04` (glibc; no musl/Alpine). macOS is for development and benchmarking only. No Windows.
 
@@ -40,9 +40,9 @@ Policies, plans, research, benchmark results and the maintainer workflow live in
 
 ## Scope rule
 
-Nothing that talks to a Usenet provider ships until everything that talks to a provider is Rust. Rust v1 covers: streaming engine with a memory and on-disk segment cache, queue (NZB, stored RAR4/RAR5/7z members, multipart, PAR2 verify + repair), one SOCKS5 proxy for all provider connections, health + repair, SAB API, symlink and STRM import, Arr queue management, webhooks and reconciliation, outbound import, health and provider notifications, WebDAV (with rclone RC notifications for external rclone mounts), FUSE, SQLite + PostgreSQL, a metrics database, auth, an in-app update for release archive installs, and one-time importers from C# `/config`, altmount (SQLite and PostgreSQL) and Decypharr Usenet libraries (symlinks and signed STRM files).
+Nothing that talks to a Usenet provider ships until everything that talks to a provider is Rust. Rust v1 covers: streaming engine with a memory and on-disk segment cache, queue (NZB, stored RAR4/RAR5/7z members, multipart, PAR2 verify + repair), one SOCKS5 proxy for all provider connections, health + repair, SAB API, symlink and STRM import, Arr queue management, webhooks and reconciliation, outbound import, health and provider notifications, torrents through debrid accounts (accounts, a qBittorrent-compatible API with one login for each Arr, adding by hand, reads with read-ahead, health and cleanup), WebDAV (with rclone RC notifications for external rclone mounts), FUSE, SQLite + PostgreSQL, a metrics database, auth, an in-app update for release archive installs, and one-time importers from C# `/config`, altmount (SQLite and PostgreSQL) and Decypharr libraries from Usenet, TorBox and Real-Debrid (symlinks and signed STRM files).
 
-**Out of v1** (do not build unless asked): Stremio/addon routes, Watchtower, search, search profiles, indexers, Prowlarr, Preflight, Warden, transfer connections (connection management likely returns to a single shared provider pool; final design follows prior-art research). The README's Status section is the user-facing version of both lists; change them together.
+**Out of v1** (do not build unless asked): Stremio/addon routes, Watchtower, search, search profiles, indexers, Prowlarr, Preflight, Warden, a BitTorrent client of our own (peers, seeding), debrid services other than TorBox and Real-Debrid, transfer connections (connection management likely returns to a single shared provider pool; final design follows prior-art research). The README's Status section is the user-facing version of both lists; change them together.
 
 ## Feature documentation
 
@@ -58,6 +58,12 @@ Write 2.x feature guides in [infinidysk/docs](https://github.com/infinidysk/docs
 - **Providers come from a managed catalog; backbone replaces storage groups.** We ship a managed list of known providers, each profile carrying hostname, port and `backbone`. Users add a provider by picking a profile; hostname, port and backbone come from it. Providers sharing a `backbone` behave like the old storage groups, but the grouping is not user-configurable; there is no storage-group setting. The catalog lives in `providers/` (one TOML file per provider, backbones in `providers/backbones.toml`), is validated and embedded by `crates/nntp/build.rs`, and is community-maintained. Users may skip the profile and enter a custom hostname and port; a custom provider may pick a backbone from the catalog but never type a new one, and without a pick it is its own group.
 - **Data and throughput use decimal bytes.** KB, MB, GB and TB are 10³, 10⁶, 10⁹ and 10¹² bytes, and speeds are shown in MB/s (bytes, not bits; 1000 MB/s ≈ 8 Gbit/s). Never show MiB/GiB or Mb/Mbit in the UI, logs or user-facing settings. API fields that carry a unit say so (`_bytes`, `_mb`, `_mb_per_s`, `_bps` for bytes/s). Exceptions: SAB API fields keep the meaning SABnzbd gives them, and internal buffer sizes in code may be powers of two.
 - **Unowned and unlinked, never "orphan".** An *unowned* file is one no Arr instance imported; an *unlinked* file is one no symlink or STRM file in a library folder points to and that is no longer in the download history. Use these words in code, config, API, UI and docs; "orphan" is ambiguous and is not used (C# config keys the importer reads keep their names).
+- **A debrid service is somebody else's disk.** A *torrent file* (`ItemKind::TorrentFile`) is a pointer to a file in a user's account.
+  - Never delete or cancel anything at the service. Select files only in an item that infinidysk added. Never start a download there that the user did not allow for that login.
+  - Only an answer about the file itself counts against it, and only when it repeats. An outage, a throttle, a used-up allowance or a rejected token says something about the account, never about its files.
+  - Keep its traffic, health and settings apart from Usenet. Its reads do not go through the segment cache.
+  - Never rename a release or change a request to get around a service's filter.
+  - What we know about the services is in `infinidysk-lab:docs/debrid-provider-behavior.md`. The simulated services in `testkit` follow it. Change both together.
 - **Cascade routing is always on; priority levels are pools.** No toggle. Each provider has a priority number; providers with the same priority form one pool, and the next level is tried only after a level misses. The UI edits this with a drag-and-drop priority editor that moves providers between levels.
 - **The UI follows [`DESIGN.md`](DESIGN.md).** It is the style source of truth for `ui/` (React + Vite, shadcn/ui on Tailwind): tokens, colors, typography, components and patterns. The daisyUI skill is for the C# `v1` branch only. Skip it for all 2.x UI work. Read `DESIGN.md` before adding or changing UI, and amend it in the same commit when the design changes. Keep every page usable on mobile.
 - **UI text is translated from one English catalog.** Components use message IDs, and the English text lives in `ui/src/locales/en/translation.json`. A feature PR edits that catalog only and never waits for a translation; text the server writes stays English. The rules are in [`DESIGN.md`](DESIGN.md) › Copywriting › Translations.
@@ -79,10 +85,10 @@ The maintainer's Rust rules are in the private [`hoivikaj/rust-skills`](https://
 - `unsafe` only in crates that need it for FFI or SIMD intrinsics (today only yEnc), which opt in with `#![allow(unsafe_code)]`; every block needs a `// SAFETY:` comment (enforced by clippy).
 - No `unwrap` / `expect` outside tests and provably infallible cases (state the proof in the `expect` message).
 - `thiserror` in library crates, `anyhow` only at the binary edge.
-- `tracing` with structured fields. Never log secrets (provider passwords, API keys, WebDAV credentials).
+- `tracing` with structured fields. Never log secrets (provider passwords, API keys, WebDAV credentials, debrid tokens, delivery links of a debrid service, torrent logins, tracker passkeys).
 - Encode streaming lifecycle invariants as types and `Drop` guards, not conventions (see `infinidysk-crates`).
 - A new lock-free state machine whose correctness depends on what another thread does at the same time (a flag one thread sets and another acts on, several atomics that must agree) gets a loom model in a `loom_models.rs` child module. `crates/nntp/src/downloads/loom_models.rs` shows the pattern and the command. Independent counters and telemetry need none.
-- Tests use deterministic generated data and a loopback NNTP server. Never require live Usenet providers in CI.
+- Tests use deterministic generated data, a loopback NNTP server and the simulated debrid services in `testkit`. Never require live Usenet providers or debrid accounts in CI.
 
 ### Performance
 

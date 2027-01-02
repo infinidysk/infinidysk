@@ -9,6 +9,7 @@
 
 mod fence;
 mod hide;
+mod hosted;
 mod live;
 mod reader;
 mod scope;
@@ -27,6 +28,7 @@ use infinidysk_core::{
     BlobId, FileMeta, FilePart, ItemId, ItemKind, Par2Proof, Segment, Segments, Slice, blob,
 };
 use infinidysk_db::{Db, HealthState, Item, QueueEntry};
+use infinidysk_debrid::ReadMode;
 use infinidysk_nntp::Client;
 use infinidysk_stream::{Budget, Cache, Fault, Gaps};
 use uuid::Uuid;
@@ -34,6 +36,7 @@ use uuid::Uuid;
 pub use fence::{
     ArmedWrites, Publication, ReadFence, ReadLease, ReadVersion, RetiredWrites, WriteLease, Writers,
 };
+pub use hosted::{Hosted, Revocations, Revoked, fault_kind, file_ref};
 pub use reader::{PartsReader, PinLayout, ReadAhead, Reader};
 pub use session::{
     Delivery, FuseOp, FuseOps, Handle, OpInFlight, Origin, PendingOp, PendingRead, ReadStage,
@@ -75,6 +78,9 @@ pub enum Error {
     Blob(#[from] blob::Error),
     #[error("stored data is invalid: {0}")]
     Corrupt(&'static str),
+    /// A debrid account or its file host does not serve a hosted file. The file stays.
+    #[error(transparent)]
+    Hosted(#[from] infinidysk_debrid::Error),
     #[error("server is shutting down")]
     ShuttingDown,
 }
@@ -226,8 +232,26 @@ struct Opening {
 
 struct LegacyPaths {
     uses: Arc<AtomicU64>,
+    aliases: LegacyAliases,
     dirs: Mutex<Option<(u64, Arc<HashSet<String>>)>>,
     refresh: tokio::sync::Mutex<()>,
+}
+
+/// Folders at the root of an imported app that showed what another one held, by the same
+/// names. `legacy_paths` holds only the paths below `folder`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LegacyAliases {
+    pub folder: String,
+    pub names: Vec<String>,
+}
+
+impl LegacyAliases {
+    /// `parts` below the folder that `legacy_paths` knows, when they begin with an alias.
+    fn resolve(&self, parts: &[&str]) -> Option<String> {
+        let (top, rest) = parts.split_first()?;
+        let known = self.names.iter().any(|name| name == top);
+        known.then(|| [&[self.folder.as_str()], rest].concat().join("/"))
+    }
 }
 
 pub struct Vfs {
@@ -256,6 +280,8 @@ pub struct Vfs {
     remover: OnceLock<Remover>,
     /// Flagged `lookup`-only fallback for imported `legacy_paths`, cleared once retired.
     legacy_paths: RwLock<Option<Arc<LegacyPaths>>>,
+    /// The debrid accounts that serve hosted files.
+    hosted: Option<hosted::Source>,
 }
 
 /// Deletes a download a client asked to delete, after [`Vfs::remove`]'s own checks: the
@@ -437,6 +463,7 @@ impl Vfs {
             deleted: Arc::default(),
             remover: OnceLock::new(),
             legacy_paths: RwLock::new(None),
+            hosted: None,
         }
     }
 
@@ -455,9 +482,16 @@ impl Vfs {
     /// Enables or disables the `lookup`-only fallback for imported `legacy_paths`.
     /// When `Some(uses)`, each resolved legacy file increments `uses`.
     pub fn set_legacy_paths(&self, uses: Option<Arc<AtomicU64>>) {
+        self.set_aliased_legacy_paths(uses, LegacyAliases::default());
+    }
+
+    /// Like [`set_legacy_paths`](Self::set_legacy_paths), and resolves the folders in
+    /// `aliases` too. A file found through one counts as a use like any other.
+    pub fn set_aliased_legacy_paths(&self, uses: Option<Arc<AtomicU64>>, aliases: LegacyAliases) {
         let state = uses.map(|uses| {
             Arc::new(LegacyPaths {
                 uses,
+                aliases,
                 dirs: Mutex::new(None),
                 refresh: tokio::sync::Mutex::new(()),
             })
@@ -567,9 +601,11 @@ impl Vfs {
         self.fences.get(item)
     }
 
-    /// [`Self::read_fence`] when reads coordinate with repairs.
-    pub fn coordinated_fence(&self, item: ItemId) -> Option<ReadFence> {
-        self.coordinates_repairs().then(|| self.fences.get(item))
+    /// [`Self::read_fence`] when reads coordinate with repairs. No repair changes the bytes
+    /// of a hosted file.
+    pub fn coordinated_fence(&self, item: &Item) -> Option<ReadFence> {
+        (item.kind != ItemKind::TorrentFile && self.coordinates_repairs())
+            .then(|| self.fences.get(item.id))
     }
 
     pub fn uses_database(&self, db: &Db) -> bool {
@@ -715,18 +751,15 @@ impl Vfs {
         let Some(&name) = parts.last() else {
             return Ok(None);
         };
-        let vpath = parts.join("/");
-        if let Some(item) = self.legacy_file_item(&vpath).await? {
-            if !admit_legacy_use(&legacy.uses) {
-                return Ok(None);
+        for vpath in std::iter::once(parts.join("/")).chain(legacy.aliases.resolve(parts)) {
+            if let Some(item) = self.legacy_file_item(&vpath).await? {
+                let admitted = admit_legacy_use(&legacy.uses);
+                return Ok(admitted.then_some(Node::LegacyFile(item)));
             }
-            return Ok(Some(Node::LegacyFile(item)));
-        }
-        if self.legacy_dir_exists(&legacy, &vpath).await? {
-            if legacy.uses.load(Ordering::Acquire) & RETIRED_BIT != 0 {
-                return Ok(None);
+            if self.legacy_dir_exists(&legacy, &vpath).await? {
+                let retired = legacy.uses.load(Ordering::Acquire) & RETIRED_BIT != 0;
+                return Ok((!retired).then(|| Node::LegacyDir(name.to_owned())));
             }
-            return Ok(Some(Node::LegacyDir(name.to_owned())));
         }
         Ok(None)
     }
@@ -1015,6 +1048,11 @@ impl Vfs {
                 memory(blob::decode_nzb(&raw)?)
             }
             Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item)
+                if item.kind == ItemKind::TorrentFile =>
+            {
+                self.open_hosted(item, origin).await.map(Some)
+            }
+            Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item)
                 if item.kind != ItemKind::Directory =>
             {
                 let Opening {
@@ -1060,8 +1098,13 @@ impl Vfs {
     }
 
     /// A reader for media analysis: shared cache, minimum read window, no session or
-    /// fault reports, and reads fail instead of zero-filling.
+    /// fault reports, and reads fail instead of zero-filling. A hosted file is probed: it
+    /// is not read ahead either.
     pub async fn open_analysis(&self, item: &Item) -> Result<Reader, Error> {
+        if item.kind == ItemKind::TorrentFile {
+            let (reader, _) = self.hosted_reader(item, ReadMode::Probe).await?;
+            return Ok(Reader::Hosted(Box::new(reader)));
+        }
         let Opening {
             item,
             meta,

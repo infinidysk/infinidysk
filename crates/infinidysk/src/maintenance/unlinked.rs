@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+use infinidysk_arr::Arr;
 use infinidysk_core::ItemId;
 use infinidysk_db::now_ms;
 use serde::{Deserialize, Serialize};
@@ -12,18 +13,18 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use super::{Maintenance, MaintenanceFile, MaintenanceReport, NO_LIBRARY, Order, Stop, TARGET};
-use crate::config::LibraryDir;
+use crate::config::{LibraryDir, Settings};
 
 /// Fewer distinct pointers than this means the library folders are probably wrong.
-const MIN_POINTERS: usize = 5;
+pub(super) const MIN_POINTERS: usize = 5;
 /// A run that finds more than this share of the files it checked newly unlinked waits for
 /// review.
 const HOLD_PERCENT: u64 = 90;
 /// A file goes only once two runs at least this far apart saw it unlinked. Under a day, so a
 /// daily window that starts its run a little earlier still removes it the next day.
-const UNLINKED_GRACE_MS: i64 = 20 * 60 * 60 * 1000;
+pub(super) const UNLINKED_GRACE_MS: i64 = 20 * 60 * 60 * 1000;
 /// A file no run saw unlinked for this long starts over: an old sighting says little now.
-const UNLINKED_EXPIRE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+pub(super) const UNLINKED_EXPIRE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// A run that finds more newly unlinked files than this share of the files the last run kept
 /// waits for review, when they are more than [`SHRINK_MIN_FILES`]: part of the library is
 /// probably out of view.
@@ -56,28 +57,15 @@ impl Maintenance {
             return Err(Stop::Reason(NO_LIBRARY.to_owned()));
         }
         self.library_settled().await?;
-        for arr in crate::app::arr_instances(&settings.arr_instances) {
-            let roots = infinidysk_arr::library::root_folders(self.parts.discovery.http(), &arr)
-                .await
-                .map_err(|e| Stop::Reason(format!("{} did not answer: {e}", arr.name)))?;
-            let dirs = dirs.clone();
-            let look = tokio::task::spawn_blocking(move || -> Vec<String> {
-                roots.iter().filter_map(|r| uncovered(&dirs, r)).collect()
-            });
-            let looked = tokio::select! {
-                looked = look => looked,
-                // A disk that hangs must not keep maintenance busy for good.
-                () = cancel.cancelled() => return Err(Stop::Cancelled),
-            };
-            let uncovered = looked
-                .map_err(|e| Stop::Reason(format!("checking the root folders failed: {e}")))?;
-            for why in uncovered {
-                let problem = format!("{}'s root folder {why}", arr.name);
-                if !run.dry_run {
-                    return Err(Stop::Reason(problem));
-                }
-                report.warnings.push(problem);
+        // A real run stops at the first one.
+        for problem in self
+            .uncovered_roots(&settings, !run.dry_run, cancel)
+            .await?
+        {
+            if !run.dry_run {
+                return Err(Stop::Reason(problem));
             }
+            report.warnings.push(problem);
         }
 
         live.step("Listing downloads", None);
@@ -156,7 +144,13 @@ impl Maintenance {
         report.newly_unlinked = new;
         // A review accepts its files; the runs it confirmed held already.
         if run.only.is_none()
-            && let Some(why) = hold(new, report.checked, last_kept, changed.as_deref())
+            && let Some(why) = hold(
+                "unlinked",
+                new,
+                report.checked,
+                last_kept,
+                changed.as_deref(),
+            )
         {
             report.reason = Some(why);
             return Err(Stop::Held);
@@ -255,6 +249,50 @@ impl Maintenance {
         Ok(())
     }
 
+    /// The root folders of enabled Arrs that the walk may not read, as sentences; only the
+    /// first one when `first`.
+    pub(super) async fn uncovered_roots(
+        &self,
+        settings: &Settings,
+        first: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<String>, Stop> {
+        let mut problems = Vec::new();
+        for arr in crate::app::arr_instances(&settings.arr_instances) {
+            problems.extend(self.uncovered_by(settings, &arr, cancel).await?);
+            if first && !problems.is_empty() {
+                problems.truncate(1);
+                break;
+            }
+        }
+        Ok(problems)
+    }
+
+    /// The root folders of `arr` that the walk may not read, as sentences.
+    pub(super) async fn uncovered_by(
+        &self,
+        settings: &Settings,
+        arr: &Arr,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<String>, Stop> {
+        let roots = infinidysk_arr::library::root_folders(self.parts.discovery.http(), arr)
+            .await
+            .map_err(|e| Stop::Reason(format!("{} did not answer: {e}", arr.name)))?;
+        let (dirs, name) = (settings.imports.library_dirs.clone(), arr.name.clone());
+        let look = tokio::task::spawn_blocking(move || {
+            let outside = roots.iter().filter_map(|root| uncovered(&dirs, root));
+            outside
+                .map(|why| format!("{name}'s root folder {why}"))
+                .collect()
+        });
+        let looked = tokio::select! {
+            looked = look => looked,
+            // A disk that hangs must not keep maintenance busy for good.
+            () = cancel.cancelled() => return Err(Stop::Cancelled),
+        };
+        looked.map_err(|e| Stop::Reason(format!("checking the root folders failed: {e}")))
+    }
+
     /// The last finished remove unlinked files run's baseline. A database error stops the
     /// run; a value that does not parse holds it, since nothing can be compared.
     async fn unlinked_baseline(&self) -> Result<Last, Stop> {
@@ -336,28 +374,39 @@ fn removed_dir(last: &UnlinkedBaseline, dirs: &[LibraryDir]) -> Option<String> {
     ))
 }
 
-/// Why a remove unlinked files run that found `new` newly unlinked files out of `checked`
-/// waits for review, if it does. `last_kept` is how many files the last finished run found
-/// linked; `changed` says why the last run's sightings no longer count. Files earlier runs
-/// or a review accepted do not count, so a run with nothing new never holds.
-fn hold(new: u64, checked: u64, last_kept: Option<u64>, changed: Option<&str>) -> Option<String> {
+/// Why a run that found `new` newly `unused` files (its word for them) out of `checked` waits
+/// for review, if it does. `last_kept` is how many files the last finished run found linked;
+/// `changed` says why the last run's sightings no longer count. Files earlier runs or a review
+/// accepted do not count, so a run with nothing new never holds.
+pub(super) fn hold(
+    unused: &str,
+    new: u64,
+    checked: u64,
+    last_kept: Option<u64>,
+    changed: Option<&str>,
+) -> Option<String> {
     if new == 0 {
         return None;
     }
+    let (are, files) = if new == 1 {
+        ("is", "1 file is".to_owned())
+    } else {
+        ("are", format!("{new} files are"))
+    };
     if let Some(why) = changed {
-        return Some(format!("{why}; {new} files are newly unlinked"));
+        return Some(format!("{why}; {files} newly {unused}"));
     }
     if new * 100 > checked * HOLD_PERCENT {
         return Some(format!(
-            "{new} of the {checked} files checked are newly unlinked, more than \
+            "{new} of the {checked} files checked {are} newly {unused}, more than \
              {HOLD_PERCENT}%"
         ));
     }
     let kept = last_kept?;
     (new > SHRINK_MIN_FILES && new * 100 > kept * SHRINK_PERCENT).then(|| {
         format!(
-            "{new} files are newly unlinked, more than {SHRINK_PERCENT}% of the {kept} the \
-             last run found linked; part of a library folder may be out of view"
+            "{files} newly {unused}, more than {SHRINK_PERCENT}% of the {kept} the last run \
+             found linked; part of a library folder may be out of view"
         )
     })
 }
@@ -368,7 +417,8 @@ mod tests {
 
     #[test]
     fn unlinked_runs_hold_when_the_library_looks_partly_out_of_view() {
-        let held = |new, checked, kept, changed| hold(new, checked, kept, changed).is_some();
+        let held =
+            |new, checked, kept, changed| hold("unlinked", new, checked, kept, changed).is_some();
         let gone = Some("library folder /movies was removed since the last run");
         assert!(!held(0, 10, Some(1000), gone), "nothing new never holds");
         assert!(
@@ -388,6 +438,13 @@ mod tests {
         assert!(!held(100, 2000, Some(1000), None));
         assert!(!held(20, 2000, Some(50), None), "a few files never hold");
         assert!(held(21, 2000, Some(50), None));
+        let one = hold("unused", 1, 1, None, None).expect("all of them");
+        assert!(
+            one.starts_with("1 of the 1 files checked is newly unused"),
+            "{one}"
+        );
+        let one = hold("unused", 1, 9, None, gone).expect("a folder went");
+        assert!(one.ends_with("; 1 file is newly unused"), "{one}");
 
         let dir = |path: &str| LibraryDir {
             path: path.to_owned(),

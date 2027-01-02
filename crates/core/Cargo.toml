@@ -10,8 +10,10 @@ publish.workspace = true
 
 [dependencies]
 aes.workspace = true
+percent-encoding.workspace = true
 postcard.workspace = true
 serde.workspace = true
+sha1.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 zstd.workspace = true

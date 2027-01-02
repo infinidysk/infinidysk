@@ -19,6 +19,7 @@ on:
           - par2_recovery
           - nntp_body
           - nntp_transport
+          - metainfo
       duration_seconds:
         description: "Seconds to fuzz each target (1-1800, default 600)"
         type: string
@@ -52,6 +53,8 @@ jobs:
             max_len: 262144
           - target: nntp_transport
             max_len: 262144
+          - target: metainfo
+            max_len: 65536
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:

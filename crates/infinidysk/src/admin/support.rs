@@ -28,8 +28,9 @@ use crate::{metrics, quota};
 /// `traces/fuse-ops.json`; `generated_unix_ms`. 3: `status/memory.json` (process memory,
 /// glibc `mallinfo2`, tracked subsystems, THP state, thread names, recent idle trims) and
 /// `status/malloc-info.xml` on Linux glibc. 4: `status/runtime.json` (Tokio runtime load
-/// and scheduler lag).
-const PACK_VERSION: u32 = 4;
+/// and scheduler lag). 5: `status/debrid.json`. 6: `status/torrents.json`.
+/// 7: `status/hosted-health.json`.
+const PACK_VERSION: u32 = 7;
 const MAX_NOTE_CHARS: usize = 10_000;
 const HISTORY: usize = 50;
 const WARNINGS: usize = 1000;
@@ -53,6 +54,14 @@ keeps no copy of it.
                          the settings fixed by environment variables.
   status/*.json          Live provider and connection stats, performance and cache, file
                          health, the queue, recent history, Arr discovery, provider usage.
+  status/debrid.json     Debrid accounts: state and reason, plan, traffic since the start,
+                         how many files each serves and when it was last checked.
+  status/torrents.json   Torrent jobs, unfinished ones and then the latest finished ones:
+                         state, progress and the reason of a wait, failure or refusal.
+  status/hosted-health.json
+                         How the files of each debrid account are doing, and up to 50 files
+                         in trouble, the worst first: state, reason, times and the damaged
+                         byte ranges.
   status/live.json       The latest 2 s sample. reads[].pending lists FUSE requests in the
                          daemon with their stage and age when the pack was built.
   status/resources.json  Memory evidence for the last 10 minutes, one sample per 2 s:
@@ -93,6 +102,12 @@ Timing terms
                  bytes. Not the daemon's request time, not click-to-play.
   first_byte_ms  (reads) Stream wait of the first read that returned bytes. Excludes
                  ordering and lock waits and everything before that read.
+  hosted         (torrent files) link_asked to link_given or link_refused: the service makes
+                 a link. sent to answered: the first byte of its file host. answered to
+                 ended: the transfer, and the time it paused because enough was read
+                 ahead. waiting to waited: a read had to wait; summary.causes
+                 splits that time into link, latency (first byte), transfer and other
+                 (a place at the file host, or a pause before the next try).
   no_request_ns  After the first request, time with no read request in the daemon. The
                  kernel, its page cache or the player had it; the pack cannot tell which.
   client_ns      Time between stream reads (Idle events). Includes ordering and lock
@@ -103,10 +118,10 @@ reads the kernel answered from its page cache, what the player did, and which th
 memory stall hit. Pressure (PSI) shows that tasks in the cgroup stalled on memory, not
 which ones; swap in use alone does not show a stall.
 
-Privacy: passwords, API keys, provider usernames, credentials in URLs and public IP
-addresses are removed. File paths, release names, host names and private network
-addresses stay, because they are needed to diagnose problems. Review the pack and share
-it only with people you trust.
+Privacy: passwords, API keys, debrid tokens, the usernames of providers and torrent
+logins, credentials in URLs and public IP addresses are removed. File paths, release
+names, host names and private network addresses stay, because they are needed to diagnose
+problems. Review the pack and share it only with people you trust.
 ";
 
 #[derive(Deserialize, ToSchema)]
@@ -369,6 +384,18 @@ async fn build(
         Ok(quota::get_provider_usage(state()).await.0)
     })
     .await;
+    pack.section("status/debrid.json", async {
+        admin.debrid.view().await.map_err(Fail::from)
+    })
+    .await;
+    pack.section("status/torrents.json", async {
+        super::torrents::recent(admin, i64::try_from(HISTORY).unwrap_or(i64::MAX)).await
+    })
+    .await;
+    pack.section("status/hosted-health.json", async {
+        crate::debrid::health_api::in_trouble(admin).await
+    })
+    .await;
     let report = crate::upgrade::get_upgrade_report(state());
     match pack.timed("import-report.txt", report).await {
         Some(Ok(j)) => {
@@ -439,6 +466,9 @@ fn masked_copy(settings: &Settings) -> Settings {
         mask(&mut p.username);
     }
     mask(&mut settings.webdav.user);
+    for client in &mut settings.torrents.clients {
+        mask(&mut client.username);
+    }
     let rc = &mut settings.rclone_rc;
     for value in [&mut rc.user, &mut rc.url, &mut rc.fs] {
         mask(value);
@@ -730,7 +760,17 @@ impl Redactor {
         .into_iter()
         .chain(settings.providers.iter().map(|p| &p.password))
         .chain(settings.arr_instances.iter().map(|a| &a.api_key))
+        .chain(settings.debrid.accounts.iter().map(|a| &a.token))
+        .chain(settings.torrents.clients.iter().map(|c| &c.password))
         .map(|s| s.0.clone())
+        // A sign-in is several secrets in one.
+        .chain(
+            settings
+                .debrid
+                .accounts
+                .iter()
+                .flat_map(|a| a.token.0.split(':').map(str::to_owned)),
+        )
         .chain(
             settings
                 .notification_destinations
@@ -1023,6 +1063,36 @@ mod tests {
             r#"login [REDACTED] pw {"p":"[REDACTED]"} rc [REDACTED] [REDACTED] url http://[REDACTED]@h/x?apikey=[REDACTED]&a=1 https://h/api?t=search&api-key=[REDACTED]&Client_Secret=[REDACTED]&sig=[REDACTED] Bearer [REDACTED] from [IP-1] and [IP-1], 192.168.1.2, [IP-2], ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#
         );
         assert_eq!((r.secrets_found, r.credentials_found), (4, 6));
+    }
+
+    #[test]
+    fn debrid_tokens_and_torrent_client_logins_stay_out_of_support_packs() {
+        let mut settings = Settings::default();
+        settings.debrid.accounts = serde_json::from_value(json!([
+            { "name": "main", "service": "torbox", "token": "placeholder-token" },
+            {
+                "name": "signed in", "service": "real_debrid",
+                "token": "placeholder-app:placeholder-secret:placeholder-refresh",
+            },
+        ]))
+        .unwrap();
+        settings.torrents.clients = serde_json::from_value(json!([{
+            "name": "tv", "username": "placeholder-user", "password": "placeholder-password",
+        }]))
+        .unwrap();
+        let safe = serde_json::to_string(&masked_copy(&settings)).unwrap();
+        assert!(safe.contains("main") && safe.contains("tv"), "{safe}");
+        assert!(!safe.contains("placeholder"), "{safe}");
+        let mut r = Redactor::new(&settings);
+        assert_eq!(
+            r.redact("sent placeholder-token and placeholder-password"),
+            "sent [REDACTED] and [REDACTED]"
+        );
+        // A part of a sign-in is a secret too.
+        assert_eq!(
+            r.redact("code=placeholder-refresh of placeholder-app"),
+            "code=[REDACTED] of [REDACTED]"
+        );
     }
 
     #[test]

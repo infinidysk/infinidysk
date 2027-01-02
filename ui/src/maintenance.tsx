@@ -47,6 +47,7 @@ type Outcome = Schemas["RunOutcome"];
 export const jobTitles: Record<Job, MessageKey> = {
   "backup-database": "maintenance.jobs.backup_database.title",
   "remove-unlinked": "maintenance.jobs.remove_unlinked.title",
+  "remove-unused-torrent-files": "maintenance.jobs.remove_unused_torrent_files.title",
   "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.title",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.title",
   "compact-database": "maintenance.jobs.compact_database.title",
@@ -57,6 +58,7 @@ export const jobTitles: Record<Job, MessageKey> = {
 const jobTips: Record<Job, MessageKey> = {
   "backup-database": "maintenance.jobs.backup_database.why",
   "remove-unlinked": "maintenance.jobs.remove_unlinked.why",
+  "remove-unused-torrent-files": "maintenance.jobs.remove_unused_torrent_files.why",
   "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.why",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.why",
   "compact-database": "maintenance.jobs.compact_database.why",
@@ -77,6 +79,12 @@ const jobRules = {
   "remove-unlinked/stops": "maintenance.jobs.remove_unlinked.rules.stops",
   "remove-unlinked/review": "maintenance.jobs.remove_unlinked.rules.review",
   "remove-unlinked/folder_removed": "maintenance.jobs.remove_unlinked.rules.folder_removed",
+  "remove-unused-torrent-files/meaning": "maintenance.jobs.remove_unused_torrent_files.rules.meaning",
+  "remove-unused-torrent-files/two_runs": "maintenance.jobs.remove_unused_torrent_files.rules.two_runs",
+  "remove-unused-torrent-files/library": "maintenance.jobs.remove_unused_torrent_files.rules.library",
+  "remove-unused-torrent-files/review": "maintenance.jobs.remove_unused_torrent_files.rules.review",
+  "remove-unused-torrent-files/unowned": "maintenance.jobs.remove_unused_torrent_files.rules.unowned",
+  "remove-unused-torrent-files/imports": "maintenance.jobs.remove_unused_torrent_files.rules.imports",
   "remove-unread-downloads/scope": "maintenance.jobs.remove_unread_downloads.rules.scope",
   "remove-unread-downloads/played": "maintenance.jobs.remove_unread_downloads.rules.played",
   "remove-unread-downloads/play_counts": "maintenance.jobs.remove_unread_downloads.rules.play_counts",
@@ -109,6 +117,7 @@ const jobRules = {
 const jobHow: Record<Job, MessageKey> = {
   "backup-database": "maintenance.jobs.backup_database.how",
   "remove-unlinked": "maintenance.jobs.remove_unlinked.how",
+  "remove-unused-torrent-files": "maintenance.jobs.remove_unused_torrent_files.how",
   "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.how",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.how",
   "compact-database": "maintenance.jobs.compact_database.how",
@@ -118,6 +127,7 @@ const jobHow: Record<Job, MessageKey> = {
 const jobBlurbs: Record<Job, MessageKey> = {
   "backup-database": "maintenance.jobs.backup_database.blurb",
   "remove-unlinked": "maintenance.jobs.remove_unlinked.blurb",
+  "remove-unused-torrent-files": "maintenance.jobs.remove_unused_torrent_files.blurb",
   "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.blurb_days",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.blurb",
   "compact-database": "maintenance.jobs.compact_database.blurb",
@@ -127,6 +137,7 @@ const jobBlurbs: Record<Job, MessageKey> = {
 const jobConfirms: Record<Job, MessageKey> = {
   "backup-database": "maintenance.jobs.backup_database.confirm",
   "remove-unlinked": "maintenance.jobs.remove_unlinked.confirm",
+  "remove-unused-torrent-files": "maintenance.jobs.remove_unused_torrent_files.confirm",
   "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.confirm_period",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.confirm",
   "compact-database": "maintenance.jobs.compact_database.confirm",
@@ -136,6 +147,7 @@ const jobConfirms: Record<Job, MessageKey> = {
 const jobAbout: Record<Job, MessageKey> = {
   "backup-database": "maintenance.jobs.backup_database.about",
   "remove-unlinked": "maintenance.jobs.remove_unlinked.about",
+  "remove-unused-torrent-files": "maintenance.jobs.remove_unused_torrent_files.about",
   "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.about",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.about",
   "compact-database": "maintenance.jobs.compact_database.about",
@@ -146,6 +158,7 @@ const jobAbout: Record<Job, MessageKey> = {
 const jobSchedule: Record<Job, MessageKey> = {
   "backup-database": "maintenance.jobs.backup_database.schedule",
   "remove-unlinked": "maintenance.jobs.remove_unlinked.schedule",
+  "remove-unused-torrent-files": "maintenance.jobs.remove_unused_torrent_files.schedule",
   "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.schedule",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.schedule",
   "compact-database": "maintenance.jobs.compact_database.schedule",
@@ -161,20 +174,25 @@ const jobRunNow: Record<Exclude<Job, TypedJob>, MessageKey> = {
 };
 
 /** Jobs whose Run now deletes files or downloads for good, so it asks for a typed word (DESIGN.md › Modality). */
-type TypedJob = "remove-unlinked" | "remove-unread-downloads";
+type TypedJob = "remove-unlinked" | "remove-unused-torrent-files" | "remove-unread-downloads";
 const typedTitles: Record<TypedJob, MessageKey> = {
   "remove-unlinked": "maintenance.delete_unlinked.title",
+  "remove-unused-torrent-files": "maintenance.delete_torrents.title",
   "remove-unread-downloads": "maintenance.delete_unread.title",
 };
 const typedConfirms: Record<TypedJob, MessageKey> = {
   "remove-unlinked": "maintenance.delete_unlinked.confirm",
+  "remove-unused-torrent-files": "maintenance.delete_torrents.confirm",
   "remove-unread-downloads": "maintenance.delete_unread.confirm",
 };
 const typedWords: Record<TypedJob, MessageKey> = {
   "remove-unlinked": "maintenance.delete_unlinked.word",
+  "remove-unused-torrent-files": "maintenance.delete_torrents.word",
   "remove-unread-downloads": "maintenance.delete_unread.word",
 };
 const isTyped = (job: Job): job is TypedJob => Object.hasOwn(typedTitles, job);
+/** Jobs that remove a file only after two runs found that nothing uses it. */
+const waitsForFiles = (job: Job) => job === "remove-unlinked" || job === "remove-unused-torrent-files";
 
 /** Jobs that delete nothing; their Run now confirmation is not red. */
 const deletesNothing = new Set<Job>(["backup-database", "compact-database", "fetch-recovery-data"]);
@@ -954,12 +972,12 @@ function reviewNote(t: TFunction, r: Report): string {
  * so it needs no typed confirmation.
  */
 function removedNow(job: Job, r: Report): number {
-  return job === "remove-unlinked" ? dueNow(r) : r.unlinked;
+  return waitsForFiles(job) ? dueNow(r) : r.unlinked;
 }
 
 /** The confirm button of a review, which the typed confirmation repeats. */
 function reviewLabel(t: TFunction, job: Job, r: Report): string {
-  if (job === "remove-unlinked") return reviewAction(t, r);
+  if (waitsForFiles(job)) return reviewAction(t, r);
   if (job === "remove-dead-links") return t("maintenance.report.remove_links", { count: r.unlinked });
   return t("maintenance.report.remove_downloads", { count: r.unlinked });
 }
@@ -1019,7 +1037,7 @@ function ReportDialog({ job, busy, unsaved, onClose }: { job: Job; busy: boolean
   const p = page.data;
   const r = p?.report;
   const links = job === "remove-dead-links";
-  const unlinked = job === "remove-unlinked";
+  const unlinked = waitsForFiles(job);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -1136,7 +1154,7 @@ function ReportDialog({ job, busy, unsaved, onClose }: { job: Job; busy: boolean
 /** What a finished run removed, found or wrote, for the run history. Details join with " · ". */
 function amount(t: TFunction, run: Schemas["MaintenanceRun"]): string {
   const waiting =
-    run.job === "remove-unlinked" && !run.dry_run && run.outcome !== "held" && run.deferred
+    waitsForFiles(run.job) && !run.dry_run && run.outcome !== "held" && run.deferred
       ? t("maintenance.runs.waiting", { count: run.deferred })
       : "";
   if (run.job === "fetch-recovery-data") {

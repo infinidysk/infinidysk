@@ -43,7 +43,7 @@ test("a download client of an Arr counts only when it is this installation", asy
   let answer: Partial<Schemas["ArrInstanceStatus"]> = {};
   const client = (binding: Schemas["ArrBinding"]) => ({ checked_at_ms: Date.now(), clients: [{ name: "SABnzbd", binding, categories: [] }] });
   await page.route("**/api/v1/arr/status", (route) => {
-    const arr = { id: "00000000-0000-4000-8000-000000000001", name: "Example Arr", clients: [], queue_issues: [], warnings: [], ...answer };
+    const arr = { id: "00000000-0000-4000-8000-000000000001", name: "Example Arr", clients: [], torrent_clients: [], queue_issues: [], warnings: [], ...answer };
     return route.fulfill({ json: { categories: [], instances: [arr] } satisfies Schemas["ArrStatus"] });
   });
   const action = list(page).getByRole("link", { name: msg("get_started.client.action") });

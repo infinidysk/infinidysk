@@ -1,6 +1,8 @@
 //! Automatic queue management (import policy §10.3): every few seconds, read the queue of
 //! each Arr holding one of our verified clients and clear the downloads whose import is
-//! stuck for a reason we know how to settle.
+//! stuck for a reason we know how to settle. Torrents are only reported: a finished torrent
+//! can hold files the Arr still has to take, so nothing is removed, blocklisted or searched
+//! for one.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -8,14 +10,18 @@ use std::time::Duration;
 use infinidysk_arr::queue::{self as arr_queue, Action, Completeness, Entry};
 use infinidysk_arr::{self as arr, Arr, Profile};
 use infinidysk_core::JobId;
+use infinidysk_db::torrents::TorrentState;
 use infinidysk_db::{Db, now_ms};
 use serde::Serialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{ArrBinding, Discovery};
+use super::{ArrBinding, Discovery, downloads};
 
 const POLL: Duration = Duration::from_secs(10);
+/// Without queue management, the queues of Arrs with a torrent client are read every so many
+/// polls.
+const REPORT_EVERY: u32 = 6;
 /// How long a download must have been finished here before its queue entry is touched,
 /// so the Arr gets its own chance at importing it.
 const GRACE_MS: i64 = 5 * 60 * 1000;
@@ -39,20 +45,29 @@ pub enum ArrQueueIssue {
 }
 
 impl Discovery {
-    /// Polls the queues while `arr.queue_management` is on. Instances are polled one after
-    /// another, so two polls of one instance never overlap.
+    /// Polls the queues while `arr.queue_management` is on, and those with torrents of ours
+    /// also while it is off. Instances are polled one after another, so two polls of one
+    /// instance never overlap.
     pub async fn manage_queues(&self) {
         let db = self.queue.db().clone();
+        let mut polls: u32 = 0;
         loop {
             tokio::time::sleep(POLL).await;
+            polls = polls.wrapping_add(1);
             let on = self.config.read().await.settings().arr.queue_management;
-            let known: Vec<(Arr, Vec<String>)> = self
+            let known: Vec<(Arr, Vec<String>, Vec<String>)> = self
                 .lock()
                 .values_mut()
                 // Both settle their own queues; Scryer has no call to remove an entry.
                 .filter(|k| !matches!(k.arr.profile, Profile::HolyArrs | Profile::Scryer))
                 .map(|k| {
-                    if !on {
+                    let torrents: Vec<String> = k
+                        .torrents
+                        .iter()
+                        .filter(|c| c.login.is_some())
+                        .map(|c| c.name.clone())
+                        .collect();
+                    if !on && torrents.is_empty() {
                         k.queue_issues.clear();
                     }
                     let ours = k
@@ -61,22 +76,27 @@ impl Discovery {
                         .filter(|c| c.binding == ArrBinding::Verified)
                         .map(|c| c.name.clone())
                         .collect();
-                    (k.arr.clone(), ours)
+                    (k.arr.clone(), if on { ours } else { Vec::new() }, torrents)
                 })
                 .collect();
-            if !on {
-                continue;
-            }
-            for (arr, ours) in known {
-                let (issues, completeness) = if ours.is_empty() {
+            for (arr, ours, torrents) in known {
+                if !on && (torrents.is_empty() || !polls.is_multiple_of(REPORT_EVERY)) {
+                    continue;
+                }
+                let (issues, completeness) = if ours.is_empty() && torrents.is_empty() {
                     (Vec::new(), None)
                 } else {
                     match arr_queue::queue(&self.http, &arr).await {
-                        Ok(queue) => (
-                            self.settle(&db, &arr, &ours, queue.entries, queue.cut)
-                                .await,
-                            Some(queue.completeness),
-                        ),
+                        Ok(queue) => {
+                            let mut issues = self
+                                .stuck_torrents(&db, &arr, &torrents, &queue.entries)
+                                .await;
+                            let settled = self
+                                .settle(&db, &arr, &ours, queue.entries, queue.cut)
+                                .await;
+                            issues.extend(settled);
+                            (issues, Some(queue.completeness))
+                        }
                         Err(error) => {
                             tracing::debug!(arr = %arr.name, reason = %error, "reading the Arr queue failed");
                             continue;
@@ -94,12 +114,68 @@ impl Discovery {
         }
     }
 
+    /// The finished torrents of ours that `arr` does not import, with what it says, and those
+    /// that failed after it took them, with the reason of the job: the Arr keeps such a row for
+    /// good, and searches for nothing else. Changes nothing: a person settles them in the Arr.
+    pub(super) async fn stuck_torrents(
+        &self,
+        db: &Db,
+        arr: &Arr,
+        ours: &[String],
+        entries: &[Entry],
+    ) -> Vec<ArrQueueIssue> {
+        let mut found: BTreeMap<&str, (&str, Vec<String>)> = BTreeMap::new();
+        for entry in entries {
+            let finished = entry.status.eq_ignore_ascii_case("completed")
+                && SETTLED.iter().any(|s| s.eq_ignore_ascii_case(&entry.state));
+            // How an Arr shows a torrent whose client reports an error, without a message.
+            let broken = entry.status.eq_ignore_ascii_case("warning");
+            if ours.iter().any(|c| c.eq_ignore_ascii_case(&entry.client)) && (finished || broken) {
+                let (_, messages) = found
+                    .entry(&entry.download_id)
+                    .or_insert_with(|| (&entry.title, Vec::new()));
+                for message in &entry.messages {
+                    if !messages.contains(message) {
+                        messages.push(message.clone());
+                    }
+                }
+            }
+        }
+        let mut issues = Vec::new();
+        for (download, (title, messages)) in found {
+            let Some(hash) = downloads::info_hash(download) else {
+                continue;
+            };
+            let job = match db.torrent_in_queue(arr.id, hash).await {
+                Ok(job) => job,
+                Err(error) => {
+                    tracing::warn!(reason = %error, "reading a torrent job failed");
+                    return issues;
+                }
+            };
+            let Some(job) = job else { continue };
+            let waited = |at| now_ms().saturating_sub(at) >= GRACE_MS;
+            let messages = match job.state {
+                TorrentState::Failed => job.last_error.into_iter().collect(),
+                TorrentState::Completed if job.finished_at.is_some_and(waited) => messages,
+                _ => Vec::new(),
+            };
+            if !messages.is_empty() {
+                issues.push(ArrQueueIssue::Download {
+                    title: title.to_owned(),
+                    messages,
+                });
+            }
+        }
+        issues
+    }
+
     /// Acts on the stuck downloads of one queue; returns those left to the user. The
     /// download `cut` may have entries the read did not reach, so nothing is done to it
     /// until a later poll reads all of them: removing it, blocklisting it or taking it for
     /// a ghost needs every entry. It is still shown when the entries read already leave
     /// it to the user: a message without a rule does that whatever the other entries say.
-    async fn settle(
+    pub(super) async fn settle(
         &self,
         db: &Db,
         arr: &Arr,

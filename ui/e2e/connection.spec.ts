@@ -1,7 +1,8 @@
 // What the page says when the server is away, and what it must not lose meanwhile.
 
 import type { Page } from "@playwright/test";
-import { type Schemas, api, compact, expect, openAccountMenu, settled, test } from "./fixtures";
+import { type Simulator, TOKENS } from "./debrid";
+import { type Schemas, addMagnet, api, compact, expect, openAccountMenu, settled, test } from "./fixtures";
 import { msg } from "./messages";
 import { MAIN } from "./routes";
 
@@ -183,6 +184,7 @@ test("the history still follows its filter when the queue above it cannot be rea
     created_at: Date.now() - 60_000,
     total_bytes: 1_000_000,
     download_seconds: 1,
+    has_nzb: true,
   });
   await page.route((url) => url.pathname === "/api/v1/history", (route) =>
     route.fulfill({ json: [job(new URL(route.request().url()).searchParams.get("status") === "failed" ? "failed" : "completed")] }),
@@ -226,34 +228,44 @@ const READS: Record<string, string[]> = {
   "/settings/maintenance": ["maintenance"],
 };
 
+/** Each section says so when a read that worked fails, and stops once it works again. */
+async function failAgain(page: Page, sections: typeof READS) {
+  for (const [path, reads] of Object.entries(sections)) {
+    await page.goto(path);
+    await settled(page);
+    for (const read of reads) {
+      const restore = await failRefresh(page, `/api/v1/${read}`);
+      await expect(page.getByText(FAULT).first(), `${path} without ${read}`).toBeVisible();
+      await restore();
+      await readAgain(page, `/api/v1/${read}`, 200);
+      await expect(page.getByText(FAULT), `${path} with ${read} again`).toHaveCount(0);
+    }
+  }
+}
+
+/** The same when the first read fails. */
+async function failFirst(page: Page, sections: typeof READS) {
+  for (const [path, reads] of Object.entries(sections)) {
+    for (const read of reads) {
+      await page.route((url) => url.pathname === `/api/v1/${read}`, (route) => route.fulfill({ status: 500, json: { error: FAULT } }));
+      await page.goto(path);
+      await expect(page.getByText(FAULT).first(), `${path} without ${read}`).toBeVisible();
+      await page.unrouteAll();
+    }
+  }
+}
+
 test.describe("every section says so when its read fails", () => {
   test.skip(({ isMobile }) => isMobile, "the desktop project checks the same sections");
   // One page load or two for each read.
   test.beforeEach(() => test.setTimeout(180_000));
 
   test("again", async ({ signedIn: page }) => {
-    for (const [path, reads] of Object.entries(READS)) {
-      await page.goto(path);
-      await settled(page);
-      for (const read of reads) {
-        const restore = await failRefresh(page, `/api/v1/${read}`);
-        await expect(page.getByText(FAULT).first(), `${path} without ${read}`).toBeVisible();
-        await restore();
-        await readAgain(page, `/api/v1/${read}`, 200);
-        await expect(page.getByText(FAULT), `${path} with ${read} again`).toHaveCount(0);
-      }
-    }
+    await failAgain(page, READS);
   });
 
   test("the first time", async ({ signedIn: page }) => {
-    for (const [path, reads] of Object.entries(READS)) {
-      for (const read of reads) {
-        await page.route((url) => url.pathname === `/api/v1/${read}`, (route) => route.fulfill({ status: 500, json: { error: FAULT } }));
-        await page.goto(path);
-        await expect(page.getByText(FAULT).first(), `${path} without ${read}`).toBeVisible();
-        await page.unrouteAll();
-      }
-    }
+    await failFirst(page, READS);
   });
 });
 
@@ -415,4 +427,91 @@ test("a read that fails after the outage it began in gets one more try", async (
   await expect(notice(page)).toHaveCount(0);
   failure.open();
   await expect(page.getByRole("textbox", { name: msg("settings.network.public_url") })).toBeVisible();
+});
+
+test.describe("with a debrid account", () => {
+  test.use({ debrid: true });
+
+  /** One account with a file in the library and a torrent that downloads for as long as the test runs. */
+  async function withTorrents(page: Page, simulator: Simulator) {
+    const { revision } = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+    const debrid = { accounts: [{ id: ID, name: "Main account", service: "torbox", token: TOKENS.torbox }] };
+    const clients = [{ id: "00000000-0000-4000-8000-000000000002", name: "Arr", username: "arr", account: null, downloads: null }];
+    expect((await api(page).patch("/api/v1/settings", { data: { revision, changes: { debrid, torrents: { clients } } } })).status).toBe(200);
+    const pack = (name: string) => simulator.pack({ name, files: [{ path: "one.mkv", size: 50_000_000 }] });
+    const [done, slow] = [await pack("done"), await pack("slow")];
+    await simulator.run("torbox", { hold: { hash: slow.hash, supply: { download: { rate: 100_000 } } } });
+    expect(await addMagnet(page, ID, done.magnet)).toBe("added");
+    expect(await addMagnet(page, ID, slow.magnet, true)).toBe("added");
+  }
+
+  test("torrents and accounts stay on screen during an outage, without a speed, and go on after it", async ({ signedIn: page, simulator }) => {
+    await withTorrents(page, simulator);
+    const proxy = await behindProxy(page);
+    const row = page.getByRole("row").filter({ hasText: "slow" });
+    const speed = row.getByText(/B\/s/).filter({ visible: true });
+    const away = async () => {
+      proxy.away = true;
+      await expect(async () => {
+        await page.clock.runFor(SILENCE_MS);
+        await expect(notice(page).first()).toBeVisible({ timeout: 500 });
+      }).toPass();
+    };
+    await page.goto("/queue/torrents");
+    await expect(async () => {
+      await page.clock.runFor(3_000);
+      await expect(speed).toBeVisible({ timeout: 500 });
+    }).toPass();
+    await away();
+    await expect(row).toBeVisible();
+    await expect(speed).toHaveCount(0);
+    // The sheet covers the notice of the page.
+    await row.getByRole("button", { name: msg("common.more_actions", { name: "slow" }) }).click();
+    await page.getByRole("menuitem", { name: msg("torrents.action.details") }).click();
+    await expect(page.getByRole("dialog").getByRole("alert")).toBeVisible();
+    await page.keyboard.press("Escape");
+    proxy.away = false;
+    await page.getByRole("button", { name: msg("connection.lost.retry") }).click();
+    await expect(notice(page)).toHaveCount(0);
+    await expect(async () => {
+      await page.clock.runFor(3_000);
+      await expect(speed).toBeVisible({ timeout: 500 });
+    }).toPass();
+
+    await page.goto("/settings/debrid");
+    const account = page.getByRole("main").getByRole("listitem").filter({ hasText: "Main account" });
+    const works = account.getByText(msg("debrid.state.ready"), { exact: true });
+    await expect(works).toBeVisible();
+    await away();
+    await expect(works).toBeVisible();
+    // It worked at the last answer. Nobody knows about now, so the dot is no longer green.
+    await expect(works.locator(".bg-success")).toHaveCount(0);
+    proxy.away = false;
+    await page.getByRole("button", { name: msg("connection.lost.retry") }).click();
+    await expect(notice(page)).toHaveCount(0);
+    await expect(works.locator(".bg-success")).toHaveCount(1);
+  });
+
+  const DEBRID_READS: typeof READS = {
+    "/queue/torrents": ["torrents", "torrents/paused", "arr/status"],
+    "/health": ["health/hosted", "health/kept"],
+    "/stats": ["debrid/accounts"],
+    "/settings/debrid": ["debrid/accounts"],
+    "/settings/download-client": ["debrid/accounts", "torrents/clients"],
+  };
+
+  test("every section about torrents says so when its read fails", async ({ signedIn: page, simulator, isMobile }) => {
+    test.skip(isMobile, "the desktop project checks the same sections");
+    test.setTimeout(120_000);
+    await withTorrents(page, simulator);
+    await failAgain(page, DEBRID_READS);
+    await failFirst(page, DEBRID_READS);
+    // Overview names each check, because no row would look like all is well.
+    for (const [read, key] of [["debrid/accounts", "debrid"], ["torrents/paused", "torrents"]] as const) {
+      await page.route((url) => url.pathname === `/api/v1/${read}`, (route) => route.fulfill({ status: 500, json: { error: FAULT } }));
+      await page.goto(MAIN.overview.path);
+      await expect(page.getByText(msg(`overview.attention.unknown.${key}`), { exact: true })).toBeVisible();
+      await page.unrouteAll();
+    }
+  });
 });

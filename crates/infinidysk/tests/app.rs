@@ -2352,7 +2352,11 @@ async fn support_pack_holds_diagnostics_without_secrets() {
         serde_json::from_str(&text).unwrap()
     };
     let manifest = json(&mut zip, "manifest.json");
-    assert_eq!(manifest["pack_version"], 4);
+    assert_eq!(manifest["pack_version"], 7);
+    // Unfinished torrent jobs, then finished ones.
+    let torrents = json(&mut zip, "status/torrents.json");
+    let none = serde_json::json!({ "torrents": [], "total": 0 });
+    assert_eq!(torrents, serde_json::json!([none, none]));
     assert!(manifest["generated_unix_ms"].as_u64().unwrap() > 0);
     let resources = json(&mut zip, "status/resources.json");
     assert_eq!(resources["sample_every_ms"], 2000);
@@ -2988,6 +2992,11 @@ async fn a_file_without_its_nzb_still_plays_and_offers_no_export() {
             assert_eq!(view["entry"]["size"], data.len(), "{body}");
             assert!(view["segments"]["segments"].as_u64() > Some(0), "{body}");
             assert_eq!(view["has_nzb"], kept, "{body}");
+            assert_eq!(
+                (&view["entry"]["source"], &view["entry"]["hosted"]),
+                (&serde_json::json!("usenet"), &Value::Null)
+            );
+            assert_eq!(view["entry"]["state"], "unchecked", "{body}");
 
             let export = admin_request("GET", &format!("{details}/nzb"), "");
             let (code, body) = send(addr, &export).await;
@@ -3011,6 +3020,71 @@ async fn a_file_without_its_nzb_still_plays_and_offers_no_export() {
     tokio::time::timeout(Duration::from_secs(30), scenario)
         .await
         .expect("the requests and the shutdown finish in time");
+}
+
+/// A refused submission kept no NZB, so it has none to download.
+#[tokio::test]
+async fn history_says_which_jobs_still_have_their_nzb() {
+    use infinidysk_core::{BlobId, blob};
+
+    let (addr, cancel, server, database_url) = start().await;
+    // Nothing answers on port 1, so the fetch fails and the submission is refused.
+    let add = "GET /api?mode=addurl&name=http://127.0.0.1:1/job.nzb&nzbname=refused&apikey=sabkey \
+               HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let (code, body) = send(addr, add).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+
+    let db = infinidysk_db::Db::connect(&database_url).await.unwrap();
+    let nzb = blob::encode_nzb(NZB.as_bytes()).unwrap();
+    let kept = |name: &str, status: JobStatus| HistoryEntry {
+        id: JobId::new(),
+        // Not older: the cleanup at startup removes jobs past the history retention.
+        created_at: infinidysk_db::now_ms(),
+        file_name: format!("{name}.nzb"),
+        job_name: name.to_owned(),
+        category: "tv".to_owned(),
+        status,
+        total_bytes: 1,
+        download_seconds: 1,
+        fail_message: (status == JobStatus::Failed).then(|| "articles are missing".to_owned()),
+        download_dir: None,
+        nzb_blob: Some(BlobId::new()),
+        storage: None,
+    };
+    let failed = kept("failed", JobStatus::Failed);
+    let done = kept("done", JobStatus::Completed);
+    for job in [&failed, &done] {
+        let blobs = [(job.nzb_blob.unwrap(), &*nzb)];
+        db.add_history(job, &[], &blobs).await.unwrap();
+    }
+    db.close().await;
+
+    let list = admin_request("GET", "/api/v1/history", "");
+    let (code, body) = send(addr, &list).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let jobs: Vec<Value> = serde_json::from_str(&body).unwrap();
+    let job = |name: &str| jobs.iter().find(|j| j["name"] == name).unwrap();
+    let action = |name: &str, method: &str, action: &str| {
+        let id = job(name)["id"].as_str().unwrap();
+        admin_request(method, &format!("/api/v1/history/{id}{action}"), "")
+    };
+    for (name, has_nzb, download) in [
+        ("refused", false, "HTTP/1.1 404 Not Found"),
+        ("failed", true, "HTTP/1.1 200 OK"),
+        ("done", true, "HTTP/1.1 200 OK"),
+    ] {
+        assert_eq!(job(name)["has_nzb"], has_nzb, "{name}");
+        let code = status(addr, &action(name, "GET", "/nzb")).await;
+        assert_eq!(code, download, "{name}");
+    }
+
+    // The list a browser holds can be older than the job: the download checks again.
+    let code = status(addr, &action("failed", "DELETE", "")).await;
+    assert_eq!(code, "HTTP/1.1 204 No Content");
+    let code = status(addr, &action("failed", "GET", "/nzb")).await;
+    assert_eq!(code, "HTTP/1.1 404 Not Found");
+    cancel.cancel();
+    server.await.unwrap().unwrap();
 }
 
 /// Downloads stuck in an Arr queue for a known reason are removed; others are shown.
@@ -4108,6 +4182,7 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
         mount_dir: "/mnt/altmount".to_owned(),
         uses: 0,
         last_used_ms: None,
+        ..AltmountPaths::default()
     })
     .unwrap();
     let strm_flag = serde_json::to_string(&AltmountStrm {

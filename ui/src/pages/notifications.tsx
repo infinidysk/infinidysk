@@ -30,6 +30,7 @@ import {
   withKind,
   withUrl,
 } from "../notifications";
+import { useUsesTorrents } from "../debrid-accounts";
 import { MASK, notAPassword, StaleSettings, usePatchSettings, useSettings, uuid } from "../settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -152,6 +153,16 @@ const eventHints: Record<NotificationEvent, MessageKey> = {
   "health.recovered": "notifications.event.health_recovered.details",
   "provider.unavailable": "notifications.event.provider_unavailable.details",
   "provider.recovered": "notifications.event.provider_recovered.details",
+};
+
+/** What the same event covers where torrents are used. */
+const torrentHints: Record<NotificationEvent, MessageKey> = {
+  "queue.import.failed": "notifications.event_torrents.queue_import_failed",
+  "queue.import.completed": "notifications.event_torrents.queue_import_completed",
+  "health.action_needed": "notifications.event_torrents.health_action_needed",
+  "health.recovered": "notifications.event_torrents.health_recovered",
+  "provider.unavailable": "notifications.event_torrents.provider_unavailable",
+  "provider.recovered": "notifications.event_torrents.provider_recovered",
 };
 
 /**
@@ -424,6 +435,7 @@ function DestinationSheet({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
+  const torrents = useUsesTorrents();
   const [draft, setDraft] = useState<Destination | null>(destination);
   useEffect(() => setDraft(destination), [destination]);
   // Test and Save match responses to the submitted object while the draft is unchanged.
@@ -598,6 +610,7 @@ function DestinationSheet({
                       <Label htmlFor={id}>{t(eventLabels[e])}</Label>
                       <p id={`${id}-hint`} className="text-muted-foreground text-xs">
                         {t(eventHints[e])}
+                        {torrents && ` ${t(torrentHints[e])}`}
                       </p>
                     </div>
                   </li>

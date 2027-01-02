@@ -109,9 +109,10 @@ async fn one_entry_covers_every_library_and_both_sides() {
         infinidysk_arr::version(&http, &arr).await.unwrap(),
         "0.24.2"
     );
-    let clients: Vec<_> = infinidysk_arr::sab_clients(&http, &arr)
+    let clients: Vec<_> = infinidysk_arr::download_clients(&http, &arr)
         .await
         .unwrap()
+        .sab
         .into_iter()
         .map(|c| {
             let categories: Vec<_> = c.categories.into_iter().map(|(name, _)| name).collect();
@@ -259,7 +260,7 @@ async fn refuses_what_it_cannot_read_in_full() {
         })
     ));
     for case in ["limited", "busy"] {
-        let error = infinidysk_arr::sab_clients(&http, &scryer(case))
+        let error = infinidysk_arr::download_clients(&http, &scryer(case))
             .await
             .unwrap_err();
         assert!(error.is_transient(), "{case}: {error:?}");
@@ -284,7 +285,7 @@ async fn refuses_what_it_cannot_read_in_full() {
         Err(Error::MissingAccess)
     ));
     assert!(matches!(
-        infinidysk_arr::sab_clients(&http, &scryer("type")).await,
+        infinidysk_arr::download_clients(&http, &scryer("type")).await,
         Err(Error::Unexpected(_))
     ));
 

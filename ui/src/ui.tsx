@@ -222,6 +222,18 @@ export function Empty({ title, action, children }: { title: string; action?: Rea
   );
 }
 
+/** One fact of a detail view, in a `dl` with two columns. */
+export function Fact({ label, children, title }: { label: string; children: ReactNode; title?: string }) {
+  return (
+    <>
+      <dt className="text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 wrap-anywhere tabular-nums" title={title}>
+        {children}
+      </dd>
+    </>
+  );
+}
+
 /** A settings category: title, description and header actions above its fields. */
 export function SettingsSection({
   title,
@@ -486,6 +498,7 @@ export function EditorSheet({
   notice,
   stale,
   submit,
+  blocked,
   readOnly,
   onSubmit,
   onClose,
@@ -502,6 +515,8 @@ export function EditorSheet({
   /** Why the entry can no longer be saved, when it changed elsewhere. The form then only closes. */
   stale?: string;
   submit: string;
+  /** Nothing can be saved until something in the form ends, and the form says what. */
+  blocked?: boolean;
   /** Shows the form without a submit button, for values set by the environment. */
   readOnly?: boolean;
   onSubmit: () => void;
@@ -567,7 +582,7 @@ export function EditorSheet({
                 {closeOnly ? t("common.close") : t("common.cancel")}
               </Button>
               {!closeOnly && (
-                <Button disabled={saving}>
+                <Button disabled={saving || blocked}>
                   {saving && <Loader2 className="animate-spin" />}
                   {submit}
                 </Button>

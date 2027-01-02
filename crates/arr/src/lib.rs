@@ -1,5 +1,5 @@
-//! HTTP client for the Arr apps: which app answers, which SABnzbd download clients it
-//! holds, and the calls health repair needs.
+//! HTTP client for the Arr apps: which app answers, which SABnzbd and qBittorrent download
+//! clients it holds, and the calls health repair needs.
 
 pub mod inventory;
 pub mod library;
@@ -19,7 +19,8 @@ use uuid::Uuid;
 
 pub use repair::{
     FailedReplacement, Grabbed, Import, Owner, Plan, Replacement, Requested, Underway, all_imports,
-    current_download, imports, owner, owner_of_file, replace, replacement_failed, resume_search,
+    current_download, import_of, imports, media_of, owner, owner_of_file, replace,
+    replacement_failed, resume_search,
 };
 pub use scryer::is_scryer_side;
 
@@ -215,6 +216,25 @@ pub struct SabClient {
     pub api_key: Option<String>,
 }
 
+/// A qBittorrent download client configured in an Arr.
+#[allow(clippy::struct_excessive_bools)] // Independent settings of the Arr.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QbitClient {
+    pub id: i64,
+    pub name: String,
+    pub enabled: bool,
+    /// The categories it downloads into, each with the media the Arr imports from it.
+    pub categories: Vec<(String, &'static [Kind])>,
+    /// A route of it sends no category.
+    pub uncategorized: bool,
+    pub host: String,
+    pub port: u16,
+    pub use_ssl: bool,
+    pub url_base: String,
+    /// The Arr adds every torrent stopped.
+    pub adds_stopped: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SystemStatus {
@@ -330,10 +350,20 @@ fn whisparr_has_movies(version: &str) -> bool {
         .is_some_and(|major| major >= 3)
 }
 
-/// The SABnzbd download clients the instance holds.
-pub async fn sab_clients(http: &reqwest::Client, arr: &Arr) -> Result<Vec<SabClient>, Error> {
+/// The download clients of an instance that can be this app.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DownloadClients {
+    pub sab: Vec<SabClient>,
+    pub qbit: Vec<QbitClient>,
+}
+
+/// The SABnzbd and qBittorrent download clients the instance holds.
+pub async fn download_clients(http: &reqwest::Client, arr: &Arr) -> Result<DownloadClients, Error> {
     if arr.profile == Profile::Scryer {
-        return scryer::sab_clients(http, arr).await;
+        return Ok(DownloadClients {
+            sab: scryer::sab_clients(http, arr).await?,
+            qbit: Vec::new(),
+        });
     }
     let s = Session::open(http, arr).await?;
     let clients: Vec<Value> = inventory::listing(s.call(Method::GET, "downloadclient")).await?;
@@ -377,12 +407,21 @@ pub async fn sab_clients(http: &reqwest::Client, arr: &Arr) -> Result<Vec<SabCli
             sab.api_key = None;
             result.push(sab);
         }
-        return Ok(result);
+        return Ok(DownloadClients {
+            sab: result,
+            qbit: Vec::new(),
+        });
     }
-    Ok(clients
-        .iter()
-        .filter_map(|c| sab_client(c, arr.profile))
-        .collect())
+    Ok(DownloadClients {
+        sab: clients
+            .iter()
+            .filter_map(|c| sab_client(c, arr.profile))
+            .collect(),
+        qbit: clients
+            .iter()
+            .filter_map(|c| qbit_client(c, arr.profile))
+            .collect(),
+    })
 }
 
 /// Reads one download client: Servarr resources keep settings in `fields`, Sportarr's
@@ -413,6 +452,33 @@ pub fn sab_client(client: &Value, profile: Profile) -> Option<SabClient> {
         }
     };
     let text = |name: &str| get(name).as_str().unwrap_or_default().to_owned();
+    let (categories, uncategorized) = routes(get, profile);
+    let api_key = text("apiKey");
+    Some(SabClient {
+        id: client["id"].as_i64()?,
+        name: client["name"].as_str().unwrap_or_default().to_owned(),
+        enabled: client[if native { "enabled" } else { "enable" }]
+            .as_bool()
+            .unwrap_or(false),
+        categories,
+        uncategorized,
+        host: text("host"),
+        port: get("port")
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(0),
+        use_ssl: get("useSsl").as_bool().unwrap_or(false),
+        url_base: text("urlBase"),
+        api_key: (!api_key.is_empty() && api_key != MASK).then_some(api_key),
+    })
+}
+
+/// The categories a download client with fields `get` sends, each with the media `profile`
+/// imports from it, and whether some route of it sends none.
+fn routes<'a>(
+    get: impl Fn(&str) -> &'a Value,
+    profile: Profile,
+) -> (Vec<(String, &'static [Kind])>, bool) {
     let mut categories: Vec<(String, &'static [Kind])> = Vec::new();
     let mut uncategorized = false;
     if profile == Profile::Chaptarr {
@@ -444,13 +510,33 @@ pub fn sab_client(client: &Value, profile: Profile) -> Option<SabClient> {
             _ => uncategorized = true,
         }
     }
-    let api_key = text("apiKey");
-    Some(SabClient {
+    (categories, uncategorized)
+}
+
+/// Reads one qBittorrent client. Those of link-only profiles are left out, here and in
+/// [`download_clients`]: they cannot be asked to test one, so nothing would prove which login
+/// it uses.
+pub fn qbit_client(client: &Value, profile: Profile) -> Option<QbitClient> {
+    /// `initialState` of a client that adds torrents stopped.
+    const STOPPED: i64 = 2;
+    let qbit = client["implementation"]
+        .as_str()
+        .is_some_and(|i| i.eq_ignore_ascii_case("qbittorrent"));
+    if !qbit || profile == Profile::Sportarr {
+        return None;
+    }
+    let get = |name: &str| -> &Value {
+        client["fields"]
+            .as_array()
+            .and_then(|fields| fields.iter().find(|f| f["name"] == name))
+            .map_or(&NULL, |f| &f["value"])
+    };
+    let text = |name: &str| get(name).as_str().unwrap_or_default().to_owned();
+    let (categories, uncategorized) = routes(get, profile);
+    Some(QbitClient {
         id: client["id"].as_i64()?,
         name: client["name"].as_str().unwrap_or_default().to_owned(),
-        enabled: client[if native { "enabled" } else { "enable" }]
-            .as_bool()
-            .unwrap_or(false),
+        enabled: client["enable"].as_bool().unwrap_or(false),
         categories,
         uncategorized,
         host: text("host"),
@@ -460,7 +546,7 @@ pub fn sab_client(client: &Value, profile: Profile) -> Option<SabClient> {
             .unwrap_or(0),
         use_ssl: get("useSsl").as_bool().unwrap_or(false),
         url_base: text("urlBase"),
-        api_key: (!api_key.is_empty() && api_key != MASK).then_some(api_key),
+        adds_stopped: get("initialState").as_i64() == Some(STOPPED),
     })
 }
 
@@ -483,7 +569,8 @@ pub async fn writes_audio_tags(http: &reqwest::Client, arr: &Arr) -> Result<bool
 }
 
 /// Has the Arr test its download client `id` with `marker` appended to the client's URL
-/// base, so the test's calls arrive at `…/<marker>/api`. The test's verdict is ignored:
+/// base, so the test's calls arrive at `…/<marker>/api`, or `…/<marker>/api/v2/…` for
+/// qBittorrent. The test's verdict is ignored:
 /// whether those calls arrived is the evidence.
 pub async fn probe(http: &reqwest::Client, arr: &Arr, id: i64, marker: &str) -> Result<(), Error> {
     let library;
@@ -833,5 +920,38 @@ mod tests {
         );
         assert_eq!(sab(json!("")), (vec![], true));
         assert_eq!(sab(Value::Null), (vec![], true));
+    }
+
+    #[test]
+    fn reads_qbittorrent_clients() {
+        let raw = json!({
+            "id": 4, "name": "Torrents", "implementation": "QBittorrent", "enable": true,
+            "protocol": "torrent", "removeCompletedDownloads": true,
+            "fields": [
+                { "name": "host", "value": "dysk" }, { "name": "port", "value": 8080 },
+                { "name": "useSsl", "value": false }, { "name": "urlBase", "value": "/qbittorrent" },
+                { "name": "username", "value": "placeholder-user" },
+                { "name": "password", "value": MASK }, { "name": "tvCategory", "value": "tv" },
+                { "name": "initialState", "value": 0 },
+            ],
+        });
+        let client = qbit_client(&raw, Profile::Sonarr).unwrap();
+        assert_eq!(client.categories, [("tv".to_owned(), &[Kind::Video][..])]);
+        assert_eq!(
+            (client.id, client.enabled, client.port, &*client.url_base),
+            (4, true, 8080, "/qbittorrent")
+        );
+        assert!(!client.uncategorized && !client.adds_stopped);
+        assert_eq!(sab_client(&raw, Profile::Sonarr), None);
+        assert_eq!(qbit_client(&raw, Profile::Sportarr), None);
+        let mut other = raw.clone();
+        other["implementation"] = json!("Sabnzbd");
+        assert_eq!(qbit_client(&other, Profile::Sonarr), None);
+        other = raw;
+        other["fields"] = json!([
+            { "name": "movieCategory", "value": "" }, { "name": "initialState", "value": 2 },
+        ]);
+        let client = qbit_client(&other, Profile::Radarr).unwrap();
+        assert!(client.uncategorized && client.adds_stopped);
     }
 }

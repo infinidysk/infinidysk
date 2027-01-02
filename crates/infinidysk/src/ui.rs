@@ -18,10 +18,12 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 #[folder = "../../ui/dist"]
 struct Assets;
 
-/// Paths served by the SAB/admin APIs, `WebDAV` and the container health check.
-const BACKEND: [&str; 10] = [
+/// Paths served by the SAB, qBittorrent and admin APIs, `WebDAV` and the container health
+/// check.
+const BACKEND: [&str; 11] = [
     "/api",
     "/sabnzbd/api",
+    crate::qbit::BASE,
     "/auth/oidc",
     "/metrics",
     "/view",
@@ -310,6 +312,7 @@ mod tests {
     fn backend_prefixes_match_whole_segments() {
         assert!(super::backend("/api"));
         assert!(super::backend("/sabnzbd/api"));
+        assert!(super::backend("/qbittorrent/api/v2/app/version"));
         assert!(super::backend("/content/tv/x.mkv"));
         assert!(super::backend("/auth/oidc/callback"));
         assert!(!super::backend("/apifoo"));

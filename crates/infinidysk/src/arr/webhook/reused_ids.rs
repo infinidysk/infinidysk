@@ -310,10 +310,12 @@ async fn an_arr_that_does_not_answer_holds_up_no_other_writes() {
     let (_arrs, arrs) = watch::channel(vec![arr.clone()]);
     let checks = tokio::spawn(crate::cleanup::run(
         rig.db.clone(),
+        Arc::clone(&rig.discovery.config),
         days,
         Arc::clone(&rig.discovery),
         arrs,
         Arc::new(handoff),
+        Arc::clone(&rig.discovery.queue),
     ));
     asked("the daily check").await;
     rig.discovery.request_reconcile(arr.id);

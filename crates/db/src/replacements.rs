@@ -12,7 +12,7 @@
 
 use std::collections::BTreeSet;
 
-use infinidysk_core::ItemId;
+use infinidysk_core::{ItemId, JobId};
 use uuid::Uuid;
 
 use crate::{
@@ -63,7 +63,8 @@ pub enum RepairStep {
 }
 
 const START_FALLBACK: &str = "UPDATE replacement_attempts \
-                   SET awaited = NULL, eligible_from = $2, fallback_pending = $2, \
+                   SET awaited = NULL, awaited_job = NULL, eligible_from = $2, \
+                   fallback_pending = $2, \
                    grab_wait = NULL, deferred_request = NULL WHERE id = $1";
 
 const END_WAIT: &str = "UPDATE replacement_attempts SET grab_wait = NULL, eligible_from = $2 \
@@ -77,6 +78,45 @@ fn download_key(download: &str) -> String {
         |_| download.to_ascii_lowercase(),
         |id| id.hyphenated().to_string(),
     )
+}
+
+/// A download as an Arr names it. The id of an NZB download is its job. The torrent jobs of
+/// one torrent share theirs, the info hash, so `job` tells them apart where it is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Download<'a> {
+    pub id: &'a str,
+    pub job: Option<JobId>,
+}
+
+impl<'a> From<&'a str> for Download<'a> {
+    fn from(id: &'a str) -> Self {
+        Self { id, job: None }
+    }
+}
+
+impl<'a> From<&'a String> for Download<'a> {
+    fn from(id: &'a String) -> Self {
+        id.as_str().into()
+    }
+}
+
+/// The download an attempt waits for, when the Arr queued only one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Awaited<'a>(pub Option<Download<'a>>);
+
+impl<'a> From<Option<&'a str>> for Awaited<'a> {
+    fn from(id: Option<&'a str>) -> Self {
+        Self(id.map(Download::from))
+    }
+}
+
+impl Awaited<'_> {
+    /// The stored form: the key and the job.
+    fn stored(self) -> (Option<String>, Option<Uuid>) {
+        let key = self.0.map(|d| d.id).filter(|id| !id.trim().is_empty());
+        let job = self.0.and_then(|d| d.job).filter(|_| key.is_some());
+        (key.map(download_key), job.map(|job| job.0))
+    }
 }
 
 /// A replaced file.
@@ -126,7 +166,8 @@ pub(crate) const KEEP_RESULT: &str = "INSERT INTO replacement_results (item_id, 
 /// Pairs of an attempt and a recorded import of a file that replaces it
 /// ([`Db::link_replacement`]), earliest import first. The join starts from the media the
 /// two share, so attempts for other media are never read; the import must then cover
-/// every piece of media the attempt covers. An attempt whose repair waits for the Arr's
+/// every piece of media the attempt covers. A download matches by its job where either side
+/// names one, else by its id. An attempt whose repair waits for the Arr's
 /// grab ([`Db::begin_waiting_replacement`]) is not linked until the wait ends. `$1` is the
 /// window; `$2` is what `$filter` names.
 macro_rules! imported {
@@ -141,7 +182,8 @@ macro_rules! imported {
             $filter,
             " AND a.successor IS NULL AND a.grab_wait IS NULL AND a.item_id <> i.successor \
              AND COALESCE(a.eligible_from, a.created_at) > i.imported_at - $1 \
-             AND (a.awaited = i.download OR (a.awaited IS NULL \
+             AND (CASE WHEN a.awaited_job IS NULL AND i.job_id IS NULL THEN a.awaited = i.download \
+             ELSE a.awaited_job = i.job_id END OR (a.awaited IS NULL \
              AND COALESCE(a.eligible_from, a.created_at) < i.imported_at)) \
              AND NOT EXISTS (SELECT 1 FROM replacement_media n WHERE n.attempt_id = a.id \
              AND NOT EXISTS (SELECT 1 FROM replacement_imports j \
@@ -619,11 +661,11 @@ impl Db {
         instance: Uuid,
         kind: &str,
         ids: &[i64],
-        awaited: Option<&str>,
+        awaited: impl Into<Awaited<'_>>,
         now: i64,
     ) -> Result<Uuid, Error> {
         let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
-        let awaited = awaited.map(download_key);
+        let (awaited, job) = awaited.into().stored();
         let _serial = self.replacements.lock().await;
         let attempt = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
@@ -631,7 +673,7 @@ impl Db {
                 "SELECT id FROM replacement_attempts \
                  WHERE item_id = $1 AND instance_id = $2 AND kind = $3 \
                  AND requested_at IS NOT NULL AND successor IS NULL AND created_at > $4 \
-                 AND awaited IS NOT DISTINCT FROM $5 \
+                 AND awaited IS NOT DISTINCT FROM $5 AND awaited_job IS NOT DISTINCT FROM $6 \
                  AND NOT EXISTS (SELECT 1 FROM replacement_media m \
                  WHERE m.attempt_id = replacement_attempts.id AND m.charged_at IS NOT NULL) \
                  ORDER BY created_at DESC LIMIT 1",
@@ -641,6 +683,7 @@ impl Db {
             .bind(kind)
             .bind(since)
             .bind(awaited.as_deref())
+            .bind(job)
             .fetch_optional(&mut *tx)
             .await?;
             let attempt = if let Some(attempt) = existing {
@@ -649,8 +692,8 @@ impl Db {
                 let attempt = Uuid::now_v7();
                 sqlx::query(
                     "INSERT INTO replacement_attempts \
-                     (id, item_id, path, instance_id, kind, created_at, requested_at, awaited) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $6, $7)",
+                     (id, item_id, path, instance_id, kind, created_at, requested_at, awaited, \
+                     awaited_job) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8)",
                 )
                 .bind(attempt)
                 .bind(item.0)
@@ -659,6 +702,7 @@ impl Db {
                 .bind(kind)
                 .bind(now)
                 .bind(awaited.as_deref())
+                .bind(job)
                 .execute(&mut *tx)
                 .await?;
                 attempt
@@ -705,15 +749,15 @@ impl Db {
         instance: Uuid,
         kind: &str,
         requested: i64,
-        download: Option<&str>,
+        download: impl Into<Awaited<'_>>,
     ) -> Result<Option<Uuid>, Error> {
-        let download = download
-            .filter(|id| !id.trim().is_empty())
-            .map(download_key);
+        let (download, job) = download.into().stored();
         let sql = "UPDATE replacement_attempts \
-                   SET awaited = CASE WHEN successor IS NULL THEN $5 ELSE awaited END \
+                   SET awaited = CASE WHEN successor IS NULL THEN $5 ELSE awaited END, \
+                   awaited_job = CASE WHEN successor IS NULL THEN $6 ELSE awaited_job END \
                    WHERE item_id = $1 AND instance_id = $2 AND kind = $3 AND requested_at = $4 \
-                   AND (awaited = $5 OR (awaited IS NULL AND deferred_request = \
+                   AND ((awaited = $5 AND awaited_job IS NOT DISTINCT FROM $6) \
+                       OR (awaited IS NULL AND deferred_request = \
                        (SELECT repair_request FROM items WHERE id = $1))) RETURNING id";
         let _serial = self.replacements.lock().await;
         let attempt = on!(self, pool => {
@@ -724,6 +768,7 @@ impl Db {
                 .bind(kind)
                 .bind(requested)
                 .bind(download.as_deref())
+                .bind(job)
                 .fetch_optional(&mut *tx)
                 .await?;
             if let Some(id) = attempt {
@@ -752,6 +797,32 @@ impl Db {
             .bind(instance)
             .bind(since)
             .fetch_optional(pool)
+            .await?))
+    }
+
+    /// The torrent job `attempt` waits for, when that is known.
+    pub async fn awaited_torrent(&self, attempt: Uuid) -> Result<Option<JobId>, Error> {
+        let sql = "SELECT awaited_job FROM replacement_attempts WHERE id = $1";
+        let job: Option<Option<Uuid>> =
+            on!(self, pool => sqlx::query_scalar(sql).bind(attempt).fetch_optional(pool).await?);
+        Ok(job.flatten().map(JobId))
+    }
+
+    /// Whether a request to replace `item` through Arr `instance` ever waited for torrent job
+    /// `job`. The same job cannot hide the file again.
+    pub async fn waited_for_torrent(
+        &self,
+        item: ItemId,
+        instance: Uuid,
+        job: JobId,
+    ) -> Result<bool, Error> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM replacement_attempts WHERE item_id = $1 \
+                   AND instance_id = $2 AND awaited_job = $3 AND requested_at IS NOT NULL)";
+        Ok(on!(self, pool => sqlx::query_scalar(sql)
+            .bind(item.0)
+            .bind(instance)
+            .bind(job.0)
+            .fetch_one(pool)
             .await?))
     }
 
@@ -814,17 +885,24 @@ impl Db {
     /// file from it replaces the attempt's file; without one, any file the Arr imports
     /// after the attempt's request started. Links a file whose import was recorded
     /// before, as [`Self::resume_replacement`] does.
-    pub async fn await_download(&self, attempt: Uuid, download: Option<&str>) -> Result<(), Error> {
-        let download = download.map(download_key);
+    pub async fn await_download(
+        &self,
+        attempt: Uuid,
+        download: impl Into<Awaited<'_>>,
+    ) -> Result<(), Error> {
+        let (download, job) = download.into().stored();
         let _serial = self.replacements.lock().await;
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             sqlx::query(
                 "UPDATE replacement_attempts \
-                 SET awaited = COALESCE($2, awaited), grab_wait = NULL WHERE id = $1",
+                 SET awaited = COALESCE($2, awaited), \
+                 awaited_job = CASE WHEN $2 IS NULL THEN awaited_job ELSE $3 END, \
+                 grab_wait = NULL WHERE id = $1",
             )
             .bind(attempt)
             .bind(download.as_deref())
+            .bind(job)
             .execute(&mut *tx)
             .await?;
             link_imports!(tx, IMPORTED_FOR, attempt);
@@ -868,11 +946,11 @@ impl Db {
         instance: Uuid,
         kind: &str,
         ids: &[i64],
-        awaited: Option<&str>,
+        awaited: impl Into<Awaited<'_>>,
         now: i64,
     ) -> Result<Option<Uuid>, Error> {
         let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
-        let awaited = awaited.map(download_key);
+        let (awaited, job) = awaited.into().stored();
         let _serial = self.replacements.lock().await;
         let attempt = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
@@ -892,10 +970,13 @@ impl Db {
             if let Some(attempt) = attempt {
                 sqlx::query(
                     "UPDATE replacement_attempts \
-                     SET awaited = COALESCE($2, awaited), grab_wait = NULL WHERE id = $1",
+                     SET awaited = COALESCE($2, awaited), \
+                     awaited_job = CASE WHEN $2 IS NULL THEN awaited_job ELSE $3 END, \
+                     grab_wait = NULL WHERE id = $1",
                 )
                 .bind(attempt)
                 .bind(awaited.as_deref())
+                .bind(job)
                 .execute(&mut *tx)
                 .await?;
                 for &id in ids {
@@ -922,7 +1003,7 @@ impl Db {
     /// `repairing`, due at `now`, and raises its [`crate::HealthStatus::repair_request`],
     /// so a health step that read the file before cannot undo the request with its older
     /// result ([`Self::finish_health`]). A `hidden` file already waits for its replacement
-    /// and is left alone. `false` if there is no such file.
+    /// and is left alone. `false` if there is no such file, or it is hosted.
     pub async fn request_repair(&self, item: ItemId, now: i64) -> Result<bool, Error> {
         let done = self.request_repair_from(item, now, None).await?;
         Ok(done != Guarded::NotFound)
@@ -946,8 +1027,8 @@ impl Db {
         expected: Option<HealthState>,
     ) -> Result<Guarded, Error> {
         let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
-        let state = "SELECT path, health_state FROM items WHERE id = $1";
-        let locked = "SELECT path, health_state FROM items WHERE id = $1 FOR UPDATE";
+        let state = "SELECT path, health_state FROM items WHERE id = $1 AND kind <> 4";
+        let locked = "SELECT path, health_state FROM items WHERE id = $1 AND kind <> 4 FOR UPDATE";
         let stored = if matches!(self.pool, Pool::Postgres(_)) {
             locked
         } else {
@@ -1078,13 +1159,15 @@ impl Db {
         ids: &[i64],
         successor: ItemId,
         imported_at: i64,
-        download: &str,
+        download: impl Into<Download<'_>>,
     ) -> Result<Vec<Replaced>, Error> {
         let ids: BTreeSet<i64> = ids.iter().copied().collect();
-        let download = download_key(download);
+        let download: Download<'_> = download.into();
+        let job = download.job.map(|job| job.0);
+        let download = download_key(download.id);
         let record = "INSERT INTO replacement_imports \
-                      (id, successor, instance_id, kind, media_id, download, imported_at) \
-                      VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                      (id, successor, instance_id, kind, media_id, download, imported_at, job_id) \
+                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
                       ON CONFLICT (successor, instance_id, kind, media_id) DO NOTHING";
         // The media an attempt covers changes only under this lock; the link must see one set.
         let _serial = self.replacements.lock().await;
@@ -1099,6 +1182,7 @@ impl Db {
                     .bind(id)
                     .bind(&download)
                     .bind(imported_at)
+                    .bind(job)
                     .execute(&mut *tx)
                     .await?;
             }

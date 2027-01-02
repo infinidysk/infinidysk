@@ -207,7 +207,7 @@ function SupportPack() {
         >
           <DialogHeader>
             <DialogTitle>{t("system.support.download")}</DialogTitle>
-            <DialogDescription>{t("system.support.description")}</DialogDescription>
+            <DialogDescription>{t("system.support.contents")}</DialogDescription>
           </DialogHeader>
           <Field id="support-note" label={t("system.support.note")} hint={t("system.support.note_hint")}>
             <Textarea id="support-note" rows={4} maxLength={10000} value={note} onChange={(e) => setNote(e.target.value)} />
@@ -222,7 +222,7 @@ function SupportPack() {
           />
           <p className="text-muted-foreground flex gap-2 text-xs">
             <Info className="mt-px size-3.5 shrink-0" />
-            {t("system.support.privacy")}
+            {t("system.support.privacy_note")}
           </p>
           <ReadFailure query={kept} modal />
           {pack.isError && <Failure error={pack.error} />}

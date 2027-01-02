@@ -39,7 +39,7 @@ test("nothing typed lists every category with its settings, in the order of the 
   const found = all();
   assert.deepEqual(index.search(found, "  "), found);
   assert.deepEqual([...new Set(found.map((entry) => entry.category))].length, index.categories.length);
-  assert.deepEqual(keys(found).slice(0, 3), ["providers", "network.provider_proxy.enabled", "webdav"]);
+  assert.deepEqual(keys(found).slice(0, 3), ["providers", "network.provider_proxy.enabled", "debrid"]);
   assert.equal(new Set(keys(found)).size, found.length, "every entry has its own key");
 });
 
@@ -48,6 +48,8 @@ test("what people look for finds the setting that does it", () => {
   includes(find("delete"), "webdav.client_delete", "remove-unlinked", "remove-unread-downloads", "remove-dead-links");
   // The fields of a sheet are found as their category.
   includes(find("pipeline depth"), "providers");
+  // The name of the Usenet page before 2.6.0.
+  assert.equal(find("providers")[0], "providers");
   includes(find("run daily dead links"), "remove-dead-links");
   includes(find("sonarr"), "arr", "download-client");
   includes(find("max connections"), "providers");
@@ -114,8 +116,10 @@ test("a result says why it was found, unless its label and place show it", () =>
   // An English word on a translated page.
   const english = index.reason(all({}, "de").find((entry) => entry.key === "webdav.password")!, "password");
   assert.deepEqual([english?.text, english?.lang], ["Password", "en"]);
-  const port = index.reason(all({}, "de").find((entry) => entry.key === "providers")!, "provider port");
-  assert.equal(port?.text, "Port");
+  assert.equal(why("performance.preset", "preset balanced", "de")?.[1], "Balanced");
+  // The line shows the sheet too, so its words count, in each language.
+  assert.deepEqual(why("providers", "provider port"), ["In each provider", "Port"]);
+  assert.equal(why("providers", "provider port", "de")?.[1], "Port");
   assert.equal(why("experiment-par2-bucket", "experiments", "de")?.[1], "Experiments");
   assert.equal(why("par2_bucket.endpoint", "experiments", "de")?.[1], "Experiments");
   // The page it belongs to, when the result leads to an experiment instead.

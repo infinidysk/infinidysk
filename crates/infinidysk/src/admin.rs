@@ -41,12 +41,14 @@ mod docs;
 mod events;
 mod health;
 mod history;
+mod holds;
 mod inspect;
 mod notifications;
 mod queue;
 mod settings;
 mod status;
 mod support;
+mod torrents;
 mod traces;
 
 pub use health::{
@@ -63,6 +65,10 @@ pub struct Admin {
     pub config: Arc<RwLock<ConfigStore>>,
     pub queue: Arc<Queue>,
     pub client: Arc<Client>,
+    pub debrid: Arc<crate::debrid::Debrid>,
+    pub qbit: Arc<crate::qbit::Qbit>,
+    pub(crate) checks: Arc<crate::debrid::checks::Checks>,
+    pub torrents: Arc<infinidysk_queue::torrents::Torrents>,
     pub vfs: Arc<Vfs>,
     pub(crate) pins: crate::pins::Pins,
     pub health: Arc<Health>,
@@ -101,6 +107,7 @@ pub struct Admin {
         (name = "arr", description = "Arr instances: discovery, connection tests and the daily reconciliation"),
         (name = "auth", description = "Signing in and out, first-time setup and the admin password"),
         (name = "backups", description = "Database backups: list, download, upload, verify and restore"),
+        (name = "debrid", description = "Debrid accounts: status, signing in, token tests and reconnecting"),
         (name = "database", description = "Which database runs, and the move from SQLite to PostgreSQL"),
         (name = "events", description = "Server-sent events that say which list changed"),
         (name = "files", description = "Files under `/content`: details, health checks, repair, analysis and removal"),
@@ -112,6 +119,7 @@ pub struct Admin {
         (name = "notifications", description = "Outbound notification tests and delivery status"),
         (name = "queue", description = "Adding, inspecting, pausing and removing NZB import jobs"),
         (name = "settings", description = "Settings, providers, provider tests and quotas"),
+        (name = "torrents", description = "Torrent jobs: adding, inspecting, pausing, retrying and removing them, and the apps that add some"),
         (name = "status", description = "Version, mount and cache state, logs, restart and support packs"),
         (name = "tracing", description = "Open reads and read traces for bug reports"),
         (name = "upgrade", description = "The one-time import from 1.x and the 1.x data it left behind"),
@@ -194,6 +202,27 @@ pub struct Admin {
         arr::post_reconcile_confirm,
         arr::delete_reconcile,
         settings::get_performance,
+        crate::debrid::api::get_debrid_accounts,
+        crate::debrid::api::post_debrid_test,
+        crate::debrid::api::post_debrid_reconnect,
+        crate::debrid::sign_in::post_debrid_sign_in,
+        crate::debrid::sign_in::post_debrid_signed_in,
+        crate::qbit::api::get_torrent_clients,
+        torrents::get_torrents,
+        torrents::post_torrents,
+        torrents::get_torrent,
+        torrents::post_pause,
+        torrents::post_resume,
+        torrents::post_torrent_retry,
+        torrents::post_delete,
+        torrents::get_torrents_paused,
+        torrents::put_torrents_paused,
+        crate::debrid::health_api::get_hosted_health,
+        crate::debrid::health_api::get_hosted_files,
+        crate::debrid::health_api::get_hosted_file,
+        crate::debrid::health_api::post_check_access,
+        holds::get_kept,
+        holds::delete_kept,
         status::get_logs,
         support::post_support_pack,
         traces::get_reads,
@@ -357,6 +386,24 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
             "/api/v1/nzb/inspect",
             post(inspect::post_nzb_inspect).layer(DefaultBodyLimit::max(sab::MAX_NZB)),
         )
+        .route(
+            "/api/v1/torrents",
+            get(torrents::get_torrents)
+                .post(torrents::post_torrents)
+                .layer(DefaultBodyLimit::max(torrents::MAX_UPLOAD)),
+        )
+        .route(
+            "/api/v1/torrents/paused",
+            get(torrents::get_torrents_paused).put(torrents::put_torrents_paused),
+        )
+        .route("/api/v1/torrents/delete", post(torrents::post_delete))
+        .route("/api/v1/torrents/{id}", get(torrents::get_torrent))
+        .route("/api/v1/torrents/{id}/pause", post(torrents::post_pause))
+        .route("/api/v1/torrents/{id}/resume", post(torrents::post_resume))
+        .route(
+            "/api/v1/torrents/{id}/retry",
+            post(torrents::post_torrent_retry),
+        )
         .route("/api/v1/history", get(history::get_history))
         .route("/api/v1/history/{id}", delete(history::delete_history_job))
         .route("/api/v1/history/{id}/nzb", get(history::get_history_nzb))
@@ -468,6 +515,48 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
             post(arr::post_reconcile_confirm),
         )
         .route("/api/v1/performance", get(settings::get_performance))
+        .route(
+            "/api/v1/debrid/accounts",
+            get(crate::debrid::api::get_debrid_accounts),
+        )
+        .route(
+            "/api/v1/debrid/accounts/{id}/reconnect",
+            post(crate::debrid::api::post_debrid_reconnect),
+        )
+        .route(
+            "/api/v1/debrid/sign-ins",
+            post(crate::debrid::sign_in::post_debrid_sign_in),
+        )
+        .route(
+            "/api/v1/debrid/sign-ins/{id}",
+            post(crate::debrid::sign_in::post_debrid_signed_in),
+        )
+        .route(
+            "/api/v1/debrid/test",
+            post(crate::debrid::api::post_debrid_test),
+        )
+        .route(
+            "/api/v1/torrents/clients",
+            get(crate::qbit::api::get_torrent_clients),
+        )
+        .route(
+            "/api/v1/health/hosted",
+            get(crate::debrid::health_api::get_hosted_health),
+        )
+        .route(
+            "/api/v1/health/hosted/files",
+            get(crate::debrid::health_api::get_hosted_files),
+        )
+        .route(
+            "/api/v1/files/{id}/hosted",
+            get(crate::debrid::health_api::get_hosted_file),
+        )
+        .route(
+            "/api/v1/files/{id}/check-access",
+            post(crate::debrid::health_api::post_check_access),
+        )
+        .route("/api/v1/health/kept", get(holds::get_kept))
+        .route("/api/v1/health/kept/{id}", delete(holds::delete_kept))
         .route("/api/v1/logs", get(status::get_logs))
         .route("/api/v1/support-pack", post(support::post_support_pack))
         .route("/api/v1/reads", get(traces::get_reads))
@@ -622,6 +711,8 @@ pub enum Fail {
     NotFound,
     Conflict(String),
     Unavailable(String),
+    /// The body is larger than the route takes.
+    TooLarge(String),
     /// A server-side failure the caller should read.
     Failed(String),
     Internal,
@@ -640,6 +731,12 @@ impl From<config::Error> for Fail {
 
 impl From<infinidysk_db::Error> for Fail {
     fn from(error: infinidysk_db::Error) -> Self {
+        if matches!(
+            error,
+            infinidysk_db::Error::Publishing | infinidysk_db::Error::TorrentListed
+        ) {
+            return Self::Conflict(error.to_string());
+        }
         tracing::warn!(reason = %error, "admin API request failed");
         Self::Internal
     }
@@ -666,6 +763,7 @@ impl IntoResponse for Fail {
             Self::NotFound => (StatusCode::NOT_FOUND, "not found".to_owned()),
             Self::Conflict(msg) => (StatusCode::CONFLICT, msg),
             Self::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
+            Self::TooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg),
             Self::Failed(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,

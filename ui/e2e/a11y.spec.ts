@@ -1,8 +1,9 @@
 import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
-import { ADMIN, compact, expect, openAccountMenu, test } from "./fixtures";
+import { TOKENS } from "./debrid";
+import { ADMIN, type Schemas, addMagnet, api, compact, expect, openAccountMenu, settled, test } from "./fixtures";
 import { msg } from "./messages";
-import { PAGES, arrived, overflow } from "./routes";
+import { MAIN, PAGES, arrived, overflow } from "./routes";
 
 // "Detectable": axe finds only a part of WCAG. DESIGN.md › Accessibility stays the rule.
 // There is no list of known findings. A new finding fails the run.
@@ -93,3 +94,72 @@ for (const scheme of SCHEMES) {
     expect(found).toEqual({});
   });
 }
+
+test.describe("an install with a debrid account", () => {
+  test.use({ debrid: true });
+  for (const scheme of SCHEMES) {
+    test(`the torrent pages have no detectable accessibility violations (${scheme})`, async ({ signedIn: page, simulator }) => {
+      test.setTimeout(120_000);
+      await useScheme(page, scheme);
+      const found: Record<string, string[]> = {};
+      const check = async (what: string) => {
+        const lines = await findings(page);
+        if (lines.length > 0) found[what] = lines;
+      };
+      const account = "00000000-0000-4000-8000-000000000001";
+      const login = { id: "00000000-0000-4000-8000-000000000002", name: "Sonarr", username: "sonarr", account, downloads: null };
+      for (const changes of [
+        { debrid: { accounts: [{ id: account, name: "Main account", service: "torbox", token: TOKENS.torbox }] } },
+        { torrents: { clients: [login] } },
+      ]) {
+        const { revision } = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+        expect((await api(page).patch("/api/v1/settings", { data: { revision, changes } })).status).toBe(200);
+      }
+      // One of each: in the library, refused, downloading and waiting.
+      const pack = (name: string) => simulator.pack({ name, files: [{ path: "one.mkv", size: 50_000_000 }] });
+      const [cached, refused, running, waiting] = [await pack("cached"), await pack("refused"), await pack("running"), await pack("held")];
+      for (const { hash } of [refused, running]) await simulator.run("torbox", { hold: { hash, supply: { download: { rate: 100_000 } } } });
+      expect(await addMagnet(page, account, cached.magnet)).toBe("added");
+      expect(await addMagnet(page, account, refused.magnet)).toBe("refused");
+      expect(await addMagnet(page, account, running.magnet, true)).toBe("added");
+      const job = async (name: string) => (await api(page).get(`/api/v1/torrents?search=${name}`)).json<Schemas["TorrentPage"]>().torrents[0]!;
+      await expect.poll(async () => (await api(page).get("/api/v1/files?kind=torrent_file")).json<Schemas["FilePage"]>().total).toBe(1);
+      const [file] = (await api(page).get("/api/v1/files?kind=torrent_file")).json<Schemas["FilePage"]>().entries;
+      await simulator.run("torbox", { file_fault: { when: "always", fault: { wrong_total: 7 } } });
+      await api(page).post(`/api/v1/files/${file!.item_id}/check-access`);
+
+      await page.goto("/queue/torrents");
+      await settled(page);
+      await expect(page.getByRole("progressbar").filter({ visible: true })).toBeVisible();
+      await expectScheme(page, scheme);
+      await check("the running and finished torrents");
+      expect((await job("running")).state).toBe("downloading");
+      await page.getByRole("button", { name: msg("torrents.pause_all") }).click();
+      await expect(page.getByText(msg("torrents.paused.title"), { exact: true })).toBeVisible();
+      expect(await addMagnet(page, account, waiting.magnet)).toBe("added");
+      await expect(page.getByRole("button", { name: "All torrents are paused." }).first()).toBeVisible();
+      await check("the paused torrents");
+      await page.getByRole("row").filter({ hasText: "held" }).getByRole("button", { name: "All torrents are paused." }).click();
+      await expect(page.getByRole("dialog", { name: "held" })).toContainText("All torrents are paused.");
+      await check("the details of a torrent");
+      await page.keyboard.press("Escape");
+      await page.getByRole("button", { name: msg("torrents.add.button") }).first().click();
+      await expect(page.getByRole("dialog", { name: msg("torrents.add.title") })).toBeVisible();
+      await check("adding torrents");
+
+      await page.goto(MAIN.health.path);
+      await settled(page);
+      await expect(page.getByRole("button", { name: msg("hosted.check.button") })).toBeVisible();
+      await check("Health");
+      await page.goto(`/explorer?item=${file!.item_id}`);
+      await expect(page.getByRole("button", { name: msg("hosted.check.button") })).toBeVisible();
+      await check("a torrent file");
+      for (const path of ["/overview", "/stats", "/settings/debrid", "/settings/download-client"]) {
+        await page.goto(path);
+        await settled(page);
+        await check(path);
+      }
+      expect(found).toEqual({});
+    });
+  }
+});

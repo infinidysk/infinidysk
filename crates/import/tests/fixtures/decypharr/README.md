@@ -65,3 +65,32 @@ at byte 640. The article ID prefixes are `130` and `131`.
 volume skips 75 header bytes and the second skips 76. The same version's
 `Storage.AddOrUpdate` wrote `13.entries.db` and `13.items.db` for the single
 completed NZB, with job and folder `13` and a 1,310-byte file.
+
+## Debrid libraries in `debrid-v25/` and `debrid-v272/`
+
+Written by the same upstream tags as above, with `Entry.AddTorrentProvider`,
+`Storage.AddOrUpdate` and `Storage.UpdateItem`. Both hold the same entries. Only `v2.7.2`
+gives files a stable id. The info hash is the entry's number, except for 9. Tokens,
+delivery links and the passkey are placeholders.
+
+`tb-main` is a TorBox account, `realdebrid` a Real-Debrid one. For a grabbed torrent
+Decypharr keeps only the file names of TorBox, and for one it finds in the account the
+full paths. For Real-Debrid it always keeps only the names.
+
+| Entry | Folder / File | Shape |
+|---|---|---|
+| 1 | `201/201.mkv` | One file at Real-Debrid |
+| 2 | `202/1.mkv`, `202/2.mkv`, `202/gone.mkv` | Grabbed at TorBox; `gone.mkv` deleted in the mount |
+| 3 | `203/3.mkv`, `203/3.srt` | Found in the TorBox account, no category |
+| 4 | `204/204.mkv` | On both accounts, served from TorBox |
+| 5 | `205/205.mkv` | AllDebrid |
+| 6 | `206/206.mkv` | No id at the service |
+| 7, 8 | `207/7.mkv`, `208/208.rar` | A range of an archive, and an archive |
+| 9 | `209/209.mkv` | Info hash of version 2 |
+| 10 | `210/210.mkv` | An account the settings no longer have |
+| 11 | `211/211.mkv` | Still downloading at the service |
+| 12 | `212/212.mkv` | Only a tracker with a passkey |
+| 13, 14 | `213/213.mkv` | Two torrents with the same names; the mount shows 14 |
+| 15 | `215/215.mkv` | Local download action |
+| 16 | `216/216.mkv`, `216.mkv/216.mkv` | Marked bad, and in a second folder from an earlier folder setting |
+| `nzo-2` | `101/sub\2.mkv` | The Usenet job of `v25/` and `v272/` |

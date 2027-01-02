@@ -236,7 +236,10 @@ async fn sab_clients_webhooks_roots_and_inventory_follow_holyarrs_compatibility_
             .await
             .unwrap();
 
-        let clients = infinidysk_arr::sab_clients(&http, &arr).await.unwrap();
+        let clients = infinidysk_arr::download_clients(&http, &arr)
+            .await
+            .unwrap()
+            .sab;
         assert_eq!(clients.len(), 2);
         assert!(clients[0].enabled);
         assert_eq!(clients[0].categories.len(), 1);

@@ -1,7 +1,7 @@
 // Browser tests of the admin UI against the real server. The tests are in `e2e/`; their rules
 // are at the top of `e2e/fixtures.ts`.
 //
-//   npm run e2e                    builds the UI and the debug server, then runs every test
+//   npm run e2e                    builds the UI, the debug server and the simulated debrid services, then runs every test
 //   npx playwright test <filter>   runs without building
 //   npx playwright test --project=pages --grep 'restore\.html'   one regression page
 //
