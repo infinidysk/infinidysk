@@ -1,9 +1,10 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { CircleAlert, ExternalLink, Info, KeyRound, Loader2, Pencil, PlugZap, Plus, RefreshCw, Trash2, TriangleAlert } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { CircleAlert, Copy, ExternalLink, Info, Loader2, LogIn, Pencil, PlugZap, Plus, RefreshCw, Trash2, TriangleAlert } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
-import { api, body, type Schemas } from "../api/client";
+import { toast } from "sonner";
+import { api, body, HttpError, type Schemas } from "../api/client";
 import {
   type AccountView,
   accountStates,
@@ -18,7 +19,7 @@ import {
 import { useOutdated } from "../connection";
 import { DEBRID_ACCOUNTS, useDebridAccounts } from "../debrid-accounts";
 import { ago, bytes, date, num, stamp } from "../format";
-import { draftRevision, type Editing, MASK, notAPassword, rebased, staleEntry, StaleSettings, usePatchSettings, useSettings, uuid } from "../settings";
+import { copyText, draftRevision, type Editing, MASK, notAPassword, rebased, staleEntry, StaleSettings, usePatchSettings, useSettings, uuid } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -246,7 +247,7 @@ function Limits({ plan }: { plan: Plan }) {
 }
 
 /** How an account is doing: its state and plan, what depends on it, and what to do when it serves nothing. */
-/** `old`: it could not be renewed. `onToken` opens the editor, where a new token goes. */
+/** `old`: it could not be renewed. `onToken` opens the editor, where a person signs in again. */
 function Summary({ account: a, old, onToken }: { account?: AccountView; old: boolean; onToken?: () => void }) {
   const { t } = useTranslation();
   if (!a) return null;
@@ -292,8 +293,8 @@ function Summary({ account: a, old, onToken }: { account?: AccountView; old: boo
       {a.state === "unauthorized" && onToken && (
         <div className="pt-1">
           <Button type="button" variant="outline" size="xs" className="max-sm:h-9" onClick={onToken}>
-            <KeyRound />
-            {t("debrid.enter_token")}
+            <LogIn />
+            {t("debrid.sign_in.again")}
           </Button>
         </div>
       )}
@@ -365,7 +366,12 @@ function AccountSheet({
 }) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState<Account | null>(account);
-  useEffect(() => setDraft(account), [account]);
+  // What a sign-in gave. It is saved as the token.
+  const [given, setGiven] = useState<string | null>(null);
+  useEffect(() => {
+    setDraft(account);
+    setGiven(null);
+  }, [account]);
   // An open select menu is outside the fieldset, so `frozen` stops it here.
   const set = (patch: Partial<Account>) => !frozen && setDraft((d) => (d ? { ...d, ...patch } : d));
   const isNew = account !== null && !existing;
@@ -410,6 +416,20 @@ function AccountSheet({
                 </Select>
               </Field>
             )}
+            {!locked && (
+              <Field label={t("debrid.sign_in.label")} layout="horizontal" hint={t("debrid.sign_in.hint", { service: serviceNames[draft.service] })}>
+                {/* Keyed, so another service starts over. */}
+                <SignIn
+                  key={draft.service}
+                  service={draft.service}
+                  done={given !== null && given === draft.token}
+                  onToken={(token) => {
+                    setGiven(token);
+                    set({ token });
+                  }}
+                />
+              </Field>
+            )}
             <Field
               id="debrid-token"
               label={t("debrid.sheet.token")}
@@ -450,7 +470,7 @@ function AccountSheet({
               onChange={(enabled) => set({ enabled })}
             />
           </fieldset>
-          {!stale && <TokenTest key={`${draft.service}|${draft.token}`} account={draft} existing={existing} />}
+          {!stale && <TokenTest key={`${draft.service}|${draft.token}`} account={draft} existing={existing} now={given !== null && given === draft.token} />}
           {status && !isNew && (
             <>
               {/* The sheet covers the notice of the page. `EditorSheet` speaks while the whole server is away. */}
@@ -464,13 +484,114 @@ function AccountSheet({
   );
 }
 
-// Remounted (keyed) when the service or the token changes, so a stale result never shows.
-function TokenTest({ account, existing }: { account: Account; existing: boolean }) {
+/**
+ * Signs in at the service with a code that a person confirms there. `onToken` gets what to save as the account's token,
+ * and `done` says that the editor still has it. Nothing goes on once this is gone.
+ */
+function SignIn({ service, done, onToken }: { service: Service; done: boolean; onToken: (token: string) => void }) {
+  const { t } = useTranslation();
+  const name = serviceNames[service];
+  const start = useMutation({ mutationFn: () => body(api.POST("/api/v1/debrid/sign-ins", { body: { service } })) });
+  const started = start.data;
+  // A server that is away for a moment ends nothing.
+  const ended = (error: Error | null) => error instanceof HttpError && error.status === 409;
+  const answer = useQuery({
+    queryKey: ["debrid", "sign-in", started?.id],
+    queryFn: () => body(api.POST("/api/v1/debrid/sign-ins/{id}", { params: { path: { id: started?.id ?? "" } } })),
+    enabled: !!started,
+    refetchInterval: ({ state }) => (state.data?.token || ended(state.error) ? false : (started?.ask_every ?? 5) * 1000),
+    // The page of the service is in front while the person confirms the code.
+    refetchIntervalInBackground: true,
+    retry: false,
+    gcTime: 0,
+  });
+  const token = answer.data?.token;
+  useEffect(() => {
+    if (token) onToken(token);
+    // Once for each token.
+  }, [token]);
+  const error = start.error ?? (ended(answer.error) ? answer.error : null);
+  const waiting = started && !token && !error ? started : null;
+
+  // The button, the code and the result take each other's place. A focus that was on the last one goes to the next.
+  const box = useRef<HTMLDivElement>(null);
+  const shown = useRef(false);
+  useEffect(() => {
+    const lost = shown.current && document.activeElement?.contains(box.current);
+    shown.current = true;
+    if (lost) (box.current?.querySelector("a") ?? box.current?.querySelector("button") ?? box.current)?.focus();
+  }, [waiting?.id, done]);
+
+  return (
+    <div ref={box} tabIndex={-1} className="space-y-2 outline-none">
+      {waiting ? (
+        <>
+          <p>{t("debrid.sign_in.code", { service: name })}</p>
+          <p className="flex items-center gap-1">
+            <span className="font-mono text-lg tracking-widest">{waiting.code}</span>
+            <IconButton
+              size="icon-xs"
+              className="max-sm:size-9"
+              label={t("debrid.sign_in.copy")}
+              onClick={() =>
+                void copyText(waiting.code)
+                  .then(() => toast.success(t("common.copied")))
+                  .catch((e: Error) => toast.error(e.message))
+              }
+            >
+              <Copy />
+            </IconButton>
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button asChild>
+              <a href={waiting.page} target="_blank" rel="noreferrer">
+                <ExternalLink />
+                {t("debrid.sign_in.open", { service: name })}
+              </a>
+            </Button>
+            <Button type="button" variant="outline" onClick={() => start.reset()}>
+              {t("common.cancel")}
+            </Button>
+          </div>
+        </>
+      ) : (
+        !done && (
+          <Button type="button" variant="outline" disabled={start.isPending} onClick={() => start.mutate()}>
+            {start.isPending ? <Loader2 className="animate-spin" /> : <LogIn />}
+            {t("debrid.sign_in.button", { service: name })}
+          </Button>
+        )
+      )}
+      {/* Always mounted, so screen readers announce what appears in it. */}
+      <div role="status">
+        {waiting && (
+          <p className="text-muted-foreground flex items-center gap-2 text-xs" title={stamp(waiting.ends_at)}>
+            <Loader2 className="size-3.5 shrink-0 animate-spin" />
+            {t("debrid.sign_in.waiting", { time: ago(waiting.ends_at) })}
+          </p>
+        )}
+        {done && <Status tone="success">{t("debrid.sign_in.done")}</Status>}
+      </div>
+      {error && !done && (
+        <p role="alert" lang="en" className="text-destructive text-xs break-words">
+          {error.message}
+        </p>
+      )}
+    </div>
+  );
+}
+
+// Remounted (keyed) when the service or the token changes, so a stale result never shows. `now`: starts by itself.
+function TokenTest({ account, existing, now }: { account: Account; existing: boolean; now: boolean }) {
   const { t } = useTranslation();
   const test = useMutation({
     mutationFn: () =>
       body(api.POST("/api/v1/debrid/test", { body: { service: account.service, token: account.token ?? "", id: existing ? account.id : null } })),
   });
+  useEffect(() => {
+    if (now) test.mutate();
+    // Only when it appears.
+  }, []);
   const result = test.data;
   const failed = test.error?.message ?? result?.error;
   return (

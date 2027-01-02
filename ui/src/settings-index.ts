@@ -138,7 +138,7 @@ const sheetMatches: Partial<Record<Slug, Holds>> = {
     hints: ["providers.sheet.connections_hint", "providers.sheet.pipeline_effect"],
   },
   debrid: {
-    names: ["debrid.sheet.service", "debrid.sheet.token", "debrid.sheet.name", "debrid.facts.title"],
+    names: ["debrid.sheet.service", "debrid.sign_in.label", "debrid.sheet.token", "debrid.sheet.name", "debrid.facts.title"],
     hints: ["debrid.sheet.enabled_hint"],
   },
   "download-client": {

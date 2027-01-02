@@ -347,8 +347,7 @@ pub async fn post_debrid_test(
         // Without a plan the service answers this question and refuses everything about
         // torrents. An account that serves goes on until it is refused: a renewal can show late.
         _ if !profile.paid => Some(format!(
-            "The token is right, but this account has no paid plan. {} gives no access to \
-             torrents without one.",
+            "This account has no paid plan. {} gives no access to torrents without one.",
             service.title()
         )),
         _ => None,

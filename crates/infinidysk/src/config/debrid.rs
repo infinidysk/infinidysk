@@ -59,7 +59,8 @@ pub struct DebridAccount {
     pub id: Uuid,
     pub name: String,
     pub service: DebridService,
-    /// The API token. A save asks the service whose it is before it takes a new one.
+    /// The API token, or what a sign-in with a code gave in its place. A save asks the service
+    /// whose it is before it takes a new one.
     #[serde(default)]
     pub token: Secret,
     #[serde(default = "enabled")]

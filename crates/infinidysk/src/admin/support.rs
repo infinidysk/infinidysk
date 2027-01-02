@@ -763,6 +763,14 @@ impl Redactor {
         .chain(settings.debrid.accounts.iter().map(|a| &a.token))
         .chain(settings.torrents.clients.iter().map(|c| &c.password))
         .map(|s| s.0.clone())
+        // A sign-in is several secrets in one.
+        .chain(
+            settings
+                .debrid
+                .accounts
+                .iter()
+                .flat_map(|a| a.token.0.split(':').map(str::to_owned)),
+        )
         .chain(
             settings
                 .notification_destinations
@@ -1060,9 +1068,13 @@ mod tests {
     #[test]
     fn debrid_tokens_and_torrent_client_logins_stay_out_of_support_packs() {
         let mut settings = Settings::default();
-        settings.debrid.accounts = serde_json::from_value(json!([{
-            "name": "main", "service": "torbox", "token": "placeholder-token",
-        }]))
+        settings.debrid.accounts = serde_json::from_value(json!([
+            { "name": "main", "service": "torbox", "token": "placeholder-token" },
+            {
+                "name": "signed in", "service": "real_debrid",
+                "token": "placeholder-app:placeholder-secret:placeholder-refresh",
+            },
+        ]))
         .unwrap();
         settings.torrents.clients = serde_json::from_value(json!([{
             "name": "tv", "username": "placeholder-user", "password": "placeholder-password",
@@ -1075,6 +1087,11 @@ mod tests {
         assert_eq!(
             r.redact("sent placeholder-token and placeholder-password"),
             "sent [REDACTED] and [REDACTED]"
+        );
+        // A part of a sign-in is a secret too.
+        assert_eq!(
+            r.redact("code=placeholder-refresh of placeholder-app"),
+            "code=[REDACTED] of [REDACTED]"
         );
     }
 

@@ -481,7 +481,6 @@
       "description": "Add a TorBox or Real-Debrid account to play torrents from it. Usenet is not needed for that.",
       "title": "No debrid accounts yet"
     },
-    "enter_token": "Enter new token",
     "facts": {
       "checked": "Last confirmed",
       "files": "Files",
@@ -489,7 +488,7 @@
       "received": "Received from the service",
       "requests": "Requests",
       "served": "Used",
-      "since": "Traffic and requests count from the last start or token change.",
+      "since": "Traffic and requests count from the last start, sign-in or new token.",
       "title": "Usage"
     },
     "files_one": "{{count, number}} file",
@@ -527,8 +526,8 @@
       "files_other": "{{count, number}} files cannot be played because their {{service}} account was removed. Add the same account again to bring them back."
     },
     "sheet": {
-      "description_add": "infinidysk checks the token with the service before saving it.",
-      "description_edit": "A new token has to belong to the same user. Add another user as a new account.",
+      "description_add": "infinidysk asks the service about the account before saving it.",
+      "description_edit": "A new sign-in or token has to belong to the same user. Add another user as a new account.",
       "description_locked": "Set by environment variables.",
       "enabled_files_one": "Off: its {{count, number}} file stops playing at once and its torrents wait. Nothing is removed.",
       "enabled_files_other": "Off: its {{count, number}} files stop playing at once and its torrents wait. Nothing is removed.",
@@ -543,10 +542,21 @@
       "title_add": "Add debrid account",
       "title_edit": "Edit {{name}}",
       "token": "API token",
-      "token_hint_add": "Full access to your account there. infinidysk never shows or logs it.",
-      "token_hint_edit": "Leave it empty to keep the saved token.",
+      "token_hint_add": "In place of signing in. It gives full access to your account there. infinidysk never shows or logs it.",
+      "token_hint_edit": "Leave it empty to keep the saved access.",
       "token_page": "Get the token from {{service}}",
-      "token_works": "The token works"
+      "token_works": "The account works"
+    },
+    "sign_in": {
+      "again": "Sign in again",
+      "button": "Sign in with {{service}}",
+      "code": "Open {{service}} and confirm this code:",
+      "copy": "Copy the code",
+      "done": "Signed in",
+      "hint": "You confirm a code at {{service}}.",
+      "label": "Sign in",
+      "open": "Open {{service}}",
+      "waiting": "Waiting until you confirm it. The code ends {{time}}."
     },
     "state": {
       "checking": "Not confirmed yet",
@@ -555,7 +565,7 @@
       "quota": "Allowance used up",
       "ready": "Connected",
       "removed": "Removed",
-      "unauthorized": "Token rejected"
+      "unauthorized": "Signed out"
     },
     "unanswered": "The last check got no answer: <server>{{error}}</server>. infinidysk tries again by itself.",
     "view": "View {{name}}"
@@ -669,7 +679,7 @@
       "down_disabled": "This file cannot be played because {{name}} is disabled. Enable the account to play it again.",
       "down_plan": "{{service}} gives this account no access. This file cannot be played until it does.",
       "down_removed": "This file cannot be played because its {{service}} account was removed. Add the same account again to play it.",
-      "down_token": "{{service}} rejected the API token. This file cannot be played until you enter a new one.",
+      "down_token": "{{service}} no longer accepts this account. This file cannot be played until you sign in again.",
       "source": "Torrent at {{service}}",
       "source_unknown": "Torrent at a debrid service"
     },
@@ -1966,9 +1976,9 @@
       "debrid_plan_other": "{{name}} gives no access. {{count, number}} files cannot be played",
       "debrid_removed_one": "{{count, number}} file cannot be played because its {{service}} account was removed",
       "debrid_removed_other": "{{count, number}} files cannot be played because their {{service}} account was removed",
-      "debrid_token": "The API token of {{name}} does not work",
-      "debrid_token_files_one": "The API token of {{name}} does not work. {{count, number}} file cannot be played",
-      "debrid_token_files_other": "The API token of {{name}} does not work. {{count, number}} files cannot be played",
+      "debrid_token": "{{name}} is signed out",
+      "debrid_token_files_one": "{{name}} is signed out. {{count, number}} file cannot be played",
+      "debrid_token_files_other": "{{name}} is signed out. {{count, number}} files cannot be played",
       "not_mounted": "Not mounted",
       "not_mounted_reason": "Not mounted: <reason>{{reason}}</reason>",
       "provider_paused": "{{name}} is paused for {{seconds}} s after errors",
@@ -3603,7 +3613,7 @@
         "concurrency": "parallel, simultaneous, concurrent, maximum downloads, workers, threads",
         "daily_window": "schedule, time of day, night",
         "database_move": "Postgres, migrate, move, SQLite",
-        "debrid": "TorBox, Real-Debrid, torrents, magnet, cached, API token, premium",
+        "debrid": "TorBox, Real-Debrid, torrents, magnet, cached, API token, OAuth, premium",
         "disk_cache": "SSD, folder",
         "download_client": "SABnzbd, qBittorrent, torrents, Sonarr, Radarr",
         "download_limit": "bandwidth, throttle, slow down",

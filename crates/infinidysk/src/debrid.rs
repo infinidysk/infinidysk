@@ -34,6 +34,7 @@ mod access;
 pub(crate) mod api;
 pub(crate) mod checks;
 pub(crate) mod health_api;
+pub(crate) mod sign_in;
 #[cfg(test)]
 mod tests;
 mod verdict;
@@ -57,7 +58,7 @@ const UNANSWERED: Duration = Duration::from_mins(30);
 const HELD: Duration = Duration::from_mins(1);
 /// The longest a look or a save waits for a service.
 const ANSWER: Duration = Duration::from_secs(20);
-const OTHER_USER: &str = "This token belongs to a different account. Add it as a new account.";
+const OTHER_USER: &str = "This is a different account at the service. Add it as a new account.";
 const IN_LIST: &str = "This debrid account is already in the list.";
 const TWICE: &str = "This debrid account is in the list twice. Remove one of the two entries.";
 const DISABLED: &str = "The account is disabled. Enable it in the settings.";
@@ -85,6 +86,8 @@ pub struct Debrid {
     wake: Notify,
     /// Accounts whose refusal an earlier run stored.
     refused_before: Vec<Uuid>,
+    /// Sign-ins that wait for a person.
+    sign_ins: sign_in::SignIns,
 }
 
 /// An account of the settings and what is known about it.
@@ -281,6 +284,7 @@ impl Debrid {
             versions: AtomicU64::new(0),
             wake: Notify::new(),
             refused_before: Vec::new(),
+            sign_ins: sign_in::SignIns::default(),
         };
         let mut entries: Vec<Entry> = Vec::new();
         for account in &settings.debrid.accounts {
@@ -875,7 +879,10 @@ fn refused(service: Service, state: AccountState) -> String {
     let service = service.title();
     match state {
         AccountState::Unauthorized => {
-            format!("{service} rejected the account's token. Give the account a new one.")
+            format!(
+                "{service} no longer accepts the token or the sign-in of this account. Sign in \
+                 again, or give it a new token."
+            )
         }
         _ => format!(
             "{service} does not allow this account access. Check at the service whether the \

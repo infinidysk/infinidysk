@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { TOKENS } from "./debrid";
 import { type Schemas, addMagnet, api, expect, savedSettings, test } from "./fixtures";
 import { msg } from "./messages";
@@ -29,6 +29,8 @@ const account = (n: number, service: Schemas["DebridService"], name: string) => 
 });
 
 const section = (page: Page) => page.locator("header").filter({ has: page.getByRole("heading", { level: 2, name: msg(DEBRID.section!), exact: true }) });
+/** The button that starts a sign-in. */
+const signIn = (sheet: Locator, service: string) => sheet.getByRole("button", { name: msg("debrid.sign_in.button", { service }) });
 const row = (page: Page, name: string) => page.getByRole("main").getByRole("listitem").filter({ hasText: name });
 
 test("an account is tested, added, renamed and removed, and its token never comes back", async ({ signedIn: page }) => {
@@ -51,7 +53,7 @@ test("an account is tested, added, renamed and removed, and its token never come
 
   await token.fill(TOKENS.torbox);
   await sheet.getByRole("button", { name: msg("common.test_connection") }).click();
-  await expect(sheet.getByRole("status")).toHaveText(msg("debrid.sheet.token_works"));
+  await expect(sheet.getByRole("status").filter({ hasText: msg("debrid.sheet.token_works") })).toBeVisible();
   await sheet.getByRole("button", { name: msg("debrid.sheet.submit_add") }).click();
   await expect(sheet).toBeHidden();
   await expect(row(page, "TorBox").getByText(msg("debrid.state.ready"))).toBeVisible();
@@ -79,6 +81,74 @@ test("an account is tested, added, renamed and removed, and its token never come
   expect((await savedSettings(page)).debrid.accounts).toEqual([]);
 });
 
+/** Starts a sign-in and confirms its code, as a person does on the service's website. */
+async function confirmed(page: Page, sheet: Locator, service: string, confirm: (code: string) => Promise<unknown>) {
+  const answer = page.waitForResponse((response) => response.url().endsWith("/debrid/sign-ins"));
+  await signIn(sheet, service).click();
+  const { code } = (await (await answer).json()) as Schemas["DebridSignIn"];
+  await expect(sheet.getByText(code, { exact: true })).toBeVisible();
+  await confirm(code);
+  // The page asks every five seconds.
+  await expect(sheet.getByText(msg("debrid.sign_in.done"))).toBeVisible({ timeout: 10_000 });
+}
+
+test("an account is added by confirming a code at the service, and signs in again later", async ({ signedIn: page, simulator }) => {
+  test.slow();
+  await page.goto(DEBRID.path);
+  for (const [name, service] of [
+    ["TorBox", "torbox"],
+    ["Real-Debrid", "real-debrid"],
+  ] as const) {
+    await section(page).getByRole("button", { name: msg("debrid.add") }).click();
+    const sheet = page.getByRole("dialog", { name: msg("debrid.sheet.title_add") });
+    await sheet.getByLabel(msg("debrid.sheet.service")).click();
+    await page.getByRole("option", { name }).click();
+
+    // Cancel takes the code back, and the focus moves along.
+    await signIn(sheet, name).click();
+    const open = sheet.getByRole("link", { name: msg("debrid.sign_in.open", { service: name }) });
+    await expect(open).toBeFocused();
+    await expect(open).toHaveAttribute("href", /^https:\/\/(real-debrid\.com|torbox\.app)\//);
+    await sheet.getByRole("button", { name: msg("common.cancel") }).first().click();
+    await expect(signIn(sheet, name)).toBeFocused();
+
+    await confirmed(page, sheet, name, (code) => simulator.run(service, { confirm_code: code }));
+    // The test starts by itself.
+    await expect(sheet.getByText(msg("debrid.sheet.token_works"))).toBeVisible();
+    await sheet.getByRole("button", { name: msg("debrid.sheet.submit_add") }).click();
+    await expect(sheet).toBeHidden();
+    await expect(row(page, name).getByText(msg("debrid.state.ready"))).toBeVisible();
+  }
+  expect((await savedSettings(page)).debrid.accounts.map((a) => a.token)).toEqual(["********", "********"]);
+
+  // The person takes the permission back at Real-Debrid.
+  await simulator.run("real-debrid", "withdraw_sign_ins");
+  const { id } = (await accounts(page)).find((a) => a.service === "real_debrid")!;
+  expect((await api(page).post(`/api/v1/debrid/accounts/${id}/reconnect`)).status).toBe(409);
+  await row(page, "Real-Debrid").getByRole("button", { name: msg("debrid.sign_in.again") }).click();
+  const sheet = page.getByRole("dialog", { name: msg("debrid.sheet.title_edit", { name: "Real-Debrid" }) });
+  await confirmed(page, sheet, "Real-Debrid", (code) => simulator.run("real-debrid", { confirm_code: code }));
+  await sheet.getByRole("button", { name: msg("common.save_changes") }).click();
+  await expect(sheet).toBeHidden();
+  await expect(row(page, "Real-Debrid").getByText(msg("debrid.state.ready"))).toBeVisible();
+});
+
+test("a code that has ended can be started again", async ({ signedIn: page, simulator }) => {
+  await page.goto(DEBRID.path);
+  await section(page).getByRole("button", { name: msg("debrid.add") }).click();
+  const sheet = page.getByRole("dialog", { name: msg("debrid.sheet.title_add") });
+  await signIn(sheet, "TorBox").click();
+  await expect(sheet.getByRole("link", { name: msg("debrid.sign_in.open", { service: "TorBox" }) })).toBeVisible();
+  await simulator.run("torbox", { advance: 601 });
+  // The server writes the reason.
+  await expect(sheet.getByRole("alert")).toContainText("This code has ended", { timeout: 10_000 });
+  await confirmed(page, sheet, "TorBox", (code) => simulator.run("torbox", { confirm_code: code }));
+  await expect(sheet.getByRole("alert")).toHaveCount(0);
+  // Another token takes the place of the sign-in.
+  await sheet.getByLabel(msg("debrid.sheet.token"), { exact: true }).fill("placeholder-wrong");
+  await expect(signIn(sheet, "TorBox")).toBeVisible();
+});
+
 test("the first steps know a debrid account, and speak of torrents when there is no Usenet", async ({ signedIn: page }) => {
   await page.goto(MAIN.overview.path);
   const steps = page.getByRole("region", { name: msg("get_started.title") });
@@ -94,7 +164,7 @@ test("the first steps know a debrid account, and speak of torrents when there is
   await expect(steps.getByRole("link", { name: msg("get_started.import.action") })).toHaveAttribute("href", "/queue/torrents");
 });
 
-test("a rejected token asks for a new one, and Reconnect brings a plan back", async ({ signedIn: page, simulator }) => {
+test("a rejected token asks to sign in again or for a new one, and Reconnect brings a plan back", async ({ signedIn: page, simulator }) => {
   await store(page, { debrid: { accounts: [account(1, "torbox", "TorBox")] } });
   await page.goto(DEBRID.path);
   await simulator.run("torbox", "revoke_token");
@@ -109,9 +179,9 @@ test("a rejected token asks for a new one, and Reconnect brings a plan back", as
   const reconnect = row(page, "TorBox").getByRole("button", { name: msg("debrid.reconnect") });
   await expect(reconnect).toHaveCount(0);
   await simulator.run("torbox", { log_in: { token: "placeholder-new-token", user_id: 1 } });
-  await row(page, "TorBox").getByRole("button", { name: msg("debrid.enter_token") }).click();
+  await row(page, "TorBox").getByRole("button", { name: msg("debrid.sign_in.again") }).click();
   const sheet = page.getByRole("dialog", { name: msg("debrid.sheet.title_edit", { name: "TorBox" }) });
-  await expect(sheet.getByLabel(msg("debrid.sheet.token"), { exact: true })).toBeFocused();
+  await expect(signIn(sheet, "TorBox")).toBeFocused();
   await sheet.getByLabel(msg("debrid.sheet.token"), { exact: true }).fill("placeholder-new-token");
   await sheet.getByRole("button", { name: msg("common.save_changes") }).click();
   await expect(sheet).toBeHidden();

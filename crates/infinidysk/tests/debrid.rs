@@ -444,6 +444,91 @@ impl Server {
     }
 }
 
+/// A person confirms a code in place of pasting a token. Real-Debrid's tokens end after a day,
+/// and the server gets new ones by itself, also after a restart.
+#[tokio::test]
+async fn an_account_is_added_by_signing_in_at_the_service() {
+    let (torbox, real_debrid) = (
+        FakeDebrid::torbox().await.unwrap(),
+        FakeDebrid::real_debrid().await.unwrap(),
+    );
+    let home = home();
+    let server = Server::start(&home, &torbox.url(), &real_debrid.url()).await;
+    let mut accounts = Vec::new();
+    for (fake, service) in [(&torbox, "torbox"), (&real_debrid, "real_debrid")] {
+        fake.fault(Call::SignIn, When::Once, ApiFault::Status(502));
+        let body = json!({ "service": service });
+        let (status, error) = server.call("POST", "debrid/sign-ins", body.clone()).await;
+        assert_eq!(status, 503, "{error}");
+
+        let response = server.send("POST", "debrid/sign-ins", body).await;
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let started: Value = response.json().await.unwrap();
+        assert!(started["page"].as_str().unwrap().starts_with("https://"));
+        assert_eq!(started["ask_every"], 5);
+        assert!(started["ends_at"].as_i64().unwrap() > infinidysk_db::now_ms() + 500_000);
+
+        let ask = format!("debrid/sign-ins/{}", started["id"].as_str().unwrap());
+        let ask = async || server.call("POST", &ask, Value::Null).await;
+        assert_eq!(ask().await, (200, json!({ "token": null })));
+        fake.confirm_code(started["code"].as_str().unwrap());
+        // The page can lose an answer, so the next one is the same.
+        let given = ask().await;
+        assert_eq!((given.0, &given), (200, &ask().await));
+        let token = given.1["token"].as_str().expect("it is confirmed");
+        accounts.push(json!({
+            "id": Uuid::now_v7(),
+            "name": service,
+            "service": service,
+            "token": token,
+        }));
+        let (status, saved) = server
+            .patch(json!({ "debrid": { "accounts": accounts } }))
+            .await;
+        assert_eq!(status, 200, "{saved}");
+        assert!(!saved.to_string().contains(token));
+        accounts = saved["settings"]["debrid"]["accounts"]
+            .as_array()
+            .unwrap()
+            .clone();
+    }
+    for (body, code, why) in [
+        (json!({ "service": "other" }), 400, "expected"),
+        (Value::Null, 409, "has ended"),
+    ] {
+        let path = if body.is_null() {
+            format!("debrid/sign-ins/{}", Uuid::new_v4())
+        } else {
+            "debrid/sign-ins".to_owned()
+        };
+        let (status, error) = server.call("POST", &path, body).await;
+        assert!(status == code && error.to_string().contains(why), "{error}");
+    }
+    let states = |accounts: &Value| -> Vec<Value> {
+        let accounts = accounts.as_array().unwrap();
+        accounts.iter().map(|a| a["state"].clone()).collect()
+    };
+    assert_eq!(states(&server.accounts().await), ["ready", "ready"]);
+    server.stop().await;
+
+    let server = Server::start(&home, &torbox.url(), &real_debrid.url()).await;
+    let id = server.accounts().await[1]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reconnect = format!("debrid/accounts/{id}/reconnect");
+    let (status, account) = server.call("POST", &reconnect, Value::Null).await;
+    assert_eq!((status, &account["state"]), (200, &json!("ready")));
+    // The person takes the permission back.
+    real_debrid.withdraw_sign_ins();
+    let (status, error) = server.call("POST", &reconnect, Value::Null).await;
+    assert_eq!(status, 409, "{error}");
+    assert!(error.to_string().contains("Sign in again"), "{error}");
+    assert_eq!(states(&server.accounts().await), ["ready", "unauthorized"]);
+    server.stop().await;
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[tokio::test]
 async fn an_account_is_added_tested_reconnected_and_removed_over_the_api() {
     let (torbox, real_debrid) = (
@@ -483,10 +568,7 @@ async fn an_account_is_added_tested_reconnected_and_removed_over_the_api() {
     torbox.set_subscribed(false);
     let (_, unpaid) = test(json!({"service": "torbox", "token": torbox.token()})).await;
     let why = unpaid["error"].as_str().unwrap();
-    assert!(
-        why.starts_with("The token is right, but this account has no paid plan."),
-        "{why}"
-    );
+    assert!(why.starts_with("This account has no paid plan."), "{why}");
     assert_eq!(unpaid["plan"]["paid"], false);
     torbox.set_subscribed(true);
 
@@ -1729,7 +1811,7 @@ async fn a_torrent_whose_account_serves_nothing_says_why_it_waits() {
     let reconnect = format!("debrid/accounts/{id}/reconnect");
     let (status, _) = server.call("POST", &reconnect, Value::Null).await;
     assert_eq!(status, 409);
-    waits("rejected").await;
+    waits("no longer accepts").await;
     server.patch(json!({"debrid": {"accounts": []}})).await;
     waits("no longer in the settings").await;
     server.stop().await;

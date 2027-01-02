@@ -107,7 +107,7 @@ pub struct Admin {
         (name = "arr", description = "Arr instances: discovery, connection tests and the daily reconciliation"),
         (name = "auth", description = "Signing in and out, first-time setup and the admin password"),
         (name = "backups", description = "Database backups: list, download, upload, verify and restore"),
-        (name = "debrid", description = "Debrid accounts: status, token tests and reconnecting"),
+        (name = "debrid", description = "Debrid accounts: status, signing in, token tests and reconnecting"),
         (name = "database", description = "Which database runs, and the move from SQLite to PostgreSQL"),
         (name = "events", description = "Server-sent events that say which list changed"),
         (name = "files", description = "Files under `/content`: details, health checks, repair, analysis and removal"),
@@ -205,6 +205,8 @@ pub struct Admin {
         crate::debrid::api::get_debrid_accounts,
         crate::debrid::api::post_debrid_test,
         crate::debrid::api::post_debrid_reconnect,
+        crate::debrid::sign_in::post_debrid_sign_in,
+        crate::debrid::sign_in::post_debrid_signed_in,
         crate::qbit::api::get_torrent_clients,
         torrents::get_torrents,
         torrents::post_torrents,
@@ -520,6 +522,14 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route(
             "/api/v1/debrid/accounts/{id}/reconnect",
             post(crate::debrid::api::post_debrid_reconnect),
+        )
+        .route(
+            "/api/v1/debrid/sign-ins",
+            post(crate::debrid::sign_in::post_debrid_sign_in),
+        )
+        .route(
+            "/api/v1/debrid/sign-ins/{id}",
+            post(crate::debrid::sign_in::post_debrid_signed_in),
         )
         .route(
             "/api/v1/debrid/test",

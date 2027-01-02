@@ -499,6 +499,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/debrid/sign-ins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Starts a sign-in at a debrid service, which the person confirms there with a code. */
+        post: operations["post_debrid_sign_in"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/debrid/sign-ins/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Asks the service once whether the person confirmed the code. Gives the same answer again
+         *     until the code ends.
+         */
+        post: operations["post_debrid_signed_in"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/debrid/test": {
         parameters: {
             query?: never;
@@ -3305,7 +3342,10 @@ export interface components {
             id?: string;
             name: string;
             service: components["schemas"]["DebridService"];
-            /** @description The API token. A save asks the service whose it is before it takes a new one. */
+            /**
+             * @description The API token, or what a sign-in with a code gave in its place. A save asks the service
+             *     whose it is before it takes a new one.
+             */
             token?: components["schemas"]["Secret"];
         };
         DebridAccountView: {
@@ -3389,6 +3429,31 @@ export interface components {
         };
         /** @enum {string} */
         DebridService: "torbox" | "real_debrid";
+        DebridSignIn: {
+            /**
+             * Format: int64
+             * @description Seconds to wait before each question whether it was confirmed.
+             */
+            ask_every: number;
+            /** @description What the person confirms at the service. */
+            code: string;
+            /**
+             * Format: int64
+             * @description When the code ends.
+             */
+            ends_at: number;
+            /** Format: uuid */
+            id: string;
+            /** @description The service's page for that, with the code filled in. */
+            page: string;
+        };
+        DebridSignInRequest: {
+            service: components["schemas"]["DebridService"];
+        };
+        DebridSignInResult: {
+            /** @description What to save as the `token` of the account. Absent until the person confirmed the code. */
+            token?: string | null;
+        };
         /** @enum {string} */
         DebridState: "ready" | "checking" | "unauthorized" | "plan" | "quota" | "disabled" | "removed";
         DebridTest: {
@@ -5830,7 +5895,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2cbe5-77d6-73c2-b310-d88ad292b123
+             * @default 01a2d4ab-4ee8-7185-9419-a154f90f08e9
              */
             id: string;
             /**
@@ -8826,6 +8891,76 @@ export interface operations {
             };
             /** @description The service did not answer */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_debrid_sign_in: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DebridSignInRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DebridSignIn"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The service gave no code */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_debrid_signed_in: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DebridSignInResult"];
+                };
+            };
+            /** @description The code has ended */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

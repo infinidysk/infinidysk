@@ -279,14 +279,23 @@ impl Api<'_> {
         if !self.always {
             self.line.standing.check()?;
         }
-        let count = || self.line.requests.fetch_add(1, Ordering::Relaxed);
-        let Some(session) = &self.line.session else {
-            count();
-            return exchange(path, request).await;
-        };
+        if let Some(session) = &self.line.session {
+            return Box::pin(self.send_signed_in(session, path, request)).await;
+        }
+        self.count();
+        exchange(path, request).await
+    }
+
+    /// Sends `request` with the access token of the moment.
+    async fn send_signed_in(
+        &self,
+        session: &Arc<Session>,
+        path: &'static str,
+        request: RequestBuilder,
+    ) -> Result<Answer, Error> {
         let again = request.try_clone();
         let key = session.key().await?;
-        count();
+        self.count();
         let answer = exchange(path, request.bearer_auth(&key)).await?;
         let rejected = answer.status == StatusCode::UNAUTHORIZED;
         let (true, Some(again)) = (session.answered(&key, rejected), again) else {
@@ -294,10 +303,14 @@ impl Api<'_> {
         };
         // The token ended before its time. With a new one the same request can still work.
         let key = session.key().await?;
-        count();
+        self.count();
         let answer = exchange(path, again.bearer_auth(&key)).await?;
         session.answered(&key, answer.status == StatusCode::UNAUTHORIZED);
         Ok(answer)
+    }
+
+    fn count(&self) {
+        self.line.requests.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Holds the path of `answer` back for every caller, because it gets too many calls.
@@ -330,6 +343,8 @@ pub(crate) async fn exchange(path: &'static str, request: RequestBuilder) -> Res
             path,
         })
     };
+    // Large, and part of every future that asks a service for something.
+    let exchange = Box::pin(exchange);
     timeout(CALL, exchange).await.map_err(|_| Error::Timeout)?
 }
 
