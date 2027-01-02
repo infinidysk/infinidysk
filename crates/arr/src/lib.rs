@@ -156,9 +156,7 @@ impl Error {
                     || e.status().is_some_and(|s| s.is_server_error())
                     || dropped(e)
             }
-            Self::Rejected { status, .. } => {
-                status.is_server_error() || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            }
+            Self::Rejected { status, .. } => status.is_server_error(),
             Self::Failed(_) => true,
             Self::Unexpected(_)
             | Self::Emulated(_)

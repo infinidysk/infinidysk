@@ -75,7 +75,7 @@ enum Shape {
 async fn shape(http: &reqwest::Client, arr: &Arr) -> Result<Option<Shape>, Error> {
     // Scryer names one file per movie, and its history drops the path of a deleted one. A
     // repair could take another version for the replacement and delete ours.
-    if crate::is_scryer_side(&arr.url) {
+    if matches!(arr.profile, Profile::Sonarr | Profile::Radarr) && crate::is_scryer_side(&arr.url) {
         return Err(Error::Emulated(Profile::Scryer.app_name()));
     }
     Ok(match arr.profile {

@@ -191,8 +191,13 @@ async fn refuses_what_it_cannot_read_in_full() {
             }
             "/page/graphql" => Html("<!doctype html>").into_response(),
             "/key/graphql" => StatusCode::UNAUTHORIZED.into_response(),
-            "/missing/graphql" => StatusCode::NOT_FOUND.into_response(),
-            "/limited/graphql" => StatusCode::TOO_MANY_REQUESTS.into_response(),
+            "/missing/graphql" | "/compat/sonarr/api/v3/system/status" => {
+                StatusCode::NOT_FOUND.into_response()
+            }
+            "/busy/graphql" => about("0.24.2", films.clone(), films),
+            "/limited/graphql" | "/busy/compat/radarr/library/films/api/v3/downloadclient" => {
+                StatusCode::TOO_MANY_REQUESTS.into_response()
+            }
             path => panic!("unexpected call {method} {path}"),
         };
         response
@@ -228,10 +233,12 @@ async fn refuses_what_it_cannot_read_in_full() {
             ..
         })
     ));
-    let error = infinidysk_arr::version(&http, &scryer("limited"))
-        .await
-        .unwrap_err();
-    assert!(error.is_transient(), "{error:?}");
+    for case in ["limited", "busy"] {
+        let error = infinidysk_arr::sab_clients(&http, &scryer(case))
+            .await
+            .unwrap_err();
+        assert!(error.is_transient(), "{case}: {error:?}");
+    }
     let error = infinidysk_arr::version(&http, &scryer("refused"))
         .await
         .unwrap_err();
@@ -285,4 +292,10 @@ async fn refuses_what_it_cannot_read_in_full() {
             ));
         }
     }
+    // Any other Arr may sit behind such an address.
+    let whisparr = instance(Profile::Whisparr, format!("{url}/compat/sonarr"));
+    assert!(matches!(
+        infinidysk_arr::owner(&http, &whisparr, "job", &[], None).await,
+        Err(Error::Rejected { .. })
+    ));
 }

@@ -58,6 +58,21 @@ struct Library {
     facet: String,
 }
 
+/// Scryer limits the calls of each address, so a refusal for that ends by itself.
+async fn listing<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> Result<T, Error> {
+    inventory::listing(request)
+        .await
+        .map_err(|error| match error {
+            Error::Rejected {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                ..
+            } => Error::Failed("too many requests".to_owned()),
+            error => error,
+        })
+}
+
 /// Its version and libraries. A library the key may view but not manage is an error: we could
 /// not tell which downloads are its own.
 async fn about(http: &reqwest::Client, arr: &Arr) -> Result<About, Error> {
@@ -69,7 +84,7 @@ async fn about(http: &reqwest::Client, arr: &Arr) -> Result<About, Error> {
         .post(format!("{}/graphql", arr.url.trim_end_matches('/')))
         .bearer_auth(&arr.api_key)
         .json(&json!({ "query": ABOUT }));
-    let about = match inventory::listing::<Reply>(request).await {
+    let about = match listing::<Reply>(request).await {
         Ok(Reply {
             data: Some(about), ..
         }) => about,
@@ -157,7 +172,7 @@ async fn routed(http: &reqwest::Client, library: &Arr) -> Result<Vec<SabClient>,
         arr: library,
         api: Api::Classic,
     };
-    let clients: Vec<Value> = inventory::listing(s.call(Method::GET, "downloadclient")).await?;
+    let clients: Vec<Value> = listing(s.call(Method::GET, "downloadclient")).await?;
     Ok(clients
         .iter()
         .filter_map(|client| sab_client(client, library.profile))
