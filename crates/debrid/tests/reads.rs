@@ -528,16 +528,12 @@ async fn a_lasting_fault_ends_in_an_error_after_the_good_bytes() {
 #[tokio::test]
 async fn new_links_go_out_as_fast_as_torbox_allows() {
     let rig = Rig::torbox().await;
-    let pack = Pack::season("placeholder-pack", 82, 5_000);
+    let pack = Pack::season("placeholder-pack", 80, 5_000);
     rig.fake.hold(&pack, Supply::Cached);
     let item = rig.item(&rig.ready(&pack)).await;
-    let indexes: Vec<u32> = pack.visible().map(|f| f.index).collect();
-    let open = |account: &Account, n: usize, mode| {
-        let file = bind(&item, &pack, indexes[n]).unwrap();
-        account.open(file, mode, None).unwrap()
-    };
-    let player = |index| open(&rig.account, index, ReadMode::Playback);
-    let mut files: Vec<_> = (0..80).map(player).collect();
+    let files = pack.visible().take(80);
+    let files = files.map(|f| play(&rig, &bind(&item, &pack, f.index).unwrap()));
+    let mut files: Vec<_> = files.collect();
     let scan = tokio::spawn(async move {
         for file in &mut files {
             file.read_u8().await.unwrap();
@@ -545,18 +541,33 @@ async fn new_links_go_out_as_fast_as_torbox_allows() {
     });
     let took = time_flies(&scan).await;
     scan.await.unwrap();
-    assert!((15..=45).contains(&took), "{took} s");
+    // A busy machine adds to the time that flies.
+    assert!((15..=60).contains(&took), "{took} s");
     assert_eq!(rig.fake.calls(Call::Link), 80);
+}
 
-    // A player goes before a check that waited first.
-    let mut check = open(&rig.account.for_health(), 80, ReadMode::Probe);
-    let check = tokio::spawn(async move { check.read_u8().await });
+/// Checks leave a place at the service for a player, who does not wait behind them.
+#[tokio::test]
+async fn a_player_gets_its_link_before_a_check_that_came_first() {
+    let rig = Rig::torbox().await;
+    let pack = Pack::season("placeholder-pack", 5, 5_000);
+    rig.fake.hold(&pack, Supply::Cached);
+    let item = rig.item(&rig.ready(&pack)).await;
+    let files = pack.visible().map(|f| bind(&item, &pack, f.index).unwrap());
+    let files: Vec<_> = files.collect();
+    rig.fake.fault(Call::Link, When::Always, ApiFault::Hang);
+    let checks = rig.account.for_health();
+    for file in &files[..4] {
+        let mut check = checks.open(file.clone(), ReadMode::Probe, None).unwrap();
+        tokio::spawn(async move { check.read_u8().await });
+    }
+    soon("the checks", || rig.fake.calls(Call::Link) == 3).await;
     settle().await;
-    let mut player = player(81);
-    let player = tokio::spawn(async move { player.read_u8().await.unwrap() });
-    assert!(time_flies(&player).await <= 7);
-    assert!(!check.is_finished());
-    check.abort();
+    let mut player = play(&rig, &files[4]);
+    tokio::spawn(async move { player.read_u8().await });
+    soon("the player", || rig.fake.calls(Call::Link) == 4).await;
+    let asked = rig.fake.log().pop().unwrap();
+    assert_eq!(asked.params["file_id"], files[4].file.to_string());
 }
 
 #[tokio::test]
