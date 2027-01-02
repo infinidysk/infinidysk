@@ -27,6 +27,9 @@ infinidysk is a Usenet-backed virtual filesystem. Sonarr, Radarr and other Arr a
 
 With a TorBox or Real-Debrid account it also plays torrents, with or without Usenet. Sonarr and Radarr send them as if to qBittorrent, and the files stream from your debrid account.
 
+> [!NOTE]
+> Torrents and Scryer come with 2.6.0, the next release. 2.5.0 does not have them yet.
+
 This is infinidysk **2.x**, rewritten in Rust. On 1.x? See [Looking for 1.x?](#looking-for-1x)
 
 > [!WARNING]
