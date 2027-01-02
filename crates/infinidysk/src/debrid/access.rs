@@ -2,9 +2,10 @@
 //!
 //! It first asks the service about the file. A file that may be lost is read only after a
 //! clear yes: an old link can outlive its file. The reads are those bytes that failed before, or the head, the middle and the end when none
-//! did. At most [`MAX_READS`] requests of at most [`MAX_READ`] bytes each go to the file
-//! host, within [`TIME`]. What was read is recorded piece by piece, so a check that ends
-//! early has still made progress and the next one goes on from there.
+//! did. At most [`MAX_READS`] pieces of at most [`MAX_READ`] bytes each come from the file
+//! host, within [`TIME`]; one that fails is asked for again while there is time. What was read
+//! is recorded piece by piece, so a check that ends early has still made progress and the next
+//! one goes on from there.
 
 use std::io::SeekFrom;
 use std::ops::Range;
@@ -25,7 +26,7 @@ use super::checks::{Checks, Found, ask};
 use super::sentence;
 use super::verdict::{Context, HostedFileHealth, bytes};
 
-/// Requests to the file host in one check. A player that seeks a little makes as many.
+/// Pieces read in one check. A player that seeks a little asks for as many.
 pub(super) const MAX_READS: usize = 8;
 /// Bytes in each, which is what one probe request asks for at most.
 pub(super) const MAX_READ: u64 = 1_000_000;

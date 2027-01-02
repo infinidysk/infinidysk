@@ -89,6 +89,7 @@ import {
 } from "../ui";
 import { DurationSelect } from "../duration-select";
 import { ArrInstances } from "./arr";
+import { usesTorrents } from "../debrid";
 import { useDebridOnly } from "../debrid-accounts";
 import { DebridAccounts } from "./debrid";
 import { bucketGate, bucketVisibility } from "../par2-bucket";
@@ -1502,7 +1503,12 @@ export function Settings() {
                   <Toggle
                     id="health-repair"
                     label={label(t("settings.health.auto_repair"), "health.auto_repair")}
-                    hint={t("settings.health.auto_repair_hint")}
+                    hint={
+                      <>
+                        {t("settings.health.auto_repair_hint")}
+                        {usesTorrents(view.settings) && ` ${t("settings.health.auto_repair_torrents")}`}
+                      </>
+                    }
                     disabled={locked("health.auto_repair")}
                     checked={draft.health.auto_repair}
                     onChange={(auto_repair) => patch("health", { auto_repair })}

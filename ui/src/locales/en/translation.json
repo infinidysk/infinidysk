@@ -3254,6 +3254,7 @@
       "advanced": "Health sample size and PAR2 repair",
       "auto_repair": "Replace broken files automatically",
       "auto_repair_hint": "Asks the Arr that imported a broken file to find another release. When off, broken files wait in Needs action.",
+      "auto_repair_torrents": "Lost torrent files are not replaced automatically. Health shows them with the next step.",
       "checks": "Checks",
       "media": "Analyze media automatically",
       "media_about": "About analyze media automatically",

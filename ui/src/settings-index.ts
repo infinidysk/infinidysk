@@ -542,7 +542,7 @@ export const rows: Record<RowKey, Row | Slug | RowKey | null> = {
     id: "health-repair",
     label: "settings.health.auto_repair",
     panel: "settings.health.repair",
-    match: ["settings.health.auto_repair_hint"],
+    match: ["settings.health.auto_repair_hint", "settings.health.auto_repair_torrents"],
   },
   "health.unowned_action": {
     category: "health",

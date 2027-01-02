@@ -2532,7 +2532,7 @@ export interface components {
              * @description Bytes from it, which count as traffic of the account.
              */
             max_bytes: number;
-            /** @description Requests to the service's file host. */
+            /** @description Pieces of the file. One that fails is asked for again while there is time. */
             max_reads: number;
         };
         /** @description What one check of access did and found. */

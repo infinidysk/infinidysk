@@ -30,7 +30,7 @@ const GRACE: i64 = LIST_EVERY;
 /// What one Check access may cost at most.
 #[derive(Clone, Copy, Debug, Serialize, ToSchema)]
 pub struct AccessLimits {
-    /// Requests to the service's file host.
+    /// Pieces of the file. One that fails is asked for again while there is time.
     max_reads: usize,
     /// Bytes from it, which count as traffic of the account.
     max_bytes: u64,
