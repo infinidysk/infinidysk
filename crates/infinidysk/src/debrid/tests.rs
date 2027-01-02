@@ -329,7 +329,8 @@ async fn a_revoked_token_suspends_until_the_same_user_answers() {
     running.until(MAIN, Some(Suspension::Unauthorized)).await;
     running
         .viewed(MAIN, |v| {
-            v.state == DebridState::Unauthorized && v.reason.is_some()
+            // `since` comes from the stored copy, which follows a moment later.
+            v.state == DebridState::Unauthorized && v.reason.is_some() && v.since.is_some()
         })
         .await;
     let row = rig.row(MAIN).await;
@@ -470,6 +471,7 @@ async fn an_ended_plan_suspends_until_it_is_renewed() {
     running
         .viewed(MAIN, |v| {
             v.state == DebridState::Plan
+                && v.since.is_some()
                 && v.reason
                     .as_deref()
                     .is_some_and(|r| r.ends_with("Then reconnect."))
