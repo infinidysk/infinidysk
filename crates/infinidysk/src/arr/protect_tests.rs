@@ -602,7 +602,8 @@ async fn a_file_for_several_episodes_waits_for_all_of_them() {
     }
 }
 
-/// A replacement with an open fault or an absence proves nothing until that is resolved.
+/// A replacement with an open fault or an absence proves nothing until that is resolved. Then
+/// the old file goes, unless somebody put its library link back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hosted_replacement_that_fails_does_not_end_the_hold() {
     for rig in Rig::all(Profile::Sonarr).await {
@@ -640,9 +641,12 @@ async fn a_hosted_replacement_that_fails_does_not_end_the_hold() {
         rig.settle(arr).await;
         assert_eq!(rig.holds().await.len(), 1);
         arr.lib().down = false;
+        let library = rig.map_library().await;
+        Rig::link(&library, "1.mkv", &old, 1);
+        Rig::link(&library, "2.mkv", &new, 1);
         rig.settle(arr).await;
         assert_eq!(rig.holds().await, []);
-        assert!(!rig.exists(&old, 1).await);
+        assert!(rig.exists(&old, 1).await, "its link leads to it");
         rig.close().await;
     }
 }

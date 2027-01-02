@@ -272,8 +272,8 @@ impl Db {
     /// Ends `hold` because Arr `hold.instance` holds other files for all it served: `covers`
     /// are those that are ours, by item and Arr file id. Takes the Arr's old reference with
     /// it, if one is left. `false`, changing nothing, when the hold changed since it was
-    /// read, a cover is no longer the Arr's, or a hosted one has an open fault or absence or
-    /// was not read back yet by its job.
+    /// read, a cover is no longer the Arr's, or a hosted one has an open fault or absence, is
+    /// refused by its service now, or was not read back yet by its job.
     pub async fn release_covered(
         &self,
         hold: &ReplacementHold,
@@ -284,7 +284,8 @@ impl Db {
              WHERE o.instance_id = $1 AND o.item_id = $2 AND o.file_id = $3 \
              AND NOT EXISTS (SELECT 1 FROM torrent_files f JOIN torrent_jobs t ON t.id = f.job_id \
                  WHERE f.item_id = o.item_id \
-                 AND (f.fault IS NOT NULL OR f.presence IN (2, 3, 4) OR t.state <> $4))";
+                 AND (f.fault IS NOT NULL OR f.presence IN (2, 3, 4) \
+                     OR f.unavailable_at IS NOT NULL OR t.state <> $4))";
         const FORGET: &str = "DELETE FROM arr_owners WHERE instance_id = $1 AND item_id = $2 \
              AND file_id IS NOT DISTINCT FROM $3 AND path = $4";
         let mut items: BTreeSet<Uuid> = covers.iter().map(|(item, _)| item.0).collect();

@@ -386,8 +386,8 @@ impl Discovery {
         {
             (old, gone) = (old + gone, 0);
         }
-        // Where nothing took its place, somebody can have put the library link back.
-        let in_use = covers.is_empty() && links.at(&hold.path).await? == Pointer::Leads(hold.item);
+        // Somebody can have put the library link back.
+        let in_use = old == 0 && links.at(&hold.path).await? == Pointer::Leads(hold.item);
         let _writing = db.write_permit().await;
         if old > 0 {
             // The Arr has the file after all, as when a repair was stopped before its delete.

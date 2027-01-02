@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use super::*;
 use infinidysk_db::replacements::{Awaited, Download};
-use infinidysk_db::torrents::{FailedRead, FaultKind, HandoffState};
+use infinidysk_db::torrents::{
+    AccessCheck, CheckResult, FailedRead, FaultKind, HandoffState, Presence,
+};
 use infinidysk_db::{
     ArrOwner, HELD_AS_MISSING, HELD_BY_REPAIR, HELD_FOR_UPGRADE, HealthState, HealthStatus,
     HoldEnd, OwnedFile, Recheck, Superseded, UnownedDelete,
@@ -367,6 +369,23 @@ async fn a_hold_ends_with_covers_that_still_hold() {
                 .await
                 .expect("clear")
         );
+        let check = async |at, result| {
+            let check = AccessCheck {
+                generation: job.generation,
+                started_at: at,
+                ended_at: at,
+                result,
+            };
+            let access = db.record_torrent_check(file, &check).await.expect("check");
+            assert_eq!(access.expect("applied").presence, Presence::Present);
+        };
+        let refused = CheckResult::Unavailable {
+            reason: "link refused",
+            retry_at: None,
+        };
+        check(4000, refused).await;
+        assert!(!release(&[(file, 2)]).await, "its service refuses it now");
+        check(5000, CheckResult::Present).await;
         assert_eq!(
             db.owners(arr).await.expect("owners").len(),
             2,
