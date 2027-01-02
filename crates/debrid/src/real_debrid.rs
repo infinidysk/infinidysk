@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use infinidysk_core::InfoHash;
 use infinidysk_core::torrent::Source;
+use jiff::Timestamp;
 use reqwest::header::HeaderName;
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::Deserialize;
@@ -59,8 +60,8 @@ pub(crate) fn streams(name: &str) -> bool {
 
 const DENIED: &str =
     "Real-Debrid denies this account access. It may be locked or without a premium plan.";
-const BLOCKED: &str = "Real-Debrid refused this torrent. It blocks some torrents for good, and it \
-                       pauses an account for some minutes after many adds.";
+const BLOCKED: &str = "Real-Debrid calls this torrent an infringing file and refused it. It gives \
+                       the same answer for some minutes after many adds.";
 
 const FIREWALL: &str = "Real-Debrid's firewall refused the request";
 
@@ -150,7 +151,8 @@ struct User {
     id: u64,
     #[serde(rename = "type")]
     plan: String,
-    expiration: Option<String>,
+    /// Seconds left of the plan. The date beside it is local time that calls itself UTC.
+    premium: Option<i64>,
 }
 
 pub(crate) async fn profile(api: Api<'_>) -> Result<Profile, Error> {
@@ -165,7 +167,10 @@ pub(crate) async fn profile(api: Api<'_>) -> Result<Profile, Error> {
             _ => "Unknown",
         }
         .to_owned(),
-        expires_at: unix(user.expiration.as_deref()),
+        expires_at: user
+            .premium
+            .filter(|left| *left > 0)
+            .map(|left| Timestamp::now().as_second().saturating_add(left)),
         cooldown_until: None,
         max_torrent_bytes: None,
     })
@@ -293,9 +298,12 @@ fn items(answer: &Answer) -> Result<Vec<Item>, Error> {
 /// Items `offset..` of the list, at most `limit`, and the length of the whole list. The
 /// list never names files.
 pub(crate) async fn list(api: Api<'_>, offset: u64, limit: u64) -> Result<Entries, Error> {
-    let request = api
-        .request(Method::GET, "torrents")?
-        .query(&[("offset", offset), ("limit", limit)]);
+    let mut query = vec![("limit", limit)];
+    // With `offset=0` the answer is empty, whatever the account holds.
+    if offset > 0 {
+        query.push(("offset", offset));
+    }
+    let request = api.request(Method::GET, "torrents")?.query(&query);
     let answer = call(api, "torrents", request).await?;
     let total = header(&answer.headers, &TOTAL).and_then(|t| t.parse().ok());
     let listed = items(&answer)?.into_iter().map(|item| Listed {
@@ -585,7 +593,7 @@ async fn unrestrict(api: Api<'_>, link: &str, file: &RemoteFile) -> Result<Optio
         match answer.json::<Problem>().and_then(|p| p.error_code) {
             Some(35) => {
                 return Err(refused(
-                    "Real-Debrid does not hand out this file because of its name.",
+                    "Real-Debrid calls this an infringing file and does not hand it out.",
                 ));
             }
             Some(24) => return Err(refused("Real-Debrid no longer has this file.")),

@@ -207,7 +207,8 @@ fn user(api: &Api, account: &Account, now: Duration) -> Reply {
         "avatar": "https://example.com/avatar.png",
         "type": if account.user.subscribed { "premium" } else { "free" },
         "premium": left.as_secs(),
-        "expiration": api.clock.json_date(now + left),
+        // Measured: local time, an hour or two ahead of the UTC that it claims to be.
+        "expiration": api.clock.json_date(now + left + Duration::from_hours(1)),
     });
     Reply::json(200, body)
 }
@@ -318,8 +319,11 @@ fn list(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<Re
     let offset = match number("page")? {
         Some(0) => return Err(error(2)),
         Some(page) => (page - 1).saturating_mul(limit),
-        // Measured: an offset past the end gives an empty page.
-        None => number("offset")?.unwrap_or(0),
+        // Measured: an offset past the end gives an empty page, and so does 0 when it is sent.
+        None => match number("offset")? {
+            Some(0) => return Ok(Reply::new(204, None)),
+            offset => offset.unwrap_or(0),
+        },
     };
     let page: Vec<Value> = items
         .iter()
@@ -328,13 +332,11 @@ fn list(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<Re
         .map(|item| summary(api, account, item, now))
         .collect();
     account.page_served(now);
-    // Measured: an empty page has no body.
-    let reply = if page.is_empty() {
-        Reply::new(204, None)
-    } else {
-        Reply::json(200, page.into())
-    };
-    Ok(reply.with("x-total-count", &total))
+    // Measured: an empty page has no body and names no total.
+    if page.is_empty() {
+        return Ok(Reply::new(204, None));
+    }
+    Ok(Reply::json(200, page.into()).with("x-total-count", &total))
 }
 
 /// An item as the list shows it.
