@@ -46,7 +46,8 @@ const actions: Record<Step, MessageKey> = {
   import: "get_started.import.action",
 };
 
-/** The same two for someone whose files all come from a debrid account. */
+/** The same for someone whose files all come from a debrid account. */
+const torrentLinks: Record<Step, string> = { ...links, provider: "/settings/debrid", import: "/queue/torrents" };
 const torrentReasons: Record<Step, MessageKey> = {
   provider: "get_started.provider.why",
   client: "get_started.client.why_torrents",
@@ -143,7 +144,7 @@ export function GetStarted({ empty }: { empty: boolean }) {
             {!done[id] && (
               // Only the next step has the filled button: one primary action at a time.
               <Button size="sm" variant={id === next ? "default" : "outline"} asChild>
-                <Link to={debridOnly && id === "import" ? "/queue/torrents" : links[id]}>{debridOnly ? t(torrentActions[id]) : t(actions[id])}</Link>
+                <Link to={(debridOnly ? torrentLinks : links)[id]}>{debridOnly ? t(torrentActions[id]) : t(actions[id])}</Link>
               </Button>
             )}
           </li>
