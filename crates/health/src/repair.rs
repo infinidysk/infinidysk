@@ -171,9 +171,10 @@ impl Health {
                             Repair::Deleted,
                             &format!("{reason}; deleted"),
                         );
+                        let enabled: Vec<_> = self.arr.borrow().iter().map(|a| a.id).collect();
                         if self
                             .db
-                            .delete_after_check(&check, status.repair_request, || {
+                            .delete_after_check(&check, status.repair_request, &enabled, || {
                                 self.playback_retry(item, status)
                             })
                             .await?
@@ -1213,8 +1214,16 @@ impl Health {
             Some(_) => Vec::new(),
             None => self.db.owner_jobs(item.id).await?,
         };
+        // A link-only Arr gets a hold instead where another entry, even a removed one, still
+        // has the download; its link proves as much. Holds are read first: a scan that turns
+        // one into an owner meanwhile then shows in the owners.
+        let holds = self.db.item_link_holds(item.id).await?;
         let owners = self.db.item_owners(item.id).await?;
-        let recorded: Vec<uuid::Uuid> = owners.iter().map(|(arr, _)| *arr).collect();
+        let recorded: Vec<uuid::Uuid> = owners
+            .iter()
+            .map(|(arr, _)| *arr)
+            .chain(holds.iter().map(|(arr, _)| *arr))
+            .collect();
         let (mut instances, unrepairable): (Vec<Arr>, Vec<Arr>) = self
             .arr
             .borrow()
@@ -1223,7 +1232,7 @@ impl Health {
             .cloned()
             .partition(|a| a.profile.repairs());
         // A recorded owner that cannot repair still owns it, so it is never unowned.
-        let unrepairable = unrepairable.first().map(|a| {
+        let mut unrepairable = unrepairable.first().map(|a| {
             Lookup::Unrepairable(format!(
                 "{} owns it but cannot be asked for a replacement",
                 a.name
@@ -1270,8 +1279,9 @@ impl Health {
                         job_name: job_name.unwrap_or_else(|| dir_name.to_owned()),
                     });
                 }
-                // We recorded it as a file of this Arr, so it is not unowned.
-                Ok(None) if own.is_some() => {
+                // We recorded it as a file of this Arr, so it is not unowned. An entry that was
+                // link-only before can still have a hold, which also refuses the delete.
+                Ok(None) if recorded.contains(&instance.id) => {
                     transient = false;
                     failures.push(format!(
                         "{}: it lists no file with this one's id and path",
@@ -1279,6 +1289,11 @@ impl Health {
                     ));
                 }
                 Ok(None) => {}
+                // Only a new entry helps, so it never ends the wait for an Arr that is down.
+                Err(error @ arr::Error::Emulated(_)) => {
+                    let reason = format!("{}: {error}", instance.name);
+                    unrepairable.get_or_insert(Lookup::Unrepairable(reason));
+                }
                 Err(error) => {
                     transient &= error.is_transient();
                     failures.push(format!("{}: {error}", instance.name));

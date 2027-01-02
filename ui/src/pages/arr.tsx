@@ -33,7 +33,9 @@ import {
 type Arr = Schemas["ArrInstance"];
 type ArrStatus = Schemas["ArrInstanceStatus"];
 
-const profiles: Schemas["ArrProfile"][] = ["sonarr", "radarr", "lidarr", "chaptarr", "whisparr", "sportarr", "holyarrs"];
+const profiles: Schemas["ArrProfile"][] = ["sonarr", "radarr", "lidarr", "chaptarr", "whisparr", "sportarr", "holyarrs", "scryer"];
+/** Types an instance keeps for good: their file ids mean nothing to another Arr. */
+const keepsType = (p?: Schemas["ArrProfile"]) => p === "holyarrs" || p === "scryer";
 const ports: Record<Schemas["ArrProfile"], number> = {
   sonarr: 8989,
   radarr: 7878,
@@ -42,12 +44,13 @@ const ports: Record<Schemas["ArrProfile"], number> = {
   whisparr: 6969,
   sportarr: 1867,
   holyarrs: 6262,
+  scryer: 8080,
 };
 /** The product name of an Arr type, the same in every language. */
 const typeName = (p: Schemas["ArrProfile"]) => (p === "holyarrs" ? "HolyArrs" : p[0]!.toUpperCase() + p.slice(1));
 
 /** Those that cannot be asked to test a torrent client, so nothing shows which login they use. */
-const hidesLogin = (p: Schemas["ArrProfile"]) => p === "sportarr" || p === "holyarrs";
+const hidesLogin = (p: Schemas["ArrProfile"]) => p === "sportarr" || p === "holyarrs" || p === "scryer";
 
 /** The Arr list; each change saves at once, like Providers. */
 export function ArrInstances({ title, description }: { title: string; description: string }) {
@@ -155,7 +158,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
                     icon={<Trash2 />}
                     label={t("arr.remove.label", { name: a.name })}
                     title={t("arr.remove.title", { name: a.name })}
-                    message={t("arr.remove.effect")}
+                    message={a.profile === "scryer" ? t("arr.remove.message_scryer") : t("arr.remove.effect")}
                     confirm={t("common.remove")}
                     onConfirm={() => store(arr.filter((x) => x.id !== a.id))}
                   />
@@ -214,7 +217,7 @@ function Summary({ profile, status, old }: { profile: Arr["profile"]; status?: A
       ? t("arr.issue.delivery_failed")
       : null;
   const issue = webhook ?? (status.warnings.length > 0 ? t("arr.issue.setting") : null);
-  const missing = unseen ? null : debridOnly ? t("arr.clients.none_here_torrents") : t("arr.clients.none_here");
+  const missing = unseen ? null : profile === "scryer" ? t("arr.clients.none_here_scryer") : debridOnly ? t("arr.clients.none_here_torrents") : t("arr.clients.none_here");
   return (
     <div className="flex min-w-0 items-start gap-2 text-xs">
       <Status tone={old ? "muted" : issue || (here === 0 && missing) ? "warning" : "success"}>{t("arr.connected")}</Status>
@@ -296,6 +299,8 @@ function ArrSheet({
   }, [arr]);
   const holy = draft?.profile === "holyarrs";
   const fixedHoly = existing && arr?.profile === "holyarrs";
+  const scryer = draft?.profile === "scryer";
+  const fixedType = existing && keepsType(arr?.profile);
   const candidate = draft && holy ? { ...draft, url: endpoint(draft.url, side) } : draft;
   // An open select menu is outside the fieldset, so `frozen` stops it here.
   const set = (patch: Partial<Arr>) => !frozen && setDraft((d) => (d ? { ...d, ...patch } : d));
@@ -307,7 +312,7 @@ function ArrSheet({
     <EditorSheet
       open={arr !== null}
       title={isNew ? t("arr.sheet.title_add") : locked ? (arr?.name ?? "") : t("arr.sheet.title_edit", { name: arr?.name })}
-      description={locked ? t("arr.sheet.description_locked") : holy ? t("arr.sheet.holyarrs") : t("arr.sheet.purpose")}
+      description={locked ? t("arr.sheet.description_locked") : holy ? t("arr.sheet.holyarrs") : scryer ? t("arr.sheet.scryer") : t("arr.sheet.purpose")}
       dirty={JSON.stringify(candidate) !== JSON.stringify(arr)}
       saving={saving}
       error={error}
@@ -323,11 +328,11 @@ function ArrSheet({
             <Field
               id="arr-type"
               label={t("arr.sheet.type")}
-              hint={fixedHoly ? t("arr.sheet.fixed_hint") : undefined}
+              hint={fixedHoly ? t("arr.sheet.fixed_hint") : fixedType ? t("arr.sheet.fixed_type_hint") : undefined}
               layout="horizontal"
             >
               <Select
-                disabled={fixedHoly || frozen}
+                disabled={fixedType || frozen}
                 value={draft.profile}
                 onValueChange={(profile) => {
                   if (profile === "holyarrs") setSide(sideOf(draft.url) ?? "radarr");
@@ -339,7 +344,7 @@ function ArrSheet({
                 </SelectTrigger>
                 <SelectContent>
                   {profiles.map((p) => (
-                    <SelectItem key={p} value={p} disabled={existing && arr?.profile !== "holyarrs" && p === "holyarrs"}>
+                    <SelectItem key={p} value={p} disabled={existing && p !== arr?.profile && keepsType(p)}>
                       {typeName(p)}
                     </SelectItem>
                   ))}
@@ -398,6 +403,7 @@ function ArrSheet({
                 {side === "radarr" ? t("arr.sheet.movies_key") : t("arr.sheet.shows_key")}
               </p>
             )}
+            {scryer && <p className="text-muted-foreground text-xs break-words">{t("arr.sheet.scryer_key")}</p>}
             <Field id="arr-key" label={t("arr.sheet.api_key")} layout="horizontal">
               <Input
                 id="arr-key"
@@ -520,8 +526,10 @@ function Discovered({ profile, status }: { profile: Arr["profile"]; status: ArrS
         </div>
       )}
       {/* Without Usenet nothing is missing when it has no SABnzbd client. */}
-      {(status.clients.length > 0 || (!status.error && !debridOnly)) && <p className="text-muted-foreground">{t("arr.discovered.clients")}</p>}
-      {status.clients.length === 0 && !status.error && !debridOnly && <p>{t("arr.discovered.none")}</p>}
+      {(status.clients.length > 0 || (!status.error && !debridOnly)) && (
+        <p className="text-muted-foreground">{profile === "scryer" ? t("arr.discovered.clients_scryer") : t("arr.discovered.clients")}</p>
+      )}
+      {status.clients.length === 0 && !status.error && !debridOnly && <p>{profile === "scryer" ? t("arr.discovered.none_scryer") : t("arr.discovered.none")}</p>}
       {status.clients.length > 0 && (
         <ul className="divide-y rounded-md border">
           {status.clients.map((c) => (

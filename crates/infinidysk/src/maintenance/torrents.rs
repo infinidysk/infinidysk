@@ -284,6 +284,14 @@ impl Maintenance {
         walked: bool,
         cancel: &CancellationToken,
     ) -> Result<Result<ArrWork, String>, Stop> {
+        // ponytail: Scryer has one queue and one history for movies and one for shows, each at
+        // its own address. Read both if this keeps too many files.
+        if arr.profile == infinidysk_arr::Profile::Scryer {
+            return Ok(Err(format!(
+                "infinidysk cannot ask {} which torrent files it still needs",
+                arr.name
+            )));
+        }
         let http = self.parts.discovery.http();
         let read = async {
             let queue = infinidysk_arr::queue::queue(http, arr).await?;

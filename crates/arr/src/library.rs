@@ -39,10 +39,11 @@ pub struct MediaFile {
     pub details: Value,
 }
 
-/// Whether the instance takes part in conversions; others only get their paths updated.
+/// Whether the instance takes part in conversions; others only get their paths updated. A
+/// Scryer endpoint saved as Sonarr or Radarr has no rescan, so a conversion would never end.
 #[must_use]
-pub const fn converts(arr: &Arr) -> bool {
-    matches!(arr.profile, Profile::Sonarr | Profile::Radarr)
+pub fn converts(arr: &Arr) -> bool {
+    matches!(arr.profile, Profile::Sonarr | Profile::Radarr) && !crate::is_scryer_side(&arr.url)
 }
 
 /// Every library file of a Sonarr or Radarr instance.
@@ -346,6 +347,11 @@ pub async fn replace_file(
 
 /// The instance's root folders.
 pub async fn root_folders(http: &reqwest::Client, arr: &Arr) -> Result<Vec<String>, Error> {
+    // Scryer leaves out the libraries its key cannot see, so check the key first. The same check
+    // refuses a Scryer endpoint saved as Sonarr or Radarr.
+    if arr.profile == Profile::Scryer || crate::is_scryer_side(&arr.url) {
+        crate::version(http, arr).await?;
+    }
     let s = Session::open(http, arr).await?;
     if arr.profile == Profile::HolyArrs {
         #[derive(Deserialize)]
@@ -374,6 +380,17 @@ pub async fn root_folders(http: &reqwest::Client, arr: &Arr) -> Result<Vec<Strin
         }
         return Ok(paths.into_iter().collect());
     }
+    if arr.profile == Profile::Scryer {
+        let mut paths = Vec::new();
+        for side in crate::scryer::sides(arr) {
+            paths.extend(folder_paths(&Session::open(http, &side).await?).await?);
+        }
+        return Ok(paths);
+    }
+    folder_paths(&s).await
+}
+
+async fn folder_paths(s: &Session<'_>) -> Result<Vec<String>, Error> {
     let roots: Vec<Value> = fetch(s.call(Method::GET, "rootfolder")).await?;
     Ok(roots
         .iter()

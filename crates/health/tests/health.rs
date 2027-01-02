@@ -1766,6 +1766,104 @@ async fn a_file_an_arr_owns_but_cannot_repair_is_kept() {
     assert!(db.item(item.id).await.unwrap().is_some());
 }
 
+/// Two entries of one Scryer: the new one, and the old one that saved it as Radarr.
+fn scryer_entries(old: uuid::Uuid, new: uuid::Uuid) -> [Arr; 2] {
+    // Nothing listens; any call would leave the file waiting on a retry.
+    let entry = |id, profile, url: &str| Arr {
+        id,
+        name: "scryer".to_owned(),
+        profile,
+        url: url.to_owned(),
+        api_key: "placeholder-key".to_owned(),
+    };
+    [
+        entry(new, Profile::Scryer, "http://127.0.0.1:9"),
+        entry(old, Profile::Radarr, "http://127.0.0.1:9/compat/radarr"),
+    ]
+}
+
+/// Someone who moved to Scryer: the download is still recorded for the old entry, in a
+/// category Scryer does not use. It stays while both entries exist and after the move.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_file_is_kept_during_and_after_a_move_to_scryer() {
+    for entries in [2, 1] {
+        let (articles, len) = mkv("r");
+        let server = LoopbackServer::start(articles.clone()).await.unwrap();
+        let (db, item, job) = import(&server, &articles, len).await;
+        let (old, scryer) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        db.record_owner(old, item.id, Some(7), "/tv/a.mkv", Some(job))
+            .await
+            .unwrap();
+        let owns = db
+            .record_link_owner(scryer, &item, Some(8), "/media/a.mkv", None)
+            .await
+            .unwrap();
+        assert!(!owns, "the old entry keeps the download");
+        let (_tx, arr) = watch::channel(scryer_entries(old, scryer)[..entries].to_vec());
+        let (_settings_tx, settings) = watch::channel(Settings::default());
+        let health = Health::new(db.clone(), client(&server), arr, settings)
+            .unwrap()
+            .with_category_owner(|_, _| CategoryMatch::Other);
+
+        assert!(health.request_repair(item.id).await.unwrap());
+        assert!(health.step().await.unwrap());
+        let (_, status) = db.health(item.id).await.unwrap().unwrap();
+        assert_eq!(
+            (status.state, status.repair_attempts),
+            (HealthState::ActionNeeded, 0),
+            "{entries} entries"
+        );
+        assert!(db.item(item.id).await.unwrap().is_some());
+    }
+}
+
+/// A library scan can record a link while health still waits for another Arr to answer. The
+/// link can also be an old one of the Arr that answers, from when its entry was a Sportarr.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_recorded_during_the_owner_lookup_keeps_the_file() {
+    let (sonarr, scryer) = (uuid::Uuid::nil(), uuid::Uuid::from_u128(2));
+    for (claimant, then) in [
+        (scryer, (HealthState::ActionNeeded, 0)),
+        (sonarr, (HealthState::Repairing, 1)),
+    ] {
+        let (articles, len) = mkv("l");
+        let server = LoopbackServer::start(articles.clone()).await.unwrap();
+        let (db, item, job) = import(&server, &articles, len).await;
+        db.record_owner(uuid::Uuid::max(), item.id, Some(7), "/tv/a.mkv", Some(job))
+            .await
+            .unwrap();
+        let (claim, claimed) = (db.clone(), item.clone());
+        let router = axum::Router::new().fallback(move || {
+            let (db, item) = (claim.clone(), claimed.clone());
+            async move {
+                db.record_link_owner(claimant, &item, Some(8), "/media/a.mkv", None)
+                    .await
+                    .unwrap();
+                Json(json!({ "records": [] }))
+            }
+        });
+        let mut entries = serve_arr(router).await.borrow().clone();
+        assert_eq!(entries[0].id, sonarr);
+        entries.extend(
+            scryer_entries(uuid::Uuid::nil(), scryer)
+                .into_iter()
+                .take(1),
+        );
+        let (_tx, arr) = watch::channel(entries);
+        let (_settings_tx, settings) = watch::channel(Settings::default());
+        let health = Health::new(db.clone(), client(&server), arr, settings)
+            .unwrap()
+            .with_category_owner(|_, _| CategoryMatch::Other);
+
+        assert!(health.request_repair(item.id).await.unwrap());
+        for expected in [(HealthState::Repairing, 0), then] {
+            assert!(health.step().await.unwrap());
+            let (_, status) = db.health(item.id).await.unwrap().expect("the file stays");
+            assert_eq!((status.state, status.repair_attempts), expected);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_co_owner_that_cannot_repair_does_not_stop_one_that_can() {
     let (articles, len) = mkv("m");

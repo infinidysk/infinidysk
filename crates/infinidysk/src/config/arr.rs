@@ -48,6 +48,7 @@ pub enum ArrProfile {
     Whisparr,
     Sportarr,
     HolyArrs,
+    Scryer,
 }
 
 impl ArrInstance {
@@ -81,6 +82,12 @@ impl ArrInstance {
                 )
             })?;
         }
+        if self.profile == ArrProfile::Scryer && infinidysk_arr::is_scryer_side(&self.url) {
+            return Err(invalid(
+                A,
+                format!("{label}: use the address you open Scryer at, without /compat"),
+            ));
+        }
         if self.api_key.0.is_empty() {
             return Err(invalid(A, format!("{label}: API key is required")));
         }
@@ -101,12 +108,18 @@ impl ArrInstance {
                 ),
                 (Ok(next), Ok(prev)) if next != prev
             );
-        if (self.profile == ArrProfile::HolyArrs) != (old.profile == ArrProfile::HolyArrs)
-            || switched_side
-        {
+        // Their file ids mean nothing to another Arr, so an owner recorded under one must not
+        // carry over to the other.
+        let switched_app = self.profile != old.profile
+            && [self.profile, old.profile]
+                .iter()
+                .any(|p| matches!(p, ArrProfile::HolyArrs | ArrProfile::Scryer));
+        if switched_app || switched_side {
             return Err(invalid(
                 "arr_instances",
-                "Add a new entry to switch to or from HolyArrs, or to change its library".into(),
+                "Add a new entry to switch to or from HolyArrs or Scryer, or to change a HolyArrs \
+                 library"
+                    .into(),
             ));
         }
         if self.api_key.0 == super::MASK

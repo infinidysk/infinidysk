@@ -56,7 +56,7 @@ async fn run_cleanups(db: &Db, items: &[ItemId]) {
             .1
             .repair_request;
         assert!(
-            !db.delete_after_check(&check, request, || None)
+            !db.delete_after_check(&check, request, &[], || None)
                 .await
                 .expect("delete")
         );
@@ -506,7 +506,7 @@ async fn health_deletes_a_broken_file_but_not_a_held_one() {
                 message: None,
             };
             assert_eq!(
-                db.delete_after_check(&check, 0, || None)
+                db.delete_after_check(&check, 0, &[], || None)
                     .await
                     .expect("delete"),
                 goes

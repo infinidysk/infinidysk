@@ -1692,6 +1692,7 @@ pub(crate) fn to_arr(a: &config::ArrInstance) -> Arr {
             config::ArrProfile::Whisparr => Profile::Whisparr,
             config::ArrProfile::Sportarr => Profile::Sportarr,
             config::ArrProfile::HolyArrs => Profile::HolyArrs,
+            config::ArrProfile::Scryer => Profile::Scryer,
         },
         url: a.url.clone(),
         api_key: a.api_key.0.clone(),

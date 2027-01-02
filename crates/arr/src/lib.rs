@@ -5,6 +5,7 @@ pub mod inventory;
 pub mod library;
 pub mod queue;
 mod repair;
+mod scryer;
 pub mod webhook;
 
 use std::time::Duration;
@@ -21,6 +22,7 @@ pub use repair::{
     current_download, import_of, imports, media_of, owner, owner_of_file, replace,
     replacement_failed, resume_search,
 };
+pub use scryer::is_scryer_side;
 
 /// What the Arr shows in place of a stored secret.
 const MASK: &str = "********";
@@ -46,6 +48,7 @@ pub enum Profile {
     Whisparr,
     Sportarr,
     HolyArrs,
+    Scryer,
 }
 
 impl Profile {
@@ -54,7 +57,9 @@ impl Profile {
         match self {
             Self::Lidarr | Self::Chaptarr => "api/v1",
             Self::Sportarr => "api",
-            Self::Sonarr | Self::Radarr | Self::Whisparr | Self::HolyArrs => "api/v3",
+            Self::Sonarr | Self::Radarr | Self::Whisparr | Self::HolyArrs | Self::Scryer => {
+                "api/v3"
+            }
         }
     }
 
@@ -68,6 +73,7 @@ impl Profile {
             Self::Whisparr => "Whisparr",
             Self::Sportarr => "Sportarr",
             Self::HolyArrs => "HolyArrs",
+            Self::Scryer => "Scryer",
         }
     }
 
@@ -77,9 +83,12 @@ impl Profile {
         match self {
             Self::Lidarr => &[Kind::Audio],
             Self::Chaptarr => &[Kind::Book, Kind::Audio],
-            Self::Sonarr | Self::Radarr | Self::Whisparr | Self::Sportarr | Self::HolyArrs => {
-                &[Kind::Video]
-            }
+            Self::Sonarr
+            | Self::Radarr
+            | Self::Whisparr
+            | Self::Sportarr
+            | Self::HolyArrs
+            | Self::Scryer => &[Kind::Video],
         }
     }
 
@@ -87,12 +96,13 @@ impl Profile {
     /// missing entry in this profile's inventory establishes ownership or removal.
     #[must_use]
     pub const fn link_only(self) -> bool {
-        matches!(self, Self::Sportarr | Self::HolyArrs)
+        matches!(self, Self::Sportarr | Self::HolyArrs | Self::Scryer)
     }
 
     /// Health repair can ask it for a replacement.
     // ponytail: Sportarr (own API, no download ids in history) has no repair; add a
-    // `repair::Shape` for it.
+    // `repair::Shape` for it. Scryer has the calls, but its import history drops a deleted
+    // file's path and id, so `repair::owner` would never see the replacement arrive.
     #[must_use]
     pub const fn repairs(self) -> bool {
         matches!(
@@ -114,8 +124,8 @@ pub enum Error {
     },
     #[error("unexpected response: {0}")]
     Unexpected(&'static str),
-    #[error("HolyArrs compatibility API detected. Replace this entry with a HolyArrs instance.")]
-    Emulated,
+    #[error("{0} compatibility API detected. Replace this entry with a {0} instance.")]
+    Emulated(&'static str),
     #[error("it answers as {found}, not {expected}")]
     WrongApp {
         expected: &'static str,
@@ -123,6 +133,13 @@ pub enum Error {
     },
     #[error("its API {0} is newer than this version of infinidysk supports")]
     Unsupported(String),
+    #[error("version {found} is too old; update it to {oldest} or later")]
+    Outdated { found: String, oldest: &'static str },
+    #[error("its API key needs Manage Titles on every library")]
+    MissingAccess,
+    /// Scryer reported an error of its own, such as its rate limit or a busy database.
+    #[error("it answered with an error: {0}")]
+    Failed(String),
     /// Its search of the media still ran when repair stopped waiting.
     #[error("its own search for a replacement is still running")]
     Searching,
@@ -141,10 +158,13 @@ impl Error {
                     || dropped(e)
             }
             Self::Rejected { status, .. } => status.is_server_error(),
+            Self::Failed(_) => true,
             Self::Unexpected(_)
-            | Self::Emulated
+            | Self::Emulated(_)
             | Self::WrongApp { .. }
             | Self::Unsupported(_)
+            | Self::Outdated { .. }
+            | Self::MissingAccess
             | Self::Searching => false,
         }
     }
@@ -275,6 +295,14 @@ pub fn redirects() -> reqwest::redirect::Policy {
 
 /// Checks the instance answers as its profile and returns its version.
 pub async fn version(http: &reqwest::Client, arr: &Arr) -> Result<String, Error> {
+    if arr.profile == Profile::Scryer {
+        return scryer::version(http, arr).await;
+    }
+    // Its library listing leaves out what the key cannot see, which a Sonarr or Radarr entry
+    // would take for deleted files.
+    if matches!(arr.profile, Profile::Sonarr | Profile::Radarr) && is_scryer_side(&arr.url) {
+        return Err(Error::Emulated(Profile::Scryer.app_name()));
+    }
     let path = match arr.profile {
         Profile::Sportarr => "api/v3/system/status".to_owned(),
         profile => format!("{}/system/status", profile.root()),
@@ -297,7 +325,7 @@ pub async fn version(http: &reqwest::Client, arr: &Arr) -> Result<String, Error>
         holy_side(&arr.url)?.app_name()
     } else {
         if holy && found.eq_ignore_ascii_case(arr.profile.app_name()) {
-            return Err(Error::Emulated);
+            return Err(Error::Emulated(Profile::HolyArrs.app_name()));
         }
         arr.profile.app_name()
     };
@@ -331,6 +359,12 @@ pub struct DownloadClients {
 
 /// The SABnzbd and qBittorrent download clients the instance holds.
 pub async fn download_clients(http: &reqwest::Client, arr: &Arr) -> Result<DownloadClients, Error> {
+    if arr.profile == Profile::Scryer {
+        return Ok(DownloadClients {
+            sab: scryer::sab_clients(http, arr).await?,
+            qbit: Vec::new(),
+        });
+    }
     let s = Session::open(http, arr).await?;
     let clients: Vec<Value> = inventory::listing(s.call(Method::GET, "downloadclient")).await?;
     if arr.profile == Profile::HolyArrs {
@@ -539,6 +573,13 @@ pub async fn writes_audio_tags(http: &reqwest::Client, arr: &Arr) -> Result<bool
 /// qBittorrent. The test's verdict is ignored:
 /// whether those calls arrived is the evidence.
 pub async fn probe(http: &reqwest::Client, arr: &Arr, id: i64, marker: &str) -> Result<(), Error> {
+    let library;
+    let arr = if arr.profile == Profile::Scryer {
+        library = scryer::library_of_client(http, arr, id).await?;
+        &library
+    } else {
+        arr
+    };
     let s = Session::open(http, arr).await?;
     let mut client: Value =
         inventory::listing(s.call(Method::GET, &format!("downloadclient/{id}"))).await?;

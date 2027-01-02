@@ -101,7 +101,8 @@ pub(super) const fn kind(arr: &Arr) -> Option<&'static str> {
         | Profile::Lidarr
         | Profile::Chaptarr
         | Profile::Sportarr
-        | Profile::HolyArrs => None,
+        | Profile::HolyArrs
+        | Profile::Scryer => None,
     }
 }
 

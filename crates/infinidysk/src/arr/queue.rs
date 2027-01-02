@@ -58,7 +58,8 @@ impl Discovery {
             let known: Vec<(Arr, Vec<String>, Vec<String>)> = self
                 .lock()
                 .values_mut()
-                .filter(|k| k.arr.profile != Profile::HolyArrs)
+                // Both settle their own queues; Scryer has no call to remove an entry.
+                .filter(|k| !matches!(k.arr.profile, Profile::HolyArrs | Profile::Scryer))
                 .map(|k| {
                     let torrents: Vec<String> = k
                         .torrents

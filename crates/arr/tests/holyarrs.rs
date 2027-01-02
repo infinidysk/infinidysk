@@ -97,14 +97,14 @@ async fn version_verifies_markers_and_rejects_emulated_sonarr_or_radarr() {
     let err = infinidysk_arr::version(&http, &legacy_sonarr)
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::Emulated), "got {err:?}");
+    assert!(matches!(err, Error::Emulated("HolyArrs")), "got {err:?}");
     assert!(!err.is_transient());
 
     let legacy_radarr = instance(Profile::Radarr, format!("http://{addr}/holy/radarr"));
     let err = infinidysk_arr::version(&http, &legacy_radarr)
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::Emulated), "got {err:?}");
+    assert!(matches!(err, Error::Emulated("HolyArrs")), "got {err:?}");
 
     // A HolyArrs entry pointed at real Sonarr or the wrong side fails with WrongApp.
     let real = instance(Profile::HolyArrs, format!("http://{addr}/real/sonarr"));

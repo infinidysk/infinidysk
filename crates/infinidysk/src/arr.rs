@@ -674,7 +674,7 @@ impl Discovery {
         if let Some(k) = self.lock().get_mut(&arr.id) {
             k.checked_at_ms = Some(now_ms());
             k.checking = false;
-            if matches!(error.as_deref(), Some(arr::Error::Emulated)) {
+            if matches!(error.as_deref(), Some(arr::Error::Emulated(_))) {
                 k.webhook_url = None;
                 k.webhook_error = None;
                 k.queue_issues.clear();

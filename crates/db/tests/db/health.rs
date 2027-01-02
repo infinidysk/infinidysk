@@ -279,7 +279,7 @@ pub(super) async fn first_checks(db: &Db) {
     for pause_at in [1, 2] {
         let calls = std::cell::Cell::new(0);
         assert!(
-            !db.delete_after_check(&check, repairing.repair_request, || {
+            !db.delete_after_check(&check, repairing.repair_request, &[], || {
                 calls.set(calls.get() + 1);
                 (calls.get() == pause_at).then_some(100 + pause_at)
             })

@@ -26,7 +26,7 @@ pub async fn files(http: &reqwest::Client, arr: &Arr) -> Result<Option<Vec<Libra
         Profile::Radarr => true,
         Profile::Whisparr => crate::whisparr_has_movies(&version),
         Profile::Sonarr | Profile::Lidarr | Profile::Chaptarr => false,
-        Profile::Sportarr | Profile::HolyArrs => return Ok(None),
+        Profile::Sportarr | Profile::HolyArrs | Profile::Scryer => return Ok(None),
     };
     let s = Session::open(http, arr).await?;
     let mut files = Vec::new();
@@ -130,9 +130,16 @@ pub async fn link_candidates(http: &reqwest::Client, arr: &Arr) -> Result<Vec<Li
         return Err(Error::Unexpected("expected a link-only profile"));
     }
     version(http, arr).await?;
+    if arr.profile == Profile::Scryer {
+        let mut files = Vec::new();
+        for side in crate::scryer::sides(arr) {
+            files.extend(compat_files(&Session::open(http, &side).await?).await?);
+        }
+        return Ok(files);
+    }
     let session = Session::open(http, arr).await?;
     if arr.profile == Profile::HolyArrs {
-        return holy_files(&session).await;
+        return compat_files(&session).await;
     }
     let leagues: Vec<League> = listing(session.library_list("leagues")).await?;
     let mut files = Vec::new();
@@ -181,15 +188,23 @@ pub async fn link_candidates(http: &reqwest::Client, arr: &Arr) -> Result<Vec<Li
     Ok(files)
 }
 
-fn holy_endpoints(arr: &Arr) -> Result<(&'static str, &'static str, &'static str, usize), Error> {
-    if crate::holy_side(&arr.url)? == Profile::Radarr {
+fn compat_endpoints(arr: &Arr) -> Result<(&'static str, &'static str, &'static str, usize), Error> {
+    let side = if arr.profile == Profile::HolyArrs {
+        crate::holy_side(&arr.url)?
+    } else {
+        arr.profile
+    };
+    if side == Profile::Radarr {
         Ok(("movie", "movieId", "moviefile", BATCH))
     } else {
         Ok(("series", "seriesId", "episodefile", 1))
     }
 }
 
-async fn holy_files(s: &Session<'_>) -> Result<Vec<LibraryFile>, Error> {
+/// The library of one `HolyArrs` side or of one Scryer side.
+// ponytail: one request per series. Scryer allows 3,000 a minute, so a library of several
+// thousand series can fail its scan; pace the requests if that shows up.
+async fn compat_files(s: &Session<'_>) -> Result<Vec<LibraryFile>, Error> {
     use std::collections::HashMap;
 
     #[derive(Deserialize)]
@@ -197,10 +212,10 @@ async fn holy_files(s: &Session<'_>) -> Result<Vec<LibraryFile>, Error> {
         id: i64,
     }
 
-    let (parents, key, endpoint, batch) = holy_endpoints(s.arr)?;
+    let (parents, key, endpoint, batch) = compat_endpoints(s.arr)?;
     let parents: Vec<Parent> = listing(s.library_list(parents)).await?;
     if parents.len().div_ceil(batch) > MAX_PAGES {
-        return Err(Error::Unexpected("too many HolyArrs requests"));
+        return Err(Error::Unexpected("too many library requests"));
     }
     let mut paths = HashMap::new();
     let mut files = Vec::new();
@@ -210,24 +225,24 @@ async fn holy_files(s: &Session<'_>) -> Result<Vec<LibraryFile>, Error> {
         let page: Vec<LibraryFile> = listing(s.library_list(endpoint).query(&query)).await?;
         for file in page {
             if file.id <= 0 || !valid_path(&file.path) {
-                return Err(Error::Unexpected("invalid HolyArrs library file"));
+                return Err(Error::Unexpected("invalid library file"));
             }
             if let Some(previous) = paths.get(&file.id) {
                 if previous != &file.path {
-                    return Err(Error::Unexpected("conflicting HolyArrs file paths"));
+                    return Err(Error::Unexpected("conflicting library file paths"));
                 }
                 continue;
             }
             remaining = remaining
                 .checked_sub(file.path.len() + 128)
-                .ok_or(Error::Unexpected("HolyArrs inventory too large"))?;
+                .ok_or(Error::Unexpected("library listing too large"))?;
             paths.insert(file.id, file.path.clone());
             files.push(file);
         }
     }
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     if files.windows(2).any(|w| w[0].path == w[1].path) {
-        return Err(Error::Unexpected("conflicting HolyArrs file IDs"));
+        return Err(Error::Unexpected("conflicting library file IDs"));
     }
     Ok(files)
 }
