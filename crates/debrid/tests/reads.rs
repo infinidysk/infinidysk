@@ -695,6 +695,14 @@ async fn a_trace_tells_how_a_link_was_renewed() {
                 r#"{"step":"ended","request":2,"how":"complete"}"#,
             ]
         );
+        let waited = trace.records().0.into_iter().map(|r| match r.event {
+            Event::Hosted {
+                step: HostedStep::Waited { ns, .. },
+            } => ns,
+            _ => 0,
+        });
+        let waited = Duration::from_nanos(waited.sum());
+        assert_eq!(rig.account.usage().waited, waited, "short waits count too");
         let summary = trace.summary();
         assert!(summary.stalls > 0 && summary.first_byte_ns.is_some());
         let causes = summary.causes;

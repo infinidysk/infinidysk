@@ -386,8 +386,15 @@ impl Debrid {
         {
             return Err(config::Error::Locked(path.clone()).into());
         }
-        let new: Vec<(usize, AccountConfig)> = checked
-            .new_tokens(&current.debrid)
+        // TorBox gives the same key at every sign-in. Where it refused that key before, one that
+        // is entered again counts as new.
+        let again = |i: usize, id: Uuid| {
+            let known = self.accounts.get(id).and_then(|a| a.suspension());
+            known == Some(Suspension::Unauthorized)
+                && wanted.debrid.accounts[i].token.0 != config::MASK
+        };
+        let new: Vec<(usize, AccountConfig)> = (checked.accounts.iter().enumerate())
+            .filter(|(i, account)| !current.debrid.has_token(account) || again(*i, account.id))
             .map(|(i, account)| (i, account_config(account)))
             .collect();
         if new.is_empty() {

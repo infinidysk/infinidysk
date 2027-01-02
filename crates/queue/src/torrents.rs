@@ -756,6 +756,7 @@ impl Torrents {
                 if let Some(asked) = asked {
                     asked.accept();
                 }
+                self.answered(job).await;
                 Stop::Wait(self.timing.full, reason)
             }
             stop => stop,

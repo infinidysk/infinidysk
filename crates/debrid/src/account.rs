@@ -410,7 +410,7 @@ pub(crate) struct Counters {
     pub(crate) abandoned: AtomicU64,
     pub(crate) file_requests: AtomicU64,
     pub(crate) waits: AtomicU64,
-    pub(crate) waited_ms: AtomicU64,
+    pub(crate) waited_ns: AtomicU64,
     pub(crate) failed: AtomicU64,
 }
 
@@ -815,6 +815,8 @@ impl Account {
         drop(readers);
         if cleared {
             self.inner.links.clear();
+            // A doubt from before the check would suspend it again at the next bad answer.
+            self.inner.line.verified();
         }
         cleared
     }
@@ -840,7 +842,7 @@ impl Account {
             file_requests: read(&c.file_requests),
             open_reads: self.inner.standing.lock().open.len(),
             waits: read(&c.waits),
-            waited: Duration::from_millis(read(&c.waited_ms)),
+            waited: Duration::from_nanos(read(&c.waited_ns)),
             failed_reads: read(&c.failed),
         }
     }

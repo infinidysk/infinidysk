@@ -196,17 +196,11 @@ impl Debrid {
         Ok(())
     }
 
-    /// The accounts of these settings whose token `current` does not have, by position.
-    pub(crate) fn new_tokens<'a>(
-        &'a self,
-        current: &'a Self,
-    ) -> impl Iterator<Item = (usize, &'a DebridAccount)> {
-        self.accounts.iter().enumerate().filter(|(_, account)| {
-            !current
-                .accounts
-                .iter()
-                .any(|saved| saved.id == account.id && saved.token == account.token)
-        })
+    /// Whether these settings have `account` with the same token.
+    pub(crate) fn has_token(&self, account: &DebridAccount) -> bool {
+        self.accounts
+            .iter()
+            .any(|saved| saved.id == account.id && saved.token == account.token)
     }
 }
 

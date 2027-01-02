@@ -434,6 +434,30 @@ async fn jobs_go_on_once_a_new_token_or_a_reconnect_brings_the_account_back() {
     assert_eq!(rig.log.count("the debrid account works again"), 1);
 }
 
+/// TorBox gives the same key at every sign-in.
+#[tokio::test]
+async fn the_same_token_entered_again_brings_an_account_back() {
+    let rig = Rig::new().await;
+    let (running, mut settings) = with_account(&rig).await;
+    rig.torbox.revoke_token();
+    assert!(matches!(
+        running.debrid.look(MAIN, false).await,
+        Look::Suspended(_)
+    ));
+    let asked = rig.torbox.calls(Call::User);
+    let mut other = settings.masked();
+    let confirmed = running.debrid.confirm(&settings, &mut other).await;
+    assert!(confirmed.is_ok_and(|confirmed| confirmed.is_empty()));
+    assert_eq!(rig.torbox.calls(Call::User), asked, "nobody entered it");
+
+    let refused = running.save(&mut settings, |_| {}).await;
+    assert!(refused.unwrap_err().contains("were not saved"));
+    rig.torbox.log_in(&rig.token(), 1);
+    running.save(&mut settings, |_| {}).await.unwrap();
+    assert_eq!(running.account(MAIN).suspension(), None);
+    assert_eq!(running.view(MAIN).await.state, DebridState::Ready);
+}
+
 #[tokio::test]
 async fn an_ended_plan_suspends_until_it_is_renewed() {
     let rig = Rig::new().await;

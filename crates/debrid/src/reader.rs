@@ -1608,11 +1608,9 @@ impl RangeReader {
     /// Ends the wait of a read, if it had to wait. `failed` says why it got nothing.
     fn waited(&mut self, failed: Option<&'static str>) {
         if let Some(Wait { since, .. }) = self.waiting.take() {
-            let took = since.elapsed();
-            let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
-            let waited = &self.account.counters.waited_ms;
-            waited.fetch_add(ms, Ordering::Relaxed);
-            let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+            let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let waited = &self.account.counters.waited_ns;
+            waited.fetch_add(ns, Ordering::Relaxed);
             note(self.trace.as_ref(), HostedStep::Waited { ns, failed });
         }
     }

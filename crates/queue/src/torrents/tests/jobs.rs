@@ -583,6 +583,10 @@ async fn a_torrent_in_the_services_own_queue_waits_for_as_long_as_it_takes() {
         }
         for _ in 0..2 {
             tokio::time::sleep(Duration::from_millis(700)).await;
+            // What failed in between is over once the service says that it still has them.
+            rig.database
+                .exec("UPDATE torrent_jobs SET attempts = 3")
+                .await;
             for &id in &ids {
                 torrents.drive(rig.job(id).await, None, None).await;
                 let job = rig.job(id).await;
