@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use infinidysk_core::{ItemId, JobId};
 use uuid::Uuid;
 
-use crate::torrents::{TorrentState, follow_owner};
+use crate::torrents::{TorrentState, account_held, follow_owner};
 use crate::{ArrOwner, Change, Db, Error, HealthState, Pool, on};
 
 /// SQL that is true while item `$id` is held for a replacement.
@@ -273,19 +273,23 @@ impl Db {
     /// are those that are ours, by item and Arr file id. Takes the Arr's old reference with
     /// it, if one is left. `false`, changing nothing, when the hold changed since it was
     /// read, a cover is no longer the Arr's, or a hosted one has an open fault or absence, is
-    /// refused by its service now, or was not read back yet by its job.
+    /// refused by its service now, was not read back yet by its job, or its account is held.
     pub async fn release_covered(
         &self,
         hold: &ReplacementHold,
         covers: &[(ItemId, i64)],
     ) -> Result<bool, Error> {
         const UNCHANGED: &str = "SELECT 1 FROM replacement_holds WHERE id = $1 AND media_ids = $2";
-        const COVERS: &str = "SELECT 1 FROM arr_owners o JOIN items i ON i.id = o.item_id \
+        const COVERS: &str = concat!(
+            "SELECT 1 FROM arr_owners o JOIN items i ON i.id = o.item_id \
              WHERE o.instance_id = $1 AND o.item_id = $2 AND o.file_id = $3 \
              AND NOT EXISTS (SELECT 1 FROM torrent_files f JOIN torrent_jobs t ON t.id = f.job_id \
                  WHERE f.item_id = o.item_id \
                  AND (f.fault IS NOT NULL OR f.presence IN (2, 3, 4) \
-                     OR f.unavailable_at IS NOT NULL OR t.state <> $4))";
+                     OR f.unavailable_at IS NOT NULL OR t.state <> $4 OR ",
+            account_held!("f.account_id"),
+            "))"
+        );
         const FORGET: &str = "DELETE FROM arr_owners WHERE instance_id = $1 AND item_id = $2 \
              AND file_id IS NOT DISTINCT FROM $3 AND path = $4";
         let mut items: BTreeSet<Uuid> = covers.iter().map(|(item, _)| item.0).collect();

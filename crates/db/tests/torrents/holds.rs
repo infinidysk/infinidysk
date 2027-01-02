@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::*;
 use infinidysk_db::replacements::{Awaited, Download};
 use infinidysk_db::torrents::{
-    AccessCheck, CheckResult, FailedRead, FaultKind, HandoffState, Presence,
+    AccessCheck, AccountState, CheckResult, FailedRead, FaultKind, HandoffState, Presence,
 };
 use infinidysk_db::{
     ArrOwner, HELD_AS_MISSING, HELD_BY_REPAIR, HELD_FOR_UPGRADE, HealthState, HealthStatus,
@@ -328,7 +328,11 @@ async fn a_hold_ends_with_covers_that_still_hold() {
         let tv = category(db, "tv").await;
         let (entry, items) = nzb_download(db, &tv, "Old").await;
         let (arr, old) = (Uuid::now_v7(), items[1].id);
-        let new = torrent(Some(Uuid::now_v7()), Uuid::now_v7(), 1, 1000);
+        let account = Uuid::now_v7();
+        db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
+            .await
+            .expect("account");
+        let new = torrent(Some(Uuid::now_v7()), account, 1, 1000);
         let (job, out) = published(db, &new, "New", &["a.mkv"]).await;
         let file = out.hosted()[0];
         db.record_owner(arr, old, Some(1), "/tv/old.mkv", Some(entry.id))
@@ -386,6 +390,13 @@ async fn a_hold_ends_with_covers_that_still_hold() {
         check(4000, refused).await;
         assert!(!release(&[(file, 2)]).await, "its service refuses it now");
         check(5000, CheckResult::Present).await;
+        let account_is = async |state| {
+            let changed = db.set_debrid_account_state(account, state, None, None, 6000);
+            assert!(changed.await.expect("state"));
+        };
+        account_is(AccountState::Disabled).await;
+        assert!(!release(&[(file, 2)]).await, "its account is switched off");
+        account_is(AccountState::Ready).await;
         assert_eq!(
             db.owners(arr).await.expect("owners").len(),
             2,
