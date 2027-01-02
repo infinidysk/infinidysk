@@ -988,7 +988,7 @@ const bar = "h-3.5 rounded-[1px]";
 /** What came in a bucket for one use from one source. The points name the uses of both alike. */
 const part = (p: Point, source: (typeof sources)[number], s: (typeof series)[number]) => (source.key === "usenet" ? p : p.debrid)[s.bytes];
 const from = (p: Point, source: (typeof sources)[number]) => series.reduce((n, s) => n + part(p, source, s), 0);
-const errorsOf = (p: Point) => p.errors + p.debrid.errors;
+const errorsOf = (p: Point, of: readonly (typeof sources)[number][]) => of.reduce((n, s) => n + (s.key === "usenet" ? p : p.debrid).errors, 0);
 
 const Activity = memo(function Activity({ history: h, span, debridOnly }: { history: History; span: Window; debridOnly: boolean }) {
   const { t } = useTranslation();
@@ -1017,12 +1017,13 @@ const Activity = memo(function Activity({ history: h, span, debridOnly }: { hist
   const use = (p: Point, s: (typeof series)[number]) => shownSources.reduce((n, source) => n + part(p, source, s), 0);
   const peak = Math.max(0, ...points.map((p, i) => shown.reduce((n, s) => n + use(p, s), 0) / secs(i)));
   const top = peak > 0 ? nice(peak) : 0;
-  const worst = Math.max(0, ...points.map(errorsOf));
-  const errors = sum(errorsOf);
+  const failed = (p: Point) => errorsOf(p, shownSources);
+  const worst = Math.max(0, ...points.map(failed));
+  const errors = sum((p) => errorsOf(p, sources));
   const downloaded = (p: Point) => sources.reduce((n, source) => n + from(p, source), 0);
   const peakFetch = Math.max(totals.peak_fetch_bps, ...points.map((p) => p.peak_download_bps));
   const peakRead = Math.max(0, ...points.map((p) => p.peak_bps));
-  const empty = points.every((p) => downloaded(p) === 0 && errorsOf(p) === 0);
+  const empty = points.every((p) => downloaded(p) === 0 && errorsOf(p, sources) === 0);
   const id = useId();
   const at = hover == null ? undefined : points[hover];
   const fade = (i: number) => (hover != null && i !== hover ? 0.35 : 1) * (i === last ? 0.5 : 1);
@@ -1153,7 +1154,7 @@ const Activity = memo(function Activity({ history: h, span, debridOnly }: { hist
             <line key={y} x1={0} x2={n} y1={y} y2={y} stroke="var(--color-border)" vectorEffect="non-scaling-stroke" />
           ))}
           {points.map((p, i) => {
-            const lane = errorsOf(p) > 0 ? Math.max(2, (errorsOf(p) / worst) * LANE) : 0;
+            const lane = failed(p) > 0 ? Math.max(2, (failed(p) / worst) * LANE) : 0;
             return (
               <g key={p.ts} opacity={fade(i)}>
                 {stack(p, i)}
@@ -1177,7 +1178,7 @@ const Activity = memo(function Activity({ history: h, span, debridOnly }: { hist
                 ...shown.map((s) => t(s.aloud, { rate: rate(use(at, s) / secs(hover)) })),
                 ...(marked ? shownSources.map((s) => t(s.aloud, { rate: rate(shown.reduce((n, x) => n + part(at, s, x), 0) / secs(hover)) })) : []),
               ].join(", "),
-              count: errorsOf(at),
+              count: failed(at),
             })}
         </span>
         {at && hover != null && (
@@ -1202,7 +1203,7 @@ const Activity = memo(function Activity({ history: h, span, debridOnly }: { hist
                   {t(s.tip, { rate: rate(shown.reduce((n, x) => n + part(at, s, x), 0) / secs(hover)) })}
                 </div>
               ))}
-            {errorsOf(at) > 0 && <div className="text-destructive">{t("overview.activity.tip_errors", { count: errorsOf(at) })}</div>}
+            {failed(at) > 0 && <div className="text-destructive">{t("overview.activity.tip_errors", { count: failed(at) })}</div>}
             <div className="text-muted-foreground mt-1">
               {at.peak_download_bps > 0
                 ? t("overview.activity.tip_downloaded_peak", { size: bytes(downloaded(at)), rate: rate(at.peak_download_bps) })

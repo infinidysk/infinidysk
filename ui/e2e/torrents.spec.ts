@@ -629,9 +629,13 @@ test("the activity tells Usenet and debrid apart by the fill, and the legend hid
   await main.getByRole("radio", { name: "24 h" }).click();
   await expect(bars.solid).toHaveCount(0);
   await usenet.click();
+  // Its errors go with it. They stand in a lane below the bars.
+  const errors = plot(page).locator('svg > g > [fill="var(--color-destructive)"]');
+  await expect(errors).toHaveCount(1);
   await debrid.click();
   await expect(bars.solid).toHaveCount(1);
   await expect(bars.lined).toHaveCount(0);
+  await expect(errors).toHaveCount(0);
   await expect(downloaded).toContainText("23 GB");
 
   // The tiles count both as well.

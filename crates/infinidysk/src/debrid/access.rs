@@ -266,6 +266,8 @@ impl Checks {
             })
         };
         let started = self.now();
+        // Its bytes count as those of a check, not of an import.
+        let account = account.for_health();
         let mut reader = match account.open(file_ref(file), ReadMode::Probe, Some(events)) {
             Ok(reader) => reader,
             Err(error) => {

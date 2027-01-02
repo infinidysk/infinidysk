@@ -1117,6 +1117,9 @@ async fn check_access_reads_what_failed_and_goes_on_the_next_time() {
             assert_eq!(report.reads, MAX_READS);
             assert_eq!(report.read_bytes, MAX_READS as u64 * MAX_READ);
             assert_eq!(report.left_bytes, 2_000_000);
+            let usage = rig.checks.debrid.accounts().get(MAIN).unwrap().usage();
+            assert!(usage.check_bytes >= report.read_bytes, "{usage:?}");
+            assert_eq!(usage.import_bytes, 0, "a check is no import");
             assert!(report.message.contains("Check again"), "{}", report.message);
             assert!(rig.fake.host().requests().len() <= MAX_READS + 1);
             assert_eq!(rig.states(&ids).await, [S::ReadFailed]);
