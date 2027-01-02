@@ -25,6 +25,8 @@
 
 infinidysk is a Usenet-backed virtual filesystem. Sonarr, Radarr and other Arr apps add it as a SABnzbd download client. It never downloads the release: your media server reads the files over a native FUSE mount or WebDAV, and infinidysk streams them from your Usenet providers on demand.
 
+With a TorBox or Real-Debrid account it also plays torrents, with or without Usenet. Sonarr and Radarr send them as if to qBittorrent, and the files stream from your debrid account.
+
 This is infinidysk **2.x**, rewritten in Rust. On 1.x? See [Looking for 1.x?](#looking-for-1x)
 
 > [!WARNING]
@@ -125,13 +127,13 @@ services:
       - apparmor:unconfined
 ```
 
-Open `http://<host>:3000`, create the admin account, then add your providers. Do this before exposing the port to an untrusted network: until an admin exists, anyone who reaches the page can create one.
+Open `http://<host>:3000`, create the admin account, then add your Usenet providers or a debrid account. Do this before exposing the port to an untrusted network: until an admin exists, anyone who reaches the page can create one.
 
 For headless installs, every setting can be configured with environment variables or secret files; see [Unattended deployment](https://www.infinidysk.com/v2/install/unattended/) and [Environment variables](https://www.infinidysk.com/v2/reference/environment/). Scripts can also use the [admin API](https://www.infinidysk.com/v2/reference/api/) (`/api/v1/openapi.json`, or set `INFINIDYSK_API_DOCS=true` for an API browser at `/api/v1/docs`).
 
 | | |
 |---|---|
-| **Port** | `3000`, shared by the UI, the SABnzbd API and WebDAV |
+| **Port** | `3000`, shared by the UI, the SABnzbd and qBittorrent APIs and WebDAV |
 | **Mount** | The library is mounted at `/mnt/infinidysk` |
 | **Image** | `ghcr.io/infinidysk/infinidysk-next`, for Linux x64 and arm64 |
 | **Tags** | `latest` and `v2` follow the newest stable 2.x release, `v2.x.y` pins one release, `edge` carries pre-release test builds, and `nightly` builds daily from `main`. See [Image tags](https://www.infinidysk.com/v2/#image). |
@@ -139,7 +141,7 @@ For headless installs, every setting can be configured with environment variable
 Next steps in the docs:
 
 1. [Run with Docker](https://www.infinidysk.com/v2/install/docker/) or [on Kubernetes with Helm](charts/infinidysk/README.md)
-2. [Providers](https://www.infinidysk.com/v2/install/providers/)
+2. [Usenet providers](https://www.infinidysk.com/v2/install/providers/) or a [debrid account](https://www.infinidysk.com/v2/torrents/debrid-accounts/)
 3. [Connect your Arr apps](https://www.infinidysk.com/v2/install/connect-arr/)
 4. [Settings](https://www.infinidysk.com/v2/reference/settings/)
 
@@ -153,8 +155,9 @@ Next steps in the docs:
 - Optional [deletion from file managers](https://www.infinidysk.com/v2/operate/webdav/#delete-downloads-from-a-file-manager) in categories no Arr uses
 - SABnzbd API for Sonarr, Radarr, Lidarr, Whisparr, Sportarr, Chaptarr and HolyArrs (movies and shows)
 - Symlink or STRM import: symlinks for Plex and other apps on the mount host, STRM files for Emby, Jellyfin and Kodi without the mount
+- [Torrents from a TorBox or Real-Debrid account](https://www.infinidysk.com/v2/torrents/debrid-accounts/), added by Sonarr and Radarr or by hand. infinidysk connects to no peers and does not seed
 - NZBs with plain files, multipart files and stored RAR4, RAR5 and 7z members, including encrypted members when the NZB name or metadata carries the password
-- Providers picked from a built-in catalog with backbones, priority levels, a download speed limit and per-provider quotas, optionally all through one SOCKS5 proxy
+- Usenet providers picked from a built-in catalog with backbones, priority levels, a download speed limit and per-provider quotas, optionally all through one SOCKS5 proxy
 - Health checks with media analysis, replacement through the Arr, and optional [PAR2 repair](https://www.infinidysk.com/v2/how-it-works/health/#par2-repair)
 - Optional [private S3-compatible storage for PAR2 repairs](https://www.infinidysk.com/v2/operate/repair-bucket/) as an experiment
 - Arr queue management, webhooks and a daily library reconciliation
@@ -164,11 +167,11 @@ Next steps in the docs:
 - Backup and restore for SQLite, [scheduled maintenance jobs](https://www.infinidysk.com/v2/operate/maintenance/) (including unread download cleanup) and Prometheus metrics
 - Read traces and support packs for playback problems
 - Updates from the System page for installs that run the release archive: a signed download, and the previous version comes back when the new one does not start
-- One-time imports from [1.x](https://www.infinidysk.com/v2/upgrade/), [altmount](https://www.infinidysk.com/v2/upgrade/altmount/) (SQLite or PostgreSQL) and [Decypharr](https://www.infinidysk.com/v2/upgrade/decypharr/) Usenet libraries (symlinks or signed STRM files)
+- One-time imports from [1.x](https://www.infinidysk.com/v2/upgrade/), [altmount](https://www.infinidysk.com/v2/upgrade/altmount/) (SQLite or PostgreSQL) and [Decypharr](https://www.infinidysk.com/v2/upgrade/decypharr/) libraries from Usenet, TorBox and Real-Debrid (symlinks and signed STRM files)
 
 **Not in 2.x yet**
 
-Addon routes, search, indexers, Prowlarr, Watchtower, Preflight and Warden are not in 2.x yet. The [feature comparison](https://www.infinidysk.com/v2/whats-new/#feature-comparison) has the full list.
+Addon routes, search, indexers, Prowlarr, Watchtower, Preflight, Warden, debrid services other than TorBox and Real-Debrid, and a BitTorrent client of our own are not in 2.x yet. The [feature comparison](https://www.infinidysk.com/v2/whats-new/#feature-comparison) has the full list.
 
 Compressed archives cannot be streamed. infinidysk detects them and fails the import with a clear reason. Compressed subtitles beside a stored video are left out.
 
@@ -192,7 +195,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-The workspace is a set of crates under [`crates/`](crates/). The product binary is [`crates/infinidysk`](crates/infinidysk); it embeds the web UI from `ui/dist`. The other crates are libraries (NNTP, streaming, archives, PAR2, queue, health, Arr client, VFS, FUSE, WebDAV, database, importer), and dependencies point downward only.
+The workspace is a set of crates under [`crates/`](crates/). The product binary is [`crates/infinidysk`](crates/infinidysk); it embeds the web UI from `ui/dist`. The other crates are libraries (NNTP, streaming, archives, PAR2, debrid services, queue, health, Arr client, VFS, FUSE, WebDAV, database, importer), and dependencies point downward only.
 
 To work on the UI, run the backend and the Vite dev server side by side. Vite proxies API calls to `http://127.0.0.1:3000`; set `BACKEND_URL` to point it elsewhere.
 

@@ -1,9 +1,10 @@
-//! Blob format for file metadata and original NZBs.
+//! Blob format for file metadata, original NZBs and torrent records.
 //!
 //! ```text
 //! offset  size  field
 //! 0       3     magic "IDB"
-//! 3       1     kind: 1 = file metadata, 2 = NZB
+//! 3       1     kind: 1 = file metadata, 2 = NZB, 3 = torrent manifest, 4 = torrent source,
+//!               5 = torrent reservation
 //! 4       2     schema version, little-endian u16
 //! 6       ..    one zstd frame
 //! ```
@@ -24,6 +25,11 @@
 //! recovery-set IDs). Versions 2 to 4 decode through a frozen copy of the enum, so a
 //! newer variant never passes under an older version. Writers emit the lowest version
 //! that holds the data, so files without newer features stay readable by older readers.
+//!
+//! The torrent layouts are documented where they are encoded, on
+//! [`Manifest::encode`](crate::torrent::Manifest::encode),
+//! [`Source::encode`](crate::torrent::Source::encode) and
+//! [`Reservation::encode`](crate::torrent::Reservation::encode). All are at version 1.
 
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;
@@ -44,6 +50,10 @@ const ZSTD_LEVEL: i32 = 3;
 pub enum Kind {
     Meta = 1,
     Nzb = 2,
+    TorrentManifest = 3,
+    TorrentSource = 4,
+    /// What a torrent job is about to publish.
+    TorrentReservation = 5,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -66,6 +76,8 @@ pub enum Error {
     Slices(&'static str),
     #[error("decompressed blob exceeds its {0}-byte allowance")]
     Limit(usize),
+    #[error("torrent record is malformed: {0}")]
+    Torrent(#[from] crate::torrent::Error),
 }
 
 /// A decoded header plus its still-compressed payload.
@@ -85,6 +97,9 @@ impl<'a> Blob<'a> {
         let kind = match header[3] {
             1 => Kind::Meta,
             2 => Kind::Nzb,
+            3 => Kind::TorrentManifest,
+            4 => Kind::TorrentSource,
+            5 => Kind::TorrentReservation,
             other => return Err(Error::UnknownKind(other)),
         };
         Ok(Self {
@@ -94,7 +109,7 @@ impl<'a> Blob<'a> {
         })
     }
 
-    fn expect(&self, kind: Kind, limit: usize) -> Result<Vec<u8>, Error> {
+    pub(crate) fn expect(&self, kind: Kind, limit: usize) -> Result<Vec<u8>, Error> {
         if self.kind != kind {
             return Err(Error::WrongKind {
                 expected: kind,
@@ -286,7 +301,7 @@ pub fn decode_nzb_limited(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Error> 
     }
 }
 
-fn encode(kind: Kind, version: u16, payload: &[u8]) -> Result<Vec<u8>, Error> {
+pub(crate) fn encode(kind: Kind, version: u16, payload: &[u8]) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(HEADER_LEN + payload.len() / 4);
     out.extend_from_slice(MAGIC);
     out.push(kind as u8);

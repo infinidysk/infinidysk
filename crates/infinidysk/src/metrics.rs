@@ -41,6 +41,7 @@ use uuid::Uuid;
 
 use crate::admin::{Admin, Fail};
 
+mod debrid;
 mod idle_trim;
 mod runtime;
 pub(crate) mod unread;
@@ -88,6 +89,10 @@ pub struct Sources {
     pub health: Arc<Health>,
     pub cache: Arc<Cache>,
     pub maintenance: Arc<crate::maintenance::Tracker>,
+    pub debrid: Arc<infinidysk_debrid::Accounts>,
+    pub torrents: Arc<infinidysk_queue::torrents::Torrents>,
+    /// The checks of torrent files.
+    pub(crate) checks: Arc<crate::debrid::checks::Checks>,
     /// FUSE mount state: the kernel's limits while mounted.
     pub mount: watch::Receiver<Result<Kernel, String>>,
 }
@@ -132,8 +137,8 @@ struct Sampled {
     served: HashMap<u64, u64>,
     /// Bytes each provider delivered per open read at the last sample.
     supplied: HashMap<(u64, u16), u64>,
-    /// Requests, failed requests and bytes read per sample over the last minute.
-    minute: VecDeque<(u64, u64, u64)>,
+    /// What each sample of the last minute added.
+    minute: VecDeque<Added>,
     /// CPU time in microseconds at the last sample.
     cpu: Option<(Instant, u64)>,
     error: Option<String>,
@@ -270,6 +275,16 @@ impl Pending {
     }
 }
 
+/// What one sample added, or those of a minute together.
+#[derive(Default)]
+struct Added {
+    requests: u64,
+    failures: u64,
+    read_bytes: u64,
+    debrid_bytes: u64,
+    debrid_failures: u64,
+}
+
 /// The latest 2 s sample; also sent as the `live` server-sent event.
 #[derive(Clone, Default, Serialize, ToSchema)]
 pub struct LiveView {
@@ -284,6 +299,11 @@ pub struct LiveView {
     requests_minute: u64,
     failures_minute: u64,
     read_minute: u64,
+    /// What came from debrid services, which no number above contains: bytes per second,
+    /// bytes over the last minute, and reads that failed for the caller in it.
+    debrid_bps: u64,
+    debrid_minute: u64,
+    debrid_failures_minute: u64,
     /// Decoded bytes readers hold now, and the most they may hold together.
     article_bytes: u64,
     article_cap: u64,
@@ -681,6 +701,18 @@ struct LiveRead {
     /// Providers that delivered articles to this read, in the order they first did.
     /// Cache hits and fetches shared with another read are not counted.
     sources: Vec<LiveSource>,
+    /// `usenet` or `torrent`.
+    source: &'static str,
+    /// The debrid account that serves a torrent file.
+    hosted: Option<LiveHosted>,
+}
+
+#[derive(Clone, Copy, Serialize, ToSchema)]
+struct LiveHosted {
+    /// Its id in the settings.
+    account: Uuid,
+    /// `torbox` or `real_debrid`.
+    service: &'static str,
 }
 
 #[derive(Clone, Serialize, ToSchema)]
@@ -812,6 +844,8 @@ pub struct Overview {
     rescues: Vec<RescueView>,
     /// Rescues in the window just before this one; none for `all`.
     previous_rescues: Option<u64>,
+    /// Traffic of each debrid account. `points` have it by time, and nothing else here does.
+    debrid: Vec<debrid::DebridTraffic>,
     records: RecordsView,
     catalogue: CatalogueView,
     /// Newest first.
@@ -825,7 +859,9 @@ pub struct Overview {
     writer_error: Option<String>,
 }
 
-/// Bytes and requests in one bucket starting at `ts`.
+/// Bytes and requests in one bucket starting at `ts`. `served`, `peak_bps`, `reads`, `stalls`
+/// and `peak_download_bps` count the files of debrid accounts too. Everything else they did
+/// is in `debrid` alone.
 #[derive(Clone, Copy, Default, Serialize, ToSchema)]
 struct Point {
     ts: i64,
@@ -839,6 +875,8 @@ struct Point {
     peak_bps: u64,
     /// Fastest 2 s rate from providers in the bucket, bytes per second.
     peak_fetch_bps: u64,
+    /// The same from providers and debrid services together.
+    peak_download_bps: u64,
     /// Finished requests by workload, cancelled ones left out.
     stream: u64,
     queue: u64,
@@ -859,6 +897,7 @@ struct Point {
     unhealthy: u64,
     cache_hits: u64,
     cache_misses: u64,
+    debrid: debrid::DebridPoint,
 }
 
 /// One provider's bucket, aligned with [`Point`].
@@ -1385,6 +1424,7 @@ impl Metrics {
         let c = self.sources.cache.stats();
         let q = self.sources.queue.stats();
         let h = self.sources.health.stats();
+        let (torrents, checks) = (self.sources.torrents.stats(), self.sources.checks.stats());
         for (key, value) in [
             ("cache.memory_hits", c.memory_hits),
             ("cache.disk_hits", c.disk_hits),
@@ -1400,9 +1440,16 @@ impl Metrics {
             ("health.unhealthy", h.unhealthy),
             ("health.inconclusive", h.inconclusive),
             ("health.repaired", h.repaired),
+            ("torrents.completed", torrents.completed),
+            ("torrents.failed", torrents.failed),
+            ("torrents.bytes", torrents.bytes),
+            ("hosted.healthy", checks.healthy),
+            ("hosted.unhealthy", checks.unhealthy),
+            ("hosted.inconclusive", checks.inconclusive),
         ] {
             t.insert(key.to_owned(), value);
         }
+        debrid::count(&mut t, &self.sources.debrid);
         t
     }
 
@@ -1651,6 +1698,15 @@ impl Metrics {
                             }
                         })
                         .collect(),
+                    source: if s.hosted.is_some() {
+                        "torrent"
+                    } else {
+                        "usenet"
+                    },
+                    hosted: s.hosted.map(|h| LiveHosted {
+                        account: h.account,
+                        service: h.service.as_str(),
+                    }),
                 }
             })
             .collect();
@@ -1658,6 +1714,11 @@ impl Metrics {
         state.supplied = supplied;
         state.pending.add("peak.read_bps", read_bps);
         state.pending.add("peak.fetch_bps", rate(fetched));
+        let (debrid_bytes, debrid_failures) = debrid::received(&deltas);
+        if debrid_bytes > 0 {
+            let all = rate(fetched.saturating_add(debrid_bytes));
+            state.pending.add("peak.download_bps", all);
+        }
         state.pending.add("peak.reads", open.len() as u64);
         let (requests, failures) = live_providers
             .iter()
@@ -1673,11 +1734,20 @@ impl Metrics {
         if state.minute.len() == SAMPLES_PER_MINUTE {
             state.minute.pop_front();
         }
-        state.minute.push_back((requests, failures, read_bytes));
-        let minute = state
-            .minute
-            .iter()
-            .fold((0, 0, 0), |(r, f, b), m| (r + m.0, f + m.1, b + m.2));
+        state.minute.push_back(Added {
+            requests,
+            failures,
+            read_bytes,
+            debrid_bytes,
+            debrid_failures,
+        });
+        let minute = state.minute.iter().fold(Added::default(), |sum, m| Added {
+            requests: sum.requests + m.requests,
+            failures: sum.failures + m.failures,
+            read_bytes: sum.read_bytes + m.read_bytes,
+            debrid_bytes: sum.debrid_bytes + m.debrid_bytes,
+            debrid_failures: sum.debrid_failures + m.debrid_failures,
+        });
         let budget = self.sources.vfs.budget();
         let article_cap = budget.capacity() as u64;
         let budget_waiters = budget.waiters();
@@ -1729,9 +1799,12 @@ impl Metrics {
             at,
             read_bps,
             fetch_bps: rate(fetched),
-            requests_minute: minute.0,
-            failures_minute: minute.1,
-            read_minute: minute.2,
+            requests_minute: minute.requests,
+            failures_minute: minute.failures,
+            read_minute: minute.read_bytes,
+            debrid_bps: rate(debrid_bytes),
+            debrid_minute: minute.debrid_bytes,
+            debrid_failures_minute: minute.debrid_failures,
             article_bytes: budget.held() as u64,
             article_cap,
             decoding_article_bytes: infinidysk_nntp::decoding_article_bytes(),
@@ -1972,6 +2045,7 @@ impl Metrics {
             workloads: workloads(&sums),
             rescues: rescues(&sums, &name),
             previous_rescues,
+            debrid: debrid::traffic(&sums),
             records: RecordsView {
                 busiest_hour: records.busiest_hour.map(|(at, bytes)| Mark { at, bytes }),
                 busiest_day: records.busiest_day.map(|(at, bytes)| Mark { at, bytes }),
@@ -2881,7 +2955,11 @@ fn provider_field(key: &str) -> Option<(&str, Field)> {
 fn tally(point: &mut Point, key: &str, value: u64) {
     match key {
         "peak.read_bps" => point.peak_bps = point.peak_bps.max(value),
-        "peak.fetch_bps" => point.peak_fetch_bps = point.peak_fetch_bps.max(value),
+        "peak.fetch_bps" => {
+            point.peak_fetch_bps = point.peak_fetch_bps.max(value);
+            point.peak_download_bps = point.peak_download_bps.max(value);
+        }
+        "peak.download_bps" => point.peak_download_bps = point.peak_download_bps.max(value),
         "reads.ended" => point.reads += value,
         "reads.stalls" => point.stalls += value,
         "queue.completed" => point.imports += value,
@@ -2897,7 +2975,7 @@ fn tally(point: &mut Point, key: &str, value: u64) {
         "cache.misses" => point.cache_misses += value,
         k if k.starts_with("served.") => point.served += value,
         k if k.starts_with("rescue.") => point.rescues += value,
-        _ => {}
+        k => point.debrid.tally(k, value),
     }
     match provider_field(key).map(|(_, field)| field) {
         Some(Field::Bytes(workload)) => {
@@ -3205,6 +3283,9 @@ fn stall_reason(r: &LiveRead) -> &'static str {
         (Some("done"), _) => "the segment is in but the reader has not taken it",
         (_, Some(p)) if p.stage == "order" => "FUSE reads wait for earlier reads of the file",
         (_, Some(p)) if p.stage == "handle_lock" => "the file's reader is busy with another read",
+        _ if r.hosted.is_some() && r.waiting_ms.is_some() => {
+            "the debrid service has not sent the data yet"
+        }
         (_, Some(_)) => "the reader has not returned",
         _ => "the reader is waiting without a known cause",
     }
@@ -3407,15 +3488,27 @@ pub async fn get_live(State(admin): State<Arc<Admin>>) -> Json<LiveView> {
     (status = 200, content_type = "text/plain", body = String),
     (status = 404, description = "Prometheus metrics are turned off")))]
 pub async fn get_prometheus(State(admin): State<Arc<Admin>>) -> Response {
-    if !admin.config.read().await.settings().metrics.prometheus {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+    let accounts = {
+        let config = admin.config.read().await;
+        if !config.settings().metrics.prometheus {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        config.settings().debrid.accounts.clone()
+    };
+    let mut text = admin.metrics.prometheus();
+    debrid::export(
+        &mut text,
+        admin.vfs.db(),
+        &accounts,
+        admin.debrid.accounts(),
+    )
+    .await;
     (
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        admin.metrics.prometheus(),
+        text,
     )
         .into_response()
 }
@@ -4017,6 +4110,8 @@ mod tests {
                 .collect(),
             head: None,
             sources: Vec::new(),
+            source: "usenet",
+            hosted: None,
         };
         let mut stalled = HashMap::new();
         let now = Instant::now();
@@ -4029,6 +4124,13 @@ mod tests {
         let ids = |started: Vec<&LiveRead>| started.iter().map(|r| r.id).collect::<Vec<_>>();
         let (started, ended) = stall_episodes(&mut stalled, &reads, now);
         assert_eq!(ids(started), [1, 2]);
+        let mut hosted = read(4, Some(STALL_WARN_MS), None);
+        hosted.hosted = Some(LiveHosted {
+            account: Uuid::nil(),
+            service: "torbox",
+        });
+        let reason = stall_reason(&hosted);
+        assert_eq!(reason, "the debrid service has not sent the data yet");
         assert_eq!(ended.len(), 0);
         let (started, _) = stall_episodes(&mut stalled, &reads, now + SAMPLE_EVERY);
         assert_eq!(ids(started), [0; 0], "warned once per episode");

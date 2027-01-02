@@ -2,13 +2,18 @@
 //! `INFINIDYSK_TEST_POSTGRES_URL` points at one whose user may create databases.
 
 use infinidysk_core::{
-    BlobId, ByteRange, ItemId, ItemKind, JobId, PatchId,
+    BlobId, ByteRange, InfoHash, ItemId, ItemKind, JobId, PatchId,
     repair::{Patch, Source as Posted},
+};
+use infinidysk_db::torrents::{
+    NewTorrentJob, PublishedFile, Reserved, TorrentChange, TorrentClaim, TorrentOrigin,
+    TorrentOutput, TorrentStamp, TorrentStep, TorrentSubmission, TorrentWork,
 };
 use infinidysk_db::transfer::{self, Capture, PgConnection};
 use infinidysk_db::{
-    Blocklisted, Conversion, Db, Handoff, HealthCheck, HealthResult, HealthState, HealthStatus,
-    HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair,
+    ArrOwner, Blocklisted, Conversion, Db, HELD_FOR_UPGRADE, Handoff, HealthCheck, HealthResult,
+    HealthState, HealthStatus, HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair,
+    Superseded,
     repair::Owner,
     repair_bucket::{Mode, Object, RecoverySaved},
 };
@@ -17,7 +22,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// Every table, as the copy lists them.
-const ALL: [&str; 32] = [
+const ALL: [&str; 39] = [
     "blobs",
     "repair_patches",
     "repair_patch_copies",
@@ -50,6 +55,13 @@ const ALL: [&str; 32] = [
     "handoff_files",
     "library_files",
     "unlinked_files",
+    "debrid_accounts",
+    "torrent_manifests",
+    "torrent_jobs",
+    "torrent_sources",
+    "torrent_files",
+    "retired_hosted_items",
+    "replacement_holds",
 ];
 
 struct Sqlite {
@@ -153,6 +165,102 @@ struct Seeded {
     /// A queued import waiting for `waiting`, its PAR2 repair.
     queued: JobId,
     waiting: uuid::Uuid,
+}
+
+/// A torrent of `client` on `account`, submitted at `at`.
+fn torrent(id: JobId, client: uuid::Uuid, account: uuid::Uuid, at: i64) -> NewTorrentJob<'static> {
+    NewTorrentJob {
+        id,
+        created_at: at,
+        origin: TorrentOrigin::Client,
+        client: Some(client),
+        arr_instance: None,
+        info_hash: InfoHash([7; 20]),
+        account,
+        downloads: true,
+        category: "tv",
+        name: "Pack",
+        selection: Some(&[0, 1]),
+        total_bytes: 20,
+        source: b"source",
+    }
+}
+
+/// Submits [`torrent`] with an add that has no answer yet, so it holds the claim.
+async fn claim_torrent(db: &Db, new: &NewTorrentJob<'_>) -> TorrentStamp {
+    let TorrentSubmission::Created(job) = db.submit_torrent(new).await.expect("submit") else {
+        panic!("not created")
+    };
+    let add = TorrentChange::Add { known: &["other"] };
+    let stamp = job.stamp();
+    let begun = db.begin_torrent_change(&stamp, add, new.created_at);
+    match begun.await.expect("begin") {
+        TorrentClaim::Taken(stamp) => stamp,
+        other => panic!("not claimed: {other:?}"),
+    }
+}
+
+/// Submits [`torrent`] and reserves folder `name` below `parent` for it.
+async fn reserve_torrent(
+    db: &Db,
+    new: &NewTorrentJob<'_>,
+    parent: &Item,
+    name: &str,
+) -> (TorrentStamp, Item) {
+    let stamp = claim_torrent(db, new).await;
+    let step = TorrentStep {
+        remote_id: Some("remote"),
+        manifest: Some(b"layout"),
+        ..TorrentStep::to(TorrentWork::Verifying)
+    };
+    let stamp = db
+        .advance_torrent(&stamp, &step, new.created_at + 1)
+        .await
+        .expect("advance")
+        .expect("current");
+    let folder = Item::child(parent, name, ItemKind::Directory).expect("valid");
+    match db
+        .reserve_torrent_folder(&stamp, &folder, b"plan", new.created_at + 2)
+        .await
+        .expect("reserve")
+    {
+        Reserved::Done(stamp) => (stamp, folder),
+        other => panic!("not reserved: {other:?}"),
+    }
+}
+
+/// Publishes a reserved torrent with two files and deletes the first of them.
+async fn publish_torrent(db: &Db, stamp: &TorrentStamp, folder: Item) -> ItemId {
+    let mut items = vec![folder];
+    let mut files = Vec::new();
+    for name in ["a.mkv", "b.mkv"] {
+        let mut item = Item::child(&items[0], name, ItemKind::TorrentFile).expect("valid");
+        item.size = Some(10);
+        files.push(PublishedFile {
+            item: item.id,
+            index: None,
+            path: name.to_owned(),
+            info_hash: InfoHash([7; 20]),
+            remote_id: "remote".to_owned(),
+            remote_file_id: name.to_owned(),
+            proof: Some("etag".to_owned()),
+        });
+        items.push(item);
+    }
+    let output = TorrentOutput {
+        items: &items,
+        files: &files,
+        handoffs: &[],
+        storage: "/mnt/tv/Pack",
+    };
+    assert!(
+        db.publish_torrent(stamp, &output, 1)
+            .await
+            .expect("publish")
+    );
+    assert!(db.finish_torrent(stamp, 2).await.expect("finish"));
+    db.delete_item(items[1].id).await.expect("delete");
+    items[2].id
 }
 
 /// One row or more in every table.
@@ -417,6 +525,28 @@ async fn seed(s: &Sqlite) -> Seeded {
         .await
         .expect("legacy candidate");
     }
+    let account = uuid::Uuid::now_v7();
+    db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
+        .await
+        .expect("account");
+    let new = torrent(JobId::new(), uuid::Uuid::now_v7(), account, 100);
+    let (stamp, folder) = reserve_torrent(db, &new, &content, "Pack").await;
+    publish_torrent(db, &stamp, folder).await;
+    let owner = ArrOwner {
+        item: file.id,
+        file_id: Some(7),
+        path: "/tv/b.mkv".to_owned(),
+        remap_pending: false,
+    };
+    let why = Superseded {
+        kind: "episode",
+        media: &[1, 2],
+        reason: HELD_FOR_UPGRADE,
+        at: 9,
+    };
+    db.hold_before(instance, &owner, None, &why)
+        .await
+        .expect("hold");
     Seeded {
         dir,
         sub,
@@ -672,6 +802,86 @@ async fn changes_during_capture_reach_target() {
         Some(seeded.file.path.clone())
     );
     assert!(copy.item(seeded.sub.id).await.expect("item").is_none());
+    copy.close().await;
+    pg.drop().await;
+    s.close().await;
+}
+
+/// A torrent that was removed and added again, twice between two passes, hands its unique
+/// places to a row that is copied before the old one. A hosted file that goes meanwhile
+/// is retired once, by the source or by the target's own trigger.
+#[tokio::test]
+async fn a_torrent_added_again_between_two_passes_reaches_the_target() {
+    let Some(pg) = Pg::create().await else { return };
+    let s = Sqlite::open().await;
+    let db = &s.db;
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("seeded");
+    let (client, account) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+    // Ids fall, so the copy meets the newest job first.
+    let id = |n| JobId(uuid::Uuid::from_u128(n));
+    let first = torrent(id(30), client, account, 100);
+    let (stamp, folder) = reserve_torrent(db, &first, &content, "Pack").await;
+    db.start_capture().await.expect("capture");
+    let mut target = pg.target().await;
+    db.copy_all(&mut target, |_| {}).await.expect("copy");
+
+    let mut last = (stamp, folder);
+    for (n, at) in [(20, 200), (10, 300)] {
+        let removed = db
+            .detach_torrents(client, &[last.0.id], at)
+            .await
+            .expect("detach");
+        db.clear_torrent_reservation(&removed[0].stamp(), at)
+            .await
+            .expect("clear")
+            .expect("reserved");
+        let again = torrent(id(n), client, account, at + 1);
+        last = reserve_torrent(db, &again, &content, "Pack").await;
+        // An open claim moves on as well.
+        let add = TorrentChange::Add { known: &[] };
+        assert!(matches!(
+            db.begin_torrent_change(&last.0, add, at + 5)
+                .await
+                .expect("begin"),
+            TorrentClaim::Stale
+        ));
+    }
+    assert!(db.sync(&mut target, true, |_| {}).await.expect("sync") > 0);
+
+    let kept = publish_torrent(db, &last.0, last.1).await;
+    db.sync(&mut target, true, |_| {}).await.expect("sync");
+    let dir = db
+        .job_dir(last.0.id)
+        .await
+        .expect("query")
+        .expect("a folder");
+    let dir = db
+        .item_by_path(&dir)
+        .await
+        .expect("query")
+        .expect("a folder");
+    db.delete_item(dir.id).await.expect("delete");
+    db.sync(&mut target, true, |_| {}).await.expect("sync");
+    drop(target);
+    let copy = Db::connect(&pg.url).await.expect("open target");
+    let sorted = |mut ids: Vec<ItemId>| {
+        ids.sort_unstable_by_key(|id| id.0);
+        ids
+    };
+    let retired = sorted(copy.retired_hosted_items().await.expect("query"));
+    assert_eq!(
+        retired,
+        sorted(db.retired_hosted_items().await.expect("query"))
+    );
+    assert!(retired.contains(&kept) && retired.len() == 2);
+    assert_eq!(
+        copy.client_torrents(client).await.expect("query"),
+        db.client_torrents(client).await.expect("query")
+    );
     copy.close().await;
     pg.drop().await;
     s.close().await;

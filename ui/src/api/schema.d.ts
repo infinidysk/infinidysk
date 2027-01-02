@@ -459,6 +459,100 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/debrid/accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every debrid account: its state, plan, use and files, and accounts that are gone from
+         *     the settings while files still belong to them. Asks no service.
+         */
+        get: operations["get_debrid_accounts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/debrid/accounts/{id}/reconnect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Checks a suspended account again now. When the same user answers with a plan that allows
+         *     access, it serves again and its torrents go on. Readers that ended stay ended.
+         */
+        post: operations["post_debrid_reconnect"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/debrid/sign-ins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Starts a sign-in at a debrid service, which the person confirms there with a code. */
+        post: operations["post_debrid_sign_in"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/debrid/sign-ins/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Asks the service once whether the person confirmed the code. Gives the same answer again
+         *     until the code ends.
+         */
+        post: operations["post_debrid_signed_in"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/debrid/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Asks the service whose token this is. Changes nothing. */
+        post: operations["post_debrid_test"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/events": {
         parameters: {
             query?: never;
@@ -467,9 +561,9 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Server-sent events naming what changed: `queue`, `history` or `health`; refetch that
-         *     list. `resync` means notices were dropped: refetch everything. `live` carries a
-         *     [`metrics::LiveView`] as JSON every 2 s.
+         * Server-sent events naming what changed: `queue`, `history`, `health` or `torrents`;
+         *     refetch that list. `resync` means notices were dropped: refetch everything. `live`
+         *     carries a [`metrics::LiveView`] as JSON every 2 s.
          */
         get: operations["get_events"];
         put?: never;
@@ -566,6 +660,45 @@ export interface paths {
          *     unchecked. The result lands in `checks`.
          */
         post: operations["post_check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/files/{id}/check-access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Asks the service about one hosted file and reads a little of it: what failed before, or
+         *     its head, middle and end. It takes at most 45 seconds and reads no more than
+         *     `check_access` of `GET /health/hosted` says. What it proves is kept, also when it stops
+         *     early.
+         */
+        post: operations["post_check_access"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/files/{id}/hosted": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What is known about access to one hosted file. Asks no service. */
+        get: operations["get_hosted_file"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -757,6 +890,78 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/hosted": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The accounts with the state of their files: counts, times and one next action each. */
+        get: operations["get_hosted_health"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/hosted/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Hosted files that are lost, failing, in doubt or that the last check said nothing about. */
+        get: operations["get_hosted_files"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/kept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The files that stay until their replacement is confirmed. */
+        get: operations["get_kept"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/kept/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Stops keeping a file for one Arr. After that it is like any other file its Arr let go: a
+         *     Usenet file that no Arr has any more is deleted, a torrent file is left to the cleanup. Not
+         *     while a repair of it runs.
+         */
+        delete: operations["delete_kept"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1795,15 +2000,21 @@ export interface paths {
         get: operations["get_settings"];
         /**
          * Replaces settings. Older documents that omit `notification_destinations`,
-         *     `webdav.client_delete`, `queue.history_retention_days` or `queue.nzb_user_agent` keep the
-         *     saved values. Send `[]` to clear destinations or `null` for indefinite completed download history.
+         *     `webdav.client_delete`, `queue.history_retention_days`, `queue.nzb_user_agent`,
+         *     `debrid.accounts` or `torrents.clients` keep the saved values. Send `[]` to clear a list or
+         *     `null` for indefinite completed download history. A new debrid token is checked with its
+         *     service first, and an account of a user infinidysk knew before gets its earlier `id`.
          */
         put: operations["put_settings"];
         post?: never;
         delete?: never;
         options?: never;
         head?: never;
-        /** Changes only the given settings, if none changed since `revision` was read. */
+        /**
+         * Changes only the given settings, if none changed since `revision` was read. A new debrid
+         *     token is checked with its service first, and an account of a user infinidysk knew before
+         *     gets its earlier `id`.
+         */
         patch: operations["patch_settings"];
         trace?: never;
     };
@@ -1814,7 +2025,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** A stored key in plain text, so it can be copied. Passwords are never revealed. */
+        /**
+         * A stored key in plain text, so it can be copied. The passwords of torrent clients are
+         *     logins to infinidysk and can be copied too; no other password is revealed.
+         */
         get: operations["get_key"];
         put?: never;
         post?: never;
@@ -1852,6 +2066,159 @@ export interface paths {
         put?: never;
         /** Builds a support pack; it is not kept on the server. */
         post: operations["post_support_pack"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/torrents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One page of torrent jobs. */
+        get: operations["get_torrents"];
+        put?: never;
+        /**
+         * Adds magnet links and torrent files, and says for each what became of it.
+         * @description Waits up to 20 seconds for the service. A torrent whose result is not known by then is
+         *     `added`, and a later failure shows in its job.
+         */
+        post: operations["post_torrents"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/torrents/clients": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Each torrent client with the Arr that uses it, its last call and what is wrong with it. */
+        get: operations["get_torrent_clients"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/torrents/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Takes jobs off the list, also for the app that sent them.
+         * @description One that is not published yet is cancelled. Published files stay;
+         *     `DELETE /api/v1/files/{id}` removes those. Nothing is deleted at the service.
+         */
+        post: operations["post_delete"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/torrents/paused": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Whether all torrent work is held. */
+        get: operations["get_torrents_paused"];
+        /**
+         * Holds or releases all torrent work here. The NZB queue has its own pause, and downloads
+         *     that run at a service keep running there.
+         */
+        put: operations["put_torrents_paused"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/torrents/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One torrent job with the files of its torrent. */
+        get: operations["get_torrent"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/torrents/{id}/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Holds one unfinished job. A download that runs at the service keeps running there. */
+        post: operations["post_pause"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/torrents/{id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resumes a held job. */
+        post: operations["post_resume"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/torrents/{id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts a failed job again from where it can resume, with its account, files and permission.
+         * @description One that was added by hand and refused starts anew. One of an app does not: the app went on
+         *     to another release and may even have sent this one again.
+         */
+        post: operations["post_torrent_retry"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2158,6 +2525,38 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description What one Check access may cost at most. */
+        AccessLimits: {
+            /**
+             * Format: int64
+             * @description Bytes from it, which count as traffic of the account.
+             */
+            max_bytes: number;
+            /** @description Pieces of the file. One that fails is asked for again while there is time. */
+            max_reads: number;
+        };
+        /** @description What one check of access did and found. */
+        AccessReport: {
+            /** @description The file as it is known now. */
+            health: components["schemas"]["HostedFileHealth"];
+            /**
+             * Format: int64
+             * @description Bytes that failed before and that no verified read has covered yet.
+             */
+            left_bytes: number;
+            /** @description The result in a sentence. */
+            message: string;
+            /** Format: int64 */
+            read_bytes: number;
+            /** @description Test reads that worked, and their bytes. They count as traffic at the service. */
+            reads: number;
+            result: components["schemas"]["AccessResult"];
+        };
+        /**
+         * @description How a check of access ended.
+         * @enum {string}
+         */
+        AccessResult: "works" | "partial" | "read_failed" | "not_there" | "unknown" | "account_down";
         /**
          * @description What to do with files that need action.
          * @enum {string}
@@ -2225,6 +2624,19 @@ export interface components {
             /** @description Files not attempted because a write failed; send them again to retry. */
             unfinished: string[];
         };
+        /** @enum {string} */
+        AddOutcome: "added" | "existing" | "refused" | "invalid";
+        /** @description What became of one torrent of the request. */
+        AddResult: {
+            error?: string | null;
+            /** Format: uuid */
+            job?: string | null;
+            /** @description The torrent's name, or the file name. Absent for a magnet link without one. */
+            name?: string | null;
+            outcome: components["schemas"]["AddOutcome"];
+        };
+        /** @enum {string} */
+        AddedBy: "person" | "client" | "library";
         /**
          * @description Only the fields shown under Advanced settings. Never send a second settings
          *     document with credentials or generated keys.
@@ -2359,6 +2771,8 @@ export interface components {
              *     queue is too long to read in full.
              */
             queue_issues: components["schemas"]["ArrQueueIssue"][];
+            /** @description Its qBittorrent clients with the address of this installation. */
+            torrent_clients: components["schemas"]["ArrTorrentClientStatus"][];
             version?: string | null;
             /** @description Settings of this Arr that work against this app. */
             warnings: string[];
@@ -2406,6 +2820,16 @@ export interface components {
             error?: string | null;
             /** @description The Arr's version when it answered with this key and type. */
             version?: string | null;
+        };
+        ArrTorrentClientStatus: {
+            categories: string[];
+            /**
+             * Format: uuid
+             * @description The torrent client of the settings it signs in as; `None` while no test of it has
+             *     reached us with a known username and password.
+             */
+            login?: string | null;
+            name: string;
         };
         /** @description A restore or undo started in this run. */
         Attempt: {
@@ -2897,6 +3321,268 @@ export interface components {
             /** @description `user@host:port/database` of the PostgreSQL database in use or being copied to. */
             target?: string | null;
         };
+        Debrid: {
+            /**
+             * @description At most 16 accounts, each of another provider user.
+             * @default []
+             */
+            accounts: components["schemas"]["DebridAccount"][];
+        };
+        /**
+         * @description One login at a debrid service. Its files name `id`, so the id belongs to one provider
+         *     user for good: another user is another account.
+         */
+        DebridAccount: {
+            enabled?: boolean;
+            /**
+             * Format: uuid
+             * @description A save that adds a user infinidysk knew before replaces it with that user's earlier
+             *     id, so the files of that user work again.
+             */
+            id?: string;
+            name: string;
+            service: components["schemas"]["DebridService"];
+            /**
+             * @description The API token, or what a sign-in with a code gave in its place. A save asks the service
+             *     whose it is before it takes a new one.
+             */
+            token?: components["schemas"]["Secret"];
+        };
+        DebridAccountView: {
+            /**
+             * Format: int64
+             * @description When the service last answered a look at the account.
+             */
+            checked_at?: number | null;
+            /**
+             * Format: int64
+             * @description Files this account serves. All of them are unavailable unless it is `ready` or
+             *     `quota`.
+             */
+            files: number;
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: int64
+             * @description When the last complete listing of the account's content ended.
+             */
+            listed_at?: number | null;
+            /**
+             * Format: int64
+             * @description When the listing under way began.
+             */
+            listing_since?: number | null;
+            /** @description Its name in the settings; absent once it left them. */
+            name?: string | null;
+            plan?: components["schemas"]["DebridPlan"] | null;
+            /** @description Why it is not `ready`, and what to do about it, for a person. */
+            reason?: string | null;
+            /**
+             * Format: int64
+             * @description When infinidysk tries again by itself: the next look at a suspended or unconfirmed
+             *     account, or the end of a quota.
+             */
+            retry_at?: number | null;
+            service: components["schemas"]["DebridService"];
+            /**
+             * Format: int64
+             * @description Since when it is in this state, when that is known.
+             */
+            since?: number | null;
+            state: components["schemas"]["DebridState"];
+            /**
+             * Format: int64
+             * @description Files a person can do something about: lost, back again, or a read of them failed.
+             *     `GET /api/v1/health/hosted/files` also lists those that only wait for another check.
+             */
+            troubled_files: number;
+            /**
+             * @description Why the last look at the account got no answer, until one does. That alone suspends
+             *     nothing.
+             */
+            unanswered?: string | null;
+            usage: components["schemas"]["DebridUsage"];
+            /**
+             * Format: int64
+             * @description When the service last confirmed the user.
+             */
+            verified_at?: number | null;
+        };
+        /** @description What a plan allows, as the service says. Absent parts are unknown. */
+        DebridPlan: {
+            /**
+             * Format: int64
+             * @description The service starts no new downloads before this time.
+             */
+            cooldown_until?: number | null;
+            /** Format: int64 */
+            expires_at?: number | null;
+            /**
+             * Format: int64
+             * @description The largest torrent it takes.
+             */
+            max_torrent_bytes?: number | null;
+            /** @description The plan as the service calls it. */
+            name: string;
+            /** @description Whether it is a paid plan that is still running. */
+            paid: boolean;
+        };
+        /**
+         * @description What debrid accounts did in one bucket of the history, as [`super::Point`] has it for
+         *     Usenet.
+         */
+        DebridPoint: {
+            /**
+             * Format: int64
+             * @description Files checked, any result. A list of the account that answers for a file counts.
+             */
+            checks: number;
+            /**
+             * Format: int64
+             * @description Reads that failed for the caller after every retry.
+             */
+            errors: number;
+            /** Format: int64 */
+            health_bytes: number;
+            /** Format: int64 */
+            import_bytes: number;
+            /** Format: int64 */
+            import_failures: number;
+            /**
+             * Format: int64
+             * @description Torrents that finished, and their size. Refused ones are no failures.
+             */
+            imports: number;
+            /** Format: int64 */
+            inconclusive: number;
+            /** Format: int64 */
+            queue_bytes: number;
+            /**
+             * Format: int64
+             * @description Received from the services for playback, imports and health checks.
+             */
+            stream_bytes: number;
+            /** Format: int64 */
+            unhealthy: number;
+        };
+        /** @enum {string} */
+        DebridService: "torbox" | "real_debrid";
+        DebridSignIn: {
+            /**
+             * Format: int64
+             * @description Seconds to wait before each question whether it was confirmed.
+             */
+            ask_every: number;
+            /** @description What the person confirms at the service. */
+            code: string;
+            /**
+             * Format: int64
+             * @description When the code ends.
+             */
+            ends_at: number;
+            /** Format: uuid */
+            id: string;
+            /** @description The service's page for that, with the code filled in. */
+            page: string;
+        };
+        DebridSignInRequest: {
+            service: components["schemas"]["DebridService"];
+        };
+        DebridSignInResult: {
+            /** @description What to save as the `token` of the account. Absent until the person confirmed the code. */
+            token?: string | null;
+        };
+        /** @enum {string} */
+        DebridState: "ready" | "checking" | "unauthorized" | "plan" | "quota" | "disabled" | "removed";
+        DebridTest: {
+            /** @description Why this token does not work for this account; absent when it does. */
+            error?: string | null;
+            /**
+             * Format: int64
+             * @description How many files that are. 0 unless `known`.
+             */
+            files: number;
+            /**
+             * @description This user's account was removed while files still belonged to it. Adding it again
+             *     brings them back.
+             */
+            known: boolean;
+            plan?: components["schemas"]["DebridPlan"] | null;
+        };
+        DebridTestRequest: {
+            /**
+             * Format: uuid
+             * @description The saved account that is to get this token, if any.
+             */
+            id?: string | null;
+            service: components["schemas"]["DebridService"];
+            /** @description The token to test. The mask stands for the saved token of the account `id`. */
+            token: components["schemas"]["Secret"];
+        };
+        /** @description What a debrid account did in the window. */
+        DebridTraffic: {
+            /**
+             * Format: int64
+             * @description Received and thrown away unread.
+             */
+            abandoned_bytes: number;
+            /**
+             * Format: uuid
+             * @description Its id in the settings. One that left them keeps its numbers.
+             */
+            account: string;
+            /** Format: int64 */
+            api_requests: number;
+            /**
+             * Format: int64
+             * @description Received from the service's file hosts.
+             */
+            fetched_bytes: number;
+            /** Format: int64 */
+            file_requests: number;
+            /**
+             * Format: int64
+             * @description Given to players and checks.
+             */
+            served_bytes: number;
+            /** Format: int64 */
+            waited_ms: number;
+            /**
+             * Format: int64
+             * @description Reads that had to wait for bytes, and for how long in total.
+             */
+            waits: number;
+        };
+        /** @description What the account did since infinidysk started or its token changed. */
+        DebridUsage: {
+            /**
+             * Format: int64
+             * @description Received and thrown away unread.
+             */
+            abandoned_bytes: number;
+            /** Format: int64 */
+            api_requests: number;
+            /**
+             * Format: int64
+             * @description Received from the service's file hosts.
+             */
+            fetched_bytes: number;
+            /** Format: int64 */
+            file_requests: number;
+            open_reads: number;
+            /**
+             * Format: int64
+             * @description Given to players and checks.
+             */
+            served_bytes: number;
+            /** Format: int64 */
+            waited_ms: number;
+            /**
+             * Format: int64
+             * @description Reads that had to wait for bytes, and for how long in total.
+             */
+            waits: number;
+        };
         DefectView: {
             /**
              * Format: int64
@@ -3077,6 +3763,7 @@ export interface components {
             /** @description An encrypted archive member, decrypted on read. */
             encrypted: boolean;
             health?: components["schemas"]["HealthCheckView"] | null;
+            hosted?: components["schemas"]["HostedFile"] | null;
             /**
              * Format: uuid
              * @description The `/content` item behind this entry.
@@ -3098,6 +3785,7 @@ export interface components {
              * @description Files only.
              */
             size?: number | null;
+            source?: components["schemas"]["FileSource"] | null;
             state?: components["schemas"]["ItemHealth"] | null;
             storage?: components["schemas"]["Storage"] | null;
             /** @description Link target. */
@@ -3111,6 +3799,11 @@ export interface components {
              */
             total: number;
         };
+        /**
+         * @description Where the bytes of a file come from.
+         * @enum {string}
+         */
+        FileSource: "usenet" | "torrent";
         FolderCheck: {
             arr_path: string;
             /** @description Arr root folders inside it, as `<Arr>: <root>`. */
@@ -3194,7 +3887,10 @@ export interface components {
             item: string;
             path: string;
         };
-        /** @description A reconciliation held back for being too large. */
+        /**
+         * @description A reconciliation held back for a person: too many files are gone, or the Arr lists files that
+         *     cannot be seen here.
+         */
         HeldReconcile: {
             /** Format: int64 */
             at_ms: number;
@@ -3220,6 +3916,8 @@ export interface components {
             download_seconds: number;
             fail_message?: string | null;
             file_name: string;
+            /** @description The job keeps its NZB, for the NZB download and a retry. A refused submission kept none. */
+            has_nzb: boolean;
             /** Format: uuid */
             id: string;
             name: string;
@@ -3231,6 +3929,226 @@ export interface components {
         };
         /** @enum {string} */
         HistoryStatus: "completed" | "failed";
+        /**
+         * @description Why a file is kept although its Arr may not use it any more.
+         * @enum {string}
+         */
+        HoldReason: "upgrade" | "missing" | "repair";
+        /** @description How the files of one account are doing. All times are Unix milliseconds. */
+        HostedAccountHealth: {
+            /** Format: uuid */
+            account: string;
+            action: components["schemas"]["HostedAction"];
+            /** @description Why the last routine check failed, until one works again. */
+            failed?: string | null;
+            files: components["schemas"]["HostedFileCounts"];
+            /**
+             * Format: int64
+             * @description When the account's whole list was last read, and when the reading under way began.
+             */
+            listed_at?: number | null;
+            /** Format: int64 */
+            listing_since?: number | null;
+            /** @description Its name in the settings; absent once it left them. */
+            name?: string | null;
+            /**
+             * Format: int64
+             * @description Files nobody has looked at for longer than the routine checks plan.
+             */
+            overdue: number;
+            /**
+             * Format: int64
+             * @description When it is tried again.
+             */
+            retry_at?: number | null;
+            /**
+             * @description Whether the account serves its files now. While it does not, none of them can be read
+             *     and `files` says what was known before.
+             */
+            serves: boolean;
+            service: components["schemas"]["DebridService"];
+            /** @description The state of its files in a sentence. */
+            summary: string;
+        };
+        /**
+         * @description The one thing to do next.
+         * @enum {string}
+         */
+        HostedAction: "none" | "wait" | "check_access" | "reconnect" | "enable_account" | "add_account" | "review_in_arr" | "review";
+        /** @description Bytes a player or a check waited for and did not get. */
+        HostedFault: {
+            /**
+             * Format: int64
+             * @description When reads first and last failed, Unix milliseconds.
+             */
+            first_at: number;
+            kind: components["schemas"]["HostedFaultKind"];
+            /** Format: int64 */
+            last_at: number;
+            /** @description Where they are. */
+            left: components["schemas"]["HostedRange"][];
+            /**
+             * Format: int64
+             * @description How many of these bytes no verified read has covered since. Absent when it is not
+             *     known which ones failed.
+             */
+            left_bytes?: number | null;
+            /** @description Why the latest of them failed. */
+            reason: string;
+        };
+        /** @enum {string} */
+        HostedFaultKind: "unavailable" | "changed" | "invalid";
+        /**
+         * @description The debrid side of a torrent file. `GET /api/v1/debrid/accounts` says more about its
+         *     account.
+         */
+        HostedFile: {
+            /**
+             * Format: uuid
+             * @description The account that serves it.
+             */
+            account: string;
+            /** @description The account's name in the settings; absent once it left them. */
+            account_name?: string | null;
+            /**
+             * @description The file plays only while this is `ready`. A spent allowance is `ready` here,
+             *     because files still play then.
+             */
+            account_state: components["schemas"]["DebridState"];
+            /**
+             * Format: uuid
+             * @description The torrent job that published it.
+             */
+            job: string;
+            service: components["schemas"]["DebridService"];
+            /** @description How the file is doing, as `GET /api/v1/files/{id}/hosted` explains it. */
+            state: components["schemas"]["HostedFileState"];
+        };
+        /** @description How many files of an account are in each state. */
+        HostedFileCounts: {
+            /** Format: int64 */
+            available: number;
+            /** Format: int64 */
+            missing: number;
+            /** Format: int64 */
+            read_failed: number;
+            /** Format: int64 */
+            returned: number;
+            /** Format: int64 */
+            suspected: number;
+            /** Format: int64 */
+            total: number;
+            /** Format: int64 */
+            unavailable: number;
+            /** Format: int64 */
+            unchecked: number;
+            /** Format: int64 */
+            unknown: number;
+        };
+        /** @description What is known about access to one hosted file. All times are Unix milliseconds. */
+        HostedFileHealth: {
+            /** Format: uuid */
+            account: string;
+            /** @description The account's name in the settings; absent once it left them. */
+            account_name?: string | null;
+            action: components["schemas"]["HostedAction"];
+            /**
+             * Format: int64
+             * @description When the last lookup of this file ended, whatever it proved.
+             */
+            checked_at?: number | null;
+            fault?: components["schemas"]["HostedFault"] | null;
+            /**
+             * Format: int64
+             * @description When the account's list last named the file, or at Real-Debrid its torrent. That
+             *     proves little there: the list also names torrents whose files are dead.
+             */
+            listed_at?: number | null;
+            /**
+             * Format: int64
+             * @description Since when lookups find it absent.
+             */
+            missed_at?: number | null;
+            /**
+             * Format: int64
+             * @description When the next lookup of its own is due. Absent when none is planned.
+             */
+            next_check_at?: number | null;
+            /**
+             * Format: int64
+             * @description When the publication or a lookup last proved that the service has it, or that it does
+             *     not.
+             */
+            proved_at?: number | null;
+            /**
+             * Format: int64
+             * @description When bytes of it were last read and verified, to the hour.
+             */
+            read_ok_at?: number | null;
+            service?: components["schemas"]["DebridService"] | null;
+            state: components["schemas"]["HostedFileState"];
+            /** @description The state in a sentence, with the reason. */
+            summary: string;
+            /**
+             * Format: int64
+             * @description Since when every lookup with an answer says that the service cannot serve it.
+             */
+            unavailable_at?: number | null;
+        };
+        HostedFilePage: {
+            /** @description The worst state first. */
+            files: components["schemas"]["HostedFileRow"][];
+            /**
+             * Format: int64
+             * @description How many there are across all pages.
+             */
+            total: number;
+        };
+        /** @description A hosted file with something to tell. */
+        HostedFileRow: {
+            /**
+             * Format: int64
+             * @description Unix milliseconds.
+             */
+            added: number;
+            category?: string | null;
+            /**
+             * @description Its own state, also while its account serves nothing: `GET /health/hosted` tells that
+             *     once for the account.
+             */
+            health: components["schemas"]["HostedFileHealth"];
+            /** Format: uuid */
+            item_id: string;
+            name: string;
+            /** @description Whether an Arr has it. */
+            owned: boolean;
+            path: string;
+            /** Format: int64 */
+            size_bytes: number;
+        };
+        /**
+         * @description How a hosted file is doing.
+         * @enum {string}
+         */
+        HostedFileState: "available" | "unchecked" | "unknown" | "unavailable" | "returned" | "read_failed" | "suspected" | "missing" | "account_down";
+        /** @description How the files of the debrid accounts are doing. */
+        HostedHealth: {
+            /** @description Every account of the settings, and those that are gone while files still name them. */
+            accounts: components["schemas"]["HostedAccountHealth"][];
+            check_access: components["schemas"]["AccessLimits"];
+            /**
+             * @description Whether routine health checks are on. Without them only playback and Check access
+             *     find out about a file.
+             */
+            routine: boolean;
+        };
+        /** @description Bytes `start` up to but without `end`. */
+        HostedRange: {
+            /** Format: int64 */
+            end: number;
+            /** Format: int64 */
+            start: number;
+        };
         ImportReport: {
             /** @description What the import carried over and left behind. */
             report?: string | null;
@@ -3409,6 +4327,7 @@ export interface components {
              * @description Unix milliseconds.
              */
             created_at: number;
+            /** @description The NZB's file name; the name again for a torrent. */
             file_name: string;
             /** Format: uuid */
             id: string;
@@ -3420,6 +4339,44 @@ export interface components {
          * @enum {string}
          */
         Kept: "root" | "configured" | "not_empty";
+        /** @description A file that stays until the one that replaces it is confirmed. No cleanup deletes it. */
+        KeptFile: {
+            /**
+             * Format: uuid
+             * @description The Arr whose new file is awaited.
+             */
+            arr: string;
+            /** @description Its name in the settings; absent once it left them. */
+            arr_name?: string | null;
+            /**
+             * Format: uuid
+             * @description Names it in `DELETE /api/v1/health/kept/{id}`. A file has one for each Arr.
+             */
+            id: string;
+            /** Format: uuid */
+            item_id: string;
+            name: string;
+            /**
+             * @description What keeps the new file from ever being confirmed, and what to do about it, where that
+             *     is known.
+             */
+            note?: string | null;
+            path: string;
+            reason: components["schemas"]["HoldReason"];
+            /**
+             * Format: int64
+             * @description Unix milliseconds.
+             */
+            since: number;
+        };
+        KeptPage: {
+            /** @description The oldest first. */
+            files: components["schemas"]["KeptFile"][];
+            /** @description How many of them have been kept for more than a day. */
+            overdue: number;
+            /** @description How many there are across all pages. */
+            total: number;
+        };
         KeyView: {
             /** Format: int64 */
             added_ms: number;
@@ -3626,6 +4583,15 @@ export interface components {
              */
             stage_ms?: number | null;
         };
+        LiveHosted: {
+            /**
+             * Format: uuid
+             * @description Its id in the settings.
+             */
+            account: string;
+            /** @description `torbox` or `real_debrid`. */
+            service: string;
+        };
         /** @description A queue job importing now. */
         LiveImport: {
             /**
@@ -3745,6 +4711,7 @@ export interface components {
              */
             handle?: number | null;
             head?: components["schemas"]["LiveHead"] | null;
+            hosted?: components["schemas"]["LiveHosted"] | null;
             /** Format: int64 */
             id: number;
             /** Format: int64 */
@@ -3760,6 +4727,8 @@ export interface components {
             served: number;
             /** Format: int64 */
             size: number;
+            /** @description `usenet` or `torrent`. */
+            source: string;
             /**
              * @description Providers that delivered articles to this read, in the order they first did.
              *     Cache hits and fetches shared with another read are not counted.
@@ -3806,6 +4775,16 @@ export interface components {
             at: number;
             /** @description Reads waiting for budget other reads hold. */
             budget_waiters: number;
+            /**
+             * Format: int64
+             * @description What came from debrid services, which no number above contains: bytes per second,
+             *     bytes over the last minute, and reads that failed for the caller in it.
+             */
+            debrid_bps: number;
+            /** Format: int64 */
+            debrid_failures_minute: number;
+            /** Format: int64 */
+            debrid_minute: number;
             /**
              * Format: int64
              * @description Physical backing heap bytes held by in-flight yEnc decode buffers.
@@ -3932,7 +4911,7 @@ export interface components {
          * @description A maintenance job, in the order the window runs them.
          * @enum {string}
          */
-        MaintenanceJob: "backup-database" | "remove-unlinked" | "remove-unread-downloads" | "remove-dead-links" | "compact-database" | "fetch-recovery-data";
+        MaintenanceJob: "backup-database" | "remove-unlinked" | "remove-unused-torrent-files" | "remove-unread-downloads" | "remove-dead-links" | "compact-database" | "fetch-recovery-data";
         MaintenanceJobView: {
             /** @description Runs in every window; `scheduled` cannot be turned off. */
             always_scheduled: boolean;
@@ -3955,7 +4934,7 @@ export interface components {
             /**
              * Format: int64
              * @description Files outside the download history when the run started; for dead links, the
-             *     library links and STRM files read.
+             *     library links and STRM files read; for unused torrent files, every torrent file.
              */
             checked: number;
             /** @description Compact database: each database it looked at, in order. */
@@ -4289,6 +5268,30 @@ export interface components {
             /** @description Keeps the current username when absent. */
             username?: string | null;
         };
+        /** @description Torrents to add. */
+        NewTorrents: {
+            /**
+             * Format: uuid
+             * @description The debrid account to use: its id in the settings.
+             */
+            account: string;
+            /** @description One of the configured categories; the manual category when absent. */
+            category?: string | null;
+            /**
+             * @description Whether the service may download what it does not hold. Without it, a torrent that
+             *     is not ready there is refused.
+             */
+            downloads?: boolean | null;
+            /** @description A magnet link. May repeat, and one field may hold several, one on each line. */
+            magnet?: string[] | null;
+            /**
+             * @description With exactly one torrent file: the places of the wanted files, separated by commas.
+             *     Without it, infinidysk takes what the category needs.
+             */
+            selection?: string | null;
+            /** @description A torrent file of at most 10 MB. May repeat. */
+            torrent?: string[] | null;
+        };
         NotificationDestination: {
             /** @description Allow a self-hosted destination on the LAN or loopback, including plain HTTP. Plain HTTP sends tokens unencrypted; use HTTPS on any network you do not fully trust. */
             allow_private: boolean;
@@ -4385,6 +5388,8 @@ export interface components {
             /** Format: int64 */
             bucket_ms: number;
             catalogue: components["schemas"]["CatalogueView"];
+            /** @description Traffic of each debrid account. `points` have it by time, and nothing else here does. */
+            debrid: components["schemas"]["DebridTraffic"][];
             /** @description Since the metrics store was created. */
             lifetime: components["schemas"]["Totals"];
             points: components["schemas"]["Point"][];
@@ -4693,7 +5698,11 @@ export interface components {
             sources: components["schemas"]["PinSource"][];
             state: components["schemas"]["PinState"];
         };
-        /** @description Bytes and requests in one bucket starting at `ts`. */
+        /**
+         * @description Bytes and requests in one bucket starting at `ts`. `served`, `peak_bps`, `reads`, `stalls`
+         *     and `peak_download_bps` count the files of debrid accounts too. Everything else they did
+         *     is in `debrid` alone.
+         */
         Point: {
             /** Format: int64 */
             cache_hits: number;
@@ -4704,6 +5713,7 @@ export interface components {
              * @description Health checks, any result.
              */
             checks: number;
+            debrid: components["schemas"]["DebridPoint"];
             /**
              * Format: int64
              * @description Requests that failed for the caller after every retry and fallback; missing
@@ -4730,6 +5740,11 @@ export interface components {
              * @description Fastest 2 s read rate in the bucket, bytes per second.
              */
             peak_bps: number;
+            /**
+             * Format: int64
+             * @description The same from providers and debrid services together.
+             */
+            peak_download_bps: number;
             /**
              * Format: int64
              * @description Fastest 2 s rate from providers in the bucket, bytes per second.
@@ -4938,7 +5953,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a28bfe-b325-777c-b0e7-fb3372e42d09
+             * @default 01a2d4ab-4ee8-7185-9419-a154f90f08e9
              */
             id: string;
             /**
@@ -5462,6 +6477,10 @@ export interface components {
             links: string[];
             path: string;
         };
+        Removed: {
+            /** @description How many of the jobs there were. */
+            removed: number;
+        };
         /** @description A detach in this server run. Decimal bytes. */
         RepairBucketDetach: {
             /**
@@ -5910,6 +6929,12 @@ export interface components {
              */
             auth: components["schemas"]["Auth"];
             /**
+             * @default {
+             *       "accounts": []
+             *     }
+             */
+            debrid: components["schemas"]["Debrid"];
+            /**
              * @description Experiments switched on, by name; they apply after a restart.
              * @default []
              */
@@ -6066,6 +7091,12 @@ export interface components {
              *     }
              */
             sab: components["schemas"]["Sab"];
+            /**
+             * @default {
+             *       "clients": []
+             *     }
+             */
+            torrents: components["schemas"]["Torrents"];
             /**
              * @default {
              *       "check": true
@@ -6283,7 +7314,7 @@ export interface components {
         /** @enum {string} */
         StepName: "create_only" | "read_back" | "repeat_create" | "plain_write" | "absent_read";
         /** @enum {string} */
-        Storage: "nzb_file" | "multipart";
+        Storage: "nzb_file" | "multipart" | "torrent_file";
         StoredObjects: {
             /** Format: int64 */
             encoded_bytes: number;
@@ -6361,6 +7392,215 @@ export interface components {
             reads: number;
             /** Format: int64 */
             served: number;
+        };
+        /** @description The login of one app that adds torrents, and what it may do. */
+        TorrentClient: {
+            /**
+             * Format: uuid
+             * @description The debrid account its torrents go to. Without one every torrent is refused.
+             */
+            account?: string | null;
+            /**
+             * @description Whether the service may download what it does not hold ready. `null` until someone
+             *     chooses: every torrent is refused until then. The choice is about one account, so a
+             *     save that changes `account` has to send `null` here.
+             */
+            downloads?: boolean | null;
+            /** Format: uuid */
+            id?: string;
+            name: string;
+            /**
+             * @description Left out, a saved password stays. An empty one makes a new random password, and so
+             *     does a new client without one.
+             */
+            password?: components["schemas"]["Secret"];
+            username: string;
+        };
+        TorrentClientArr: {
+            categories: string[];
+            /** @description The name of the download client in that Arr. */
+            download_client: string;
+            /**
+             * Format: uuid
+             * @description The Arr instance of the settings.
+             */
+            id: string;
+            name: string;
+        };
+        /**
+         * @description A torrent client of the settings as it is used now. Its username, account and choice are
+         *     in the settings.
+         */
+        TorrentClientStatus: {
+            /**
+             * @description The Arrs whose own test of their download client signed in with this login. More than
+             *     one is a mistake, and the client then refuses every torrent.
+             */
+            arrs: components["schemas"]["TorrentClientArr"][];
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: int64
+             * @description When an app last called with this login since infinidysk started.
+             */
+            last_call_at?: number | null;
+            /** Format: int64 */
+            last_refused_at?: number | null;
+            name: string;
+            /**
+             * Format: int64
+             * @description Torrents refused when they were added, in the last 24 hours. Sonarr and Radarr show
+             *     none of them. The finished torrent jobs keep each with its reason.
+             */
+            refused_last_day: number;
+            /**
+             * @description What a person should change at the app or with the logins, each as one or two
+             *     sentences. That the client has no account or no choice about downloads is in the
+             *     settings, and whether its account works is with the debrid accounts.
+             */
+            warnings: string[];
+        };
+        TorrentDetails: components["schemas"]["TorrentJobView"] & {
+            /** @description How many files the torrent has. */
+            file_count: number;
+            /**
+             * @description The files of the torrent, at most 1000, in its order, or by path when only the service
+             *     told them. Empty while it has not.
+             */
+            files: components["schemas"]["TorrentFileView"][];
+            /**
+             * @description Whether the account at the service has it, also after a refusal: the service told its
+             *     files only then. Nothing is deleted there.
+             */
+            in_account: boolean;
+            /** @description What is worth knowing about it that is no failure. */
+            notes: string[];
+        };
+        /** @description A file of a torrent. */
+        TorrentFileView: {
+            /**
+             * Format: int32
+             * @description Its place in the torrent, for `selection` of `POST /api/v1/torrents`.
+             */
+            index: number;
+            /**
+             * Format: uuid
+             * @description The library file it was published as, while that exists.
+             */
+            item_id?: string | null;
+            /**
+             * @description Its path in the torrent, without the torrent's own name when that is known to be the
+             *     first folder.
+             */
+            path: string;
+            /** Format: int64 */
+            size_bytes: number;
+        };
+        TorrentIds: {
+            /** @description At most 1000. */
+            ids: string[];
+        };
+        /** @description One torrent job. `GET /api/v1/files/{id}` tells about the files it published. */
+        TorrentJobView: {
+            /**
+             * Format: uuid
+             * @description The debrid account it goes to. Absent when its login had none.
+             */
+            account?: string | null;
+            /** @description The account's name in the settings; absent once it left them. */
+            account_name?: string | null;
+            added_by: components["schemas"]["AddedBy"];
+            /**
+             * Format: int32
+             * @description Attempts since the job last got further.
+             */
+            attempts: number;
+            category: string;
+            /** @description Files read so far before publishing, and how many will be. */
+            checked_files: number;
+            /** @description The torrent login it came through: its name in the settings, absent once that is gone. */
+            client?: string | null;
+            /**
+             * Format: int64
+             * @description Unix milliseconds.
+             */
+            created_at: number;
+            /** Format: int64 */
+            done_bytes: number;
+            /** @description Whether the service may download what it does not hold. */
+            downloads: boolean;
+            files_to_check: number;
+            /**
+             * Format: int64
+             * @description Unix milliseconds. Absent while it is not finished.
+             */
+            finished_at?: number | null;
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: int64
+             * @description How long the download at the service stood still when the service was last asked, with
+             *     neither new bytes nor a speed. 0 while the job is paused or waits.
+             */
+            idle_ms: number;
+            name: string;
+            /** @description Its folder under `/content`, while it exists. */
+            path?: string | null;
+            /** @description Held until resumed. A download that runs at the service keeps running there. */
+            paused: boolean;
+            /** @description Why it waits, failed or was refused. */
+            reason?: string | null;
+            /**
+             * @description The submission was refused, so nothing was started and its app went on to another
+             *     release at once. The app shows no reason; `reason` is the only record of it.
+             */
+            refused: boolean;
+            /**
+             * Format: int64
+             * @description When it is tried again, or its account is, Unix milliseconds. Absent when that has no
+             *     time.
+             */
+            retry_at?: number | null;
+            /**
+             * Format: int32
+             * @description Seeds the service is connected to.
+             */
+            seeds: number;
+            service?: components["schemas"]["DebridService"] | null;
+            /**
+             * Format: int64
+             * @description Of the download at the service, in bytes per second. 0 while the job is paused or
+             *     waits, because nobody asks the service then.
+             */
+            speed_bps: number;
+            state: components["schemas"]["TorrentState"];
+            /**
+             * Format: int64
+             * @description 0 while the size is not known.
+             */
+            total_bytes: number;
+            /**
+             * @description Nothing is done for it now, for `reason`: its account serves nothing, all torrents
+             *     are paused, or it is tried again at `retry_at`. False while it is `paused` itself.
+             */
+            waiting: boolean;
+        };
+        TorrentPage: {
+            torrents: components["schemas"]["TorrentJobView"][];
+            /**
+             * Format: int64
+             * @description Matching jobs across all pages.
+             */
+            total: number;
+        };
+        /** @enum {string} */
+        TorrentState: "submitted" | "adding" | "resolving" | "downloading" | "verifying" | "publishing" | "completed" | "failed" | "cancelled";
+        Torrents: {
+            /**
+             * @description At most 64 logins for the qBittorrent-compatible API, one for each app.
+             * @default []
+             */
+            clients: components["schemas"]["TorrentClient"][];
         };
         Totals: {
             /** Format: int64 */
@@ -7652,6 +8892,173 @@ export interface operations {
             };
         };
     };
+    get_debrid_accounts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DebridAccountView"][];
+                };
+            };
+        };
+    };
+    post_debrid_reconnect: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DebridAccountView"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Switched off, or the service refuses the account */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The service did not answer */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_debrid_sign_in: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DebridSignInRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DebridSignIn"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The service gave no code */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_debrid_signed_in: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DebridSignInResult"];
+                };
+            };
+            /** @description The code has ended */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_debrid_test: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DebridTestRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DebridTest"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     get_events: {
         parameters: {
             query?: never;
@@ -7678,7 +9085,7 @@ export interface operations {
                 path?: string;
                 /** @description Case-insensitive part of the path (name only outside `/content`). */
                 search?: string;
-                kind?: "directory" | "nzb_file" | "multipart";
+                kind?: "directory" | "nzb_file" | "multipart" | "torrent_file";
                 category?: string;
                 /** @description Health state; hidden files are listed only when asked for. */
                 state?: "unchecked" | "healthy" | "degraded" | "suspect" | "repairing" | "hidden" | "action_needed" | "ignored";
@@ -7902,6 +9309,91 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_check_access: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessReport"];
+                };
+            };
+            /** @description The file is not from a debrid account */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description This file or enough others are being checked */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_hosted_file: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedFileHealth"];
+                };
+            };
+            /** @description The file is not from a debrid account */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -8409,6 +9901,118 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ActionNeededIds"];
+                };
+            };
+        };
+    };
+    get_hosted_health: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedHealth"];
+                };
+            };
+        };
+    };
+    get_hosted_files: {
+        parameters: {
+            query?: {
+                /** @description Files of this account only. */
+                account?: string;
+                /**
+                 * @description Files in this state only. `available`, `unchecked` and `account_down` list nothing:
+                 *     those files are not in trouble of their own.
+                 */
+                state?: "available" | "unchecked" | "unknown" | "unavailable" | "returned" | "read_failed" | "suspected" | "missing" | "account_down";
+                /** @description Default 50, at most 1000. */
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostedFilePage"];
+                };
+            };
+        };
+    };
+    get_kept: {
+        parameters: {
+            query?: {
+                /** @description Only what keeps this file. */
+                item?: string;
+                /** @description Only those kept for more than a day. */
+                overdue?: boolean;
+                /** @description Default 50, at most 1000. */
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeptPage"];
+                };
+            };
+        };
+    };
+    delete_kept: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description A repair of the file runs */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
         };
@@ -10129,7 +11733,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description `sab.api_key`, `sab.unread_api_key`, `auth.api_key`, `webdav.download_key` or `imports.strm_key` */
+                /** @description `sab.api_key`, `sab.unread_api_key`, `auth.api_key`, `webdav.download_key`, `imports.strm_key` or `torrents.clients.{id}.password` */
                 name: string;
             };
             cookie?: never;
@@ -10195,6 +11799,296 @@ export interface operations {
                 };
             };
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_torrents: {
+        parameters: {
+            query?: {
+                /** @description Default `active`. */
+                list?: "active" | "finished";
+                state?: "submitted" | "adding" | "resolving" | "downloading" | "verifying" | "publishing" | "completed" | "failed" | "cancelled";
+                /** @description Only refused submissions, or none of them. They are `failed` as well. */
+                refused?: boolean;
+                /** @description Case-insensitive part of the name. */
+                search?: string;
+                category?: string;
+                /** @description Jobs of this debrid account only. */
+                account?: string;
+                /** @description Jobs of this torrent login only. */
+                client?: string;
+                /** @description Default 500, at most 10000. */
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TorrentPage"];
+                };
+            };
+        };
+    };
+    post_torrents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["NewTorrents"];
+            };
+        };
+        responses: {
+            /** @description One result for each torrent, in the order they were sent */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AddResult"][];
+                };
+            };
+            /** @description Nothing to add, more than 50 torrents, an unknown account or category, or a selection without exactly one torrent file */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The request is larger than 100 MB */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_torrent_clients: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TorrentClientStatus"][];
+                };
+            };
+        };
+    };
+    post_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TorrentIds"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Removed"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_torrents_paused: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Paused"];
+                };
+            };
+        };
+    };
+    put_torrents_paused: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Paused"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Paused"];
+                };
+            };
+        };
+    };
+    get_torrent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TorrentDetails"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_pause: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No unfinished job has this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_resume: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No unfinished job has this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_torrent_retry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The job did not fail, it is a refused one of an app, its account is gone, or the same torrent was added again */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

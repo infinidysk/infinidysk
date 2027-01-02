@@ -4,9 +4,11 @@ import { Trans, useTranslation } from "react-i18next";
 import { CircleAlert, Info, Loader2, Pencil, PlugZap, Plus, RefreshCw, Trash2, TriangleAlert } from "lucide-react";
 import { api, body, type Schemas } from "../api/client";
 import { useOutdated } from "../connection";
+import { useDebridOnly, useUsesTorrents } from "../debrid-accounts";
 import { ago } from "../format";
 import type { MessageKey } from "../i18n";
 import { draftRevision, type Editing, MASK, notAPassword, rebased, staleEntry, StaleSettings, usePatchSettings, useSettings, uuid } from "../settings";
+import { cn } from "@/lib/utils";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -43,6 +45,9 @@ const ports: Record<Schemas["ArrProfile"], number> = {
 };
 /** The product name of an Arr type, the same in every language. */
 const typeName = (p: Schemas["ArrProfile"]) => (p === "holyarrs" ? "HolyArrs" : p[0]!.toUpperCase() + p.slice(1));
+
+/** Those that cannot be asked to test a torrent client, so nothing shows which login they use. */
+const hidesLogin = (p: Schemas["ArrProfile"]) => p === "sportarr" || p === "holyarrs";
 
 /** The Arr list; each change saves at once, like Providers. */
 export function ArrInstances({ title, description }: { title: string; description: string }) {
@@ -115,7 +120,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
       {save.isError && editing === null && <Failure error={save.error} />}
       {arr.length === 0 ? (
         <Empty title={t("arr.empty.title")} action={!locked && addButton("outline")}>
-          {t("arr.empty.description")}
+          {t("arr.empty.purpose")}
         </Empty>
       ) : (
         <ul className="bg-card divide-y rounded-lg border">
@@ -129,7 +134,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
                   {a.enabled === false && <Badge variant="outline">{t("common.disabled")}</Badge>}
                 </div>
                 <div className="text-muted-foreground truncate font-mono text-xs">{a.url}</div>
-                {a.enabled !== false && <Summary status={status.data?.instances.find((s) => s.id === a.id)} old={outdated || status.isError} />}
+                {a.enabled !== false && <Summary profile={a.profile} status={status.data?.instances.find((s) => s.id === a.id)} old={outdated || status.isError} />}
               </div>
               <div className="flex shrink-0 gap-2 max-sm:[&_button]:size-9">
                 <IconButton
@@ -150,7 +155,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
                     icon={<Trash2 />}
                     label={t("arr.remove.label", { name: a.name })}
                     title={t("arr.remove.title", { name: a.name })}
-                    message={t("arr.remove.message")}
+                    message={t("arr.remove.effect")}
                     confirm={t("common.remove")}
                     onConfirm={() => store(arr.filter((x) => x.id !== a.id))}
                   />
@@ -180,8 +185,11 @@ export function ArrInstances({ title, description }: { title: string; descriptio
 }
 
 /** One line on what discovery last found: connection, SABnzbd clients pointing here, webhook trouble. `old`: it could not be renewed. */
-function Summary({ status, old }: { status?: ArrStatus; old: boolean }) {
+function Summary({ profile, status, old }: { profile: Arr["profile"]; status?: ArrStatus; old: boolean }) {
   const { t } = useTranslation();
+  const debridOnly = useDebridOnly();
+  // Such an Arr may send torrents here all the same.
+  const unseen = debridOnly && hidesLogin(profile);
   if (!status) return null;
   if (status.checked_at_ms == null)
     return (
@@ -199,19 +207,19 @@ function Summary({ status, old }: { status?: ArrStatus; old: boolean }) {
         <Retry size="xs" />
       </div>
     );
-  const here = status.clients.filter((c) => c.binding === "verified").length;
+  const here = status.clients.filter((c) => c.binding === "verified").length + status.torrent_clients.filter((c) => c.login).length;
   const webhook = status.webhook_error
     ? t("arr.issue.webhook_missing")
     : status.delivery_error
       ? t("arr.issue.delivery_failed")
       : null;
   const issue = webhook ?? (status.warnings.length > 0 ? t("arr.issue.setting") : null);
+  const missing = unseen ? null : debridOnly ? t("arr.clients.none_here_torrents") : t("arr.clients.none_here");
   return (
     <div className="flex min-w-0 items-start gap-2 text-xs">
-      <Status tone={old ? "muted" : issue || here === 0 ? "warning" : "success"}>{t("arr.connected")}</Status>
+      <Status tone={old ? "muted" : issue || (here === 0 && missing) ? "warning" : "success"}>{t("arr.connected")}</Status>
       <span className="text-muted-foreground min-w-0 text-pretty">
-        {here === 0 ? t("arr.clients.none_here") : t("arr.clients.here", { count: here })}
-        {issue && ` · ${issue}`}
+        {[here > 0 ? t("arr.clients.here", { count: here }) : missing, issue].filter(Boolean).join(" · ")}
       </span>
     </div>
   );
@@ -299,7 +307,7 @@ function ArrSheet({
     <EditorSheet
       open={arr !== null}
       title={isNew ? t("arr.sheet.title_add") : locked ? (arr?.name ?? "") : t("arr.sheet.title_edit", { name: arr?.name })}
-      description={locked ? t("arr.sheet.description_locked") : holy ? t("arr.sheet.holyarrs") : t("arr.sheet.description")}
+      description={locked ? t("arr.sheet.description_locked") : holy ? t("arr.sheet.holyarrs") : t("arr.sheet.purpose")}
       dirty={JSON.stringify(candidate) !== JSON.stringify(arr)}
       saving={saving}
       error={error}
@@ -414,7 +422,7 @@ function ArrSheet({
           {!stale && candidate && <ArrTest key={`${candidate.profile}|${candidate.url}|${candidate.api_key}`} arr={candidate} />}
           {existing && draft.enabled !== false && status && (
             <FieldGroup title={t("arr.sheet.discovered")}>
-              <Discovered status={status} />
+              <Discovered profile={draft.profile} status={status} />
             </FieldGroup>
           )}
         </>
@@ -482,8 +490,11 @@ const bindingHints: Record<Schemas["ArrBinding"], MessageKey> = {
 };
 
 // What discovery last found for one saved Arr: its SABnzbd clients and which point here.
-function Discovered({ status }: { status: ArrStatus }) {
+function Discovered({ profile, status }: { profile: Arr["profile"]; status: ArrStatus }) {
   const { t } = useTranslation();
+  const debridOnly = useDebridOnly();
+  const torrents = useUsesTorrents() || status.torrent_clients.length > 0;
+  const logins = useSettings().data?.settings.torrents.clients;
   if (status.checked_at_ms == null) {
     return (
       <p className="text-muted-foreground flex items-center gap-2">
@@ -508,15 +519,16 @@ function Discovered({ status }: { status: ArrStatus }) {
           <Retry size="sm" />
         </div>
       )}
-      {(!status.error || status.clients.length > 0) && <p className="text-muted-foreground">{t("arr.discovered.clients")}</p>}
-      {status.clients.length === 0 && !status.error && <p>{t("arr.discovered.none")}</p>}
+      {/* Without Usenet nothing is missing when it has no SABnzbd client. */}
+      {(status.clients.length > 0 || (!status.error && !debridOnly)) && <p className="text-muted-foreground">{t("arr.discovered.clients")}</p>}
+      {status.clients.length === 0 && !status.error && !debridOnly && <p>{t("arr.discovered.none")}</p>}
       {status.clients.length > 0 && (
         <ul className="divide-y rounded-md border">
           {status.clients.map((c) => (
             <li key={c.name} className="flex items-center justify-between gap-2 px-3 py-2">
               <span className="min-w-0 break-words">
                 {c.name}
-                <span className="text-muted-foreground ml-2 font-mono break-all">{c.categories.join(", ") || t("arr.discovered.no_category")}</span>
+                <span className={cn("text-muted-foreground ml-2 font-mono", c.categories.length > 0 && "break-all")}>{c.categories.join(", ") || t("arr.discovered.no_category")}</span>
               </span>
               <span className="flex shrink-0 items-center gap-1.5">
                 <Badge variant={bindingVariants[c.binding]}>{t(bindingLabels[c.binding])}</Badge>
@@ -525,6 +537,35 @@ function Discovered({ status }: { status: ArrStatus }) {
             </li>
           ))}
         </ul>
+      )}
+      {torrents && (status.torrent_clients.length > 0 || !status.error) && (
+        <>
+          <p className="text-muted-foreground">{t("arr.discovered.torrent_clients")}</p>
+          {status.torrent_clients.length === 0 && <p>{hidesLogin(profile) ? t("arr.discovered.torrent_unseen") : t("arr.discovered.torrent_none")}</p>}
+          {status.torrent_clients.length > 0 && (
+            <ul className="divide-y rounded-md border">
+              {status.torrent_clients.map((c) => (
+                <li key={c.name} className="flex items-center justify-between gap-2 px-3 py-2">
+                  <span className="min-w-0 break-words">
+                    {c.name}
+                    <span className={cn("text-muted-foreground ml-2 font-mono", c.categories.length > 0 && "break-all")}>{c.categories.join(", ") || t("arr.discovered.no_category")}</span>
+                  </span>
+                  {c.login ? (
+                    // A long name of the login shortens; its row stays inside the sheet.
+                    <Badge variant="secondary" className="max-w-1/2 shrink">
+                      <span className="truncate">{t("arr.discovered.login", { name: logins?.find((l) => l.id === c.login)?.name ?? "–" })}</span>
+                    </Badge>
+                  ) : (
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      <Badge variant="outline">{t("arr.discovered.login_unknown")}</Badge>
+                      <InfoTip label={t("arr.discovered.login_about")}>{t("arr.discovered.login_hint")}</InfoTip>
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
       )}
       {status.warnings.map((w) => (
         <p key={w} lang="en" className="flex items-start gap-2 text-warning-text">

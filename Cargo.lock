@@ -1637,6 +1637,7 @@ dependencies = [
  "bytes",
  "bzip2",
  "console-subscriber",
+ "crc",
  "ed25519-dalek",
  "flate2",
  "futures-util",
@@ -1647,6 +1648,7 @@ dependencies = [
  "infinidysk-arr",
  "infinidysk-core",
  "infinidysk-db",
+ "infinidysk-debrid",
  "infinidysk-health",
  "infinidysk-import",
  "infinidysk-mount",
@@ -1664,6 +1666,7 @@ dependencies = [
  "openidconnect",
  "percent-encoding",
  "proptest",
+ "prost",
  "rcgen",
  "regex",
  "reqwest",
@@ -1757,8 +1760,10 @@ version = "0.0.0"
 dependencies = [
  "aes",
  "loom",
+ "percent-encoding",
  "postcard",
  "serde",
+ "sha1",
  "thiserror 2.0.27",
  "tokio",
  "uuid",
@@ -1778,6 +1783,28 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.27",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "infinidysk-debrid"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "httpdate",
+ "infinidysk-core",
+ "infinidysk-testkit",
+ "jiff 1.1.1",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-normalization",
  "uuid",
 ]
 
@@ -1843,6 +1870,7 @@ dependencies = [
  "infinidysk-archive",
  "infinidysk-core",
  "infinidysk-db",
+ "infinidysk-debrid",
  "infinidysk-nntp",
  "infinidysk-queue",
  "infinidysk-stream",
@@ -1874,15 +1902,18 @@ dependencies = [
  "futures-util",
  "infinidysk-core",
  "infinidysk-db",
+ "infinidysk-debrid",
  "infinidysk-fuse",
  "infinidysk-nntp",
  "infinidysk-stream",
  "infinidysk-testkit",
  "infinidysk-vfs",
  "nix",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1931,6 +1962,7 @@ dependencies = [
  "infinidysk-archive",
  "infinidysk-core",
  "infinidysk-db",
+ "infinidysk-debrid",
  "infinidysk-nntp",
  "infinidysk-par2",
  "infinidysk-stream",
@@ -1975,12 +2007,24 @@ dependencies = [
 name = "infinidysk-testkit"
 version = "0.0.0"
 dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "httpdate",
+ "jiff 1.1.1",
  "rcgen",
+ "reqwest",
  "rustls",
+ "serde",
+ "serde_json",
+ "sha1",
  "simd-yenc",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "turmoil",
+ "url",
 ]
 
 [[package]]
@@ -1990,10 +2034,13 @@ dependencies = [
  "bytes",
  "infinidysk-core",
  "infinidysk-db",
+ "infinidysk-debrid",
  "infinidysk-nntp",
  "infinidysk-stream",
  "infinidysk-testkit",
  "quick_cache",
+ "sqlx",
+ "tempfile",
  "thiserror 2.0.27",
  "tokio",
  "tracing",
@@ -2013,6 +2060,7 @@ dependencies = [
  "httpdate",
  "infinidysk-core",
  "infinidysk-db",
+ "infinidysk-debrid",
  "infinidysk-nntp",
  "infinidysk-queue",
  "infinidysk-stream",
@@ -2024,10 +2072,12 @@ dependencies = [
  "quick-xml 0.43.0",
  "serde",
  "sha2 0.11.3",
+ "tempfile",
  "tokio",
  "tower",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -3363,6 +3413,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",

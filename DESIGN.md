@@ -75,6 +75,7 @@ colors:
   sidebar-border-dark: "oklch(1 0 0 / 8%)"
   sidebar-ring-dark: "oklch(0.64 0.18 248)"
   # Stall causes: `causes` in ui/src/pages/traces.tsx; same in both themes
+  stall-link: "oklch(0.7 0.17 55)"
   stall-budget: "oklch(0.62 0.17 300)"
   stall-permit: "oklch(0.74 0.15 75)"
   stall-connection: "oklch(0.66 0.18 40)"
@@ -317,6 +318,7 @@ Stall causes on trace timelines (`causes` in `pages/traces.tsx`):
 
 | Cause | Token | Value |
 |---|---|---|
+| Link (torrent files only) | `stall-link` | `oklch(0.7 0.17 55)` |
 | Budget | `stall-budget` | `oklch(0.62 0.17 300)` |
 | Permit | `stall-permit` | `oklch(0.74 0.15 75)` |
 | Connection | `stall-connection` | `oklch(0.66 0.18 40)` |
@@ -450,7 +452,8 @@ Pick the width by content, not by page type (Supabase).
 ### Settings
 
 - Grid `md:grid-cols-[12rem_1fr] md:gap-10`; 24px gap when stacked.
-- Side nav: groups (Platform, Automation, System) with meta-label headings (`px-2 pb-1`) and 20px between groups; items `h-8 rounded-md px-2`, active `bg-accent text-accent-foreground font-medium`, inactive `text-muted-foreground hover:bg-accent/60 hover:text-foreground`. Below `md` it becomes a full-width `Select` with the same groups.
+- Side nav: groups (Sources, Delivery, Automation, System) with meta-label headings (`px-2 pb-1`) and 20px between groups; items `h-8 rounded-md px-2`, active `bg-accent text-accent-foreground font-medium`, inactive `text-muted-foreground hover:bg-accent/60 hover:text-foreground`. Below `md` it becomes a full-width `Select` with the same groups.
+- **Sources** names each page after the source: Usenet, Debrid. A list of what is in it says what that is: "Usenet providers", "Debrid accounts". "Providers" alone could be both.
 - Above it, in both layouts, a full-width outline button opens the settings search (`SettingsSearch`). From `md` it shows its shortcut.
 - Each category renders a `Section`: header (`section-title` and description, `border-b pb-5 mb-6`), then its groups (`space-y-6`). A group is a `SettingsPanel`: an optional meta-label title, then a `bg-card` bordered panel with one field per row, rows split by 1px dividers and padded 16px. Selects with long choices such as the unowned file action use the full width and wrap the selected text. Short controls (inputs, selects, sliders) sit beside their label (`Field layout="row"`); long ones (lists, tag inputs, option cards, addresses to copy, paths with previews) sit below it. Forms › Saving covers the save bar.
 - The parent stays compact (Supabase): the page header says "Settings" in one line; each category carries its own descriptive header.
@@ -712,7 +715,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 
 ### Provider priority editor
 
-The signature control of the Providers settings (`AGENTS.md`: cascade routing is always on; priority levels are pools).
+The signature control of the Usenet settings (`AGENTS.md`: cascade routing is always on; priority levels are pools).
 
 - Levels stack top to bottom ("Primary", "Fallback 1", …) with an "Articles still missing" arrow between them; providers in one level form a pool.
 - Rows move between levels by drag and drop (`GripVertical` handle, whose tooltip carries the drag hint) and by keyboard; a new level can be added at the end. Screen readers hear translated announcements that name the provider and the level ("Picked up … from Primary", "Moved … to Fallback 1"); a cancel says the provider stays where it was, never that it was dropped.
@@ -841,6 +844,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 
 - Overview shows `GetStarted` above its cards until the first file is imported: what an empty install needs, in the order of the install guide. Each step says why it is needed and links to the page where it is done.
 - The server decides what is done, never a click: a provider that is on, an Arr with a download client that is verified to be this installation, an Arr instance that is on, a working mount. Where it cannot tell yet, the step says when it will, or names the Arr in which it cannot confirm it. A step done elsewhere is ticked here too, without a reload, and what shows it (the names, the path) takes the place of the reason. The block waits until every check has answered: a check that failed is a row under needs attention, never a step that is left to do.
+- A debrid account that is on counts as a provider, and a torrent client that signed in as a download client. Where every file comes from such an account, the texts speak of torrents and the last step leads to `/queue/torrents`. The first step always has the link to Debrid.
 - Only the next step has the filled button. The others are `outline`, so there is one main action, and any order works.
 - A step that does not apply is left out (no mount step when the built-in mount is off). It never nags: the close button hides the block for this browser, and it is gone for good after the first import.
 
@@ -872,8 +876,10 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 
 - Primary nav: the sidebar lists the pages in a fixed order (Overview, Queue, Explorer, Health, Stats, System, Settings), icon and label, one route each. Overview answers "is it working right now" (what needs attention, live reads, recent activity); Stats holds the per-provider, per-workload and per-app breakdowns. Active `bg-sidebar-accent text-sidebar-accent-foreground` with a `text-primary` icon; inactive `text-sidebar-foreground/80`, hover `bg-sidebar-accent/60`. Page names are title case and one or two words.
 - Counters beside nav items show work waiting for the user (jobs in the queue, files that need action). An item can carry a neutral and a needs-action counter side by side (Queue: jobs, then downloads that need you in the Arr).
-- Overview opens with a needs-attention list when something does (files that need action, downloads that need you in an Arr, providers with an open circuit, a paused queue, the mount down): one row per problem with a `Status` and a link to where it is fixed. It renders nothing when all is well, and a neutral row with "Try again" for a check that did not load: no answer is not good news.
+- An install with neither a Usenet provider nor a debrid account shows a dashed block on Overview with both ways to start, side by side as `outline` buttons (Set up Usenet, Connect debrid). Either one is enough: with a source set up, nothing on any page asks for the other. Settings › Download client names the way for torrents in one plain line with a link.
+- Overview opens with a needs-attention list when something does (a debrid account that serves nothing, once for the account and never once per file, files that need action, downloads that need you in an Arr, providers with an open circuit, a paused queue, the mount down): one row per problem with a `Status` and a link to where it is fixed. It renders nothing when all is well, and a neutral row with "Try again" for a check that did not load: no answer is not good news.
 - Overview activity plots average download speed per bucket as bars stacked by workload, Playback at the bottom. The header shows what was downloaded and served, each with its fastest 2 s rate; the legend above the plot gives each workload's total and toggles it. Errors draw in a lane under the bars.
+- The plot holds both sources. The color says what the data was for, the fill where it came from: solid for Usenet, thin lines across the bar for debrid (`lined`). Such lines still show on a bar 2px wide, which a slanted or dashed pattern does not. Once a debrid account delivered something, the legend has both sources too, with a small bar as the swatch, and toggles them. An install with debrid alone has solid bars and no sources in the legend.
 - The live status block (files open, read rate, connections) links to Overview; the version block links to System, which holds the version card and the support pack. When an update is available it gets a `warning-text` border and an "Update available" line with `CircleArrowUp` in `text-warning-text` (an icon needs a label beside it). The link has no `aria-label`: its name is the text it shows, plus an `sr-only` "System".
 - Without samples the live status block says "Reconnecting…" and the time of the last update instead of its values (Live data).
 - The live status block puts each value beside its label, or under it whole when it does not fit; a value never breaks mid-phrase.
@@ -881,7 +887,7 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 - `/settings/:category#<control ID>` goes to one setting, for every row of the settings index: it opens the closed group and focuses the control, even when the page loads late, unless the user goes on first. `useSettingLink` is the one owner of that focus.
 - ⌘K on a Mac and Ctrl+K elsewhere open the settings search, on the Settings pages only and not over another dialog, sheet or open list.
 - Detail routes start with a back link (Layout › Page anatomy).
-- Browser titles (Supabase page titles): most specific first, separated by ` | `, ending in `infinidysk`: `Queue | infinidysk`, `Providers | Settings | infinidysk`, `<file name> | Trace | System | infinidysk`. Set them in one shared helper, never ad hoc.
+- Browser titles (Supabase page titles): most specific first, separated by ` | `, ending in `infinidysk`: `Queue | infinidysk`, `Usenet | Settings | infinidysk`, `<file name> | Trace | System | infinidysk`. Set them in one shared helper, never ad hoc.
 - Skip link: the first focusable element is "Skip to content", hidden until focused, pointing at `<main id="main" tabIndex={-1}>`; the sidebar stays outside `main`. `main` is a focus target, not a control, so it carries `outline-none`.
 - Mobile: the top bar's menu button (`icon-lg` with a 44px hit area) sets `aria-expanded`; the menu closes on navigation and on Escape, which returns focus to the button.
 
@@ -993,6 +999,27 @@ Sign-in, first-run setup and the upgrade-failed screen sit outside the app shell
 
 The optional API browser at `/api/v1/docs` is Scalar's own page, not part of this design system. It keeps Scalar's look and the app shell does not wrap it. It follows the light or dark choice stored by the web UI and hides Scalar's own theme switch. The app links to it with an `outline` button and `ExternalLink`, in a new tab: from the System page header and from Settings › Access › Admin API, only while `GET /api/v1/status` reports `api_docs`.
 
+### Debrid accounts and torrent logins
+
+- **Words.** An *account* is one login at TorBox or Real-Debrid. A *torrent login* is the qBittorrent-style login of one Arr. A *torrent* is a job in the queue. In the UI the files are "torrent files", never "hosted". The service names are product names (`serviceNames` in `ui/src/debrid.ts`) and are not translated.
+- **Settings › Debrid** lists the accounts in one bordered list, like Arr instances. A row shows the name, the service as a `Badge` when the name does not say it, the `Status` with the plan and its end, the number of files, and the server's reason in `lang="en"`. The reason says what to do next, so the page adds no advice of its own. **Reconnect** (`outline` `xs`) shows only for a state that a new try can end. A rejected token stays rejected, so it has **Enter new token** instead, which opens the editor. The account that left the settings while files still need it stays below the list as a warning `Alert` with **Add the account again**.
+- The token field is never filled: an empty one keeps the saved token. Under it is a link to the page of the service that shows the token. The service of a saved account is plain text, because it cannot change.
+- Removing or disabling an account says how many files stop playing, how many torrent logins lose their account, and that nothing is deleted at the service.
+- **Settings › Download client** shows the SABnzbd address first and the qBittorrent address below it, each with every field an Arr has. Without a Usenet provider the torrent part comes first, with the categories right below the logins, because they count for torrents too. Torrent logins follow in one list. Each row has the policy as a `secondary` `Badge`, the account, and the username and password with a Copy button each. The password is never shown, only copied. A line under the policy says which Arr uses the login, when it last called and how many torrents were refused in a day, with the server's warnings in `lang="en"`. **Settings › Arr instances** lists the torrent clients of an Arr beside its SABnzbd ones, each with its login.
+- **What the service may do** is a pair of `OptionCards` with nothing selected until someone chooses. Until then, and after a change of the account, the row and the sheet say that every torrent is refused (`warning`). The sheet says it above the choice, so a phone shows it before **Save**. The strict choice is **Cached only** at TorBox and **Already in this account** at Real-Debrid, because each service can promise something else. `suggestedPolicy` puts a Recommended badge on one choice; it never selects it.
+- **Queue** is two pages under one navigation item: `/queue` (Usenet) and `/queue/torrents`. `QueueTabs` links them as underlined tabs with the number of running jobs, in the pill of the nav counters on `muted` (`foreground/10` gives only 4.4:1 on the light page), and shows while an account, a torrent login or a torrent job exists. An install without an account and a login asks for torrents only on the page that is open: for jobs on the Queue, for torrent files and kept files on Health, and for a kept file in the details in Explorer. Both can outlive the account. It sees neither the wait nor a failure of that, and the sidebar, Overview and Stats ask nothing (`useUsesTorrents`). Each page has its own list, search, filter, paging and pause. Neither reads or marks the other.
+- A torrent row names the app that sent it and the account under its name. **Refused** is `muted`, not a failure: the login was told to refuse, nothing was started and the Arr went on. **Failed** is `destructive`, because someone has to act. The reason stands under the name for both, since Sonarr and Radarr show none. **Waiting** (`warning`) has its reason there too, and no speed. A torrent that waits to start, for the service or for its account, or is paused, has no bar, only its status, as on the Usenet tab. How long a download stood still (`idle_ms`) is counted between looks at the service, which can be five minutes apart. The reason opens the details; on a phone everything under the name does.
+- Adding torrents starts on the choice that downloads nothing. At Real-Debrid nothing is chosen, because that choice refuses nearly everything there. The dialog stays open with one line for each torrent unless all were added, and **Add more** keeps only what is not in the list yet. The footer of that dialog is `sticky` on an opaque ground, so the button stays in view on a phone.
+- A failed poll keeps the list. A list that never came gives way to the failure, below the search box.
+- **Torrent files in Explorer** have the `Cloud` icon, their service and account, and no article, PAR2, NZB, encryption or disk cache controls. Their state is their own (`fileStates` in `ui/src/debrid.ts`): Available, Lost, Read failed and so on, never the words of Usenet health. When the account serves nothing, an `Alert` above the facts says why, links to the Debrid page and offers Reconnect where that can help. Play and Download are disabled then.
+- **Check access** (`outline` `xs`) asks the service and reads a little of the file. It takes up to 45 seconds and says so while it runs. A line under it says what it may read, since that is traffic of the account. The server's answer stands beside it in `lang="en"` until the state of the file changes. An answer that the state says already is "Checked at" and the time. **Available** alone is never called proof.
+- **Health** has one section for torrent files, a box for each account: the server's sentence, when it was last checked, and a link to the Debrid page when the account needs something. Files that are lost, failing or in doubt follow below their account, the worst first, each with one next step. An account that serves nothing is one row and lists none of its files. Overview, the sidebar and the Debrid page count only the files a person can do something about: lost, back again, or a read of them failed. Those that wait for another check are on Health alone, because one outage can put every file there. Overview and the sidebar leave out accounts that serve nothing.
+- **A file kept for its replacement** (`ui/src/pages/kept-files.tsx`) says so in an `Alert` on its page: which Arr, since when, and **Stop keeping it** behind a confirmation. Health names those that have waited for more than a day in one panel. When the server knows what keeps the new file from being confirmed, both show its sentence in `lang="en"`: the page under the first line, the panel once above the list. Ending the wait deletes a Usenet file that no Arr has any more, so that confirmation is `destructive`. A torrent file stays until a cleanup finds it unused. The text says which of the two it is.
+- **An install with debrid accounts and no provider** (`useDebridOnly`) is complete. Overview is the same page there, without what only articles have: connections, requests, article memory, provider misses, repairs and the segment cache. The Queue item in the sidebar opens the Torrents tab, and the live block leaves out Connections.
+- A trace of a torrent file says in one sentence how its waiting time splits into link, first byte (latency), transfer and the rest, and leaves out what only segments have. The timeline then has one row for each request, with the wait for a link and every try at the file host.
+- Stats shows debrid traffic in a card of its own. It follows the selected window like the providers above it; only **Open now** is the current value, and the description says so. An account that left the settings keeps its numbers as "Removed account".
+- Overview counts both sources: what was downloaded, imports, health checks and fetch errors. It answers what infinidysk does. Stats and Health answer how a source does, so there the two never share a number: they are paid and limited apart. The API keeps them apart everywhere (`debrid` in each point).
+
 ### PAR2 work
 
 - Keep **PAR2 repair** under **Health monitoring → Advanced settings**. Name CPU and provider use, possible delays to damaged imports and the restart in the switch hint. Link directly to `/settings/health#health-par2` when a file action needs it.
@@ -1040,7 +1067,7 @@ Voice: direct (say what it does), action-oriented (what happens, not what we bui
 | Nav and page titles | Title case, one or two words: "Overview" | |
 | Headings, section labels, buttons, menus | Sentence case: "Health monitoring", "Arr instances" | "Health Monitoring" |
 | Page descriptions (`PageHeader`, settings categories) | A declarative fragment without a trailing period: "NZBs importing now, then finished imports, newest first" | Instructions: "Use this page to…" |
-| Headings | Name the thing: "Providers" | "Manage your providers" |
+| Headings | Name the thing: "Usenet providers" | "Manage your providers" |
 | Errors | What failed, then the fix: "Connection failed: timeout after 30 seconds. Check the host and port." | "Something went wrong", "Oops", "Sorry" |
 | Success | What happened, briefly: "Settings saved", "Removed" | "Success!", "Operation completed successfully" |
 | Tooltips | Why, in one sentence | What the control is: "This is a switch" |

@@ -14,9 +14,9 @@ use super::Admin;
 #[allow(unused_imports)] // Named in the docs of `get_events`.
 use crate::metrics;
 
-/// Server-sent events naming what changed: `queue`, `history` or `health`; refetch that
-/// list. `resync` means notices were dropped: refetch everything. `live` carries a
-/// [`metrics::LiveView`] as JSON every 2 s.
+/// Server-sent events naming what changed: `queue`, `history`, `health` or `torrents`;
+/// refetch that list. `resync` means notices were dropped: refetch everything. `live`
+/// carries a [`metrics::LiveView`] as JSON every 2 s.
 #[utoipa::path(get, path = "/api/v1/events", tag = "events",
     responses((status = 200, content_type = "text/event-stream", body = String)))]
 pub(super) async fn get_events(State(admin): State<Arc<Admin>>) -> impl IntoResponse {
@@ -38,6 +38,7 @@ pub(super) async fn get_events(State(admin): State<Arc<Admin>>) -> impl IntoResp
                 Ok(Change::Queue) => "queue",
                 Ok(Change::History) => "history",
                 Ok(Change::Health) => "health",
+                Ok(Change::Torrents) => "torrents",
                 Err(RecvError::Lagged(_)) => "resync",
                 Err(RecvError::Closed) => return None,
             },

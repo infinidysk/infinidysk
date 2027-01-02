@@ -309,6 +309,17 @@ impl Root {
     /// The file at `path`, refused as `InvalidData` when longer than `max` bytes.
     /// A FIFO or device that replaced the file is an error, so callers stay unsure.
     pub fn read_to_string(&self, path: &Path, max: u64) -> io::Result<String> {
+        String::from_utf8(self.read(path, max)?).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            )
+        })
+    }
+
+    /// The content of the regular file at `path`; an error of the kind `InvalidData` when it
+    /// is longer than `max` bytes.
+    pub fn read(&self, path: &Path, max: u64) -> io::Result<Vec<u8>> {
         let (dirs, name) = self.split(path)?;
         let chain = self.dirs(&dirs, None)?;
         // `O_NONBLOCK` keeps a FIFO from holding the open, and the folder gate with it.
@@ -324,15 +335,15 @@ impl Root {
                 path.display()
             )));
         }
-        let mut text = String::new();
-        File::from(fd).take(max + 1).read_to_string(&mut text)?;
-        if text.len() as u64 > max {
+        let mut bytes = Vec::new();
+        File::from(fd).take(max + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{} is longer than {max} bytes", path.display()),
             ));
         }
-        Ok(text)
+        Ok(bytes)
     }
 
     /// The folders and the name of `path` below the root; plain names only.

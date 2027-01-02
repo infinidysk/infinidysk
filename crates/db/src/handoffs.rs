@@ -107,29 +107,66 @@ impl Db {
         Ok(id.map(ItemId))
     }
 
-    /// Handoff files whose item, or whose job's history row, is gone.
+    /// Handoff files of NZB jobs whose item, or whose job's history row, is gone. A hosted
+    /// file, or one a torrent job handed off, is never among them, see
+    /// [`Db::stale_torrent_handoffs`].
     pub async fn stale_handoffs(&self) -> Result<Vec<Handoff>, Error> {
         let rows: Vec<HandoffRow> = on!(self, pool => sqlx::query_as(
             "SELECT path, item_id, job_id, size FROM handoff_files f \
-             WHERE NOT EXISTS (SELECT 1 FROM items WHERE id = f.item_id) \
-             OR (job_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM history WHERE id = f.job_id))",
+             WHERE (NOT EXISTS (SELECT 1 FROM items WHERE id = f.item_id) \
+                 OR (job_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM history WHERE id = f.job_id))) \
+             AND NOT EXISTS (SELECT 1 FROM torrent_jobs t WHERE t.id = f.job_id) \
+             AND NOT EXISTS (SELECT 1 FROM items i WHERE i.id = f.item_id AND i.kind = 4) \
+             AND NOT EXISTS (SELECT 1 FROM retired_hosted_items r WHERE r.item_id = f.item_id)",
         )
         .fetch_all(pool)
         .await?);
         Ok(rows.into_iter().map(Handoff::from).collect())
     }
 
-    pub async fn forget_handoffs(&self, paths: &[String]) -> Result<(), Error> {
+    /// Handoff files of torrent jobs that ended, are no longer offered to their client and
+    /// have no member an Arr may still import. An import event can arrive after the client
+    /// removed the job, and is matched by path, so a removal alone frees none. Only remove
+    /// what still matches the job's reservation. With `job` only those of this one.
+    pub async fn stale_torrent_handoffs(&self, job: Option<JobId>) -> Result<Vec<Handoff>, Error> {
+        // A range, so that both reads use the index.
+        let (from, to) = job.map_or((Uuid::nil(), Uuid::max()), |job| (job.0, job.0));
+        let rows: Vec<HandoffRow> = on!(self, pool => sqlx::query_as(
+            "SELECT f.path, f.item_id, f.job_id, f.size FROM handoff_files f \
+             JOIN torrent_jobs t ON t.id = f.job_id \
+             WHERE f.job_id BETWEEN $1 AND $2 \
+             AND t.state >= 6 AND NOT t.client_visible \
+             AND NOT EXISTS (SELECT 1 FROM torrent_files m \
+                 WHERE m.job_id = t.id AND m.handoff_state = 0) \
+             ORDER BY f.job_id, f.path",
+        )
+        .bind(from)
+        .bind(to)
+        .fetch_all(pool)
+        .await?);
+        Ok(rows.into_iter().map(Handoff::from).collect())
+    }
+
+    /// Forgets exactly these handoffs: one whose path another item or job took over since
+    /// they were read stays. Returns how many went.
+    pub async fn forget_exact_handoffs(&self, files: &[Handoff]) -> Result<u64, Error> {
+        let mut forgotten = 0;
         on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            for path in paths {
-                sqlx::query("DELETE FROM handoff_files WHERE path = $1")
-                    .bind(path)
-                    .execute(&mut *tx)
-                    .await?;
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            for f in files {
+                forgotten += sqlx::query(
+                    "DELETE FROM handoff_files WHERE path = $1 AND item_id = $2 \
+                     AND job_id IS NOT DISTINCT FROM $3",
+                )
+                .bind(&f.path)
+                .bind(f.item.0)
+                .bind(f.job.map(|j| j.0))
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
             }
             tx.commit().await?;
         });
-        Ok(())
+        Ok(forgotten)
     }
 }

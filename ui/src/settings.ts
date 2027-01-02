@@ -6,6 +6,9 @@ import { expectRestart } from "./connection";
 
 export type Settings = Schemas["Settings"];
 
+/** The history state of a link to a whole category, so its title takes the focus. */
+export const TO_TITLE = { settings: "title" };
+
 /** `refetchInterval` reloads the settings while the page is open, for pages that must notice changes made elsewhere. */
 export function useSettings(refetchInterval?: number) {
   return useQuery({ queryKey: ["settings"], queryFn: () => body(api.GET("/api/v1/settings")), refetchInterval });
@@ -116,6 +119,7 @@ export function usePatchSettings() {
   /** Reads again what the server derives from the settings, once they are known to have changed. */
   const refreshDependents = (changes: Partial<Settings>) => {
     void client.invalidateQueries({ queryKey: ["auth"] });
+    if (changes.debrid || changes.torrents) void client.invalidateQueries({ queryKey: ["debrid"] });
     // Turning the version check off or on changes the offer the sidebar and System show.
     if (changes.update) {
       void client.invalidateQueries({ queryKey: ["status"] });

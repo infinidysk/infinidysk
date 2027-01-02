@@ -17,6 +17,7 @@ futures-util = { workspace = true, features = ["std"] }
 infinidysk-archive.workspace = true
 infinidysk-core.workspace = true
 infinidysk-db.workspace = true
+infinidysk-debrid.workspace = true
 infinidysk-nntp.workspace = true
 infinidysk-par2.workspace = true
 quick-xml.workspace = true

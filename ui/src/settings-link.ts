@@ -1,10 +1,8 @@
 import { useEffect } from "react";
 import { useLocation } from "react-router";
 import { linkPlaces, type Slug } from "./settings-index";
+import { TO_TITLE } from "./settings";
 import { focusSetting } from "./ui";
-
-/** The history state of a link to a whole category, so its title takes the focus. */
-export const TO_TITLE = { settings: "title" };
 
 /** The keys that went down since the last call of `dropRepeats`. */
 const pressed = new Set<string>();

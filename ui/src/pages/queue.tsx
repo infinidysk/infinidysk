@@ -2,11 +2,12 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { CheckCheck, ChevronRight, Download, Info, Loader2, Pause, Play, RotateCcw, Search, Trash2, TriangleAlert, Upload } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import { Link, useLocation } from "react-router";
+import { Link, NavLink, useLocation } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { useOutdated } from "../connection";
-import { ago, bytes, duration, stamp } from "../format";
+import { useActiveTorrents, useTorrentTab } from "../debrid-accounts";
+import { ago, bytes, duration, num, stamp } from "../format";
 import { useLive } from "../live-sample";
 import { JobProgress } from "../progress";
 import { useSettings } from "../settings";
@@ -57,6 +58,46 @@ function readSeenThrough() {
   } catch {
     return undefined;
   }
+}
+
+/** The two lists are two pages with an address each, so neither loads, pages or marks the other as seen. */
+export function QueueTabs() {
+  const { t } = useTranslation();
+  const queue = useQuery({ queryKey: ["queue"], queryFn: () => body(api.GET("/api/v1/queue")) }).data;
+  const torrents = useActiveTorrents();
+  // Nobody who only uses Usenet has to know about torrents.
+  if (!useTorrentTab()) return null;
+  const tabs = [
+    { to: "/queue", label: t("queue.tabs.usenet"), count: queue?.length ?? 0 },
+    { to: "/queue/torrents", label: t("queue.tabs.torrents"), count: torrents },
+  ];
+  return (
+    <nav aria-label={t("queue.tabs.label")} className="mb-6 flex gap-1 border-b">
+      {tabs.map(({ to, label, count }) => (
+        <NavLink
+          key={to}
+          to={to}
+          end
+          className={({ isActive }) =>
+            cn(
+              "-mb-px flex h-9 items-center gap-2 border-b-2 px-3 transition-colors",
+              isActive ? "border-primary font-medium" : "text-muted-foreground hover:text-foreground border-transparent",
+            )
+          }
+        >
+          {label}
+          {count > 0 && (
+            <>
+              <span aria-hidden className="bg-muted text-muted-foreground min-w-5 rounded-full px-1.5 text-center text-xs leading-5 font-normal tabular-nums">
+                {num(count)}
+              </span>
+              <span className="sr-only">{t("queue.tabs.running", { count })}</span>
+            </>
+          )}
+        </NavLink>
+      ))}
+    </nav>
+  );
 }
 
 /** What a running import is doing, how far it is and how long it still takes. */
@@ -140,7 +181,7 @@ function ActiveStatus({ job }: { job: Schemas["QueueJob"] }) {
   );
 }
 
-/** A finished job's status; a failure with a message opens it. */
+/** A finished job's status; a failure with a message opens it. Only a job that kept its NZB can be retried. */
 function FinishedStatus({ job, onRetry }: { job: Schemas["HistoryJob"]; onRetry: () => void }) {
   const { t } = useTranslation();
   if (job.status === "completed") {
@@ -156,7 +197,16 @@ function FinishedStatus({ job, onRetry }: { job: Schemas["HistoryJob"]; onRetry:
     </Status>
   );
   if (!job.fail_message) return failed;
-  return <ErrorDetails status={failed} title={t("queue.error.import_failed")} name={job.name} message={job.fail_message} onRetry={onRetry} />;
+  return (
+    <ErrorDetails
+      status={failed}
+      title={t("queue.error.import_failed")}
+      name={job.name}
+      message={job.fail_message}
+      note={job.has_nzb ? undefined : t("queue.error.no_nzb")}
+      onRetry={job.has_nzb ? onRetry : undefined}
+    />
+  );
 }
 
 /** Size and relative time for the phone layout, with the absolute time on hover like the wide-screen cells. */
@@ -176,12 +226,14 @@ function Meta({ bytes: size, at, finished }: { bytes: number; at: number; finish
  * `status` and `meta` show on one line under it, and the reason keeps two lines (the status opens the full text),
  * so jobs that share a long prefix stay distinguishable on a phone. `children` is the progress of a running job.
  */
-function Name({
+export function Name({
   name,
   href,
   reason,
   status,
   meta,
+  detail,
+  onReason,
   children,
 }: {
   name: string;
@@ -189,6 +241,10 @@ function Name({
   reason?: string;
   status?: ReactNode;
   meta?: ReactNode;
+  /** A line about the job itself, at every width. */
+  detail?: ReactNode;
+  /** Opens the details behind the reason. On a phone everything under the name does. */
+  onReason?: () => void;
   children?: ReactNode;
 }) {
   const nameClass = "line-clamp-2 font-medium whitespace-normal wrap-anywhere sm:line-clamp-1";
@@ -203,17 +259,27 @@ function Name({
           <ReleaseName name={name} />
         </div>
       )}
-      {(status || meta) && (
-        <div className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-3 text-xs tabular-nums sm:hidden">
-          {status && <span className="text-foreground">{status}</span>}
-          {meta && <span>{meta}</span>}
-        </div>
-      )}
-      {reason && (
-        <div lang="en" className="text-muted-foreground line-clamp-2 text-xs whitespace-normal wrap-anywhere sm:line-clamp-none">
-          {reason}
-        </div>
-      )}
+      <div className={onReason && "relative"}>
+        {(status || meta) && (
+          <div className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-3 text-xs tabular-nums sm:hidden">
+            {status && <span className="text-foreground">{status}</span>}
+            {meta && <span>{meta}</span>}
+          </div>
+        )}
+        {detail && <div className="text-muted-foreground text-xs whitespace-normal">{detail}</div>}
+        {reason && (
+          <div lang="en" className="text-muted-foreground line-clamp-2 text-xs whitespace-normal wrap-anywhere sm:line-clamp-none">
+            {onReason ? (
+              // Its touch area covers the status above it too, so a phone needs no menu to read why.
+              <button type="button" aria-haspopup="dialog" className="hover:text-foreground text-left after:absolute hover:underline max-sm:after:inset-0 sm:relative sm:after:-inset-y-1 sm:after:inset-x-0" onClick={onReason}>
+                {reason}
+              </button>
+            ) : (
+              reason
+            )}
+          </div>
+        )}
+      </div>
       {children}
     </TableCell>
   );
@@ -308,7 +374,8 @@ function AddNzbs() {
     onSuccess: (queued) => {
       if (queued > 0) toast.success(t("queue.add.queued", { count: queued, category: chosen }));
     },
-    onSettled: () => client.invalidateQueries({ queryKey: ["queue"] }),
+    // A refused NZB goes straight to history.
+    onSettled: () => Promise.all(["queue", "history"].map((list) => client.invalidateQueries({ queryKey: [list] }))),
   });
 
   return (
@@ -356,7 +423,7 @@ function AddNzbs() {
 }
 
 /** Finished downloads an Arr will not import for a reason only the user can settle, counted per Arr, and Arr queues too long to read in full. */
-function ArrIssues({ instances: all }: { instances: Schemas["ArrInstanceStatus"][] }) {
+export function ArrIssues({ instances: all }: { instances: Schemas["ArrInstanceStatus"][] }) {
   const { t } = useTranslation();
   // Overview links here with this hash: open the list, since the Arr's messages are the point of the visit.
   const { hash } = useLocation();
@@ -395,7 +462,7 @@ function ArrIssues({ instances: all }: { instances: Schemas["ArrInstanceStatus"]
         <Alert id="arr-issues" className="mb-6 scroll-mt-4">
           <TriangleAlert className="text-warning-text" />
           <AlertTitle>
-            {t("queue.issues.title", { count: issues.length })}
+            {t("queue.issues.needs_you", { count: issues.length })}
           </AlertTitle>
           <AlertDescription>
             <div>{instances.map((i) => t("queue.issues.in_arr", { count: i.downloads.length, arr: i.name })).join(" · ")}</div>
@@ -576,6 +643,7 @@ export function Queue() {
         )}
         <AddNzbs />
       </PageHeader>
+      <QueueTabs />
       {paused.data?.paused && (
         <Alert className="mb-6">
           <TriangleAlert className="text-warning-text" />
@@ -772,13 +840,13 @@ export function Queue() {
                           <RowActions
                             name={job.name}
                             actions={[
-                              job.status === "failed" && {
+                              job.status === "failed" && job.has_nzb && {
                                 label: t("queue.retry"),
                                 icon: <RotateCcw />,
                                 disabled: retry.isPending,
                                 onSelect: () => retry.mutate(job.id),
                               },
-                              { label: t("queue.action.download_nzb"), icon: <Download />, href: `/api/v1/history/${job.id}/nzb` },
+                              job.has_nzb && { label: t("queue.action.download_nzb"), icon: <Download />, href: `/api/v1/history/${job.id}/nzb` },
                               {
                                 label: t("queue.action.remove"),
                                 icon: <Trash2 />,

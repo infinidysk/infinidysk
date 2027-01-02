@@ -15,6 +15,7 @@ use anyhow::Context as _;
 use axum::extract::Request;
 use infinidysk_core::ItemId;
 use infinidysk_db::Db;
+use infinidysk_debrid::Accounts;
 use infinidysk_health::{
     Arr, Health, Profile, Settings as HealthSettings, UnownedAction, Unverified,
 };
@@ -24,6 +25,7 @@ use infinidysk_nntp::{
 };
 use infinidysk_queue::Queue;
 use infinidysk_queue::import::{self, Output, Verifier};
+use infinidysk_queue::torrents::Torrents;
 use infinidysk_stream::{Budget, Cache, CacheConfig, DiskConfig, Fault};
 use infinidysk_vfs::{ReadAhead, ReadVersion, Tracing, Vfs};
 use infinidysk_webdav::{Access, Auth as DavAuth, WebDav};
@@ -38,6 +40,7 @@ use crate::admin::{self, Admin};
 use crate::arr::{Discovery, Probe};
 use crate::auth::{self, Auth};
 use crate::config::{self, ConfigStore, Settings, Tuning};
+use crate::debrid::{self, Debrid};
 use crate::metrics::{Metrics, Sources};
 use crate::notifications::Notifications;
 use crate::quota::Quotas;
@@ -197,6 +200,7 @@ pub fn validate_deployment() -> anyhow::Result<()> {
     let vars: Vec<(String, String)> = std::env::vars().collect();
     let overrides = config::parse_overrides(vars.iter().cloned())?;
     crate::auth::InitialAdmin::from_vars(&vars)?;
+    debrid::endpoints(&vars)?;
     let url = config::supplied_text(
         "INFINIDYSK_DATABASE_URL",
         std::env::var("INFINIDYSK_DATABASE_URL").ok(),
@@ -445,11 +449,12 @@ pub struct DatabaseUnreachable(String);
 ///    `serve` ends here. Then `start_providers`: provider usage and its task, the NNTP
 ///    client, the saved repair articles, the task that keeps idle connections warm.
 /// 4. The task that refreshes the database statistics later.
-/// 5. The segment cache.
+/// 5. The segment cache, then the debrid accounts and the task that looks after them. A
+///    stored suspension holds from here on. No service is waited for.
 /// 6. The queue, restored, with its rules and categories. It does not run yet.
 /// 7. The virtual filesystem and the handoff writer.
-/// 8. The queue worker.
-/// 9. Health checks, then the playback damage recorder.
+/// 8. The queue worker, then the torrent worker. Without torrent jobs it sleeps.
+/// 9. Health checks, those of hosted files, then the playback damage recorder.
 /// 10. Read recording, then the FUSE mount (Linux, when it is on).
 /// 11. The task that saves read times, then metrics.
 /// 12. The counter of C# STRM key uses, `WebDAV`, the live settings, the admin account,
@@ -476,7 +481,9 @@ pub struct DatabaseUnreachable(String);
 /// 2. Fire `cancel`, `WebDAV` shutdown and the write cutoff, because the server can also
 ///    end without `cancel`.
 /// 3. Wait for the repair task, at most `DRAIN`; abort it after that.
-/// 4. Abort the queue worker, health checks, Arr discovery, cleanup, the library,
+/// 4. Stop the torrent worker and its submissions and wait for them, at most `DRAIN`. A job
+///    goes on at the next start from what is stored.
+///    Abort the queue worker, the debrid task, health checks, Arr discovery, cleanup, the library,
 ///    maintenance, the update check, the warm task and the statistics task. An abort
 ///    asks; nothing waits for these tasks to end.
 /// 5. Stop the PostgreSQL migration worker and wait for it.
@@ -485,7 +492,7 @@ pub struct DatabaseUnreachable(String);
 /// 8. Wait for the mount task (Linux). It ends when the unmount is done.
 /// 9. Seal tracked read sessions, verify none remains open, and save the last read times
 ///    (clearing the recording marker only when every tracked read ended and saved cleanly),
-///    at most `DRAIN`.
+///    at most `DRAIN`. Then save what reads of hosted files showed, at most `DRAIN`.
 /// 10. Close the provider connections, at most `DRAIN`.
 /// 11. Close the database.
 pub async fn serve(
@@ -524,9 +531,22 @@ pub async fn serve_with_primary(
     ready: impl FnOnce() + Send,
     primary: Option<PrimaryHooks>,
 ) -> anyhow::Result<Exit> {
+    Box::pin(run(listener, boot, vars, cancel, |_| ready(), primary)).await
+}
+
+/// [`serve_with_primary`], whose `ready` also gets the torrent jobs.
+pub(crate) async fn run(
+    listener: TcpListener,
+    boot: &Boot,
+    vars: impl IntoIterator<Item = (String, String)>,
+    cancel: CancellationToken,
+    ready: impl FnOnce(&Arc<Torrents>) + Send,
+    primary: Option<PrimaryHooks>,
+) -> anyhow::Result<Exit> {
     #[cfg(debug_assertions)]
     crate::update::hooks::start().await?;
     let vars: Vec<(String, String)> = vars.into_iter().collect();
+    let debrid_endpoints = Box::new(debrid::endpoints(&vars)?);
     let Opened {
         overrides,
         initial_admin,
@@ -540,6 +560,7 @@ pub async fn serve_with_primary(
         ControlFlow::Continue(opened) => opened,
         ControlFlow::Break(exit) => return Ok(exit),
     };
+    debrid::warn_simulator(&vars);
     crate::release_notes::record_version(&db)
         .await
         .context("recording the running version")?;
@@ -578,6 +599,19 @@ pub async fn serve_with_primary(
     let cache = build_cache(&tuning, &client, !pin_rows.is_empty()).await;
     let notifications = Arc::new(Notifications::new(cancel.clone()));
     notifications.configure(&settings.notification_destinations);
+    // Before the queue, the filesystem and the mount: all of them use its accounts.
+    let debrid = Arc::new(
+        // Boxed to keep the future of `serve` small.
+        Box::pin(Debrid::start(
+            db.clone(),
+            &settings,
+            store.locked_debrid_accounts(),
+            *debrid_endpoints,
+        ))
+        .await
+        .context("setting up debrid accounts")?,
+    );
+    let debrid_task = spawn_named("debrid", Arc::clone(&debrid).run());
     let queue_events = Arc::clone(&notifications);
     let queue = Arc::new(
         Queue::new(db.clone(), Arc::clone(&client))
@@ -602,7 +636,15 @@ pub async fn serve_with_primary(
     let (arr_tx, arr_rx) = watch::channel(arr_instances(&settings.arr_instances));
     let (health_tx, health_rx) = watch::channel(health_settings(&settings.health));
     let (fault_tx, fault_rx) = mpsc::unbounded_channel::<FaultReport>();
-    let vfs = build_vfs(&db, &client, &cache, &tuning, &settings, fault_tx);
+    let vfs = build_vfs(
+        &db,
+        &client,
+        &cache,
+        &tuning,
+        &settings,
+        debrid.accounts(),
+        fault_tx,
+    );
     let pins = crate::pins::Pins::restore(&cache, &vfs, pin_rows).await;
     crate::metrics::warn_memory_budget(&tuning, settings.performance.preset);
     let handoff = Arc::new(crate::handoff::Writer::new(
@@ -617,10 +659,13 @@ pub async fn serve_with_primary(
     });
     client.set_check_streaming({
         let sessions = Arc::clone(vfs.sessions());
-        move || sessions.has_open()
+        move || sessions.has_open_usenet()
     });
     let analyzes = crate::probe::available(&boot.ffprobe).await;
     let worker = start_worker(&queue, health_rx.clone(), analyzes);
+    let torrents = crate::torrents::start(&queue, debrid.accounts(), &vfs, &handoff)
+        .await
+        .context("loading the torrent jobs")?;
     let config = Arc::new(RwLock::new(store));
     let sab =
         Sab::new(Arc::clone(&queue), Arc::clone(&config)).context("building the NZB fetcher")?;
@@ -630,9 +675,19 @@ pub async fn serve_with_primary(
             Arc::clone(&sab.probes),
             Arc::clone(&queue),
         )
-        .context("building the Arr client")?,
+        .context("building the Arr client")?
+        .with_torrents(Arc::clone(&torrents)),
     );
+    // Before health and the webhooks: both ask which Arrs can get torrents.
+    discovery.restore().await;
+    let qbit = Arc::new(crate::qbit::Qbit::new(
+        Arc::clone(&torrents),
+        Arc::clone(&queue),
+        Arc::clone(&config),
+        Arc::clone(&discovery),
+    ));
     let categories = Arc::clone(&discovery);
+    let torrent_clients = Arc::clone(&discovery);
     let health_events = Arc::clone(&notifications);
     let health_queue = Arc::clone(&queue);
     let health = Health::new(db.clone(), Arc::clone(&client), arr_rx, health_rx)
@@ -645,12 +700,24 @@ pub async fn serve_with_primary(
             };
             health_events.emit_file(event, item.id.0, health_queue.file_report_name(item));
         })
-        .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder));
+        .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder))
+        .with_torrent_clients(move |arr| torrent_clients.has_torrent_client(arr));
     let (health, busy) = gate_health(health, &queue, &vfs, analyzes, boot);
     let health_task = {
         let health = Arc::clone(&health);
         spawn_named("health", async move { health.run().await })
     };
+    let checks = Arc::new(debrid::checks::Checks::new(
+        Arc::clone(&debrid),
+        db.clone(),
+        health_tx.subscribe(),
+        {
+            let (queue, sessions) = (Arc::clone(&queue), Arc::clone(vfs.sessions()));
+            move || sessions.has_open() || !queue.active().is_empty()
+        },
+        Arc::clone(&notifications),
+    ));
+    let checks_task = spawn_named("hosted-health", Arc::clone(&checks).run());
     // Playback damage, batched per file so a broken stretch costs one blob rewrite.
     spawn_named(
         "playback-damage",
@@ -677,7 +744,8 @@ pub async fn serve_with_primary(
     let (path_source, paths) = crate::upgrade::imported_paths(&db).await?;
     let (imported_paths, imported_paths_saver) = paths.unzip();
     if let Some(uses) = imported_paths {
-        vfs.set_legacy_paths(Some(uses));
+        let aliases = crate::upgrade::imported_aliases(&db).await?;
+        vfs.set_aliased_legacy_paths(Some(uses), aliases);
     }
     let fuse = fuse_enabled(settings.mount.fuse);
     // Just before the first delivery path that serves reads: FUSE here, else `WebDAV`
@@ -726,6 +794,8 @@ pub async fn serve_with_primary(
     let metrics = Arc::new(Metrics::new(
         &boot.metrics_path,
         Sources {
+            torrents: Arc::clone(&torrents),
+            checks: Arc::clone(&checks),
             notifications: Arc::clone(&notifications),
             client: Arc::clone(&client),
             vfs: Arc::clone(&vfs),
@@ -733,6 +803,7 @@ pub async fn serve_with_primary(
             health: Arc::clone(&health),
             cache: Arc::clone(&cache),
             maintenance: Arc::clone(&maintenance_live),
+            debrid: Arc::clone(debrid.accounts()),
             mount: mount_rx.clone(),
         },
         Arc::clone(&unread),
@@ -789,10 +860,12 @@ pub async fn serve_with_primary(
         "cleanup",
         crate::cleanup::run(
             db.clone(),
+            Arc::clone(&config),
             history_days,
             Arc::clone(&discovery),
             arr_tx.subscribe(),
             Arc::clone(&handoff),
+            Arc::clone(&queue),
         ),
     );
     let library = Arc::new(
@@ -917,7 +990,11 @@ pub async fn serve_with_primary(
         config: Arc::clone(&config),
         queue: Arc::clone(&queue),
         client: Arc::clone(&client),
-        vfs,
+        debrid,
+        qbit,
+        checks,
+        torrents: Arc::clone(&torrents),
+        vfs: Arc::clone(&vfs),
         health,
         repairs,
         live,
@@ -959,7 +1036,7 @@ pub async fn serve_with_primary(
     }
     drop(unread);
     info!(addr = %listener.local_addr()?, "listening");
-    ready();
+    ready(&torrents);
     let write_cutoff = crate::listener::WriteCutoff::new();
     let listener = crate::listener::Listener::new(listener, crate::listener::WRITE_TIMEOUT)
         .with_cutoff(write_cutoff.clone());
@@ -1003,7 +1080,15 @@ pub async fn serve_with_primary(
         let _ = task.await;
     }
     pin_task.abort();
+    if tokio::time::timeout(DRAIN, torrents.stop()).await.is_err() {
+        warn!(
+            reason = "a torrent job did not stop in time",
+            "it goes on after the next start"
+        );
+    }
     worker.abort();
+    debrid_task.abort();
+    checks_task.abort();
     health_task.abort();
     discovery_task.abort();
     cleanup_task.abort();
@@ -1032,6 +1117,12 @@ pub async fn serve_with_primary(
         saver.finish(DRAIN).await;
     }
     unread_saver.finish(DRAIN, served.is_ok()).await;
+    if tokio::time::timeout(DRAIN, vfs.save_hosted_reads())
+        .await
+        .is_err()
+    {
+        warn!("saving what reads of torrent files showed did not finish in time");
+    }
     client.close(DRAIN).await;
     db.close().await;
     info!("stopped");
@@ -1246,6 +1337,7 @@ async fn start_providers(
         max_shards = config.max_shards,
         "started NNTP I/O runtime"
     );
+    warn_without_source(settings);
     let client = Arc::new(Client::with_io_runtime(
         providers(&settings.providers, &proxy, &quotas, &bandwidth)?,
         Some(Arc::new(io_runtime)),
@@ -1333,6 +1425,7 @@ fn build_vfs(
     cache: &Arc<Cache>,
     tuning: &Tuning,
     settings: &Settings,
+    accounts: &Arc<Accounts>,
     fault_tx: mpsc::UnboundedSender<FaultReport>,
 ) -> Arc<Vfs> {
     let vfs = Vfs::new(
@@ -1346,6 +1439,7 @@ fn build_vfs(
     )
     .with_meta_cache_bytes(settings.performance.preset.meta_cache_bytes())
     .with_cache(Arc::clone(cache))
+    .with_accounts(Arc::clone(accounts))
     .with_report(Arc::new(move |id, version, index, fault| {
         // Fails only at shutdown, when nobody records damage anymore.
         let _ = fault_tx.send((id, version, index, fault));
@@ -1387,17 +1481,19 @@ fn gate_health(
         let queue = Arc::clone(queue);
         move || !queue.active().is_empty()
     };
+    // Health work, media analysis included, gives way for provider connections, which a
+    // hosted file does not use. The library gives way for the sake of this host.
     let streaming = {
         let vfs = Arc::clone(vfs);
-        move || vfs.sessions().has_open()
+        move || vfs.sessions().has_open_usenet()
     };
     let playback = Arc::clone(vfs.sessions());
     let mut health = health
         .with_gates(importing.clone(), streaming.clone())
         .with_repair_delay(move |id, manual| playback.repair_delay(id, manual));
     let busy = {
-        let (importing, streaming) = (importing.clone(), streaming.clone());
-        move || importing() || streaming()
+        let (importing, vfs) = (importing.clone(), Arc::clone(vfs));
+        move || importing() || vfs.sessions().has_open()
     };
     if analyzes {
         health = health.with_analyzer(crate::probe::analyzer(
@@ -1491,7 +1587,7 @@ fn mount_config(settings: &Settings, tuning: &Tuning, boot: &Boot) -> infinidysk
     }
 }
 
-/// Every route of the one port: the SAB API, Arr webhooks, the health check, the admin
+/// Every route of the one port: the SAB and qBittorrent APIs, Arr webhooks, the health check, the admin
 /// API, sign-in, `WebDAV` and the UI.
 async fn routes(
     sab: Sab,
@@ -1502,9 +1598,11 @@ async fn routes(
     webdav_stop: infinidysk_webdav::Shutdown,
 ) -> axum::Router {
     let hooks = crate::arr::router(Arc::clone(&admin.arr));
+    let qbit = crate::qbit::router(Arc::clone(&admin.qbit));
     let adoption = Arc::new(crate::upgrade::WebDavAdoption::load(Arc::clone(&admin)).await);
     sab::router(Arc::new(sab))
         .merge(hooks)
+        .merge(qbit)
         .merge(crate::healthcheck::router(healthcheck))
         .merge(admin::router(admin, Arc::clone(&auth)))
         .merge(auth::router(auth))
@@ -1540,13 +1638,19 @@ async fn mark_playback(request: Request, next: axum::middleware::Next) -> axum::
     response
 }
 
-/// Serves an Arr's probe calls, `…/infinidysk-probe-<nonce>/api`, as the SAB API.
-async fn probe_path(mut req: Request) -> Request {
-    if let Some(nonce) = crate::arr::nonce(req.uri().path()).map(str::to_owned) {
-        let uri = req
-            .uri()
-            .query()
-            .map_or_else(|| "/api".to_owned(), |q| format!("/api?{q}"));
+/// Serves an Arr's probe calls: `…/infinidysk-probe-<nonce>/api` as the SAB API, and
+/// `/qbittorrent/infinidysk-probe-<nonce>/api/v2/…` as the qBittorrent one.
+pub(crate) async fn probe_path(mut req: Request) -> Request {
+    let path = req.uri().path();
+    let probe = crate::arr::nonce(path)
+        .map(|nonce| (nonce, "/api".to_owned()))
+        .or_else(|| crate::arr::torrent_nonce(path));
+    if let Some((nonce, path)) = probe {
+        let nonce = nonce.to_owned();
+        let uri = match req.uri().query() {
+            Some(query) => format!("{path}?{query}"),
+            None => path,
+        };
         if let Ok(uri) = uri.parse() {
             *req.uri_mut() = uri;
             req.extensions_mut().insert(Probe(nonce));
@@ -1727,6 +1831,7 @@ impl Applied {
         } else {
             self.proxy.clone()
         };
+        warn_without_source(settings);
         let next = providers(&settings.providers, &proxy, quotas, bandwidth)?;
         // Retire old pools on every rebuild so idle sockets close immediately,
         // queued admission waiters move to `next`, and in-flight sockets stay
@@ -1974,6 +2079,22 @@ pub(crate) fn provider_proxy(
     Ok(ProviderRoute::new(Some(Arc::new(proxy))))
 }
 
+/// Whether nothing can be played. A debrid account is a source of its own, so an install
+/// with one is complete without Usenet.
+fn without_source(settings: &Settings) -> bool {
+    !settings.providers.iter().any(|p| p.enabled)
+        && !settings.debrid.accounts.iter().any(|a| a.enabled)
+}
+
+fn warn_without_source(settings: &Settings) {
+    if without_source(settings) {
+        warn!(
+            reason = "no Usenet provider is enabled",
+            "imports and playback stay unavailable until a provider is added"
+        );
+    }
+}
+
 pub(crate) fn providers(
     providers: &[config::Provider],
     proxy: &ProviderRoute,
@@ -1982,12 +2103,6 @@ pub(crate) fn providers(
 ) -> anyhow::Result<Vec<Provider>> {
     let enabled: Vec<_> = providers.iter().filter(|p| p.enabled).collect();
     let primary = enabled.iter().map(|p| p.priority).min();
-    if enabled.is_empty() {
-        warn!(
-            reason = "no Usenet provider is enabled",
-            "imports and playback stay unavailable until a provider is added"
-        );
-    }
     let weight_large = infinidysk_core::experiment("weight-large");
     enabled
         .into_iter()
@@ -2059,6 +2174,22 @@ pub(crate) fn endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn either_source_alone_makes_an_install_complete() {
+        let mut settings = Settings::default();
+        assert!(without_source(&settings));
+        settings.debrid.accounts = serde_json::from_value(serde_json::json!([
+            {"name": "main", "service": "torbox", "token": "placeholder-token"}
+        ]))
+        .unwrap();
+        assert!(!without_source(&settings));
+        settings.debrid.accounts[0].enabled = false;
+        assert!(without_source(&settings));
+        settings.providers = vec![config::Provider::default()];
+        settings.providers[0].enabled = true;
+        assert!(!without_source(&settings));
+    }
 
     #[test]
     fn adaptive_read_ahead_respects_explicit_limits_and_low_resources() {

@@ -14,6 +14,7 @@
 //! blocks another, so nobody can lock the admin out from somewhere else.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -93,14 +94,13 @@ impl Record {
     }
 }
 
-#[derive(Default)]
-struct Table {
-    clients: HashMap<Client, Record>,
+struct Table<K> {
+    clients: HashMap<K, Record>,
     /// Records with `in_flight` set, so a full table of them is refused without a scan.
     in_flight: usize,
 }
 
-impl Table {
+impl<K: Copy + Eq + Hash> Table<K> {
     /// Makes room for one more record. False when every record has a sign-in in flight.
     fn make_room(&mut self, now: Instant) -> bool {
         if self.in_flight >= MAX_CLIENTS {
@@ -123,7 +123,7 @@ impl Table {
     }
 
     /// Clears `client`'s in-flight mark, if set.
-    fn land(&mut self, client: Client) {
+    fn land(&mut self, client: K) {
         if let Some(record) = self.clients.get_mut(&client)
             && record.in_flight
         {
@@ -133,19 +133,31 @@ impl Table {
     }
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Throttle {
-    table: Arc<Mutex<Table>>,
+/// `K` tells the callers apart.
+#[derive(Clone)]
+pub(crate) struct Throttle<K = Client> {
+    table: Arc<Mutex<Table<K>>>,
 }
 
-impl Throttle {
-    fn table(&self) -> MutexGuard<'_, Table> {
+impl<K> Default for Throttle<K> {
+    fn default() -> Self {
+        Self {
+            table: Arc::new(Mutex::new(Table {
+                clients: HashMap::new(),
+                in_flight: 0,
+            })),
+        }
+    }
+}
+
+impl<K: Copy + Eq + Hash> Throttle<K> {
+    fn table(&self) -> MutexGuard<'_, Table<K>> {
         // The table stays consistent between statements, so a poisoned lock is safe to use.
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Starts a sign-in for `client`, or says why it must wait.
-    pub(crate) fn begin(&self, client: Client, now: Instant) -> Result<Attempt, Refused> {
+    pub(crate) fn begin(&self, client: K, now: Instant) -> Result<Attempt<K>, Refused> {
         let mut table = self.table();
         if table.clients.get(&client).is_some_and(|r| r.forgotten(now)) {
             table.clients.remove(&client);
@@ -181,13 +193,13 @@ impl Throttle {
 
 /// A sign-in in flight. Dropping it without an outcome (a server error, or the client
 /// went away) frees the client's slot and counts nothing.
-pub(crate) struct Attempt {
-    throttle: Throttle,
-    client: Client,
+pub(crate) struct Attempt<K: Copy + Eq + Hash = Client> {
+    throttle: Throttle<K>,
+    client: K,
     active: bool,
 }
 
-impl Attempt {
+impl<K: Copy + Eq + Hash> Attempt<K> {
     /// The password was right: the client starts over.
     pub(crate) fn succeeded(mut self) {
         let mut table = self.throttle.table();
@@ -219,7 +231,7 @@ impl Attempt {
     }
 }
 
-impl Drop for Attempt {
+impl<K: Copy + Eq + Hash> Drop for Attempt<K> {
     fn drop(&mut self) {
         if self.active {
             self.throttle.table().land(self.client);

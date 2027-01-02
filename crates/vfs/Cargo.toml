@@ -12,6 +12,7 @@ publish.workspace = true
 bytes.workspace = true
 infinidysk-core.workspace = true
 infinidysk-db.workspace = true
+infinidysk-debrid.workspace = true
 infinidysk-nntp.workspace = true
 infinidysk-stream.workspace = true
 quick_cache.workspace = true
@@ -22,6 +23,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 infinidysk-testkit.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 
 [lints]

@@ -2,7 +2,6 @@
 #![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 
 use std::fmt::Write as _;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,9 +9,13 @@ use std::time::Duration;
 use infinidysk_core::{FileMeta, ItemId, blob, media};
 use infinidysk_db::{Db, Handoff, JobStatus};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+use infinidysk_queue::handoff::{Answer, Placed};
 use infinidysk_queue::import::{self, Inspection};
 use infinidysk_queue::service::SubmissionName;
-use infinidysk_queue::{HandoffJob, HandoffWriter, Queue, Submission, Written};
+use infinidysk_queue::{
+    Existing, HandoffError, HandoffJob, HandoffPlan, HandoffWriter, PlannedFile, Queue, Submission,
+    Written,
+};
 use infinidysk_stream::Fault;
 use infinidysk_testkit::{Article, LoopbackServer, placed, post};
 use simd_yenc::crc32;
@@ -1624,43 +1627,56 @@ async fn an_nzb_missing_a_middle_segment_fails_without_downloading_the_rest() {
 struct Handoffs(AtomicBool, AtomicUsize);
 
 impl HandoffWriter for Handoffs {
-    fn taken<'a>(
-        &'a self,
-        _: &'a str,
-        folder: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+    fn taken<'a>(&'a self, _: &'a str, folder: &'a str) -> Answer<'a, bool> {
         Box::pin(std::future::ready(Ok(folder == "job")))
     }
 
-    fn write<'a>(
-        &'a self,
-        job: HandoffJob<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<Written, String>> + Send + 'a>> {
-        Box::pin(async move {
-            if self.0.swap(false, Ordering::Relaxed) {
-                return Err("disk full".to_owned());
-            }
-            let storage = format!("/strm/{}/{}", job.category, job.folder);
-            let files = job
-                .files
-                .iter()
-                .map(|f| Handoff {
+    fn copies(&self, _: &[media::Kind], _: &str) -> bool {
+        false
+    }
+
+    fn plan<'a>(&'a self, job: HandoffJob<'a>) -> Answer<'a, HandoffPlan> {
+        let storage = format!("/strm/{}/{}", job.category, job.folder);
+        let files = job
+            .files
+            .iter()
+            .map(|f| PlannedFile {
+                handoff: Handoff {
                     path: format!("{storage}/{}", f.path.join("/")),
                     item: f.item,
                     job: Some(job.job),
                     size: None,
-                })
-                .collect();
+                },
+                bytes: Vec::new(),
+            })
+            .collect();
+        Box::pin(std::future::ready(Ok(HandoffPlan {
+            storage,
+            files,
+            ..HandoffPlan::default()
+        })))
+    }
+
+    fn write(&self, plan: HandoffPlan, existing: Existing) -> Answer<'_, Written, HandoffError> {
+        assert_eq!(existing, Existing::Replace, "as NZB jobs always did");
+        let failed = self.0.swap(false, Ordering::Relaxed);
+        Box::pin(std::future::ready(if failed {
+            Err(HandoffError::Failed("disk full".to_owned()))
+        } else {
             Ok(Written {
-                storage,
-                files,
+                storage: plan.storage,
+                files: plan.files.into_iter().map(|f| f.handoff).collect(),
                 ..Written::default()
             })
-        })
+        }))
     }
 
     fn discard(&self, _: &Written) {
         self.1.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn withdraw(&self, _: String, _: Vec<Placed>) -> Answer<'_, ()> {
+        unreachable!("only torrent jobs withdraw")
     }
 }
 
@@ -1794,22 +1810,88 @@ async fn handed_off_files_stay_unless_the_failed_commit_rolled_back() {
     }
 }
 
+/// A torrent job writes its outputs before its folder exists in the tree, so an import of
+/// the same name has to see the reservation.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_leaves_a_folder_a_torrent_reserved_alone() {
+    use infinidysk_db::torrents::{
+        NewTorrentJob, Reserved, TorrentOrigin, TorrentStep, TorrentSubmission, TorrentWork,
+    };
+    let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
+    let xml = nzb(&[("Clip.mkv", &c, 4000, 1000)]);
+    let (_server, queue) = setup(c).await;
+    let db = queue.db().clone();
+    queue.add_categories(&["tv"]).await.unwrap();
+    let tv = db.item_by_path("/content/tv").await.unwrap().unwrap();
+    let submitted = db
+        .submit_torrent(&NewTorrentJob {
+            id: infinidysk_core::JobId::new(),
+            created_at: 1,
+            origin: TorrentOrigin::Manual,
+            client: None,
+            arr_instance: None,
+            info_hash: infinidysk_core::InfoHash([1; 20]),
+            account: uuid::Uuid::nil(),
+            downloads: false,
+            category: "tv",
+            name: "JOB",
+            selection: None,
+            total_bytes: 0,
+            source: b"",
+        })
+        .await
+        .unwrap();
+    let TorrentSubmission::Created(torrent) = submitted else {
+        panic!("{submitted:?}")
+    };
+    let step = TorrentStep::to(TorrentWork::Verifying);
+    let stamp = db
+        .advance_torrent(&torrent.stamp(), &step, 2)
+        .await
+        .unwrap();
+    let folder =
+        infinidysk_db::Item::child(&tv, "JOB", infinidysk_core::ItemKind::Directory).unwrap();
+    let reserved = db
+        .reserve_torrent_folder(&stamp.unwrap(), &folder, b"", 3)
+        .await
+        .unwrap();
+    assert!(matches!(reserved, Reserved::Done(_)));
+
+    let job = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    queue.enqueue(&job, &xml).await.unwrap();
+    assert!(queue.process_next().await);
+    let folders: Vec<String> = db
+        .children(tv.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| i.name)
+        .collect();
+    assert_eq!(folders, ["job (2)"]);
+}
+
 /// Panics on its first write.
 struct PanicsOnce(AtomicBool);
 
 impl HandoffWriter for PanicsOnce {
-    fn taken<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+    fn taken<'a>(&'a self, _: &'a str, _: &'a str) -> Answer<'a, bool> {
         Box::pin(std::future::ready(Ok(false)))
     }
 
-    fn write<'a>(
-        &'a self,
-        _: HandoffJob<'a>,
-    ) -> Pin<Box<dyn Future<Output = Result<Written, String>> + Send + 'a>> {
+    fn copies(&self, _: &[media::Kind], _: &str) -> bool {
+        false
+    }
+
+    fn plan<'a>(&'a self, _: HandoffJob<'a>) -> Answer<'a, HandoffPlan> {
+        Box::pin(std::future::ready(Ok(HandoffPlan::default())))
+    }
+
+    fn write(&self, _: HandoffPlan, _: Existing) -> Answer<'_, Written, HandoffError> {
         let panics = self.0.swap(false, Ordering::Relaxed);
         Box::pin(async move {
             assert!(!panics, "injected handoff panic");
@@ -1818,6 +1900,10 @@ impl HandoffWriter for PanicsOnce {
     }
 
     fn discard(&self, _: &Written) {}
+
+    fn withdraw(&self, _: String, _: Vec<Placed>) -> Answer<'_, ()> {
+        unreachable!("only torrent jobs withdraw")
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4147,7 +4233,7 @@ async fn repair_of_a_damaged_inner_nzb_keeps_the_inner_source_and_password() {
     let reports = seen.lock().unwrap();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].0, id);
-    assert_eq!(reports[0].1, "Unnamed NZB");
+    assert_eq!(reports[0].1, "Unnamed import");
 }
 
 #[tokio::test]
@@ -4377,7 +4463,7 @@ async fn a_retried_inner_nzb_opens_with_its_own_password() {
             "{file_name} retried: {:?}",
             history.fail_message
         );
-        assert_eq!(seen.lock().unwrap().last().unwrap().1, "Unnamed NZB");
+        assert_eq!(seen.lock().unwrap().last().unwrap().1, "Unnamed import");
         db.delete_item(history.download_dir.unwrap()).await.unwrap();
     }
 }
@@ -6554,7 +6640,7 @@ async fn the_import_observer_hears_each_committed_result_once() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(seen.lock().unwrap().last().unwrap().1, "Unnamed NZB");
+    assert_eq!(seen.lock().unwrap().last().unwrap().1, "Unnamed import");
     assert_eq!(queue.file_report_name(&second), "Unnamed file");
     assert_eq!(queue.file_report_name(&first), "good.mkv");
 
@@ -6567,7 +6653,7 @@ async fn the_import_observer_hears_each_committed_result_once() {
         .unwrap();
     let report = seen.lock().unwrap().pop().unwrap();
     assert_eq!(report.0, refused);
-    assert_eq!(report.1, "Unnamed NZB");
+    assert_eq!(report.1, "Unnamed import");
 }
 
 #[tokio::test(flavor = "multi_thread")]

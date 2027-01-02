@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
@@ -1069,8 +1069,16 @@ async fn serve<S: AsyncRead + AsyncWrite>(
 pub fn self_signed_server_config_for(
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> io::Result<Arc<ServerConfig>> {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-        .map_err(io::Error::other)?;
+    self_signed_config(vec!["localhost".to_owned()], versions).map(|(_, config)| config)
+}
+
+/// A TLS config with a fresh self-signed certificate for `names`, which may be addresses,
+/// and that certificate for a client to trust.
+pub fn self_signed_config(
+    names: Vec<String>,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> io::Result<(CertificateDer<'static>, Arc<ServerConfig>)> {
+    let cert = rcgen::generate_simple_self_signed(names).map_err(io::Error::other)?;
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
     let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_protocol_versions(versions)
@@ -1079,7 +1087,7 @@ pub fn self_signed_server_config_for(
                 .with_single_cert(vec![cert.cert.der().clone()], key)
         })
         .map_err(io::Error::other)?;
-    Ok(Arc::new(config))
+    Ok((cert.cert.der().clone(), Arc::new(config)))
 }
 
 /// A TLS acceptor with a fresh self-signed certificate for `localhost`.

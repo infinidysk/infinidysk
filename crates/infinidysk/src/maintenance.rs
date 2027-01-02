@@ -34,6 +34,7 @@ mod compact;
 mod dead_links;
 mod pointers;
 mod recovery;
+mod torrents;
 mod unlinked;
 mod unread;
 
@@ -192,7 +193,7 @@ pub struct MaintenanceReport {
     /// Problems a real run would stop on.
     warnings: Vec<String>,
     /// Files outside the download history when the run started; for dead links, the
-    /// library links and STRM files read.
+    /// library links and STRM files read; for unused torrent files, every torrent file.
     checked: u64,
     /// Files no library pointer leads to; for dead links, links whose download is gone.
     unlinked: u64,
@@ -335,6 +336,8 @@ struct Order {
     /// Review runs remove only files that were due at the reviewed report's time, so the
     /// count the review showed is what goes; the rest keep waiting.
     due_by: Option<i64>,
+    /// Why the reviewed report waited for a person, who knows of that now.
+    reviewed: Option<String>,
 }
 
 pub enum Stop {
@@ -399,6 +402,7 @@ impl Maintenance {
             .map_or_default(|w| w.done);
         // Compacting blocks writes, so it never starts under an import.
         let importing = !self.parts.queue.active().is_empty();
+        let torrents = self.has_torrent_files().await;
         let job = MaintenanceJob::ALL.into_iter().find(|j| {
             (j.always_scheduled() || settings.maintenance.scheduled.contains(j))
                 && !done.contains(j)
@@ -411,6 +415,7 @@ impl Maintenance {
                         )
                         .is_err()))
                 && !(importing && *j == MaintenanceJob::CompactDatabase)
+                && (torrents || *j != MaintenanceJob::RemoveUnusedTorrentFiles)
                 && !(*j == MaintenanceJob::BackupDatabase
                     && self.parts.backups.unavailable().is_some())
         })?;
@@ -429,6 +434,7 @@ impl Maintenance {
             trigger: RunTrigger::Window,
             only: None,
             due_by: None,
+            reviewed: None,
         };
         // A manual run holds the slot; try again on the next tick.
         let Ok((slot, cancel)) = self.begin(&run) else {
@@ -488,6 +494,7 @@ impl Maintenance {
             trigger: RunTrigger::Manual,
             only: None,
             due_by: None,
+            reviewed: None,
         })?;
         self.parts.live.step(step, None);
         Ok(claimed)
@@ -567,6 +574,9 @@ impl Maintenance {
                 self.fetch_recovery(&run, cancel, &mut report).await
             }
             MaintenanceJob::RemoveUnlinked => self.remove_unlinked(&run, cancel, &mut report).await,
+            MaintenanceJob::RemoveUnusedTorrentFiles => {
+                self.remove_unused_torrents(&run, cancel, &mut report).await
+            }
             MaintenanceJob::RemoveUnreadDownloads => {
                 self.remove_unread_downloads(&run, cancel, &mut report)
                     .await
@@ -662,6 +672,18 @@ impl Maintenance {
         outcome
     }
 
+    /// Whether there is anything for [`MaintenanceJob::RemoveUnusedTorrentFiles`]. Without
+    /// a torrent file that job does not exist for anybody.
+    async fn has_torrent_files(&self) -> bool {
+        match self.parts.db.has_hosted_files().await {
+            Ok(found) => found,
+            Err(error) => {
+                warn!(reason = %error, "could not look for torrent files");
+                false
+            }
+        }
+    }
+
     async fn library_settled(&self) -> Result<(), Stop> {
         match self.parts.library.moving().await? {
             Some(why) => Err(Stop::Reason(format!("{why}; run it again once it ends"))),
@@ -716,12 +738,16 @@ impl Maintenance {
             });
         let session = self.parts.repairs.bucket_session();
         let recovery_blocked = recovery::ready(&settings, session.as_deref()).err();
+        let torrents = self.has_torrent_files().await;
         let state = self.lock();
         let jobs = MaintenanceJob::ALL
             .into_iter()
-            .filter(|job| {
-                *job != MaintenanceJob::FetchRecoveryData
-                    || infinidysk_core::experiment(crate::repair::bucket::EXPERIMENT)
+            .filter(|job| match job {
+                MaintenanceJob::FetchRecoveryData => {
+                    infinidysk_core::experiment(crate::repair::bucket::EXPERIMENT)
+                }
+                MaintenanceJob::RemoveUnusedTorrentFiles => torrents,
+                _ => true,
             })
             .map(|job| {
                 let unavailable_reason = match job {
@@ -729,7 +755,8 @@ impl Maintenance {
                         self.parts.backups.unavailable().map(str::to_owned)
                     }
                     MaintenanceJob::FetchRecoveryData => recovery_blocked.map(str::to_owned),
-                    MaintenanceJob::RemoveUnreadDownloads => None,
+                    MaintenanceJob::RemoveUnreadDownloads
+                    | MaintenanceJob::RemoveUnusedTorrentFiles => None,
                     MaintenanceJob::RemoveUnlinked | MaintenanceJob::RemoveDeadLinks => settings
                         .imports
                         .library_dirs
@@ -913,6 +940,7 @@ pub async fn post_run(
         trigger: RunTrigger::Manual,
         only: None,
         due_by: None,
+        reviewed: None,
     })?;
     Ok(Json(admin.maintenance.view().await))
 }
@@ -989,6 +1017,7 @@ pub async fn post_confirm(
         trigger: RunTrigger::Review,
         only: Some(only),
         due_by: Some(report.at_ms),
+        reviewed: report.reason,
     })?;
     Ok(Json(admin.maintenance.view().await))
 }
@@ -1020,6 +1049,7 @@ mod tests {
             trigger: super::RunTrigger::Manual,
             only: None,
             due_by: None,
+            reviewed: None,
         };
         assert_eq!(sample(&mut generation), (false, false));
         tracker.start(&dry_run);

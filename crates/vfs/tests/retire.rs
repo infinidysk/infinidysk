@@ -253,7 +253,7 @@ async fn linked_file(publisher: bool) -> (Vfs, Item, BlobId, Vec<u8>) {
 #[tokio::test]
 async fn without_a_publisher_or_stored_repairs_reads_skip_publication_admission() {
     let (vfs, item, _, data) = linked_file(false).await;
-    assert!(vfs.coordinated_fence(item.id).is_none());
+    assert!(vfs.coordinated_fence(&item).is_none());
     assert!(vfs.begin_publication(BlobId::new(), &[]).is_err());
     // A held writer would stop every coordinated open and read.
     let _writer = vfs.read_fence(item.id).write().await;

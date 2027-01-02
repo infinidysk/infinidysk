@@ -9,20 +9,22 @@ import { BUCKET_EXPERIMENT, bucketVisibility } from "./par2-bucket.ts";
 
 type View = Pick<Schemas["SettingsView"], "experiments" | "env_experiments" | "restart_required" | "settings">;
 
-export type Group = "platform" | "automation" | "system";
+export type Group = "sources" | "delivery" | "automation" | "system";
 
 /** The shown name of each group. The group ID, not its name, keys and filters the lists. */
 export const groupLabels: Record<Group, MessageKey> = {
-  platform: "settings.group.platform",
+  sources: "settings.group.sources",
+  delivery: "settings.group.delivery",
   automation: "settings.group.automation",
   system: "settings.group.system",
 };
 
 export const categories = [
-  { group: "platform", slug: "providers" },
-  { group: "platform", slug: "webdav" },
-  { group: "platform", slug: "mount" },
-  { group: "platform", slug: "performance" },
+  { group: "sources", slug: "providers" },
+  { group: "sources", slug: "debrid" },
+  { group: "delivery", slug: "webdav" },
+  { group: "delivery", slug: "mount" },
+  { group: "delivery", slug: "performance" },
   { group: "automation", slug: "arr" },
   { group: "automation", slug: "library" },
   { group: "automation", slug: "imports" },
@@ -41,7 +43,8 @@ export type Slug = (typeof categories)[number]["slug"];
 
 /** The shown name of each category. */
 export const categoryTitles: Record<Slug, MessageKey> = {
-  providers: "settings.category.providers.title",
+  providers: "settings.category.providers.name",
+  debrid: "settings.category.debrid.title",
   webdav: "settings.category.webdav.title",
   mount: "settings.category.mount.title",
   performance: "settings.category.performance.title",
@@ -62,14 +65,15 @@ export const categoryTitles: Record<Slug, MessageKey> = {
 /** The line under each category name. */
 export const categoryDescriptions: Record<Slug, MessageKey> = {
   providers: "settings.category.providers.description",
+  debrid: "settings.category.debrid.description",
   webdav: "settings.category.webdav.overview",
   mount: "settings.category.mount.description",
   performance: "settings.category.performance.description",
-  arr: "settings.category.arr.description",
+  arr: "settings.category.arr.purpose",
   library: "settings.category.library.description",
   imports: "settings.category.imports.description",
   health: "settings.category.health.description",
-  "download-client": "settings.category.download_client.overview",
+  "download-client": "settings.category.download_client.summary",
   notifications: "settings.category.notifications.description",
   access: "settings.category.access.description",
   network: "settings.category.network.description",
@@ -88,6 +92,7 @@ interface Holds {
 /** What a page shows without a row: buttons, and addresses that are only copied. */
 const pageMatches: Partial<Record<Slug, Holds>> = {
   providers: { names: ["providers.add", "providers.test.title_speed"], hints: ["providers.backbones.tip"] },
+  debrid: { names: ["debrid.add", "debrid.reconnect"] },
   webdav: { names: ["settings.webdav.address"] },
   library: { names: ["settings.library.strm.address"], hints: ["settings.library.strm.address_hint"] },
   "download-client": { names: ["settings.sab.host", "settings.sab.port", "settings.sab.ssl", "settings.sab.url_base"] },
@@ -101,6 +106,8 @@ const pageMatches: Partial<Record<Slug, Holds>> = {
 /** Where the fields of a sheet are, for a result that is found by one. */
 const sheetPlaces: Record<string, MessageKey> = {
   providers: "settings.search.within.provider",
+  debrid: "settings.search.within.debrid",
+  "download-client": "settings.search.within.torrent_client",
   arr: "settings.search.within.arr",
   notifications: "settings.search.within.notification",
 } satisfies Partial<Record<Slug, MessageKey>>;
@@ -130,9 +137,24 @@ const sheetMatches: Partial<Record<Slug, Holds>> = {
     ],
     hints: ["providers.sheet.connections_hint", "providers.sheet.pipeline_effect"],
   },
+  debrid: {
+    names: ["debrid.sheet.service", "debrid.sign_in.label", "debrid.sheet.token", "debrid.sheet.name", "debrid.facts.title"],
+    hints: ["debrid.sheet.enabled_hint"],
+  },
+  "download-client": {
+    names: [
+      "torrent_clients.sheet.name",
+      "torrent_clients.username",
+      "torrent_clients.password",
+      "torrent_clients.sheet.account",
+      "torrent_clients.policy.torbox.strict",
+      "torrent_clients.policy.real_debrid.strict",
+      "torrent_clients.policy.downloads",
+    ],
+  },
   arr: {
     names: ["arr.sheet.type", "arr.sheet.library", "arr.sheet.name", "arr.sheet.url", "arr.sheet.api_key", "arr.sheet.discovered"],
-    hints: ["arr.sheet.description"],
+    hints: ["arr.sheet.purpose"],
   },
   notifications: {
     names: [
@@ -218,6 +240,9 @@ export const rows: Record<RowKey, Row | Slug | RowKey | null> = {
   "network.provider_proxy.port": "network.provider_proxy.enabled",
   "network.provider_proxy.username": "network.provider_proxy.enabled",
   "network.provider_proxy.password": "network.provider_proxy.enabled",
+
+  // Debrid
+  "debrid.accounts": "debrid",
 
   // WebDAV
   "webdav.user": { category: "webdav", id: "dav-user", label: "settings.webdav.user", panel: "settings.webdav.connection" },
@@ -517,7 +542,7 @@ export const rows: Record<RowKey, Row | Slug | RowKey | null> = {
     id: "health-repair",
     label: "settings.health.auto_repair",
     panel: "settings.health.repair",
-    match: ["settings.health.auto_repair_hint"],
+    match: ["settings.health.auto_repair_hint", "settings.health.auto_repair_torrents"],
   },
   "health.unowned_action": {
     category: "health",
@@ -654,7 +679,21 @@ export const rows: Record<RowKey, Row | Slug | RowKey | null> = {
     id: "manual-category",
     label: "settings.sab.default_category",
     panel: "settings.sab.categories_scope",
-    match: ["settings.sab.default_category_hint"],
+    match: ["settings.sab.default_category_about"],
+  },
+  "torrents.clients": {
+    category: "download-client",
+    id: "torrent-clients",
+    label: "torrent_clients.title",
+    match: [
+      "torrent_clients.description",
+      "torrent_clients.how.one_each",
+      "torrent_clients.how.refusal",
+      "torrent_clients.policy.torbox.strict_blurb",
+      "torrent_clients.policy.torbox.downloads_blurb",
+      "torrent_clients.policy.real_debrid.strict_blurb",
+      "torrent_clients.policy.real_debrid.downloads_blurb",
+    ],
   },
 
   // Notifications
@@ -821,6 +860,8 @@ export const rows: Record<RowKey, Row | Slug | RowKey | null> = {
     label: "maintenance.jobs.remove_unlinked.title",
     match: ["maintenance.jobs.remove_unlinked.blurb", "maintenance.jobs.remove_unlinked.why", "maintenance.schedule.toggle"],
   },
+  // Its card is there only once a torrent file is.
+  "remove-unused-torrent-files": "maintenance",
   "remove-unread-downloads": {
     category: "maintenance",
     id: "card-remove-unread-downloads",
@@ -883,6 +924,7 @@ const searchWords: Record<string, MessageKey> = {
   arr: "settings.search.words.arr",
   "download-client": "settings.search.words.download_client",
   notifications: "settings.search.words.notifications",
+  debrid: "settings.search.words.debrid",
   providers: "settings.search.words.providers",
   webdav: "settings.search.words.webdav",
   "arr.queue_management": "settings.search.words.clear_stuck",
@@ -1004,10 +1046,13 @@ const recoveryJobShows = (view: View, jobs?: Job[]) =>
  */
 export function entries(view: View, languages: [shown: ReadMessage, english: ReadMessage], jobs?: Job[]): Entry[] {
   const [shown, english] = languages;
-  const say = (language: ReadMessage, keys: MessageKey[], rest?: Omit<Sentence, "text" | "folded">): Sentence[] =>
-    keys.flatMap((key) => sentencesOf(language(key)).map((text) => ({ text, folded: fold(text), ...rest })));
+  // A result shows the sheet before the sentence, so the words of both count.
+  const say = (language: ReadMessage, keys: MessageKey[], sheet = "", lang?: "en"): Sentence[] => {
+    const [within, before] = [placeOf(sheet), placeOf(sheet, language)?.text ?? ""];
+    return keys.flatMap((key) => sentencesOf(language(key)).map((text) => ({ text, folded: fold(`${before} ${text}`), within, lang })));
+  };
   // The language shown first, so an English sentence is only the reason for a word no other text has.
-  const sentences = (keys: MessageKey[], within?: Shown) => [...say(shown, keys, { within }), ...say(english, keys, { within, lang: "en" })];
+  const sentences = (keys: MessageKey[], sheet?: Slug) => [...say(shown, keys, sheet), ...say(english, keys, sheet, "en")];
   const read = (keys: MessageKey[]) => [...new Set(keys.flatMap((key) => languages.map((language) => plain(language(key)))))];
   // Read as `t(table[id])` with a plain string, the form in which `npm run i18n` sees that a message is in use.
   const wordsOf = (id: string) => languages.flatMap((t) => (searchWords[id] ? [plain(t(searchWords[id]))] : []));
@@ -1075,7 +1120,7 @@ export function entries(view: View, languages: [shown: ReadMessage, english: Rea
         rest: read([groupLabels[group], categoryDescriptions[slug], ...hints, ...(sheet.hints ?? [])]),
         sentences: [
           ...sentences([categoryTitles[slug], ...names]),
-          ...sentences([...sheet.names, ...(sheet.hints ?? [])], placeOf(slug)),
+          ...sentences([...sheet.names, ...(sheet.hints ?? [])], slug),
           ...sentences([categoryDescriptions[slug], ...hints, groupLabels[group]]),
         ],
       },
@@ -1133,7 +1178,7 @@ export function search(all: Entry[], typed: string): Entry[] {
 export function reason({ label, labels, place, sentences }: Entry, typed: string): Sentence | undefined {
   const shown = [label, ...place].map(({ text }) => fold(text));
   const absent = [...new Set(wordsIn(typed))].filter((word) => !shown.some((text) => text.includes(word)));
-  // "provider port" on a translated page is about the port: the English label has the other word.
+  // "preset balanced" on a translated page is about "Balanced": the English label has the other word.
   const others = absent.filter((word) => !labels.some((text) => text.includes(word)));
   const lacking = others.length > 0 ? others : absent;
   let best: Sentence | undefined;

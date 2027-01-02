@@ -19,6 +19,7 @@
 import { type Page, expect } from "@playwright/test";
 import type { components } from "../src/api/schema";
 import { api, confined } from "./guard";
+import { type Simulator, startSimulator } from "./debrid";
 import { msg } from "./messages";
 import { type Admin, type Build, type Server, startServer } from "./stack";
 
@@ -37,6 +38,10 @@ interface Fixtures {
   account: boolean;
   /** Which server binary runs. Only the release smoke test changes it. */
   build: Build;
+  /** `true` gives the server simulated debrid services, and the test `simulator` to steer them. */
+  debrid: boolean;
+  services: Simulator | null;
+  simulator: Simulator;
   /** This test's own server, on an empty config folder inside the test's output folder. */
   server: Server;
   /** The page, in a browser context that is signed in as `ADMIN`. */
@@ -47,6 +52,21 @@ interface Fixtures {
 export const test = confined.extend<Fixtures>({
   account: [true, { option: true }],
   build: ["debug", { option: true }],
+  debrid: [false, { option: true }],
+
+  services: [
+    async ({ debrid }, use) => {
+      const services = debrid ? await startSimulator() : null;
+      await use(services);
+      await services?.stop();
+    },
+    { timeout: 60_000 },
+  ],
+
+  simulator: async ({ services }, use) => {
+    if (!services) throw new Error("a spec that steers the debrid services needs `test.use({ debrid: true })`");
+    await use(services);
+  },
 
   // A flaky test is fixed or put in quarantine, never retried until green. A quarantined test
   // carries two annotations: `issue` with the link and `quarantine-until` with the end date.
@@ -70,14 +90,14 @@ export const test = confined.extend<Fixtures>({
   ],
 
   server: [
-    async ({ account, build }, use, testInfo) => {
+    async ({ account, build, services }, use, testInfo) => {
       // The suite tests the debug build. A spec of the suite cannot switch itself to the release build.
       if (build !== "debug" && testInfo.project.name !== "release") throw new Error(`only the project "release" may run the build "${build}"`);
       const dir = testInfo.outputPath("server");
       const attachLog = () => testInfo.attach("server.log", { path: `${dir}/server.log`, contentType: "text/plain" });
       let server: Server;
       try {
-        server = await startServer(dir, { admin: account ? ADMIN : undefined, build });
+        server = await startServer(dir, { admin: account ? ADMIN : undefined, build, debrid: services?.addresses });
       } catch (error) {
         await attachLog().catch(() => {});
         throw error;
@@ -172,4 +192,18 @@ export async function savedSettings(page: Page): Promise<Schemas["SettingsView"]
   const answer = await api(page).get("/api/v1/settings");
   expect(answer.status).toBe(200);
   return answer.json<Schemas["SettingsView"]>().settings;
+}
+
+/** Adds a magnet link through the API, in the session of the browser. */
+export async function addMagnet(page: Page, account: string, magnet: string, downloads = false): Promise<Schemas["AddOutcome"]> {
+  // The request below is relative to a page of the server.
+  if (page.url() === "about:blank") await page.goto("/queue/torrents");
+  return page.evaluate(
+    async (fields) => {
+      const form = new FormData();
+      for (const [name, value] of Object.entries(fields)) form.append(name, value);
+      return (await (await fetch("/api/v1/torrents", { method: "POST", body: form })).json())[0].outcome;
+    },
+    { account, magnet, downloads: String(downloads) },
+  );
 }
