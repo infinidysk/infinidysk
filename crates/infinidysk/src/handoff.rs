@@ -150,7 +150,13 @@ impl Writer {
 
     async fn prepare(&self, job: HandoffJob<'_>) -> Result<HandoffPlan, String> {
         let c = self.config();
-        if !Self::writes_strms(&c, job.kinds) {
+        // Until its Arr answers for the first time, only the files tell what a job is for.
+        // Songs and books get no STRM files.
+        let media = job.files.iter().filter_map(|f| media::kind(f.path.last()?));
+        let media: Vec<_> = media.collect();
+        let needs_mount =
+            job.kinds.is_empty() && !media.is_empty() && !media.contains(&media::Kind::Video);
+        if needs_mount || !Self::writes_strms(&c, job.kinds) {
             return Ok(HandoffPlan {
                 storage: format!(
                     "{}/completed-symlinks/{}/{}",
@@ -896,6 +902,21 @@ mod tests {
         let written = hand_off(&writer, audio).await.unwrap();
         assert_eq!(written.storage, "/mnt/completed-symlinks/tv/job");
         assert!(written.files.is_empty(), "audio Arrs need the mount");
+        // After a start the Arr of a category may not have answered yet.
+        let song = path("s1/a.flac");
+        for (media, storage) in [
+            (&video, root.to_str().unwrap()),
+            (&song, "/mnt/completed-symlinks/tv/job"),
+        ] {
+            let mut unknown = HandoffJob {
+                kinds: &[],
+                ..job()
+            };
+            unknown.files[0].path = media;
+            let written = hand_off(&writer, unknown).await.unwrap();
+            assert_eq!(written.storage, storage);
+            writer.discard(&written);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
