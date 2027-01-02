@@ -64,7 +64,7 @@ impl<'a> Client<'a> {
         let mut body = Vec::new();
         for (name, value) in fields {
             let file = if *name == "file" {
-                "; filename=\"a.torrent\""
+                "; filename=\"a.torrent\"\r\nContent-Type: application/x-bittorrent"
             } else {
                 ""
             };

@@ -462,8 +462,8 @@ async fn limits_say_when_to_come_back() {
     let client = Client::new(&service);
     let pack = pack();
     let id = service.users_item(&pack, Stage::Ready);
-    // Each path has its own hundred a minute.
-    for _ in 0..100 {
+    // Each path has its own 300 a minute.
+    for _ in 0..300 {
         assert_eq!(client.link(&id, 0).await.0, 200);
     }
     let path = format!("/v1/api/torrents/requestdl?token=x&torrent_id={id}");

@@ -269,12 +269,13 @@ async fn lists_count_page_and_change() {
     assert_eq!(ids(&body), all[3..]);
     // Documented: `page` wins over `offset`.
     assert_eq!(ids(&page("limit=2&page=2&offset=0").await.2), all[2..4]);
-    // Measured: an empty page has no body, but it still has the total.
-    assert_eq!(page("page=9").await, (204, Some("5".to_owned()), json!("")));
-    assert_eq!(page("offset=6").await.0, 204);
+    // Measured: an empty page has neither a body nor the total, and `offset=0` gets one.
+    for query in ["page=9", "offset=6", "offset=0", "limit=2&offset=0"] {
+        assert_eq!(page(query).await, (204, None, json!("")), "{query}");
+    }
     assert_eq!(page("page=0").await.0, 400);
     assert_eq!(page("limit=5001").await.0, 400);
-    assert_eq!(page("filter=active").await.1.as_deref(), Some("0"));
+    assert_eq!(page("filter=active").await.0, 204);
 
     let new = pack();
     service.change_list_after(1, ListChange::AddFirst(new.clone()));
