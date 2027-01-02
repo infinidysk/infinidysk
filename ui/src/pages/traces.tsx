@@ -464,7 +464,10 @@ function hostedRows(events: TraceEvent[]): Row[] {
       else if (typeof outcome === "object") own.attempts.push({ provider: 0, asks: "host", bars: [], outcome });
     }
   }
-  for (const bar of open.values()) bar.end = events.at(-1)!.at_ns;
+  for (const [request, bar] of open) {
+    bar.end = events.at(-1)!.at_ns;
+    rowOf(request, bar.end).last = bar.end;
+  }
   return [...byRequest.values()].sort((a, b) => a.first - b.first || a.segment - b.segment);
 }
 

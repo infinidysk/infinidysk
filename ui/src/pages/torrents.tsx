@@ -382,6 +382,7 @@ function Row({ job, old, busy, onAct, onDetails }: { job: Job; old: boolean; bus
             {
               label: t("queue.action.remove"),
               icon: <Trash2 />,
+              disabled: busy,
               onSelect: () => onAct("remove"),
               confirm: {
                 title: t("torrents.remove.title"),
