@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::task::AbortHandle;
+use tokio::task::{self, AbortHandle};
 use tokio::time::sleep;
 
 use super::{Episode, Inner, Life, Open};
@@ -65,7 +65,7 @@ impl Positions {
         let stop = before.lock().stop;
         next.lock().stop = stop;
         if stays {
-            let timer = tokio::spawn(run_out(Arc::clone(account), id, Arc::clone(&before)));
+            let timer = tokio::spawn(run_out(Arc::clone(account), id));
             self.kept = Some((before, timer.abort_handle()));
         } else {
             before.end(account, Life::Closed);
@@ -74,15 +74,16 @@ impl Positions {
     }
 }
 
-/// Ends `kept` when nobody came back to it, or sooner when somebody waits for memory.
-async fn run_out(account: Arc<Inner>, id: u64, kept: Arc<Open>) {
+/// Ends what the reader `id` keeps when it did not come back, or sooner when somebody waits
+/// for memory.
+async fn run_out(account: Arc<Inner>, id: u64) {
     tokio::select! {
         () = sleep(KEPT) => {}
         () = account.shared.memory.wanted() => {}
     }
     account.positions(id, |positions| {
-        // The reader may have come back just now.
-        if matches!(&positions.kept, Some((open, _)) if Arc::ptr_eq(open, &kept)) {
+        // The reader may have come back just now, and even left again.
+        if matches!(&positions.kept, Some((_, timer)) if timer.id() == task::id()) {
             positions.let_go(&account);
         }
     });
