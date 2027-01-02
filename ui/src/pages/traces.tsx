@@ -407,6 +407,11 @@ const STALL_GAP_NS = 50e6;
 /** One row per request for a torrent file, like a segment: its wait for a link, then what the file host did. */
 function hostedRows(events: TraceEvent[]): Row[] {
   const byRequest = new Map<number, Row>();
+  const rowOf = (request: number, at: number) => {
+    const row: Row = byRequest.get(request) ?? { segment: request, first: at, last: at, waits: [], attempts: [], stalls: [] };
+    byRequest.set(request, row);
+    return row;
+  };
   // The request that the reader waits for. After a jump the one before goes on for a while.
   let row: Row | undefined;
   // Each request is in one phase at a time, and its next step ends that.
@@ -420,7 +425,7 @@ function hostedRows(events: TraceEvent[]): Row[] {
     if (e.type !== "hosted") continue;
     const at = e.at_ns;
     if (e.step === "waiting") {
-      row = (e.request && byRequest.get(e.request)) || row;
+      row = e.request ? rowOf(e.request, at) : undefined;
       continue;
     }
     if (e.step === "waited") {
@@ -434,11 +439,7 @@ function hostedRows(events: TraceEvent[]): Row[] {
       row.first = Math.min(row.first, start);
       continue;
     }
-    const known = byRequest.get(e.request);
-    const own: Row = known ?? { segment: e.request, first: at, last: at, waits: [], attempts: [], stalls: [] };
-    if (!known) byRequest.set(e.request, own);
-    // An older one that shows up late was left behind at a jump.
-    if (!row || (!known && e.request > row.segment)) row = own;
+    const own = rowOf(e.request, at);
     own.last = at;
     const before = open.get(e.request);
     if (before) before.end = at;

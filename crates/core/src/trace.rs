@@ -145,7 +145,8 @@ pub enum HostedStep {
         request: u64,
         how: HostedEnd,
     },
-    /// A read at `offset` found no bytes and waits, for `request` if that one runs already.
+    /// A read at `offset` found no bytes and waits for `request`. Without one it waits for
+    /// the next request, and another of these steps names that as soon as it is planned.
     Waiting {
         offset: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -957,8 +958,7 @@ impl HostedStep {
 /// records. A reader that jumps leaves its request running for a while and may come back.
 #[derive(Default)]
 struct Awaited {
-    /// 0 while there is none.
-    request: u64,
+    request: Option<u64>,
     /// The wait that each request is in.
     causes: HashMap<u64, Cause>,
 }
@@ -967,16 +967,13 @@ impl Awaited {
     /// The wait that starts for the reader with `step`.
     fn next(&mut self, step: HostedStep) -> Option<Cause> {
         if let HostedStep::Waiting { request, .. } = step {
-            self.request = request.unwrap_or_default();
-            let cause = self.causes.get(&self.request);
+            self.request = request;
+            let cause = request.and_then(|request| self.causes.get(&request));
             return Some(cause.copied().unwrap_or(Cause::Other));
         }
         let (request, cause) = step.waiting_after()?;
-        // A new request is for the reader, unless it is an older one that a jump left behind.
-        if self.causes.insert(request, cause).is_none() && request > self.request {
-            self.request = request;
-        }
-        (request == self.request).then_some(cause)
+        self.causes.insert(request, cause);
+        (self.request == Some(request)).then_some(cause)
     }
 }
 
@@ -1386,6 +1383,7 @@ mod tests {
         let waiting = |offset, request| HostedStep::Waiting { offset, request };
         let records = [
             hosted(0, waiting(0, None)),
+            hosted(1, waiting(0, Some(1))),
             hosted(5, sent),
             hosted(15, HostedStep::Ended { request, how }),
             hosted(16, HostedStep::LinkAsked { request }),
@@ -1436,11 +1434,12 @@ mod tests {
             hosted(10, HostedStep::Answered { request: 1 }),
             // Nothing runs for the new place before its request is sent.
             hosted(20, waiting(90, None)),
+            hosted(21, waiting(90, Some(2))),
             hosted(22, ended(1, HostedEnd::Cancelled)),
             hosted(23, sent(2, 90, 99)),
             hosted(50, HostedStep::Answered { request: 2 }),
             hosted(55, waited(35)),
-            hosted(60, waiting(70, None)),
+            hosted(60, waiting(70, Some(4))),
             hosted(60, sent(4, 70, 99)),
             // This one was planned before the jump and had to wait for its turn.
             hosted(61, sent(3, 99, 120)),
@@ -1449,6 +1448,7 @@ mod tests {
             // Back at the second one, which is still in its transfer.
             hosted(70, waiting(95, Some(2))),
             hosted(72, ended(4, HostedEnd::Parked)),
+            hosted(73, sent(5, 99, 120)),
             hosted(77, waited(7)),
         ];
         let causes = Summary::of(&records, 0).causes;

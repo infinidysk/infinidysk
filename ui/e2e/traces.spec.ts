@@ -178,6 +178,7 @@ test("a request that a jump left behind keeps its own times", async ({ signedIn:
     hosted(1, "answered", { request: 1 }),
     // The reader jumps to the end of the file and comes back.
     hosted(2, "waiting", { offset: 8_000_000 }),
+    hosted(2, "waiting", { offset: 8_000_000, request: 3 }),
     hosted(2, "sent", { request: 3, start: 8_000_000, end: 9_000_000 }),
     // Planned before the jump, and sent only now.
     hosted(3, "sent", { request: 2, start: 5_000_000, end: 8_000_000 }),

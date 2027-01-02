@@ -1061,6 +1061,12 @@ impl Task {
                 let full = self.account.shared.window();
                 let mut state = self.open.lock();
                 let plan = state.plan(full, self.memory());
+                if let Plan::Fetch(job) = &plan
+                    && state.is_blocked()
+                {
+                    let (offset, request) = (state.pos, Some(job.id));
+                    self.note(HostedStep::Waiting { offset, request });
+                }
                 self.account.wasted(&mut state.wasted);
                 drop(state);
                 plan

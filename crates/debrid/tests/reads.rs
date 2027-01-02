@@ -1171,6 +1171,18 @@ async fn jumps_to_and_fro_keep_two_requests_and_leave_nothing_behind() {
             })
             .collect();
         assert_eq!(numbers, (1..=starts.len() as u64).collect::<Vec<_>>());
+        // The trace says which request each read waited for.
+        let mut named = None;
+        for record in trace.records().0 {
+            let Event::Hosted { step } = record.event else {
+                continue;
+            };
+            match step {
+                HostedStep::Waiting { request, .. } => named = request,
+                HostedStep::Waited { .. } => assert!(named.take().is_some()),
+                _ => {}
+            }
+        }
 
         // All of the memory is free for the next player.
         let before = rig.account.usage().fetched_bytes;
