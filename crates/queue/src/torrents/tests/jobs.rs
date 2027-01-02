@@ -478,6 +478,13 @@ async fn an_old_item_without_its_files_is_not_used() {
         rig.hold(&pack, FAST);
         let mut old = rig.fake.users_item(&pack, Stage::Expired);
         refused(&rig, torrents.submit(strict(&pack)).await).await;
+        // The same when the first look gets no answer.
+        rig.fake
+            .fault(Call::List, When::Once, ApiFault::Status(502));
+        let id = torrents.store(strict(&pack)).await.id;
+        let reason = torrents.finish_job(id).await.last_error.unwrap();
+        assert!(reason.contains("is not finished"), "{reason}");
+        torrents.detach(SONARR, &[id]).await.unwrap();
         assert_eq!(rig.fake.calls(Call::Add), 0);
         // The second time it is the item of an earlier job.
         for _ in 0..2 {
@@ -512,6 +519,14 @@ async fn an_item_that_is_not_known_to_be_empty_is_not_added_again() {
             assert_eq!(job.remote_id.as_deref(), Some(held.as_str()));
             torrents.detach(SONARR, &[id]).await.unwrap();
         }
+        assert_eq!(rig.fake.calls(Call::Check), 4, "each was asked about again");
+        // Another finished item can serve meanwhile.
+        let other = rig.fake.users_item(&pack, Stage::Ready);
+        rig.fake
+            .fault(Call::Check, When::Once, ApiFault::error("19"));
+        let id = torrents.submit(grab(&pack)).await.unwrap().job.id;
+        let job = torrents.finish_job(id).await;
+        assert_eq!(job.remote_id.as_deref(), Some(other.as_str()), "{job:?}");
         rig.fake.shape(&film, Shape::LinkMissing);
         let held = rig.fake.users_item(&film, Stage::Ready);
         let id = torrents.submit(grab(&film)).await.unwrap().job.id;
@@ -568,7 +583,9 @@ async fn a_torrent_in_the_services_own_queue_waits_for_as_long_as_it_takes() {
                 assert!(job.last_error.unwrap().contains("in its own queue"));
             }
         }
-        // Only from now on they can stand still.
+        // Only from now on they can stand still, and what failed before no longer counts.
+        let last = format!("UPDATE torrent_jobs SET attempts = {MAX_ATTEMPTS}");
+        rig.database.exec(&last).await;
         for (&id, (pack, stage, _)) in ids.iter().zip(&cases) {
             rig.fake.users_item(pack, stage.clone());
             torrents.drive(rig.job(id).await, None, None).await;
@@ -577,8 +594,9 @@ async fn a_torrent_in_the_services_own_queue_waits_for_as_long_as_it_takes() {
         tokio::time::sleep(Duration::from_millis(700)).await;
         for (&id, (.., why)) in ids.iter().zip(&cases) {
             torrents.drive(rig.job(id).await, None, None).await;
-            let reason = rig.job(id).await.last_error.unwrap();
-            assert!(reason.contains(why), "{reason}");
+            let job = rig.job(id).await;
+            assert_eq!(job.state, TorrentState::Failed);
+            assert!(job.last_error.as_ref().unwrap().contains(why), "{job:?}");
         }
         rig.database.close().await;
     }

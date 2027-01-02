@@ -271,6 +271,7 @@ impl Torrents {
         if let Some(stamp) = stored {
             moved(job, stamp);
             job.intent = None;
+            (job.last_error, job.attempts) = (None, 0);
             return Ok(());
         }
         if let (Some((_, sent)), Some(made)) = (job.intent, made) {
@@ -304,7 +305,8 @@ impl Torrents {
             }
             let id = remote.id.as_str();
             let ours = self.db.remote_is_ours(job.account, id).await?;
-            let new = sent && !job.known_remotes.iter().any(|known| known == id);
+            // Without permission to download, Real-Debrid was not asked to make one.
+            let new = sent && job.downloads && !job.known_remotes.iter().any(|known| known == id);
             if service == Service::TorBox || remote.files.iter().any(|f| f.selected) {
                 if self.covers(job, service, remote, layout).await? {
                     fit.push((remote, ready, ours, new));
@@ -327,18 +329,21 @@ impl Torrents {
         }
         // Items of one torrent end up with the same bytes, so any of them will do.
         fit.sort_by_key(|(r, ready, ours, new)| (*ready, *new, *ours, r.added_at, r.id.as_str()));
+        let (mut other, mut unsure) = (None, None);
         for (remote, ready, _, new) in fit.into_iter().rev() {
             // A finished one can have lost its files long ago.
             if !ready || new {
-                return Ok(Some(remote));
+                other = Some(remote);
+                break;
             }
             match account.delivers(&remote.id).await {
                 Ok(true) => return Ok(Some(remote)),
                 Ok(false) => {}
-                Err(error) => return Err(self.on_error(job, &error)),
+                // Another finished one may serve.
+                Err(error) => unsure = Some(error),
             }
         }
-        Ok(None)
+        unsure.map_or(Ok(other), |error| Err(self.on_error(job, &error)))
     }
 
     /// Whether the files selected in `remote` are enough for the job, and deliverable.

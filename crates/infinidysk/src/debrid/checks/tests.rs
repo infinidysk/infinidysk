@@ -693,30 +693,38 @@ async fn a_restart_goes_on_where_the_list_and_the_doubts_were() {
     }
 }
 
+/// The code of a lost file counts after a second look, one that can be an outage after a day.
 #[tokio::test]
 async fn a_dead_link_shows_behind_an_item_that_says_downloaded() {
-    for rig in Rig::all(Fake::RealDebrid).await {
-        let ids = rig.publish(&season(2)).await;
-        rig.settle().await;
-        rig.fake.expire_item(&rig.remote(ids[0]).await);
-        // The list goes on to name it, which proves nothing.
-        rig.pass(5 * DAY, 6 * HOUR).await;
-        assert_eq!(rig.states(&ids).await, [S::Available; 2]);
-        assert_eq!(rig.fake.calls(Call::Check), 0, "not due yet");
-        rig.pass(6 * DAY, 6 * HOUR).await;
-        let states = rig.states(&ids).await;
-        assert!(
-            states.contains(&S::Unavailable) || states.contains(&S::Missing),
-            "{states:?}"
-        );
-        rig.pass(3 * DAY, 6 * HOUR).await;
-        assert_eq!(rig.states(&ids).await, [S::Missing; 2]);
-        let health = rig.checks.hosted_file(ids[0]).await.unwrap();
-        assert!(health.summary.contains("for a day"), "{}", health.summary);
-        assert_eq!(rig.log.count("no longer serves files"), 1);
-        rig.assert_harmless();
-        rig.close().await;
+    for (code, why) in [("24", "no longer has"), ("19", "for a day")] {
+        for rig in Rig::all(Fake::RealDebrid).await {
+            dead_links(rig, code, why).await;
+        }
     }
+}
+
+async fn dead_links(rig: Rig, code: &str, why: &str) {
+    let ids = rig.publish(&season(2)).await;
+    rig.settle().await;
+    rig.fake
+        .fault(Call::Check, When::Always, ApiFault::error(code));
+    // The list goes on to name it, which proves nothing.
+    rig.pass(5 * DAY, 6 * HOUR).await;
+    assert_eq!(rig.states(&ids).await, [S::Available; 2]);
+    assert_eq!(rig.fake.calls(Call::Check), 0, "not due yet");
+    rig.pass(6 * DAY, 6 * HOUR).await;
+    let states = rig.states(&ids).await;
+    assert!(
+        states.contains(&S::Unavailable) || states.contains(&S::Missing),
+        "{states:?}"
+    );
+    rig.pass(3 * DAY, 6 * HOUR).await;
+    assert_eq!(rig.states(&ids).await, [S::Missing; 2]);
+    let health = rig.checks.hosted_file(ids[0]).await.unwrap();
+    assert!(health.summary.contains(why), "{}", health.summary);
+    assert_eq!(rig.log.count("no longer serves files"), 1);
+    rig.assert_harmless();
+    rig.close().await;
 }
 
 /// The links of one torrent die together. One scan of them answers for all of its files, and
@@ -731,7 +739,7 @@ async fn a_dead_pack_costs_one_scan_for_each_try() {
         rig.advance(LINK_EVERY);
         let from = rig.fake.log().len();
         rig.settle().await;
-        assert_eq!(rig.states(&ids).await, [S::Unavailable; 24]);
+        assert_eq!(rig.states(&ids).await, [S::Suspected; 24]);
         assert_eq!(rig.fake.calls(Call::Check), 24, "one for each link");
         // The next try is due within the day. This one comes after it.
         rig.advance(25 * HOUR);

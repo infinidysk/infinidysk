@@ -335,13 +335,14 @@ pub(crate) async fn lookup(api: Api<'_>, id: &RemoteId) -> Result<Lookup, Error>
 /// What became of a torrent that waited in the service's queue. Leaving the queue without
 /// an item proves nothing, so this is never [`Lookup::Gone`].
 async fn started(api: Api<'_>, hash: InfoHash) -> Result<Lookup, Error> {
-    let found = Box::pin(find(api, hash)).await?;
-    // An item goes before a queue entry of the same torrent, unless it ended: then it is from
-    // an earlier try.
-    let (waiting, mut items): (Vec<_>, Vec<_>) = found.into_iter().partition(|r| r.id.is_queued());
-    if !waiting.is_empty() {
-        items.retain(|r| !matches!(r.state, RemoteState::Expired | RemoteState::Failed(_)));
+    let mut found = Box::pin(find(api, hash)).await?;
+    // Beside anything else, an item that ended is from an earlier try.
+    let ended = |r: &Remote| matches!(r.state, RemoteState::Expired | RemoteState::Failed(_));
+    if !found.iter().all(ended) {
+        found.retain(|r| !ended(r));
     }
+    // An item goes before a queue entry of the same torrent.
+    let (waiting, mut items): (Vec<_>, Vec<_>) = found.into_iter().partition(|r| r.id.is_queued());
     if items.len() > 1 {
         return Err(Error::unavailable(
             "TorBox lists several items for the torrent that waited in its queue",

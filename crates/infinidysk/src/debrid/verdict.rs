@@ -353,7 +353,7 @@ fn explain(file: &TorrentFile, state: HostedState, context: Context<'_>) -> (Str
             ),
             again,
         ),
-        // Real-Debrid says of an aged link that it cannot serve it, never that it is gone.
+        // It never said that the file is gone.
         HostedState::Missing if access.unavailable_at.is_some() => (
             format!("{service} could not serve this file for a day. It counts as lost."),
             review,

@@ -352,7 +352,7 @@ async fn a_torrent_in_the_services_own_queue_is_found_and_never_gone() {
     let rig = Rig::torbox().await;
     let pack = pack();
     rig.fake.hold(&pack, Supply::Cached);
-    rig.fake.users_item(&pack, Stage::Queued);
+    let entry = rig.fake.users_item(&pack, Stage::Queued);
     let found = rig.account.find(hash(&pack)).await.unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].state, RemoteState::Resolving);
@@ -364,14 +364,15 @@ async fn a_torrent_in_the_services_own_queue_is_found_and_never_gone() {
         panic!("gone from the queue");
     };
     assert_eq!(still, found[0]);
-    rig.fake.remove_item(&failed);
-    // It starts and gets an item. The old id leads there.
+    // It starts and gets an item. The old id leads there, also once the entry is gone.
     let item = rig.fake.users_item(&pack, Stage::Ready);
-    let Lookup::Found(started) = rig.account.remote(&found[0].id).await.unwrap() else {
-        panic!("gone after it started");
-    };
-    assert_eq!(started.id.as_str(), item);
-    assert!(!started.id.is_queued());
+    for gone in [&entry, &failed] {
+        let Lookup::Found(started) = rig.account.remote(&found[0].id).await.unwrap() else {
+            panic!("gone after it started");
+        };
+        assert_eq!(started.id.as_str(), item);
+        rig.fake.remove_item(gone);
+    }
     // A queue entry without a trace proves nothing.
     let lost = id(&format!("queued:{}", "0123456789".repeat(4)));
     assert!(matches!(
