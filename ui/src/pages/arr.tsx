@@ -31,7 +31,9 @@ import {
 type Arr = Schemas["ArrInstance"];
 type ArrStatus = Schemas["ArrInstanceStatus"];
 
-const profiles: Schemas["ArrProfile"][] = ["sonarr", "radarr", "lidarr", "chaptarr", "whisparr", "sportarr", "holyarrs"];
+const profiles: Schemas["ArrProfile"][] = ["sonarr", "radarr", "lidarr", "chaptarr", "whisparr", "sportarr", "holyarrs", "scryer"];
+/** Types an instance keeps for good: their file ids mean nothing to another Arr. */
+const keepsType = (p?: Schemas["ArrProfile"]) => p === "holyarrs" || p === "scryer";
 const ports: Record<Schemas["ArrProfile"], number> = {
   sonarr: 8989,
   radarr: 7878,
@@ -40,6 +42,7 @@ const ports: Record<Schemas["ArrProfile"], number> = {
   whisparr: 6969,
   sportarr: 1867,
   holyarrs: 6262,
+  scryer: 8080,
 };
 /** The product name of an Arr type, the same in every language. */
 const typeName = (p: Schemas["ArrProfile"]) => (p === "holyarrs" ? "HolyArrs" : p[0]!.toUpperCase() + p.slice(1));
@@ -129,7 +132,9 @@ export function ArrInstances({ title, description }: { title: string; descriptio
                   {a.enabled === false && <Badge variant="outline">{t("common.disabled")}</Badge>}
                 </div>
                 <div className="text-muted-foreground truncate font-mono text-xs">{a.url}</div>
-                {a.enabled !== false && <Summary status={status.data?.instances.find((s) => s.id === a.id)} old={outdated || status.isError} />}
+                {a.enabled !== false && (
+                  <Summary profile={a.profile} status={status.data?.instances.find((s) => s.id === a.id)} old={outdated || status.isError} />
+                )}
               </div>
               <div className="flex shrink-0 gap-2 max-sm:[&_button]:size-9">
                 <IconButton
@@ -150,7 +155,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
                     icon={<Trash2 />}
                     label={t("arr.remove.label", { name: a.name })}
                     title={t("arr.remove.title", { name: a.name })}
-                    message={t("arr.remove.message")}
+                    message={a.profile === "scryer" ? t("arr.remove.message_scryer") : t("arr.remove.message")}
                     confirm={t("common.remove")}
                     onConfirm={() => store(arr.filter((x) => x.id !== a.id))}
                   />
@@ -180,7 +185,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
 }
 
 /** One line on what discovery last found: connection, SABnzbd clients pointing here, webhook trouble. `old`: it could not be renewed. */
-function Summary({ status, old }: { status?: ArrStatus; old: boolean }) {
+function Summary({ profile, status, old }: { profile: Arr["profile"]; status?: ArrStatus; old: boolean }) {
   const { t } = useTranslation();
   if (!status) return null;
   if (status.checked_at_ms == null)
@@ -210,7 +215,11 @@ function Summary({ status, old }: { status?: ArrStatus; old: boolean }) {
     <div className="flex min-w-0 items-start gap-2 text-xs">
       <Status tone={old ? "muted" : issue || here === 0 ? "warning" : "success"}>{t("arr.connected")}</Status>
       <span className="text-muted-foreground min-w-0 text-pretty">
-        {here === 0 ? t("arr.clients.none_here") : t("arr.clients.here", { count: here })}
+        {here > 0
+          ? t("arr.clients.here", { count: here })
+          : profile === "scryer"
+            ? t("arr.clients.none_here_scryer")
+            : t("arr.clients.none_here")}
         {issue && ` · ${issue}`}
       </span>
     </div>
@@ -288,6 +297,8 @@ function ArrSheet({
   }, [arr]);
   const holy = draft?.profile === "holyarrs";
   const fixedHoly = existing && arr?.profile === "holyarrs";
+  const scryer = draft?.profile === "scryer";
+  const fixedType = existing && keepsType(arr?.profile);
   const candidate = draft && holy ? { ...draft, url: endpoint(draft.url, side) } : draft;
   // An open select menu is outside the fieldset, so `frozen` stops it here.
   const set = (patch: Partial<Arr>) => !frozen && setDraft((d) => (d ? { ...d, ...patch } : d));
@@ -299,7 +310,7 @@ function ArrSheet({
     <EditorSheet
       open={arr !== null}
       title={isNew ? t("arr.sheet.title_add") : locked ? (arr?.name ?? "") : t("arr.sheet.title_edit", { name: arr?.name })}
-      description={locked ? t("arr.sheet.description_locked") : holy ? t("arr.sheet.holyarrs") : t("arr.sheet.description")}
+      description={locked ? t("arr.sheet.description_locked") : holy ? t("arr.sheet.holyarrs") : scryer ? t("arr.sheet.scryer") : t("arr.sheet.description")}
       dirty={JSON.stringify(candidate) !== JSON.stringify(arr)}
       saving={saving}
       error={error}
@@ -315,11 +326,11 @@ function ArrSheet({
             <Field
               id="arr-type"
               label={t("arr.sheet.type")}
-              hint={fixedHoly ? t("arr.sheet.fixed_hint") : undefined}
+              hint={fixedHoly ? t("arr.sheet.fixed_hint") : fixedType ? t("arr.sheet.fixed_type_hint") : undefined}
               layout="horizontal"
             >
               <Select
-                disabled={fixedHoly || frozen}
+                disabled={fixedType || frozen}
                 value={draft.profile}
                 onValueChange={(profile) => {
                   if (profile === "holyarrs") setSide(sideOf(draft.url) ?? "radarr");
@@ -331,7 +342,7 @@ function ArrSheet({
                 </SelectTrigger>
                 <SelectContent>
                   {profiles.map((p) => (
-                    <SelectItem key={p} value={p} disabled={existing && arr?.profile !== "holyarrs" && p === "holyarrs"}>
+                    <SelectItem key={p} value={p} disabled={existing && p !== arr?.profile && keepsType(p)}>
                       {typeName(p)}
                     </SelectItem>
                   ))}
@@ -390,6 +401,7 @@ function ArrSheet({
                 {side === "radarr" ? t("arr.sheet.movies_key") : t("arr.sheet.shows_key")}
               </p>
             )}
+            {scryer && <p className="text-muted-foreground text-xs break-words">{t("arr.sheet.scryer_key")}</p>}
             <Field id="arr-key" label={t("arr.sheet.api_key")} layout="horizontal">
               <Input
                 id="arr-key"
@@ -414,7 +426,7 @@ function ArrSheet({
           {!stale && candidate && <ArrTest key={`${candidate.profile}|${candidate.url}|${candidate.api_key}`} arr={candidate} />}
           {existing && draft.enabled !== false && status && (
             <FieldGroup title={t("arr.sheet.discovered")}>
-              <Discovered status={status} />
+              <Discovered profile={draft.profile} status={status} />
             </FieldGroup>
           )}
         </>
@@ -482,7 +494,7 @@ const bindingHints: Record<Schemas["ArrBinding"], MessageKey> = {
 };
 
 // What discovery last found for one saved Arr: its SABnzbd clients and which point here.
-function Discovered({ status }: { status: ArrStatus }) {
+function Discovered({ profile, status }: { profile: Arr["profile"]; status: ArrStatus }) {
   const { t } = useTranslation();
   if (status.checked_at_ms == null) {
     return (
@@ -508,8 +520,10 @@ function Discovered({ status }: { status: ArrStatus }) {
           <Retry size="sm" />
         </div>
       )}
-      {(!status.error || status.clients.length > 0) && <p className="text-muted-foreground">{t("arr.discovered.clients")}</p>}
-      {status.clients.length === 0 && !status.error && <p>{t("arr.discovered.none")}</p>}
+      {(!status.error || status.clients.length > 0) && (
+        <p className="text-muted-foreground">{profile === "scryer" ? t("arr.discovered.clients_scryer") : t("arr.discovered.clients")}</p>
+      )}
+      {status.clients.length === 0 && !status.error && <p>{profile === "scryer" ? t("arr.discovered.none_scryer") : t("arr.discovered.none")}</p>}
       {status.clients.length > 0 && (
         <ul className="divide-y rounded-md border">
           {status.clients.map((c) => (

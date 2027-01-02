@@ -20,15 +20,18 @@
     "clients": {
       "here_one": "sends to infinidysk through {{count, number}} download client",
       "here_other": "sends to infinidysk through {{count, number}} download clients",
-      "none_here": "add infinidysk as a SABnzbd download client in this Arr"
+      "none_here": "add infinidysk as a SABnzbd download client in this Arr",
+      "none_here_scryer": "add infinidysk as a download client in Scryer"
     },
     "connected": "Connected",
     "discovered": {
       "checked": "checked {{when}}",
       "clients": "SABnzbd download clients",
+      "clients_scryer": "Download clients",
       "looking": "Looking for download clients…",
       "no_category": "no category",
-      "none": "None. Add this install to the Arr as a SABnzbd download client."
+      "none": "None. Add this install to the Arr as a SABnzbd download client.",
+      "none_scryer": "None. Add this install to Scryer as an infinidysk download client."
     },
     "edit": "Edit {{name}}",
     "empty": {
@@ -45,6 +48,7 @@
     "remove": {
       "label": "Remove {{name}}",
       "message": "It is no longer asked to replace broken files.",
+      "message_scryer": "infinidysk no longer knows which files Scryer uses. Health can then delete a broken file that Scryer still uses.",
       "title": "Remove {{name}}?"
     },
     "retry": "Retry",
@@ -54,12 +58,15 @@
       "description_locked": "Set by environment variables.",
       "discovered": "Discovered",
       "fixed_hint": "Add a new entry to change the type or library.",
+      "fixed_type_hint": "Add a new entry to change the type.",
       "holyarrs": "Use symlink imports and map your library folders. Add each library separately. HolyArrs handles its queue and replacements.",
       "library": "HolyArrs library",
       "movies": "Movies",
       "movies_key": "Use the Movies key from HolyArrs API Keys. The URL ends in /radarr. Keep a separate category for music and turn off category overrides.",
       "name": "Name",
       "removed": "This instance was removed while this editor was open. Close the editor; to use the instance again, add it as a new one.",
+      "scryer": "Add Scryer once for all its libraries, and map your library folders. Replace its broken files in Scryer.",
+      "scryer_key": "Use the address you open Scryer at. The API key needs Manage Titles on all libraries.",
       "shows": "Shows",
       "shows_key": "Use the Shows key from HolyArrs API Keys. The URL ends in /sonarr. Keep a separate category for music and turn off category overrides.",
       "stale": "Settings changed while this editor was open. Close it and reopen the instance to use the latest settings.",
@@ -3330,7 +3337,7 @@
       },
       "words": {
         "access": "login, authentication, security, users, Swagger",
-        "arr": "Sonarr, Radarr, Lidarr, Chaptarr, Sportarr, Whisparr, HolyArrs",
+        "arr": "Sonarr, Radarr, Lidarr, Chaptarr, Sportarr, Whisparr, HolyArrs, Scryer",
         "auto_repair": "search again, redownload, missing articles",
         "backup_database": "schedule, restore, export, dump",
         "backup_keep": "retention, how many",

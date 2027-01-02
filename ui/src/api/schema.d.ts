@@ -2382,7 +2382,7 @@ export interface components {
          * @description Arr-specific behavior hangs off this, so new Arr types are additive.
          * @enum {string}
          */
-        ArrProfile: "sonarr" | "radarr" | "lidarr" | "chaptarr" | "whisparr" | "sportarr" | "holyarrs";
+        ArrProfile: "sonarr" | "radarr" | "lidarr" | "chaptarr" | "whisparr" | "sportarr" | "holyarrs" | "scryer";
         /** @description Something in an Arr's queue only the user can settle. */
         ArrQueueIssue: {
             /** @enum {string} */

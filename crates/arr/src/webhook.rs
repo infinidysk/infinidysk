@@ -273,6 +273,10 @@ pub async fn register(http: &reqwest::Client, arr: &Arr, hook: &Hook<'_>) -> Res
 
 /// Whether `arr` still holds an enabled webhook pointing at altmount's `/api/arrs/webhook`.
 pub async fn has_altmount_webhook(http: &reqwest::Client, arr: &Arr) -> Result<bool, Error> {
+    // Scryer has no webhooks and answers the listing with its web page.
+    if arr.profile == Profile::Scryer {
+        return Ok(false);
+    }
     let s = Session::open(http, arr).await?;
     let list = match s.api {
         Api::Classic => "notification",

@@ -122,6 +122,10 @@ impl Discovery {
         clients: &[(SabClient, ArrBinding)],
         sab_key: &str,
     ) -> Result<Option<String>, String> {
+        // Scryer has no webhooks; its links are read at discovery and daily.
+        if arr.profile == arr::Profile::Scryer {
+            return Ok(None);
+        }
         let bases: BTreeSet<String> = clients
             .iter()
             .filter(|(_, b)| *b == ArrBinding::Verified)
@@ -580,5 +584,7 @@ mod holyarrs;
 mod replacement;
 #[cfg(test)]
 mod reused_ids;
+#[cfg(test)]
+mod scryer;
 #[cfg(test)]
 mod sportarr;

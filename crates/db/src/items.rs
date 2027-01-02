@@ -151,18 +151,20 @@ impl Db {
     }
 
     /// Automatic deletion after an unowned verdict. A new repair request,
-    /// patch reset or reader during the owner lookup keeps the file.
+    /// patch reset or reader during the owner lookup keeps the file. So does a claim by one
+    /// of the `enabled` Arrs: the lookup saw none, so it is newer than the verdict.
     pub async fn delete_after_check(
         &self,
         check: &HealthCheck,
         request: i64,
+        enabled: &[Uuid],
         defer: impl Fn() -> Option<i64>,
     ) -> Result<bool, Error> {
         Ok(self
             .delete_in_state(
                 check.item_id,
                 HealthState::Repairing,
-                Some((request, check)),
+                Some((request, check, enabled)),
                 defer,
             )
             .await?
@@ -173,7 +175,7 @@ impl Db {
         &self,
         id: ItemId,
         state: HealthState,
-        request: Option<(i64, &HealthCheck)>,
+        request: Option<(i64, &HealthCheck, &[Uuid])>,
         defer: impl Fn() -> Option<i64>,
     ) -> Result<Guarded, Error> {
         // The files `files_in_state!` lists; a folder has no metadata blob.
@@ -181,31 +183,46 @@ impl Db {
                             WHERE id = $1 AND kind <> $2 AND meta_blob IS NOT NULL FOR UPDATE";
         const STATE: &str = "SELECT health_state, repair_request FROM items \
                              WHERE id = $1 AND kind <> $2 AND meta_blob IS NOT NULL";
-        let read = if matches!(self.pool, Pool::Postgres(_)) {
-            LOCK
-        } else {
-            STATE
-        };
+        const CLAIMED: &str = "SELECT EXISTS (SELECT 1 FROM arr_owners \
+                                 WHERE item_id = $1 AND instance_id = $2) \
+                               OR EXISTS (SELECT 1 FROM arr_link_holds \
+                                 WHERE item_id = $1 AND instance_id = $2)";
+        // READ COMMITTED lets the claims below include one committed while the lock waited.
+        const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+        let postgres = matches!(self.pool, Pool::Postgres(_));
+        let read = if postgres { LOCK } else { STATE };
         let done = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
+            if postgres {
+                sqlx::query(ISOLATION).execute(&mut *tx).await?;
+            }
             let stored: Option<(i16, i64)> = sqlx::query_as(read)
                 .bind(id.0)
                 .bind(ItemKind::Directory as i16)
                 .fetch_optional(&mut *tx)
                 .await?;
+            // `record_link_owner` takes the same lock, so it ran before this or waits.
+            let mut claimed = false;
+            for arr in request.map_or(&[][..], |(_, _, enabled)| enabled) {
+                claimed |= sqlx::query_scalar::<_, bool>(CLAIMED)
+                    .bind(id.0)
+                    .bind(arr)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            }
             match stored {
                 None => {
                     tx.rollback().await?;
                     Guarded::NotFound
                 }
-                Some((stored, revision)) if stored != state as i16 || request.is_some_and(|(r,_)| r != revision) => {
+                Some((stored, revision)) if stored != state as i16 || claimed || request.is_some_and(|(r, ..)| r != revision) => {
                     tx.rollback().await?;
                     Guarded::LeftState
                 }
                 Some((_, revision)) => {
                     let mut hold = defer();
                     if hold.is_none() {
-                        if let Some((_, check)) = request {
+                        if let Some((_, check, _)) = request {
                             bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), check)
                                 .execute(&mut *tx).await?;
                         }
