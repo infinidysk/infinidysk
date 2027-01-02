@@ -529,9 +529,8 @@ function SignIn({
     // Once for each token.
   }, [token]);
   const error = start.error ?? (!token && ended(answer.error) ? answer.error : null);
-  // The server says when the code has ended. The clock here decides only while the server is away.
-  const over = !!started && !!answer.error && Date.now() >= started.ends_at;
-  const waiting = started && !token && !error && !over ? started : null;
+  // Only the server says when the code has ended. The clock here can be wrong.
+  const waiting = started && !token && !error ? started : null;
   const busy = start.isPending || !!waiting;
   useEffect(() => {
     onWaiting(busy);
