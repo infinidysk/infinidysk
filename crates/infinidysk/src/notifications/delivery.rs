@@ -455,7 +455,8 @@ impl Notice {
             Some(E::ProviderUnavailable) => (
                 "Provider unavailable",
                 format!(
-                    "{provider} has been unavailable for five minutes. Open Providers for details."
+                    "{provider} has been unavailable for five minutes. Open the Usenet settings \
+                     for details."
                 ),
                 Severity::Error,
             ),

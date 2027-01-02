@@ -30,7 +30,7 @@ test("a provider that cannot be reached is refused with the reason, and can stil
   await expect(page.getByText(msg("providers.empty.title"))).toBeVisible();
 
   // An empty list shows the button twice. This is the one beside the section's heading.
-  const heading = page.getByRole("heading", { level: 2, name: msg("settings.category.providers.title"), exact: true });
+  const heading = page.getByRole("heading", { level: 2, name: msg("settings.category.providers.name"), exact: true });
   await expect(heading).toBeFocused();
   await page.locator("header").filter({ has: heading }).getByRole("button", { name: msg("providers.add") }).click();
   const sheet = page.getByRole("dialog");

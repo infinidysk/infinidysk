@@ -146,7 +146,7 @@ function changed(draft: Record<string, unknown>, base: Record<string, unknown>):
 
 /** The discard dialog of each category, one whole message each, because a category name is not inserted into a sentence. */
 const categoryDiscards: Record<Slug, MessageKey> = {
-  providers: "settings.category.providers.discard",
+  providers: "settings.category.providers.unsaved",
   debrid: "settings.category.debrid.discard",
   webdav: "settings.category.webdav.discard",
   mount: "settings.category.mount.discard",

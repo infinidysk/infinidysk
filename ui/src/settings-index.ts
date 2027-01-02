@@ -43,7 +43,7 @@ export type Slug = (typeof categories)[number]["slug"];
 
 /** The shown name of each category. */
 export const categoryTitles: Record<Slug, MessageKey> = {
-  providers: "settings.category.providers.title",
+  providers: "settings.category.providers.name",
   debrid: "settings.category.debrid.title",
   webdav: "settings.category.webdav.title",
   mount: "settings.category.mount.title",
@@ -1046,10 +1046,13 @@ const recoveryJobShows = (view: View, jobs?: Job[]) =>
  */
 export function entries(view: View, languages: [shown: ReadMessage, english: ReadMessage], jobs?: Job[]): Entry[] {
   const [shown, english] = languages;
-  const say = (language: ReadMessage, keys: MessageKey[], rest?: Omit<Sentence, "text" | "folded">): Sentence[] =>
-    keys.flatMap((key) => sentencesOf(language(key)).map((text) => ({ text, folded: fold(text), ...rest })));
+  // A result shows the sheet before the sentence, so the words of both count.
+  const say = (language: ReadMessage, keys: MessageKey[], sheet = "", lang?: "en"): Sentence[] => {
+    const [within, before] = [placeOf(sheet), placeOf(sheet, language)?.text ?? ""];
+    return keys.flatMap((key) => sentencesOf(language(key)).map((text) => ({ text, folded: fold(`${before} ${text}`), within, lang })));
+  };
   // The language shown first, so an English sentence is only the reason for a word no other text has.
-  const sentences = (keys: MessageKey[], within?: Shown) => [...say(shown, keys, { within }), ...say(english, keys, { within, lang: "en" })];
+  const sentences = (keys: MessageKey[], sheet?: Slug) => [...say(shown, keys, sheet), ...say(english, keys, sheet, "en")];
   const read = (keys: MessageKey[]) => [...new Set(keys.flatMap((key) => languages.map((language) => plain(language(key)))))];
   // Read as `t(table[id])` with a plain string, the form in which `npm run i18n` sees that a message is in use.
   const wordsOf = (id: string) => languages.flatMap((t) => (searchWords[id] ? [plain(t(searchWords[id]))] : []));
@@ -1117,7 +1120,7 @@ export function entries(view: View, languages: [shown: ReadMessage, english: Rea
         rest: read([groupLabels[group], categoryDescriptions[slug], ...hints, ...(sheet.hints ?? [])]),
         sentences: [
           ...sentences([categoryTitles[slug], ...names]),
-          ...sentences([...sheet.names, ...(sheet.hints ?? [])], placeOf(slug)),
+          ...sentences([...sheet.names, ...(sheet.hints ?? [])], slug),
           ...sentences([categoryDescriptions[slug], ...hints, groupLabels[group]]),
         ],
       },
@@ -1175,7 +1178,7 @@ export function search(all: Entry[], typed: string): Entry[] {
 export function reason({ label, labels, place, sentences }: Entry, typed: string): Sentence | undefined {
   const shown = [label, ...place].map(({ text }) => fold(text));
   const absent = [...new Set(wordsIn(typed))].filter((word) => !shown.some((text) => text.includes(word)));
-  // "provider port" on a translated page is about the port: the English label has the other word.
+  // "preset balanced" on a translated page is about "Balanced": the English label has the other word.
   const others = absent.filter((word) => !labels.some((text) => text.includes(word)));
   const lacking = others.length > 0 ? others : absent;
   let best: Sentence | undefined;
