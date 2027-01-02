@@ -3387,6 +3387,44 @@ export interface components {
             /** @description Whether it is a paid plan that is still running. */
             paid: boolean;
         };
+        /**
+         * @description What debrid accounts did in one bucket of the history, as [`super::Point`] has it for
+         *     Usenet.
+         */
+        DebridPoint: {
+            /**
+             * Format: int64
+             * @description Files checked, any result. A list of the account that answers for a file counts.
+             */
+            checks: number;
+            /**
+             * Format: int64
+             * @description Reads that failed for the caller after every retry.
+             */
+            errors: number;
+            /** Format: int64 */
+            health_bytes: number;
+            /** Format: int64 */
+            import_bytes: number;
+            /** Format: int64 */
+            import_failures: number;
+            /**
+             * Format: int64
+             * @description Torrents that finished, and their size. Refused ones are no failures.
+             */
+            imports: number;
+            /** Format: int64 */
+            inconclusive: number;
+            /** Format: int64 */
+            queue_bytes: number;
+            /**
+             * Format: int64
+             * @description Received from the services for playback, imports and health checks.
+             */
+            stream_bytes: number;
+            /** Format: int64 */
+            unhealthy: number;
+        };
         /** @enum {string} */
         DebridService: "torbox" | "real_debrid";
         /** @enum {string} */
@@ -4674,6 +4712,16 @@ export interface components {
             budget_waiters: number;
             /**
              * Format: int64
+             * @description What came from debrid services, which no number above contains: bytes per second,
+             *     bytes over the last minute, and reads that failed for the caller in it.
+             */
+            debrid_bps: number;
+            /** Format: int64 */
+            debrid_failures_minute: number;
+            /** Format: int64 */
+            debrid_minute: number;
+            /**
+             * Format: int64
              * @description Physical backing heap bytes held by in-flight yEnc decode buffers.
              */
             decoding_article_bytes: number;
@@ -5275,7 +5323,7 @@ export interface components {
             /** Format: int64 */
             bucket_ms: number;
             catalogue: components["schemas"]["CatalogueView"];
-            /** @description Traffic of the debrid accounts, which no other number here contains. */
+            /** @description Traffic of each debrid account. `points` have it by time, and nothing else here does. */
             debrid: components["schemas"]["DebridTraffic"][];
             /** @description Since the metrics store was created. */
             lifetime: components["schemas"]["Totals"];
@@ -5585,7 +5633,11 @@ export interface components {
             sources: components["schemas"]["PinSource"][];
             state: components["schemas"]["PinState"];
         };
-        /** @description Bytes and requests in one bucket starting at `ts`. */
+        /**
+         * @description Bytes and requests in one bucket starting at `ts`. `served`, `peak_bps`, `reads`, `stalls`
+         *     and `peak_download_bps` count the files of debrid accounts too. Everything else they did
+         *     is in `debrid` alone.
+         */
         Point: {
             /** Format: int64 */
             cache_hits: number;
@@ -5596,6 +5648,7 @@ export interface components {
              * @description Health checks, any result.
              */
             checks: number;
+            debrid: components["schemas"]["DebridPoint"];
             /**
              * Format: int64
              * @description Requests that failed for the caller after every retry and fallback; missing
@@ -5622,6 +5675,11 @@ export interface components {
              * @description Fastest 2 s read rate in the bucket, bytes per second.
              */
             peak_bps: number;
+            /**
+             * Format: int64
+             * @description The same from providers and debrid services together.
+             */
+            peak_download_bps: number;
             /**
              * Format: int64
              * @description Fastest 2 s rate from providers in the bucket, bytes per second.

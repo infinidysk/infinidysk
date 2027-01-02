@@ -90,6 +90,7 @@ test("the first steps know a debrid account, and speak of torrents when there is
   await expect(steps.getByText("Example account")).toBeVisible();
   await expect(steps.getByText(msg("get_started.done", { done: 1, total: 4 }))).toBeVisible();
   await expect(debrid).toHaveCount(0);
+  await expect(steps.getByText(msg("get_started.provider.title_debrid"))).toBeVisible();
   await expect(steps.getByText(msg("get_started.client.why_torrents"))).toBeVisible();
   await expect(steps.getByRole("link", { name: msg("get_started.import.action") })).toHaveAttribute("href", "/queue/torrents");
 });

@@ -384,12 +384,31 @@ struct Readers {
 
 #[derive(Debug, Default)]
 pub(crate) struct Counters {
-    pub(crate) fetched: AtomicU64,
+    /// For players, for imports and for checks.
+    fetched: [AtomicU64; 3],
     pub(crate) served: AtomicU64,
     pub(crate) abandoned: AtomicU64,
     pub(crate) file_requests: AtomicU64,
     pub(crate) waits: AtomicU64,
     pub(crate) waited_ms: AtomicU64,
+    pub(crate) failed: AtomicU64,
+}
+
+impl Counters {
+    pub(crate) fn fetched(&self, class: Class, bytes: u64) {
+        let counter = match class {
+            Class::Player | Class::ReadAhead => 0,
+            Class::Acquisition => 1,
+            Class::Health => 2,
+        };
+        self.fetched[counter].fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Everything fetched, whoever it was for.
+    pub(crate) fn all_fetched(&self) -> u64 {
+        let counters = self.fetched.iter();
+        counters.map(|c| c.load(Ordering::Relaxed)).sum()
+    }
 }
 
 /// What an account did since it was set up.
@@ -397,6 +416,10 @@ pub(crate) struct Counters {
 pub struct Usage {
     /// Bytes received from file hosts.
     pub fetched_bytes: u64,
+    /// The same by what they were for: players, imports and checks.
+    pub player_bytes: u64,
+    pub import_bytes: u64,
+    pub check_bytes: u64,
     /// Bytes given to readers. A reader that goes back a little is served from memory, so
     /// this can exceed `fetched_bytes`.
     pub served_bytes: u64,
@@ -408,6 +431,8 @@ pub struct Usage {
     /// Reads that had to wait for bytes, and for how long in total.
     pub waits: u64,
     pub waited: Duration,
+    /// Reads that failed for their caller after every retry. None of a suspended account.
+    pub failed_reads: u64,
 }
 
 impl Inner {
@@ -783,8 +808,12 @@ impl Account {
     pub fn usage(&self) -> Usage {
         let c = &self.inner.counters;
         let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let [player_bytes, import_bytes, check_bytes] = c.fetched.each_ref().map(read);
         Usage {
-            fetched_bytes: read(&c.fetched),
+            fetched_bytes: player_bytes + import_bytes + check_bytes,
+            player_bytes,
+            import_bytes,
+            check_bytes,
             served_bytes: read(&c.served),
             abandoned_bytes: read(&c.abandoned),
             api_requests: self.inner.line.requests(),
@@ -792,6 +821,7 @@ impl Account {
             open_reads: self.inner.standing.lock().open.len(),
             waits: read(&c.waits),
             waited: Duration::from_millis(read(&c.waited_ms)),
+            failed_reads: read(&c.failed),
         }
     }
 }

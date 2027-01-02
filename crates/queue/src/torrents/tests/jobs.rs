@@ -351,7 +351,7 @@ async fn accepted_torrents_are_reported_when_they_end() {
         assert_eq!(*rig.reports.lock().unwrap(), [], "the client was told");
 
         let good = torrents.submit(grab(&pack)).await.unwrap().job.id;
-        torrents.finish_job(good).await;
+        let done = torrents.finish_job(good).await;
         let link = format!("magnet:?xt=urn:btih:{}", lost.hash());
         let nameless = NewTorrent {
             input: Input::Magnet(&link),
@@ -363,6 +363,12 @@ async fn accepted_torrents_are_reported_when_they_end() {
         torrents.stopped(&bad, stop, None).await;
         let stop = Stop::End("It ended already.".to_owned());
         torrents.stopped(&bad, stop, None).await;
+        let counted = Stats {
+            completed: 1,
+            failed: 1,
+            bytes: done.total_bytes,
+        };
+        assert_eq!(torrents.stats(), counted, "a refusal is no failure");
         let torrents = rig.boot();
         torrents.retry(bad.id).await.unwrap().unwrap();
         torrents.finish_job(bad.id).await;

@@ -32,19 +32,84 @@ pub(super) struct DebridTraffic {
     waited_ms: u64,
 }
 
+/// What debrid accounts did in one bucket of the history, as [`super::Point`] has it for
+/// Usenet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, ToSchema)]
+pub(super) struct DebridPoint {
+    /// Received from the services for playback, imports and health checks.
+    stream_bytes: u64,
+    queue_bytes: u64,
+    health_bytes: u64,
+    /// Reads that failed for the caller after every retry.
+    errors: u64,
+    /// Torrents that finished, and their size. Refused ones are no failures.
+    imports: u64,
+    import_failures: u64,
+    import_bytes: u64,
+    /// Files checked, any result. A list of the account that answers for a file counts.
+    checks: u64,
+    unhealthy: u64,
+    inconclusive: u64,
+}
+
+impl DebridPoint {
+    /// Adds counter `key`, if it is about torrents.
+    pub(super) fn tally(&mut self, key: &str, value: u64) {
+        match key {
+            "torrents.completed" => self.imports += value,
+            "torrents.failed" => self.import_failures += value,
+            "torrents.bytes" => self.import_bytes += value,
+            "hosted.healthy" | "hosted.unhealthy" | "hosted.inconclusive" => {
+                self.checks += value;
+                match key {
+                    "hosted.unhealthy" => self.unhealthy += value,
+                    "hosted.inconclusive" => self.inconclusive += value,
+                    _ => {}
+                }
+            }
+            _ => match account_field(key) {
+                Some((_, "stream")) => self.stream_bytes += value,
+                Some((_, "queue")) => self.queue_bytes += value,
+                Some((_, "health")) => self.health_bytes += value,
+                Some((_, "failed")) => self.errors += value,
+                _ => {}
+            },
+        }
+    }
+}
+
+/// An account and its counter, from keys like `d.<id>.served`.
+fn account_field(key: &str) -> Option<(&str, &str)> {
+    key.strip_prefix("d.")?.split_once('.')
+}
+
+/// Bytes that `deltas` of the counters received, and the reads that failed.
+pub(super) fn received(deltas: &HashMap<&str, u64>) -> (u64, u64) {
+    let mut added = DebridPoint::default();
+    for (key, value) in deltas {
+        added.tally(key, *value);
+    }
+    let bytes = added.stream_bytes + added.queue_bytes + added.health_bytes;
+    (bytes, added.errors)
+}
+
 /// Adds the counters of every account to `totals`, keyed like the store. They start over when
 /// the token changes.
 pub(super) fn count(totals: &mut HashMap<String, u64>, run: &Accounts) {
     for account in run.all() {
         let (id, usage) = (account.id(), account.usage());
         for (field, value) in [
-            ("received", usage.fetched_bytes),
+            // By the names that the workloads of Usenet have.
+            ("stream", usage.player_bytes),
+            ("queue", usage.import_bytes),
+            ("health", usage.check_bytes),
             ("served", usage.served_bytes),
             ("unused", usage.abandoned_bytes),
             ("api", usage.api_requests),
             ("files", usage.file_requests),
             ("waits", usage.waits),
             ("wait_ms", super::ms(usage.waited)),
+            ("failed", usage.failed_reads),
         ] {
             totals.insert(format!("d.{id}.{field}"), value);
         }
@@ -55,15 +120,14 @@ pub(super) fn count(totals: &mut HashMap<String, u64>, run: &Accounts) {
 pub(super) fn traffic(sums: &HashMap<String, u64>) -> Vec<DebridTraffic> {
     let mut accounts: BTreeMap<Uuid, DebridTraffic> = BTreeMap::new();
     for (key, value) in sums {
-        let parts = key.strip_prefix("d.").and_then(|k| k.split_once('.'));
-        let Some((Ok(account), field)) = parts.map(|(id, field)| (id.parse::<Uuid>(), field))
-        else {
+        let parts = account_field(key).map(|(id, field)| (id.parse::<Uuid>(), field));
+        let Some((Ok(account), field)) = parts else {
             continue;
         };
         let traffic = accounts.entry(account).or_default();
         traffic.account = account;
         match field {
-            "received" => traffic.fetched_bytes = *value,
+            "stream" | "queue" | "health" => traffic.fetched_bytes += *value,
             "served" => traffic.served_bytes = *value,
             "unused" => traffic.abandoned_bytes = *value,
             "api" => traffic.api_requests = *value,
@@ -147,11 +211,6 @@ fn write_usage(out: &mut String, accounts: &[Exported]) {
             |a| u8::from(a.ready).to_string(),
         ),
         (
-            "debrid_received_bytes_total",
-            "Bytes received from the file hosts of the service.",
-            |a| a.usage.fetched_bytes.to_string(),
-        ),
-        (
             "debrid_served_bytes_total",
             "Bytes given to players and checks.",
             |a| a.usage.served_bytes.to_string(),
@@ -172,6 +231,11 @@ fn write_usage(out: &mut String, accounts: &[Exported]) {
             |a| a.usage.waited.as_secs_f64().to_string(),
         ),
         (
+            "debrid_failed_reads_total",
+            "Reads that failed for a player, an import or a check after every retry.",
+            |a| a.usage.failed_reads.to_string(),
+        ),
+        (
             "debrid_open_reads",
             "Files of the account being read now.",
             |a| a.usage.open_reads.to_string(),
@@ -182,6 +246,20 @@ fn write_usage(out: &mut String, accounts: &[Exported]) {
         family(out, name, if counter { "counter" } else { "gauge" }, help);
         for a in accounts {
             let _ = writeln!(out, "infinidysk_{name}{{{}}} {}", a.labels, value(a));
+        }
+    }
+    let help = "Bytes received from the file hosts of the service.";
+    family(out, "debrid_received_bytes_total", "counter", help);
+    for Exported { labels, usage, .. } in accounts {
+        for (workload, n) in [
+            ("stream", usage.player_bytes),
+            ("queue", usage.import_bytes),
+            ("health", usage.check_bytes),
+        ] {
+            let _ = writeln!(
+                out,
+                "infinidysk_debrid_received_bytes_total{{{labels},workload=\"{workload}\"}} {n}"
+            );
         }
     }
     let help = "Requests to the API of the service and to its file hosts.";
@@ -239,7 +317,10 @@ mod tests {
             labels: labels.to_owned(),
             ready,
             usage: Usage {
-                fetched_bytes: 5_000_000_000_000_001,
+                fetched_bytes: 5_000_000_000_000_023,
+                player_bytes: 5_000_000_000_000_001,
+                import_bytes: 20,
+                check_bytes: 2,
                 served_bytes: 40,
                 abandoned_bytes: 3,
                 api_requests: 7,
@@ -247,6 +328,7 @@ mod tests {
                 open_reads: 1,
                 waits: 4,
                 waited: Duration::from_millis(1500),
+                failed_reads: 6,
             },
         };
         let accounts = [account(1, "account=\"main\",service=\"torbox\"", true)];
@@ -274,9 +356,6 @@ mod tests {
 # HELP infinidysk_debrid_account_ready 1 while the debrid account serves files.
 # TYPE infinidysk_debrid_account_ready gauge
 infinidysk_debrid_account_ready{account=\"main\",service=\"torbox\"} 1
-# HELP infinidysk_debrid_received_bytes_total Bytes received from the file hosts of the service.
-# TYPE infinidysk_debrid_received_bytes_total counter
-infinidysk_debrid_received_bytes_total{account=\"main\",service=\"torbox\"} 5000000000000001
 # HELP infinidysk_debrid_served_bytes_total Bytes given to players and checks.
 # TYPE infinidysk_debrid_served_bytes_total counter
 infinidysk_debrid_served_bytes_total{account=\"main\",service=\"torbox\"} 40
@@ -289,9 +368,17 @@ infinidysk_debrid_waits_total{account=\"main\",service=\"torbox\"} 4
 # HELP infinidysk_debrid_wait_seconds_total Time that reads waited for bytes.
 # TYPE infinidysk_debrid_wait_seconds_total counter
 infinidysk_debrid_wait_seconds_total{account=\"main\",service=\"torbox\"} 1.5
+# HELP infinidysk_debrid_failed_reads_total Reads that failed for a player, an import or a check after every retry.
+# TYPE infinidysk_debrid_failed_reads_total counter
+infinidysk_debrid_failed_reads_total{account=\"main\",service=\"torbox\"} 6
 # HELP infinidysk_debrid_open_reads Files of the account being read now.
 # TYPE infinidysk_debrid_open_reads gauge
 infinidysk_debrid_open_reads{account=\"main\",service=\"torbox\"} 1
+# HELP infinidysk_debrid_received_bytes_total Bytes received from the file hosts of the service.
+# TYPE infinidysk_debrid_received_bytes_total counter
+infinidysk_debrid_received_bytes_total{account=\"main\",service=\"torbox\",workload=\"stream\"} 5000000000000001
+infinidysk_debrid_received_bytes_total{account=\"main\",service=\"torbox\",workload=\"queue\"} 20
+infinidysk_debrid_received_bytes_total{account=\"main\",service=\"torbox\",workload=\"health\"} 2
 # HELP infinidysk_debrid_requests_total Requests to the API of the service and to its file hosts.
 # TYPE infinidysk_debrid_requests_total counter
 infinidysk_debrid_requests_total{account=\"main\",service=\"torbox\",kind=\"api\"} 7
@@ -317,6 +404,46 @@ infinidysk_torrent_jobs{state=\"publishing\"} 0
 infinidysk_torrent_jobs{state=\"failed\"} 5
 "
         );
+    }
+
+    #[test]
+    fn a_bucket_has_torrents_by_the_same_workloads_as_usenet() {
+        let id = Uuid::from_u128(1);
+        let field = |name: &str| format!("d.{id}.{name}");
+        let counters = [
+            (field("stream"), 100),
+            (format!("d.{}.stream", Uuid::from_u128(2)), 50),
+            (field("queue"), 7),
+            (field("health"), 3),
+            (field("failed"), 2),
+            (field("served"), 90),
+            ("torrents.completed".to_owned(), 4),
+            ("torrents.failed".to_owned(), 1),
+            ("torrents.bytes".to_owned(), 9000),
+            ("hosted.healthy".to_owned(), 20),
+            ("hosted.unhealthy".to_owned(), 5),
+            ("hosted.inconclusive".to_owned(), 6),
+            ("queue.completed".to_owned(), 8),
+        ];
+        let mut point = DebridPoint::default();
+        for (key, value) in &counters {
+            point.tally(key, *value);
+        }
+        let expected = DebridPoint {
+            stream_bytes: 150,
+            queue_bytes: 7,
+            health_bytes: 3,
+            errors: 2,
+            imports: 4,
+            import_failures: 1,
+            import_bytes: 9000,
+            checks: 31,
+            unhealthy: 5,
+            inconclusive: 6,
+        };
+        assert_eq!(point, expected);
+        let deltas = counters.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        assert_eq!(received(&deltas), (160, 2));
     }
 
     #[tokio::test]

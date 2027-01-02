@@ -816,6 +816,7 @@
       "action": "Add provider",
       "debrid": "To play torrents, add a <debrid>debrid account</debrid>. It works with or without Usenet.",
       "title": "Add a Usenet provider",
+      "title_debrid": "Add a debrid account",
       "why": "Every file streams from your providers. Nothing imports or plays without one."
     },
     "step_done": "Done",
@@ -2046,14 +2047,11 @@
       "position": "Position",
       "rate": "Rate",
       "requests": "Requests / s",
-      "since_start": "since the last start",
       "source_articles_one": "{{count, number}} article, {{size}}",
       "source_articles_other": "{{count, number}} articles, {{size}}",
       "throughput": "Read throughput",
       "title": "Right now",
       "unknown_provider": "Unknown provider",
-      "waited": "Waited",
-      "waited_hint": "for debrid data, since the last start",
       "warm_one": "{{count, number}} warm",
       "warm_other": "{{count, number}} warm",
       "warm_about": "About warm connections",
@@ -2095,6 +2093,14 @@
       "stream_aloud": "Playback {{rate}}",
       "stream_tip": "{{rate}} playback"
     },
+    "sources": {
+      "debrid": "Debrid",
+      "debrid_aloud": "Debrid {{rate}}",
+      "debrid_tip": "{{rate}} from debrid",
+      "usenet": "Usenet",
+      "usenet_aloud": "Usenet {{rate}}",
+      "usenet_tip": "{{rate}} from Usenet"
+    },
     "star": {
       "action": "Star on GitHub",
       "description": "GitHub stars help increase our CodeRabbit review rate limits and make the project easier to discover.",
@@ -2135,6 +2141,8 @@
       "seeks_one": "{{count, number}} seek",
       "seeks_other": "{{count, number}} seeks",
       "stall_time": "{{time}} · {{share}} of read time",
+      "torrents_one": "{{count, number}} torrent",
+      "torrents_other": "{{count, number}} torrents",
       "unhealthy_one": "{{count, number}} unhealthy",
       "unhealthy_other": "{{count, number}} unhealthy"
     },

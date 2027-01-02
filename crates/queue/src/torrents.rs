@@ -278,6 +278,16 @@ impl Drop for Working {
 }
 
 /// The torrent jobs and their worker.
+/// Torrents since start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub completed: u64,
+    /// Refused ones are left out: nobody accepted them.
+    pub failed: u64,
+    /// Size of the completed ones.
+    pub bytes: u64,
+}
+
 pub struct Torrents {
     queue: Arc<Queue>,
     db: Db,
@@ -299,6 +309,7 @@ pub struct Torrents {
     started: i64,
     /// Accounts whose last listing failed.
     listings: Mutex<HashMap<Uuid, Listing>>,
+    stats: Mutex<Stats>,
     timing: Timing,
     /// Ends every task below for good.
     stopping: CancellationToken,
@@ -330,6 +341,7 @@ impl Torrents {
             turns: Mutex::default(),
             started: now_ms(),
             listings: Mutex::default(),
+            stats: Mutex::default(),
             timing: Timing::default(),
             stopping: CancellationToken::new(),
             tasks: TaskTracker::new(),
@@ -350,6 +362,14 @@ impl Torrents {
     /// rules for NZBs apply to it as well.
     pub fn set_owners(&self, owners: HashMap<String, Vec<media::Kind>>) {
         *self.owners.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(owners);
+    }
+
+    pub fn stats(&self) -> Stats {
+        *self.counted()
+    }
+
+    fn counted(&self) -> MutexGuard<'_, Stats> {
+        self.stats.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     // --- What people and clients change
@@ -793,6 +813,7 @@ impl Torrents {
                     self.db.fail_torrent(&stamp, reason, refused, now).await?
                 };
                 if failed && answer.is_none() {
+                    self.counted().failed += 1;
                     self.report(
                         job,
                         Err("The torrent failed. Its details in Queue say why."),

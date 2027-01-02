@@ -443,6 +443,9 @@ async fn an_item_that_vanishes_is_missing_after_two_answers_and_told_once() {
             rig.settle().await;
             assert_eq!(rig.states(&ids).await, [S::Available; 3]);
             assert!(rig.file(ids[0]).await.access.listed_at.is_some());
+            // Real-Debrid lists no files, so its list checks none.
+            let listed = if service == Fake::TorBox { 3 } else { 0 };
+            assert_eq!(rig.checks.stats().healthy, listed);
 
             rig.fake.remove_item(&rig.remote(ids[0]).await);
             rig.settle().await;
@@ -467,6 +470,8 @@ async fn an_item_that_vanishes_is_missing_after_two_answers_and_told_once() {
             rig.advance(6 * MINUTE);
             rig.settle().await;
             assert_eq!(rig.states(&ids).await, [S::Missing; 3]);
+            let counted = rig.checks.stats();
+            assert_eq!((counted.healthy, counted.unhealthy), (listed, 6));
             let health = rig.checks.hosted_file(ids[0]).await.unwrap();
             assert_eq!(health.action, HostedAction::Review, "no Arr has it");
             assert!(health.summary.contains("no longer has"), "{health:?}");
