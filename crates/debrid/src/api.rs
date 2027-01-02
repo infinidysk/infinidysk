@@ -294,19 +294,34 @@ impl Api<'_> {
         request: RequestBuilder,
     ) -> Result<Answer, Error> {
         let again = request.try_clone();
-        let key = session.key().await?;
-        self.count();
-        let answer = exchange(path, request.bearer_auth(&key)).await?;
-        let rejected = answer.status == StatusCode::UNAUTHORIZED;
-        let (true, Some(again)) = (session.answered(&key, rejected), again) else {
+        let (key, answer) = self.send_with_key(session, path, request).await?;
+        let Some(again) = again.filter(|_| answer.status == StatusCode::UNAUTHORIZED) else {
             return Ok(answer);
         };
         // The token ended before its time. With a new one the same request can still work.
-        let key = session.key().await?;
-        self.count();
-        let answer = exchange(path, again.bearer_auth(&key)).await?;
-        session.answered(&key, answer.status == StatusCode::UNAUTHORIZED);
+        session.rejected(&key);
+        let (key, answer) = self.send_with_key(session, path, again).await?;
+        if answer.status == StatusCode::UNAUTHORIZED && !session.rejected(&key) {
+            // Another call has a newer one already, so this proves nothing.
+            return Err(Error::unavailable("the access ended while it was used"));
+        }
         Ok(answer)
+    }
+
+    async fn send_with_key(
+        &self,
+        session: &Arc<Session>,
+        path: &'static str,
+        request: RequestBuilder,
+    ) -> Result<(String, Answer), Error> {
+        let key = session.key().await?;
+        // That can take a while, and the account may have been suspended meanwhile.
+        if !self.always {
+            self.line.standing.check()?;
+        }
+        self.count();
+        let answer = exchange(path, request.bearer_auth(&key)).await?;
+        Ok((key, answer))
     }
 
     fn count(&self) {

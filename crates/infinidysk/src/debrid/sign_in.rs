@@ -150,19 +150,23 @@ pub async fn post_debrid_signed_in(
     let debrid = &admin.debrid;
     let started = debrid.sign_ins.running().get(&id).cloned();
     let started = started.ok_or_else(|| Fail::Conflict(ENDED.to_owned()))?;
-    let mut kept = started.token.lock().await;
-    if kept.is_none() {
-        *kept = match debrid.accounts.signed_in(&started.sign_in).await {
-            Ok(given) => given,
-            Err(Error::Refused(why)) => return Err(Fail::Conflict(why)),
-            // The service is in trouble. The page asks again until the code ends.
-            Err(error) => {
-                tracing::debug!(reason = %error, "no answer about a debrid sign-in");
-                None
-            }
-        };
-    }
-    let token = kept.clone();
-    drop(kept);
+    let accounts = Arc::clone(debrid.accounts());
+    // It goes on when the page goes away, as `TorBox` gives the token only once.
+    let asked = tokio::spawn(async move {
+        let mut kept = started.token.lock().await;
+        if kept.is_none() {
+            *kept = accounts.signed_in(&started.sign_in).await?;
+        }
+        Ok(kept.clone())
+    });
+    let token = match asked.await.map_err(|_| Fail::Internal)? {
+        Ok(token) => token,
+        Err(Error::Refused(why)) => return Err(Fail::Conflict(why)),
+        // The service is in trouble. The page asks again until the code ends.
+        Err(error) => {
+            tracing::debug!(reason = %error, "no answer about a debrid sign-in");
+            None
+        }
+    };
     Ok((NO_STORE, Json(DebridSignInResult { token })))
 }

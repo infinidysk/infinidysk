@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
 use serde::Deserialize;
+use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use crate::account::{Accounts, Service};
@@ -116,8 +117,6 @@ struct Key {
     /// When a new one is due, and when this one ends.
     due: Instant,
     end: Instant,
-    /// The service took it at least once.
-    worked: bool,
 }
 
 impl Session {
@@ -134,14 +133,19 @@ impl Session {
             let paused = held.failed.as_ref().is_some_and(|(next, _)| now < *next);
             (held.key.clone().filter(|key| now < key.end), paused)
         };
-        let Some(key) = key else {
-            return self.renew(None).await;
-        };
-        if now >= key.due && !paused && self.renewing.try_lock().is_ok() {
-            let (session, old) = (Arc::clone(self), key.token.clone());
-            tokio::spawn(async move { session.renew(Some(&old)).await });
+        if let Some(key) = &key
+            && (now < key.due || paused || self.renewing.try_lock().is_err())
+        {
+            return Ok(key.token.clone());
         }
-        Ok(key.token)
+        // It goes on when the call that started it goes away.
+        let (session, old) = (Arc::clone(self), key.as_ref().map(|k| k.token.clone()));
+        let renewal = tokio::spawn(async move { session.renew(old.as_deref()).await });
+        if let Some(key) = key {
+            return Ok(key.token);
+        }
+        let broke = |_| Err(Error::unavailable("the renewal of a sign-in broke off"));
+        renewal.await.unwrap_or_else(broke)
     }
 
     /// Gets a new access token, unless another call did since this one saw `old`.
@@ -172,7 +176,6 @@ impl Session {
                     token: token.clone(),
                     due: now + life.saturating_sub(AHEAD.min(life / 4)),
                     end: now + life,
-                    worked: false,
                 };
                 *self.held() = Held {
                     key: Some(key),
@@ -187,23 +190,15 @@ impl Session {
         }
     }
 
-    /// Takes note of an answer to a request with `token`. Returns whether the same request is
-    /// worth another try: the service rejected a token that had worked, or one that has a
-    /// successor.
-    pub(crate) fn answered(&self, token: &str, rejected: bool) -> bool {
+    /// The service rejected `token`, so nobody sends it again. Returns whether it was the
+    /// latest one.
+    pub(crate) fn rejected(&self, token: &str) -> bool {
         let mut held = self.held();
-        match &mut held.key {
-            Some(key) if key.token == token => {
-                if !rejected {
-                    key.worked = true;
-                    return false;
-                }
-                let worked = key.worked;
-                held.key = None;
-                worked
-            }
-            _ => rejected,
+        let latest = held.key.as_ref().is_some_and(|key| key.token == token);
+        if latest {
+            held.key = None;
         }
+        latest
     }
 }
 
@@ -223,10 +218,6 @@ async fn tokens(
     secret: &str,
     code: &str,
 ) -> Result<Tokens, Error> {
-    #[derive(Deserialize)]
-    struct Said {
-        error_code: Option<i64>,
-    }
     let form = [
         ("client_id", app),
         ("client_secret", secret),
@@ -238,11 +229,13 @@ async fn tokens(
         let what = "no tokens for a sign-in";
         return answer.json().ok_or(Error::Malformed(what));
     }
-    let said = answer.json::<Said>().map(|said| said.error_code);
-    Err(match (answer.status.as_u16(), said) {
-        // The permission was withdrawn. It says so without a code. A firewall in between
-        // answers with a page, which proves nothing.
-        (401 | 403, Some(None | Some(8..=13))) => Error::Unauthorized,
+    // Each of its own refusals has this field, also when that is empty.
+    let code = answer.json::<Map<String, Value>>();
+    let code = code.and_then(|mut said| said.remove("error_code"));
+    let own = |code: &Value| code.is_null() || matches!(code.as_i64(), Some(8..=13));
+    Err(match answer.status.as_u16() {
+        // The permission was withdrawn. Anything in between proves nothing with its answer.
+        401 | 403 if code.as_ref().is_some_and(own) => Error::Unauthorized,
         _ => failing(Service::RealDebrid, &answer),
     })
 }
@@ -372,31 +365,10 @@ impl Accounts {
     }
 
     async fn torbox_key(&self, sign_in: &SignIn) -> Result<Option<String>, Error> {
-        #[derive(Deserialize)]
-        struct Key {
-            access_token: String,
-        }
-        #[derive(Deserialize)]
-        struct Wrapped {
-            error: Option<String>,
-            data: Option<Key>,
-        }
         let (http, base) = self.at(Service::TorBox);
         let url = below(base, "/v1/api/user/auth/device/token")?;
-        let body = serde_json::json!({ "device_code": sign_in.device });
-        let answer = exchange("sign-in", http.post(url).json(&body)).await?;
-        let said = answer.json::<Wrapped>();
-        let error = said.as_ref().and_then(|said| said.error.as_deref());
-        match (answer.status.is_success(), error) {
-            (true, _) => {
-                let key = said.and_then(|said| said.data);
-                let what = Error::Malformed("no token for a sign-in");
-                key.map(|key| Some(key.access_token)).ok_or(what)
-            }
-            (_, Some("DEVICE_CODE_NOT_USED")) => Ok(None),
-            (_, Some("DEVICE_CODE_USED" | "ITEM_NOT_FOUND")) => Err(ended()),
-            _ => Err(failing(Service::TorBox, &answer)),
-        }
+        let body = json!({ "device_code": sign_in.device });
+        key_in(&exchange("sign-in", http.post(url).json(&body)).await?)
     }
 
     async fn real_debrid_grant(&self, sign_in: &SignIn) -> Result<Option<String>, Error> {
@@ -439,6 +411,22 @@ impl Accounts {
     }
 }
 
+/// The key in an answer of `TorBox`. As in its other answers, an error can be `false` and no
+/// data an empty object.
+fn key_in(answer: &Answer) -> Result<Option<String>, Error> {
+    let said = answer.json::<Value>().unwrap_or_default();
+    if answer.status.is_success() {
+        let key = said["data"]["access_token"].as_str();
+        let what = Error::Malformed("no token for a sign-in");
+        return key.map(|key| Some(key.to_owned())).ok_or(what);
+    }
+    match said["error"].as_str() {
+        Some("DEVICE_CODE_NOT_USED") => Ok(None),
+        Some("DEVICE_CODE_USED" | "ITEM_NOT_FOUND") => Err(ended()),
+        _ => Err(failing(Service::TorBox, answer)),
+    }
+}
+
 fn below(base: &Url, path: &str) -> Result<Url, Error> {
     let what = "an address that is no address";
     base.join(path).map_err(|_| Error::Malformed(what))
@@ -446,4 +434,29 @@ fn below(base: &Url, path: &str) -> Result<Url, Error> {
 
 fn ended() -> Error {
     Error::Refused("This code has ended. Start the sign-in again.".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_key_of_torbox_is_found_in_each_form_of_its_answers() {
+        let said = |status, body: &str| key_in(&Answer::recorded(status, "sign-in", body));
+        for error in ["null", "false"] {
+            let body =
+                format!(r#"{{"success":true,"error":{error},"data":{{"access_token":"k"}}}}"#);
+            assert_eq!(said(200, &body), Ok(Some("k".to_owned())));
+        }
+        for data in ["null", "{}"] {
+            let body = format!(r#"{{"error":"DEVICE_CODE_NOT_USED","data":{data}}}"#);
+            assert_eq!(said(400, &body), Ok(None));
+        }
+        let used = said(400, r#"{"error":"DEVICE_CODE_USED","data":null}"#);
+        assert!(matches!(used, Err(Error::Refused(_))));
+        for (status, body) in [(400, "{}"), (502, "<html>")] {
+            assert!(matches!(said(status, body), Err(Error::Unavailable(_))));
+        }
+        assert!(matches!(said(200, "{}"), Err(Error::Malformed(_))));
+    }
 }

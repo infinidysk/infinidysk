@@ -87,9 +87,13 @@ async function confirmed(page: Page, sheet: Locator, service: string, confirm: (
   await signIn(sheet, service).click();
   const { code } = (await (await answer).json()) as Schemas["DebridSignIn"];
   await expect(sheet.getByText(code, { exact: true })).toBeVisible();
+  // Saving now would lose the sign-in.
+  const save = sheet.locator("button[type=submit], button:not([type])").last();
+  await expect(save).toBeDisabled();
   await confirm(code);
   // The page asks every five seconds.
   await expect(sheet.getByText(msg("debrid.sign_in.done"))).toBeVisible({ timeout: 10_000 });
+  await expect(save).toBeEnabled();
 }
 
 test("an account is added by confirming a code at the service, and signs in again later", async ({ signedIn: page, simulator }) => {
@@ -145,8 +149,20 @@ test("a code that has ended can be started again", async ({ signedIn: page, simu
   await confirmed(page, sheet, "TorBox", (code) => simulator.run("torbox", { confirm_code: code }));
   await expect(sheet.getByRole("alert")).toHaveCount(0);
   // Another token takes the place of the sign-in.
-  await sheet.getByLabel(msg("debrid.sheet.token"), { exact: true }).fill("placeholder-wrong");
+  const token = sheet.getByLabel(msg("debrid.sheet.token"), { exact: true });
+  const given = await token.inputValue();
+  await token.fill("placeholder-wrong");
   await expect(signIn(sheet, "TorBox")).toBeVisible();
+
+  // What one service gave is never sent to the other.
+  await token.fill(given);
+  await expect(sheet.getByText(msg("debrid.sign_in.done"))).toBeVisible();
+  const sent = page.waitForRequest((request) => request.url().endsWith("/debrid/test"), { timeout: 2_000 }).catch(() => null);
+  await sheet.getByLabel(msg("debrid.sheet.service")).click();
+  await page.getByRole("option", { name: "Real-Debrid" }).click();
+  await expect(signIn(sheet, "Real-Debrid")).toBeVisible();
+  await expect(token).toHaveValue("");
+  expect(await sent).toBeNull();
 });
 
 test("the first steps know a debrid account, and speak of torrents when there is no Usenet", async ({ signedIn: page }) => {

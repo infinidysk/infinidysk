@@ -368,6 +368,8 @@ function AccountSheet({
   const [draft, setDraft] = useState<Account | null>(account);
   // What a sign-in gave. It is saved as the token.
   const [given, setGiven] = useState<string | null>(null);
+  const signedIn = given !== null && given === draft?.token;
+  const [waiting, setWaiting] = useState(false);
   useEffect(() => {
     setDraft(account);
     setGiven(null);
@@ -389,6 +391,7 @@ function AccountSheet({
       error={error}
       stale={stale ? (stale === "removed" ? t("debrid.sheet.removed") : t("debrid.sheet.stale")) : undefined}
       submit={isNew ? t("debrid.sheet.submit_add") : t("common.save_changes")}
+      blocked={waiting}
       readOnly={locked}
       onSubmit={() => draft && !frozen && onSave({ ...draft, name: draft.name.trim() || serviceNames[draft.service] })}
       onClose={onClose}
@@ -402,7 +405,8 @@ function AccountSheet({
               </Field>
             ) : (
               <Field id="debrid-service" label={t("debrid.sheet.service")} layout="horizontal">
-                <Select value={draft.service} onValueChange={(service) => set({ service: service as Service })}>
+                {/* A token of one service never goes to the other. */}
+                <Select value={draft.service} onValueChange={(service) => set({ service: service as Service, token: "" })}>
                   <SelectTrigger id="debrid-service" className="w-full">
                     <SelectValue />
                   </SelectTrigger>
@@ -416,13 +420,14 @@ function AccountSheet({
                 </Select>
               </Field>
             )}
-            {!locked && (
+            {!locked && !stale && (
               <Field label={t("debrid.sign_in.label")} layout="horizontal" hint={t("debrid.sign_in.hint", { service: serviceNames[draft.service] })}>
                 {/* Keyed, so another service starts over. */}
                 <SignIn
                   key={draft.service}
                   service={draft.service}
-                  done={given !== null && given === draft.token}
+                  done={signedIn}
+                  onWaiting={setWaiting}
                   onToken={(token) => {
                     setGiven(token);
                     set({ token });
@@ -470,7 +475,7 @@ function AccountSheet({
               onChange={(enabled) => set({ enabled })}
             />
           </fieldset>
-          {!stale && <TokenTest key={`${draft.service}|${draft.token}`} account={draft} existing={existing} now={given !== null && given === draft.token} />}
+          {!stale && <TokenTest key={`${draft.service}|${draft.token}`} account={draft} existing={existing} now={signedIn} />}
           {status && !isNew && (
             <>
               {/* The sheet covers the notice of the page. `EditorSheet` speaks while the whole server is away. */}
@@ -486,12 +491,23 @@ function AccountSheet({
 
 /**
  * Signs in at the service with a code that a person confirms there. `onToken` gets what to save as the account's token,
- * and `done` says that the editor still has it. Nothing goes on once this is gone.
+ * and `done` says that the editor still has it. `onWaiting` says whether a code waits: saving then would lose it.
+ * Nothing goes on once this is gone.
  */
-function SignIn({ service, done, onToken }: { service: Service; done: boolean; onToken: (token: string) => void }) {
+function SignIn({
+  service,
+  done,
+  onWaiting,
+  onToken,
+}: {
+  service: Service;
+  done: boolean;
+  onWaiting: (waiting: boolean) => void;
+  onToken: (token: string) => void;
+}) {
   const { t } = useTranslation();
   const name = serviceNames[service];
-  const start = useMutation({ mutationFn: () => body(api.POST("/api/v1/debrid/sign-ins", { body: { service } })) });
+  const start = useMutation({ mutationFn: () => body(api.POST("/api/v1/debrid/sign-ins", { body: { service } })), gcTime: 0 });
   const started = start.data;
   // A server that is away for a moment ends nothing.
   const ended = (error: Error | null) => error instanceof HttpError && error.status === 409;
@@ -502,6 +518,8 @@ function SignIn({ service, done, onToken }: { service: Service; done: boolean; o
     refetchInterval: ({ state }) => (state.data?.token || ended(state.error) ? false : (started?.ask_every ?? 5) * 1000),
     // The page of the service is in front while the person confirms the code.
     refetchIntervalInBackground: true,
+    // Most answers are the same, and the time left is new each time.
+    notifyOnChangeProps: "all",
     retry: false,
     gcTime: 0,
   });
@@ -511,7 +529,11 @@ function SignIn({ service, done, onToken }: { service: Service; done: boolean; o
     // Once for each token.
   }, [token]);
   const error = start.error ?? (ended(answer.error) ? answer.error : null);
-  const waiting = started && !token && !error ? started : null;
+  const waiting = started && !token && !error && Date.now() < started.ends_at ? started : null;
+  useEffect(() => {
+    onWaiting(!!waiting);
+    return () => onWaiting(false);
+  }, [!!waiting]);
 
   // The button, the code and the result take each other's place. A focus that was on the last one goes to the next.
   const box = useRef<HTMLDivElement>(null);
@@ -555,12 +577,10 @@ function SignIn({ service, done, onToken }: { service: Service; done: boolean; o
           </div>
         </>
       ) : (
-        !done && (
-          <Button type="button" variant="outline" disabled={start.isPending} onClick={() => start.mutate()}>
-            {start.isPending ? <Loader2 className="animate-spin" /> : <LogIn />}
-            {t("debrid.sign_in.button", { service: name })}
-          </Button>
-        )
+        <Button type="button" variant="outline" disabled={start.isPending} onClick={() => start.mutate()}>
+          {start.isPending ? <Loader2 className="animate-spin" /> : <LogIn />}
+          {done ? t("debrid.sign_in.again") : t("debrid.sign_in.button", { service: name })}
+        </Button>
       )}
       {/* Always mounted, so screen readers announce what appears in it. */}
       <div role="status">
@@ -570,9 +590,9 @@ function SignIn({ service, done, onToken }: { service: Service; done: boolean; o
             {t("debrid.sign_in.waiting", { time: ago(waiting.ends_at) })}
           </p>
         )}
-        {done && <Status tone="success">{t("debrid.sign_in.done")}</Status>}
+        {done && !waiting && <Status tone="success">{t("debrid.sign_in.done")}</Status>}
       </div>
-      {error && !done && (
+      {error && (
         <p role="alert" lang="en" className="text-destructive text-xs break-words">
           {error.message}
         </p>
@@ -587,6 +607,7 @@ function TokenTest({ account, existing, now }: { account: Account; existing: boo
   const test = useMutation({
     mutationFn: () =>
       body(api.POST("/api/v1/debrid/test", { body: { service: account.service, token: account.token ?? "", id: existing ? account.id : null } })),
+    gcTime: 0,
   });
   useEffect(() => {
     if (now) test.mutate();

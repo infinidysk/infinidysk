@@ -472,7 +472,11 @@ async fn an_account_is_added_by_signing_in_at_the_service() {
         let ask = async || server.call("POST", &ask, Value::Null).await;
         assert_eq!(ask().await, (200, json!({ "token": null })));
         fake.confirm_code(started["code"].as_str().unwrap());
-        // The page can lose an answer, so the next one is the same.
+        // The page goes away before the answer comes.
+        fake.fault(Call::SignIn, When::Once, ApiFault::Slow(300));
+        let gone = tokio::time::timeout(Duration::from_millis(100), ask()).await;
+        assert!(gone.is_err());
+        // It asks again, and can lose that answer too. So the next one is the same.
         let given = ask().await;
         assert_eq!((given.0, &given), (200, &ask().await));
         let token = given.1["token"].as_str().expect("it is confirmed");

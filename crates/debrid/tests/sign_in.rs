@@ -195,14 +195,45 @@ async fn a_withdrawn_permission_suspends_the_account() {
     assert_eq!(rig.account.suspension(), Some(Suspension::Unauthorized));
 }
 
-/// The service takes none of its own new tokens. Another one would not help.
+/// The service takes none of its own tokens. More of them would not help.
 #[tokio::test]
-async fn a_new_token_that_is_rejected_is_not_tried_for_ever() {
+async fn tokens_that_are_all_rejected_are_not_tried_for_ever() {
     let (rig, _) = signed_in(Options::real_debrid()).await;
     rig.fake
         .fault(Call::User, When::Always, ApiFault::error("8"));
     let before = rig.fake.calls(Call::SignIn);
     assert_eq!(rig.account.profile().await, Err(Error::Unauthorized));
+    assert_eq!(rig.fake.calls(Call::SignIn), before + 2);
+    assert_eq!(rig.fake.calls(Call::User), 2);
+    assert_eq!(rig.account.suspension(), Some(Suspension::Unauthorized));
+}
+
+/// The caller gives up before the sign-in server answers. The next one has the token.
+#[tokio::test]
+async fn a_slow_renewal_ends_without_the_call_that_started_it() {
+    let (rig, _) = signed_in(Options::real_debrid()).await;
+    let before = rig.fake.calls(Call::SignIn);
+    rig.fake
+        .fault(Call::SignIn, When::Once, ApiFault::Slow(200));
+    let gone = tokio::time::timeout(Duration::from_millis(50), rig.account.profile()).await;
+    assert!(gone.is_err());
+    works(&rig.account).await;
     assert_eq!(rig.fake.calls(Call::SignIn), before + 1);
-    assert_eq!(rig.fake.calls(Call::User), 1);
+}
+
+/// An account that is switched off while a call waits for a token sends nothing any more.
+#[tokio::test]
+async fn nothing_is_sent_for_an_account_that_was_suspended_meanwhile() {
+    let (rig, _) = signed_in(Options::real_debrid()).await;
+    rig.fake
+        .fault(Call::SignIn, When::Once, ApiFault::Slow(200));
+    let pack = Pack::single("placeholder-film.mkv", 3_000_000);
+    rig.fake.hold(&pack, Supply::Cached);
+    let (account, source) = (rig.account.clone(), common::magnet(&pack));
+    let add = tokio::spawn(async move { account.add(&source, true).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rig.account.suspend(Suspension::Disabled);
+    let answer = add.await.unwrap();
+    assert_eq!(answer, Err(Error::Suspended(Suspension::Disabled)));
+    assert_eq!(rig.fake.calls(Call::Add), 0);
 }

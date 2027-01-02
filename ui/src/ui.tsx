@@ -498,6 +498,7 @@ export function EditorSheet({
   notice,
   stale,
   submit,
+  blocked,
   readOnly,
   onSubmit,
   onClose,
@@ -514,6 +515,8 @@ export function EditorSheet({
   /** Why the entry can no longer be saved, when it changed elsewhere. The form then only closes. */
   stale?: string;
   submit: string;
+  /** Nothing can be saved until something in the form ends, and the form says what. */
+  blocked?: boolean;
   /** Shows the form without a submit button, for values set by the environment. */
   readOnly?: boolean;
   onSubmit: () => void;
@@ -579,7 +582,7 @@ export function EditorSheet({
                 {closeOnly ? t("common.close") : t("common.cancel")}
               </Button>
               {!closeOnly && (
-                <Button disabled={saving}>
+                <Button disabled={saving || blocked}>
                   {saving && <Loader2 className="animate-spin" />}
                   {submit}
                 </Button>
