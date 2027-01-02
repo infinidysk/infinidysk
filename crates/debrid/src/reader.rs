@@ -73,9 +73,10 @@ const SKIP: u64 = 4_000_000;
 /// How long a request waits for room before it gives its connection up.
 const PARKED: Duration = Duration::from_secs(20);
 /// An open that nobody reads for this long gives its read-ahead memory back: when somebody
-/// waits for memory, and in any case.
+/// waits for memory, and in any case. Some players load a part and then pause for minutes.
+/// With less time they would wait for the same bytes, and pay for them, after each pause.
 const RESTS_FOR_OTHERS: Duration = Duration::from_secs(10);
-const RESTS: Duration = Duration::from_mins(1);
+const RESTS: Duration = Duration::from_mins(10);
 /// How long a link that is only suspected waits for another one before it is used again.
 const SUSPICION: Duration = Duration::from_secs(3);
 /// Failures ahead of the player before read-ahead waits for the player to get there.
