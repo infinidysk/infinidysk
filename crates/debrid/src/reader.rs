@@ -1667,9 +1667,9 @@ impl RangeReader {
     }
 
     fn fail(&mut self, failure: Failure) -> Error {
-        let fetched = |wait: &Wait| self.account.fetched_for_others(&self.open.lock());
-        let others = self.waiting.as_ref().filter(|_| !failure.unlinked);
-        let others_served = others.is_some_and(|wait| fetched(wait) > wait.others);
+        let others = || self.account.fetched_for_others(&self.open.lock());
+        let waiting = self.waiting.as_ref();
+        let others_served = !failure.unlinked && waiting.is_some_and(|w| others() > w.others);
         self.waited(Some(failure.error.word()));
         let failed = &self.account.counters.failed;
         failed.fetch_add(1, Ordering::Relaxed);
