@@ -552,29 +552,32 @@ async fn trouble_with_the_account_is_not_a_fault_of_the_file() {
     assert_eq!(saved(&library, &vfs, 0).await.fault, None);
 }
 
+/// An outage of the service says nothing about the file, also while others are served over the
+/// links they have.
 #[tokio::test]
-async fn a_broken_answer_about_a_link_is_not_a_fault_of_the_file() {
-    let library = Library::torbox(&[12 * MB, 40 * MB]).await;
-    let vfs = library.vfs("/mnt");
-    // Another file plays on over the link it has.
-    let mut other = open(&library, &vfs, 1).await.unwrap();
-    read(&mut other, &library, 1, 0..MB).await.unwrap();
-    library
-        .fake
-        .fault(Call::Link, When::Always, ApiFault::Malformed);
-    let mut file = open(&library, &vfs, 0).await.unwrap();
-    file.set_deadline(tokio::time::Instant::now() + Duration::from_millis(300));
-    let (error, played) = tokio::join!(
-        read(&mut file, &library, 0, 0..MB),
-        read(&mut other, &library, 1, MB..40 * MB)
-    );
-    played.unwrap();
-    let error = error.unwrap_err();
-    assert_eq!(hosted(&error), &Debrid::NoLink);
-    assert_eq!(saved(&library, &vfs, 0).await.fault, None);
-    library.fake.clear_faults();
-    let mut file = open(&library, &vfs, 0).await.unwrap();
-    read(&mut file, &library, 0, 0..MB).await.unwrap();
+async fn a_service_that_gives_no_link_is_not_a_fault_of_the_file() {
+    for fault in [ApiFault::Malformed, ApiFault::Status(502), ApiFault::Hang] {
+        let library = Library::torbox(&[12 * MB, 40 * MB]).await;
+        let vfs = library.vfs("/mnt");
+        // Another file plays on over the link it has.
+        let mut other = open(&library, &vfs, 1).await.unwrap();
+        read(&mut other, &library, 1, 0..MB).await.unwrap();
+        library.fake.fault(Call::Link, When::Always, fault);
+        let mut file = open(&library, &vfs, 0).await.unwrap();
+        file.set_deadline(tokio::time::Instant::now() + Duration::from_millis(300));
+        let (error, played) = tokio::join!(
+            read(&mut file, &library, 0, 0..MB),
+            read(&mut other, &library, 1, MB..40 * MB)
+        );
+        played.unwrap();
+        let error = error.unwrap_err();
+        let error = hosted(&error);
+        assert!(error.is_transient(), "{error:?}");
+        assert_eq!(saved(&library, &vfs, 0).await.fault, None, "{error:?}");
+        library.fake.clear_faults();
+        let mut file = open(&library, &vfs, 0).await.unwrap();
+        read(&mut file, &library, 0, 0..MB).await.unwrap();
+    }
 }
 
 #[tokio::test]

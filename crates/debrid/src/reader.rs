@@ -155,8 +155,9 @@ pub enum ReadEvent {
         range: Range<u64>,
         proof: Option<Proof>,
         error: Arc<Error>,
-        /// Whether the account got bytes for any other open file while this read waited. If
-        /// not, the trouble may be with the service or the network and not with this file.
+        /// Whether the account got bytes for any other open file while this read waited for a
+        /// file host. If not, the trouble may be with the service or the network and not with
+        /// this file.
         others_served: bool,
     },
 }
@@ -311,6 +312,8 @@ struct Failure {
     error: Error,
     /// What the failed request did not deliver.
     range: Range<u64>,
+    /// It never reached a file host, as in [`Fault::NoLink`].
+    unlinked: bool,
 }
 
 /// How a request ended.
@@ -678,6 +681,7 @@ impl State {
         let blocked = self.is_blocked();
         let renewable = !self.episode.renewed && fetch.link.is_some();
         let mut gap = None;
+        let unlinked = matches!(fault, Fault::NoLink(_));
         let (error, last_word, suspicious) = match fault {
             // No time to wait for this host. Another link may lead to one that is open.
             Fault::Final(error) if renewable => (error, false, true),
@@ -691,7 +695,7 @@ impl State {
             | Fault::Gap(error, _)
             | Fault::Final(error) => (error, true, false),
             Fault::Host(error) => (error, false, true),
-            Fault::Other(error) => {
+            Fault::NoLink(error) | Fault::Other(error) => {
                 let last_word = !error.is_transient();
                 let again = blocked && self.episode.failures + 1 >= SUSPECT;
                 (error, last_word, again)
@@ -719,7 +723,11 @@ impl State {
             _ => gap.unwrap_or_else(|| backoff(self.episode.failures)),
         };
         let now = Instant::now();
-        let failure = Failure { error, range };
+        let failure = Failure {
+            error,
+            range,
+            unlinked,
+        };
         if last_word || now + pause >= self.deadline {
             self.failure = Some(failure);
             self.wake_reader();
@@ -870,10 +878,11 @@ impl State {
     /// The failure of a read of up to `max` bytes that has no time left.
     fn expire(&mut self, max: u64) -> Failure {
         let asked = self.pos.saturating_add(max);
-        let end = self.fetch.take().map_or(self.pos, |fetch| {
+        let (mut end, mut unlinked) = (self.pos, false);
+        if let Some(fetch) = self.fetch.take() {
             fetch.cancel.cancel();
-            fetch.end
-        });
+            (end, unlinked) = (fetch.end, fetch.link.is_none());
+        }
         self.reserved = 0;
         self.balance();
         let last = self.episode.last.take();
@@ -881,6 +890,7 @@ impl State {
         last.unwrap_or_else(|| Failure {
             error: Error::Timeout,
             range: self.pos..end.max(asked.min(self.size)),
+            unlinked,
         })
     }
 
@@ -1196,7 +1206,10 @@ impl Task {
             Ok(_) => ending.step = Some(HostedStep::LinkGiven { request, renewed }),
             Err(fault) => ending.step = refused(fault.word()),
         }
-        link
+        link.map_err(|fault| match fault {
+            Fault::Other(error @ (Error::Unavailable(_) | Error::Timeout)) => Fault::NoLink(error),
+            fault => fault,
+        })
     }
 
     /// The link to start with. A suspected one is replaced if that works, and used again if
@@ -1523,8 +1536,11 @@ impl RangeReader {
             Life::Changed(range) => {
                 let range = range.clone();
                 drop(state);
-                let error = Error::Changed;
-                return Poll::Ready(Err(self.fail(Failure { error, range })));
+                return Poll::Ready(Err(self.fail(Failure {
+                    error: Error::Changed,
+                    range,
+                    unlinked: false,
+                })));
             }
             Life::Open | Life::Closed => {}
         }
@@ -1651,10 +1667,9 @@ impl RangeReader {
     }
 
     fn fail(&mut self, failure: Failure) -> Error {
-        let others_served = self
-            .waiting
-            .as_ref()
-            .is_some_and(|wait| self.account.fetched_for_others(&self.open.lock()) > wait.others);
+        let fetched = |wait: &Wait| self.account.fetched_for_others(&self.open.lock());
+        let others = self.waiting.as_ref().filter(|_| !failure.unlinked);
+        let others_served = others.is_some_and(|wait| fetched(wait) > wait.others);
         self.waited(Some(failure.error.word()));
         let failed = &self.account.counters.failed;
         failed.fetch_add(1, Ordering::Relaxed);

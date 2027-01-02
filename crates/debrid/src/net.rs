@@ -102,6 +102,8 @@ pub(crate) enum Fault {
     Host(Error),
     /// Neither another link nor another try within the same read is any use.
     Final(Error),
+    /// The service itself fails and gives no link now. That says nothing about the file.
+    NoLink(Error),
     Other(Error),
 }
 
@@ -111,9 +113,11 @@ impl Fault {
         match self {
             Self::Link(Error::Unavailable(_)) | Self::Fresh(_) | Self::Gap(..) => "link_refused",
             Self::Host(Error::Throttled { .. }) => "host_closed",
-            Self::Link(error) | Self::Host(error) | Self::Final(error) | Self::Other(error) => {
-                error.word()
-            }
+            Self::Link(error)
+            | Self::Host(error)
+            | Self::Final(error)
+            | Self::NoLink(error)
+            | Self::Other(error) => error.word(),
         }
     }
 }
@@ -126,6 +130,7 @@ impl fmt::Display for Fault {
             | Self::Gap(error, _)
             | Self::Host(error)
             | Self::Final(error)
+            | Self::NoLink(error)
             | Self::Other(error) => error.fmt(f),
         }
     }
