@@ -10,7 +10,7 @@ use std::time::Duration;
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
-use serde_json::Number;
+use serde_json::{Map, Number, Value};
 use tokio::time::{Instant, timeout};
 
 use crate::account::Standing;
@@ -293,15 +293,20 @@ impl Api<'_> {
         path: &'static str,
         request: RequestBuilder,
     ) -> Result<Answer, Error> {
+        // The service says so in JSON. A page of something in between proves nothing.
+        let rejected = |answer: &Answer| {
+            answer.status == StatusCode::UNAUTHORIZED
+                && answer.json::<Map<String, Value>>().is_some()
+        };
         let again = request.try_clone();
         let (key, answer) = self.send_with_key(session, path, request).await?;
-        let Some(again) = again.filter(|_| answer.status == StatusCode::UNAUTHORIZED) else {
+        let Some(again) = again.filter(|_| rejected(&answer)) else {
             return Ok(answer);
         };
         // The token ended before its time. With a new one the same request can still work.
         session.rejected(&key);
         let (key, answer) = self.send_with_key(session, path, again).await?;
-        if answer.status == StatusCode::UNAUTHORIZED && !session.rejected(&key) {
+        if rejected(&answer) && !session.rejected(&key) {
             // Another call has a newer one already, so this proves nothing.
             return Err(Error::unavailable("the access ended while it was used"));
         }

@@ -528,12 +528,15 @@ function SignIn({
     if (token) onToken(token);
     // Once for each token.
   }, [token]);
-  const error = start.error ?? (ended(answer.error) ? answer.error : null);
-  const waiting = started && !token && !error && Date.now() < started.ends_at ? started : null;
+  const error = start.error ?? (!token && ended(answer.error) ? answer.error : null);
+  // The server says when the code has ended. The clock here decides only while the server is away.
+  const over = !!started && !!answer.error && Date.now() >= started.ends_at;
+  const waiting = started && !token && !error && !over ? started : null;
+  const busy = start.isPending || !!waiting;
   useEffect(() => {
-    onWaiting(!!waiting);
+    onWaiting(busy);
     return () => onWaiting(false);
-  }, [!!waiting]);
+  }, [busy]);
 
   // The button, the code and the result take each other's place. A focus that was on the last one goes to the next.
   const box = useRef<HTMLDivElement>(null);

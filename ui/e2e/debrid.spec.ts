@@ -1,4 +1,4 @@
-import type { Locator, Page } from "@playwright/test";
+import type { Locator, Page, Request } from "@playwright/test";
 import { TOKENS } from "./debrid";
 import { type Schemas, addMagnet, api, expect, savedSettings, test } from "./fixtures";
 import { msg } from "./messages";
@@ -157,7 +157,8 @@ test("a code that has ended can be started again", async ({ signedIn: page, simu
   // What one service gave is never sent to the other.
   await token.fill(given);
   await expect(sheet.getByText(msg("debrid.sign_in.done"))).toBeVisible();
-  const sent = page.waitForRequest((request) => request.url().endsWith("/debrid/test"), { timeout: 2_000 }).catch(() => null);
+  const isSent = (request: Request) => request.url().endsWith("/debrid/test") && request.postDataJSON().service === "real_debrid";
+  const sent = page.waitForRequest(isSent, { timeout: 2_000 }).catch(() => null);
   await sheet.getByLabel(msg("debrid.sheet.service")).click();
   await page.getByRole("option", { name: "Real-Debrid" }).click();
   await expect(signIn(sheet, "Real-Debrid")).toBeVisible();

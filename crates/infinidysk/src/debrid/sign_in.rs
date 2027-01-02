@@ -37,7 +37,7 @@ struct Started {
     ends: Instant,
     /// What it gave. `TorBox` tells that once, and an answer to the page can get lost. One
     /// question at a time.
-    token: tokio::sync::Mutex<Option<String>>,
+    token: Arc<tokio::sync::Mutex<Option<String>>>,
 }
 
 impl SignIns {
@@ -121,7 +121,7 @@ pub async fn post_debrid_sign_in(
     let id = debrid.sign_ins.add(Started {
         sign_in,
         ends,
-        token: tokio::sync::Mutex::default(),
+        token: Arc::default(),
     });
     Ok((
         NO_STORE,
@@ -150,16 +150,21 @@ pub async fn post_debrid_signed_in(
     let debrid = &admin.debrid;
     let started = debrid.sign_ins.running().get(&id).cloned();
     let started = started.ok_or_else(|| Fail::Conflict(ENDED.to_owned()))?;
-    let accounts = Arc::clone(debrid.accounts());
-    // It goes on when the page goes away, as `TorBox` gives the token only once.
-    let asked = tokio::spawn(async move {
-        let mut kept = started.token.lock().await;
-        if kept.is_none() {
-            *kept = accounts.signed_in(&started.sign_in).await?;
-        }
+    let mut kept = Arc::clone(&started.token).lock_owned().await;
+    let asked = if kept.is_some() {
         Ok(kept.clone())
-    });
-    let token = match asked.await.map_err(|_| Fail::Internal)? {
+    } else if Instant::now() >= started.ends {
+        return Err(Fail::Conflict(ENDED.to_owned()));
+    } else {
+        let accounts = Arc::clone(debrid.accounts());
+        // It goes on when the page goes away, as `TorBox` gives the token only once.
+        let asked = tokio::spawn(async move {
+            *kept = accounts.signed_in(&started.sign_in).await?;
+            Ok(kept.clone())
+        });
+        asked.await.map_err(|_| Fail::Internal)?
+    };
+    let token = match asked {
         Ok(token) => token,
         Err(Error::Refused(why)) => return Err(Fail::Conflict(why)),
         // The service is in trouble. The page asks again until the code ends.

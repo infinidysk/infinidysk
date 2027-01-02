@@ -186,6 +186,20 @@ async fn a_token_that_ends_early_is_replaced_while_somebody_reads() {
     assert_eq!(rig.account.suspension(), None);
 }
 
+/// The page of a proxy in between says nothing about the token.
+#[tokio::test]
+async fn a_page_with_the_status_of_a_rejection_takes_no_token_away() {
+    let (rig, _) = signed_in(Options::real_debrid()).await;
+    works(&rig.account).await;
+    let before = rig.fake.calls(Call::SignIn);
+    rig.fake
+        .fault(Call::User, When::Once, ApiFault::Status(401));
+    assert!(rig.account.profile().await.is_err());
+    works(&rig.account).await;
+    assert_eq!(rig.fake.calls(Call::SignIn), before);
+    assert_eq!(rig.account.suspension(), None);
+}
+
 #[tokio::test]
 async fn a_withdrawn_permission_suspends_the_account() {
     let (rig, _) = signed_in(Options::real_debrid()).await;
