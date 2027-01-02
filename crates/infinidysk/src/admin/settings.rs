@@ -140,8 +140,8 @@ pub(super) async fn put_settings(
         || keep_clients
     {
         let store = admin.config.read().await;
+        // Masked secrets are restored on save for entries that keep their IDs.
         if keep_destinations {
-            // Masked secrets are restored on save for entries that keep their IDs.
             settings.notification_destinations =
                 store.settings().masked().notification_destinations;
         }
@@ -155,7 +155,8 @@ pub(super) async fn put_settings(
             settings.webdav.client_delete = store.settings().webdav.client_delete;
         }
         if keep_accounts {
-            settings.debrid.clone_from(&store.settings().debrid);
+            // A token in full would count as entered again.
+            settings.debrid = store.settings().masked().debrid;
         }
         if keep_clients {
             settings.torrents.clone_from(&store.settings().torrents);

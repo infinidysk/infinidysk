@@ -648,7 +648,7 @@ async fn an_account_is_added_tested_reconnected_and_removed_over_the_api() {
     let mut old = server.get("settings").await["settings"].clone();
     old.as_object_mut().unwrap().remove("debrid");
     old.as_object_mut().unwrap().remove("torrents");
-    let (status, kept) = server.call("PUT", "settings", old).await;
+    let (status, kept) = server.call("PUT", "settings", old.clone()).await;
     assert_eq!(status, 200, "{kept}");
     assert_eq!(
         kept["settings"]["debrid"]["accounts"][0]["id"],
@@ -665,6 +665,11 @@ async fn an_account_is_added_tested_reconnected_and_removed_over_the_api() {
     let view = server.accounts().await;
     assert_eq!(view[0]["state"], "unauthorized", "{view}");
     assert!(view[0]["retry_at"].is_i64() && view[0]["reason"].is_string());
+    let (status, kept) = server.call("PUT", "settings", old).await;
+    assert_eq!(
+        status, 200,
+        "nobody entered the refused token again: {kept}"
+    );
     torbox.log_in(&torbox.token(), 1);
     torbox.fault(Call::User, When::Once, ApiFault::Status(502));
     let (status, _) = server.call("POST", &reconnect, Value::Null).await;
