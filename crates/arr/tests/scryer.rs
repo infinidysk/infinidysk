@@ -204,6 +204,13 @@ async fn refuses_what_it_cannot_read_in_full() {
             "/refused/graphql" => {
                 Json(json!({"data": null, "errors": [{"message": "busy"}]})).into_response()
             }
+            "/partly/graphql" => Json(json!({
+                "data": {
+                    "scryerVersion": "0.24.2", "me": null, "visible": films, "managed": films,
+                },
+                "errors": [{"message": "busy"}],
+            }))
+            .into_response(),
             "/page/graphql" => Html("<!doctype html>").into_response(),
             "/key/graphql" => StatusCode::UNAUTHORIZED.into_response(),
             "/missing/graphql" | "/compat/sonarr/api/v3/system/status" => {
@@ -257,11 +264,13 @@ async fn refuses_what_it_cannot_read_in_full() {
             .unwrap_err();
         assert!(error.is_transient(), "{case}: {error:?}");
     }
-    let error = infinidysk_arr::version(&http, &scryer("refused"))
-        .await
-        .unwrap_err();
-    assert!(error.is_transient());
-    assert_eq!(error.to_string(), "it answered with an error: busy");
+    for case in ["refused", "partly"] {
+        let error = infinidysk_arr::version(&http, &scryer(case))
+            .await
+            .unwrap_err();
+        assert!(error.is_transient(), "{case}: {error:?}");
+        assert_eq!(error.to_string(), "it answered with an error: busy");
+    }
     for case in ["partial", "none", "hidden"] {
         let error = infinidysk_arr::version(&http, &scryer(case))
             .await

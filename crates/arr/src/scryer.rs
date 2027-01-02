@@ -103,9 +103,10 @@ async fn about(http: &reqwest::Client, arr: &Arr) -> Result<About, Error> {
         .json(&json!({ "query": ABOUT }));
     let about = match listing::<Reply>(request).await {
         Ok(Reply {
-            data: Some(about), ..
-        }) => about,
-        // GraphQL reports its errors with a 200.
+            data: Some(about),
+            errors,
+        }) if errors.is_empty() => about,
+        // GraphQL reports its errors with a 200, also next to the fields it could read.
         Ok(Reply { errors, .. }) => {
             return Err(errors.first().map_or_else(other_app, |error| {
                 Error::Failed(error.message.chars().take(300).collect())
