@@ -190,6 +190,29 @@ async fn a_file_plays_from_start_to_end_in_long_requests() {
 }
 
 #[tokio::test]
+async fn traffic_is_counted_by_what_it_was_for() {
+    let rig = Rig::torbox().await;
+    let (pack, file) = video(&rig, 3 * MB).await;
+    let counted = || {
+        let usage = rig.account.usage();
+        let (player, import, check) = (usage.player_bytes, usage.import_bytes, usage.check_bytes);
+        assert_eq!(usage.fetched_bytes, player + import + check);
+        (player, import, check)
+    };
+    let open = |account: &Account, mode| account.open(file.clone(), mode, None).unwrap();
+    let mut player = open(&rig.account, ReadMode::Playback);
+    read(&mut player, &pack, 0, u64::MAX).await.unwrap();
+    assert_eq!(counted(), (3 * MB, 0, 0));
+    let mut import = open(&rig.account, ReadMode::Probe);
+    read(&mut import, &pack, 0, 1000).await.unwrap();
+    assert_eq!(counted(), (3 * MB, 1000, 0));
+    let mut check = open(&rig.account.for_health(), ReadMode::Probe);
+    read(&mut check, &pack, 0, 500).await.unwrap();
+    assert_eq!(counted(), (3 * MB, 1000, 500));
+    assert_eq!(rig.account.usage().failed_reads, 0);
+}
+
+#[tokio::test]
 async fn any_mix_of_seeks_and_reads_gives_the_right_bytes() {
     // The other service would lock us out for this many requests.
     let rig = Rig::real_debrid().await;
@@ -875,6 +898,7 @@ async fn an_item_that_changed_is_never_read() {
             let mut reader = play(&rig, &file);
             let failed = read(&mut reader, &pack, 0, 1).await;
             assert_eq!(failed, Err((0, Error::Changed)), "{shape:?}");
+            assert_eq!(rig.account.usage().failed_reads, n as u64 + 1);
         }
         assert_eq!(rig.fake.host().requests(), []);
     }

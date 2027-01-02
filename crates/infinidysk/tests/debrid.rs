@@ -974,6 +974,21 @@ async fn the_history_keeps_the_traffic_of_an_account_apart() {
     assert!(told["fetched_bytes"].as_u64().unwrap() >= SIZE, "{told}");
     assert!(told["api_requests"].as_u64().unwrap() > 0, "{told}");
     assert!(told["file_requests"].as_u64().unwrap() > 0, "{told}");
+    // The buckets have the same bytes as playback, beside those of Usenet.
+    let points = overview["points"].as_array().unwrap();
+    let sum = |field: &str| -> u64 {
+        let values = points.iter().filter_map(|p| p.pointer(field)?.as_u64());
+        values.sum()
+    };
+    assert_eq!(
+        json!(sum("/debrid/stream_bytes")),
+        told["fetched_bytes"],
+        "{told}"
+    );
+    assert_eq!((sum("/fetched"), sum("/peak_fetch_bps")), (0, 0));
+    assert!(sum("/peak_download_bps") > 0);
+    let live = server.get("live").await;
+    assert!(live["debrid_minute"].as_u64().unwrap() >= SIZE, "{live}");
 
     assert_eq!(
         server.patch(json!({"debrid": {"accounts": []}})).await.0,

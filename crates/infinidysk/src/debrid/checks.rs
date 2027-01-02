@@ -36,7 +36,7 @@ use infinidysk_db::torrents::{
 use infinidysk_debrid::{
     Account, Error, FileRef, FileState, Page, Remote, RemoteState, Service, Suspension,
 };
-use infinidysk_health::Settings as HealthSettings;
+use infinidysk_health::{Settings as HealthSettings, Stats as HealthStats};
 use infinidysk_vfs::file_ref;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -109,6 +109,7 @@ pub struct Checks {
     pub(super) checking: Mutex<HashSet<ItemId>>,
     /// How long one of those checks may take.
     pub(super) access_time: Duration,
+    stats: Mutex<HealthStats>,
 }
 
 /// Where the looks at one account are. A restart may forget it.
@@ -249,7 +250,17 @@ impl Checks {
             returned: Mutex::default(),
             checking: Mutex::default(),
             access_time: super::access::TIME,
+            stats: Mutex::default(),
         }
+    }
+
+    /// Files checked since start, by result. A list that answers for a file checks it too.
+    pub fn stats(&self) -> HealthStats {
+        *self.counted()
+    }
+
+    fn counted(&self) -> MutexGuard<'_, HealthStats> {
+        self.stats.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(test)]
@@ -518,9 +529,11 @@ impl Checks {
             let named: Vec<&TorrentFile> = files.iter().filter(shown).collect();
             let listed: Vec<_> = named.iter().map(|f| (f.item, f.generation)).collect();
             let _writing = self.db.write_permit().await;
-            self.db
+            let noted = self
+                .db
                 .note_torrents_listed(id, started, &listed, ended)
                 .await?;
+            self.counted().healthy += noted;
             // A list never ends an absence, but it is a reason to ask again.
             self.pace(id, |pace| {
                 for file in &named {
@@ -611,6 +624,11 @@ impl Checks {
             let Some(known) = self.db.record_torrent_check(file.item, &check).await? else {
                 continue;
             };
+            match found {
+                Found::Present => self.counted().healthy += 1,
+                Found::Absent | Found::Unavailable(_) => self.counted().unhealthy += 1,
+                Found::Unclear(_) => self.counted().inconclusive += 1,
+            }
             if known.presence == Presence::Missing && file.access.presence != Presence::Missing {
                 lost.push(file);
             }

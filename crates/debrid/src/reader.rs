@@ -1009,8 +1009,7 @@ impl Inner {
     /// Bytes that came for every open file but the one of `state`.
     fn fetched_for_others(&self, state: &State) -> u64 {
         let counts = lock(&state.counts);
-        let fetched = self.counters.fetched.load(Ordering::Relaxed);
-        fetched.saturating_sub(counts.fetched)
+        self.counters.all_fetched().saturating_sub(counts.fetched)
     }
 }
 
@@ -1309,8 +1308,7 @@ impl Task {
         let len = len as u64;
         let mut counts = lock(&state.counts);
         counts.fetched += len;
-        let fetched = &self.account.counters.fetched;
-        fetched.fetch_add(len, Ordering::Relaxed);
+        self.account.counters.fetched(state.class, len);
         drop(counts);
     }
 
@@ -1660,6 +1658,8 @@ impl RangeReader {
             .as_ref()
             .is_some_and(|wait| self.account.fetched_for_others(&self.open.lock()) > wait.others);
         self.waited(Some(failure.error.word()));
+        let failed = &self.account.counters.failed;
+        failed.fetch_add(1, Ordering::Relaxed);
         self.report();
         if let Some(events) = &self.events {
             // A request is long to save requests. Its far end is no part of the failure.

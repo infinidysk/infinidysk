@@ -794,6 +794,8 @@ pub(crate) async fn run(
     let metrics = Arc::new(Metrics::new(
         &boot.metrics_path,
         Sources {
+            torrents: Arc::clone(&torrents),
+            checks: Arc::clone(&checks),
             notifications: Arc::clone(&notifications),
             client: Arc::clone(&client),
             vfs: Arc::clone(&vfs),

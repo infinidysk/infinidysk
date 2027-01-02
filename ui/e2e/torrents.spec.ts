@@ -21,6 +21,7 @@ const jobs = async (page: Page, list: "active" | "finished") =>
   (await api(page).get(`/api/v1/torrents?list=${list}`)).json<Schemas["TorrentPage"]>().torrents;
 const tab = (page: Page, name: string) => page.getByRole("navigation", { name: msg("queue.tabs.label") }).getByRole("link", { name });
 const row = (page: Page, name: string) => page.getByRole("row").filter({ hasText: name });
+const plot = (page: Page) => page.getByRole("group", { name: msg("overview.activity.chart_label") });
 /** Both layouts hold the status; one shows at each width. */
 const status = (page: Page, name: string, key: string) => row(page, name).getByText(msg(key), { exact: true }).filter({ visible: true });
 const files = (name: string) => ({ name, files: [{ path: "one.mkv", size: 3_000_000 }, { path: "notes/two.mkv", size: 2_000_000 }] });
@@ -539,13 +540,22 @@ test("an install without Usenet counts what comes from debrid, apart from provid
   const { url } = (await api(page).post("/api/v1/links", { data: { path: file!.path } })).json<Schemas["LinkView"]>();
   expect(await page.evaluate(async (link) => (await (await fetch(link)).arrayBuffer()).byteLength, url)).toBe(4_000_000);
 
+  // At least the whole file came from the service. The history takes a sample every 2 s.
+  const history = async () => (await api(page).get("/api/v1/overview?window=1h")).json<Schemas["Overview"]>();
+  await expect.poll(async () => (await history()).debrid[0]?.served_bytes ?? 0, { timeout: 10_000 }).toBeGreaterThanOrEqual(4_000_000);
   await page.goto(MAIN.overview.path);
   await settled(page);
   const main = page.getByRole("main");
   await expect(main.getByText(msg("overview.now.from_debrid"))).toBeVisible();
-  for (const usenet of ["overview.now.article_memory", "overview.totals.misses", "overview.activity.title"]) {
+  for (const usenet of ["overview.now.article_memory", "overview.totals.misses", "overview.totals.cache"]) {
     await expect(main.getByText(msg(usenet), { exact: true })).toHaveCount(0);
   }
+  // The same chart as with Usenet. Its bars are solid: there is no other source to tell them from.
+  await expect(main.getByRole("button", { name: /^Playback · [4-9]\.\d MB$/ })).toBeVisible();
+  await expect(main.getByRole("button", { name: /^Debrid · / })).toHaveCount(0);
+  await expect(plot(page).locator('[fill^="var(--color-chart-playback)"]')).not.toHaveCount(0);
+  await expect(plot(page).locator('[fill^="url("]')).toHaveCount(0);
+  await expect(main.getByText(msg("overview.totals.imports"), { exact: true }).locator("xpath=following-sibling::dd[1]")).toHaveText("1");
   await expect(page.getByRole("heading", { name: msg("overview.start.title") })).toHaveCount(0);
 
   // What an Arr needs from a person is told on the tab this install uses.
@@ -557,9 +567,6 @@ test("an install without Usenet counts what comes from debrid, apart from provid
   await expect(page).toHaveURL(`${PATH}#arr-issues`);
   await expect(page.getByRole("button", { name: msg("queue.issues.downloads") })).toHaveAttribute("aria-expanded", "true");
 
-  // At least the whole file came from the service. The history takes a sample every 2 s.
-  const history = async () => (await api(page).get("/api/v1/overview?window=1h")).json<Schemas["Overview"]>();
-  await expect.poll(async () => (await history()).debrid[0]?.served_bytes ?? 0, { timeout: 10_000 }).toBeGreaterThanOrEqual(4_000_000);
   const { debrid, totals } = await history();
   expect(debrid[0]!.fetched_bytes).toBeGreaterThanOrEqual(4_000_000);
   expect(totals.fetched).toBe(0);
@@ -578,6 +585,61 @@ test("an install without Usenet counts what comes from debrid, apart from provid
   expect((await api(page).patch("/api/v1/settings", { data: { revision, changes: { debrid: { accounts: [] } } } })).status).toBe(200);
   await page.goto(MAIN.stats.path);
   await expect(accounts.getByRole("row", { name: msg("stats.debrid.removed") })).toContainText(/[1-9][\d.]* MB/);
+});
+
+test("the activity tells Usenet and debrid apart by the fill, and the legend hides either", async ({ signedIn: page }) => {
+  const real = (await api(page).get("/api/v1/overview")).json<Schemas["Overview"]>();
+  const last = real.points.at(-1)!;
+  // A bucket with both, and one that only debrid filled. 9 GB in 15 minutes are 10 MB/s.
+  const points: Schemas["Point"][] = [
+    { ...last, ts: last.ts - 1_800_000, fetched: 9e9, stream_bytes: 9e9, debrid: { ...last.debrid, stream_bytes: 4.5e9 } },
+    { ...last, ts: last.ts - 900_000, peak_download_bps: 42e6, debrid: { ...last.debrid, queue_bytes: 9e9, imports: 2, errors: 1, checks: 5, unhealthy: 1 } },
+    last,
+  ];
+  const overview: Schemas["Overview"] = { ...real, points, totals: { ...real.totals, fetched: 9e9, imports: 3, import_ms: 3000, healthy: 7 } };
+  // The last hour has Usenet alone.
+  const hour: Schemas["Overview"] = { ...overview, window: "1h", points: [{ ...points[0]!, debrid: last.debrid }, last] };
+  await page.route("/api/v1/overview?*", (route) => route.fulfill({ json: route.request().url().includes("window=1h") ? hour : overview }));
+  await page.goto(MAIN.overview.path);
+  await settled(page);
+  const main = page.getByRole("main");
+  const bars = { solid: plot(page).locator('svg > g > [fill^="var(--color-chart"]'), lined: plot(page).locator('svg > g > [fill^="url("]') };
+  await expect(bars.solid).toHaveCount(1);
+  await expect(bars.lined).toHaveCount(2);
+  const [usenet, debrid] = [main.getByRole("button", { name: "Usenet · 9.0 GB" }), main.getByRole("button", { name: "Debrid · 14 GB" })];
+  await expect(main.getByRole("button", { name: "Playback · 14 GB" })).toBeVisible();
+  // The numbers above the plot count both, whatever the legend hides.
+  const downloaded = main.getByText(msg("overview.activity.downloaded"), { exact: true }).locator("xpath=..");
+  await expect(downloaded).toContainText("23 GB");
+  await expect(downloaded).toContainText("peak 42 MB/s");
+  await plot(page).focus();
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowLeft");
+  await expect(plot(page)).toContainText("10.0 MB/s from Usenet");
+  await expect(plot(page)).toContainText("5.0 MB/s from debrid");
+
+  await usenet.click();
+  await expect(usenet).toHaveAttribute("aria-pressed", "false");
+  await expect(bars.solid).toHaveCount(0);
+  await expect(bars.lined).toHaveCount(2);
+  // A window without debrid has no switches, so it hides nothing.
+  await main.getByRole("radio", { name: "1 h" }).click();
+  await expect(bars.solid).toHaveCount(1);
+  await expect(usenet).toHaveCount(0);
+  await main.getByRole("radio", { name: "24 h" }).click();
+  await expect(bars.solid).toHaveCount(0);
+  await usenet.click();
+  await debrid.click();
+  await expect(bars.solid).toHaveCount(1);
+  await expect(bars.lined).toHaveCount(0);
+  await expect(downloaded).toContainText("23 GB");
+
+  // The tiles count both as well.
+  const tile = (label: string) => main.getByText(msg(label), { exact: true }).locator("xpath=..");
+  await expect(tile("overview.totals.imports")).toContainText("5");
+  await expect(tile("overview.totals.imports")).toContainText("2 torrents");
+  await expect(tile("overview.totals.checks")).toContainText("12");
+  await expect(tile("overview.totals.checks")).toContainText("1 unhealthy");
 });
 
 test("running and finished torrents page as one list, which stays in view when it gets shorter", async ({ signedIn: page }) => {

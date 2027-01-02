@@ -398,6 +398,11 @@ impl Torrents {
             return Err(Stop::Stale);
         }
         tracing::info!(job = %job.id, files = count, "torrent completed");
+        {
+            let mut stats = self.counted();
+            stats.completed += 1;
+            stats.bytes += job.total_bytes;
+        }
         self.report(job, Ok(count));
         Ok(())
     }

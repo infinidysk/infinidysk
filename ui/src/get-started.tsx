@@ -136,7 +136,7 @@ export function GetStarted({ empty }: { empty: boolean }) {
               {done[id] && <span className="sr-only">{t("get_started.step_done")}</span>}
             </span>
             <div className="min-w-0 flex-1 basis-56 wrap-anywhere">
-              <p className="font-medium">{t(titles[id])}</p>
+              <p className="font-medium">{id === "provider" && debridOnly ? t("get_started.provider.title_debrid") : t(titles[id])}</p>
               <p className="text-muted-foreground text-xs">{done[id] || (debridOnly ? t(torrentReasons[id]) : t(reasons[id]))}</p>
               {!done[id] && notes[id] && <p className="text-muted-foreground text-xs">{notes[id]}</p>}
             </div>
