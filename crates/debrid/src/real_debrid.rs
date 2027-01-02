@@ -497,13 +497,15 @@ pub(crate) async fn delivers(api: Api<'_>, id: &RemoteId) -> Result<bool, Error>
         return Ok(false);
     };
     let Some(link) = links.first() else {
-        return Ok(false);
+        // It has only just finished. Old items keep their links, also the dead ones.
+        return Ok(true);
     };
-    let found = ask(api, link).await?;
-    Ok(!matches!(
-        found,
-        Err(FileState::Missing | FileState::Unavailable)
-    ))
+    match ask(api, link).await? {
+        Ok(_) => Ok(true),
+        Err(FileState::Missing) => Ok(false),
+        // The dead ones said so. Anything else can be an outage.
+        Err(_) => Err(Error::unavailable(LOST)),
+    }
 }
 
 /// The weaker of two statements about links that may be the one of a file.

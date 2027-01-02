@@ -176,7 +176,12 @@ fn handle(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<
         }
         ("POST", ["unrestrict", "link"]) => unrestrict(api, account, ask, now),
         ("POST", ["unrestrict", "check"]) => {
-            let (_, served) = find_link(account, ask, now)?;
+            // Measured: a dead link is 404 here, with the code it has elsewhere.
+            let dead = |reply| Reply {
+                status: 404,
+                ..reply
+            };
+            let (_, served) = find_link(account, ask, now).map_err(dead)?;
             let body = json!({
                 "host": HOST,
                 "link": ask.field("link"),
@@ -467,7 +472,7 @@ fn find_link<'a>(
         .ok_or_else(|| error(24))?;
     match item.phase(now, &account.timings) {
         Phase::Ready => Ok((item, served)),
-        Phase::Expired => Err(error(19)),
+        // Measured in January 2027: also those of expired items.
         _ => Err(error(24)),
     }
 }

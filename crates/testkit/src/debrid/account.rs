@@ -985,11 +985,13 @@ impl Account {
         Some(item)
     }
 
-    /// Takes an item out of the account. Tells whether it was there.
+    /// Takes an item or a queue entry out of the account. Tells whether it was there.
     pub(super) fn remove(&mut self, id: &str) -> bool {
         let mut items = self.user.items.iter();
         let Some(position) = items.position(|item| item.id == id) else {
-            return false;
+            let entries = self.user.queue.len();
+            self.user.queue.retain(|entry| entry.id.to_string() != id);
+            return self.user.queue.len() < entries;
         };
         let item = self.user.items.remove(position);
         if self.host.item_ended(id) {

@@ -194,7 +194,7 @@ async fn an_add_finds_the_torrent_that_waits_in_the_queue_already() {
     let Added::Item(item) = rig.account.add(&magnet(&pack()), true).await.unwrap() else {
         panic!("an item without an add");
     };
-    assert!(rig.item(item.as_str()).await.is_queued());
+    assert!(item.is_queued());
 }
 
 /// The limit of 60 an hour counts only adds that may download.
@@ -356,18 +356,22 @@ async fn a_torrent_in_the_services_own_queue_is_found_and_never_gone() {
     let found = rig.account.find(hash(&pack)).await.unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].state, RemoteState::Resolving);
-    assert!(found[0].is_queued());
+    assert!(found[0].id.is_queued());
+    // An earlier try that failed can still be listed.
+    let failed = Stage::Failed("failed (downloading)".to_owned());
+    let failed = rig.fake.users_item(&pack, failed);
     let Lookup::Found(still) = rig.account.remote(&found[0].id).await.unwrap() else {
         panic!("gone from the queue");
     };
     assert_eq!(still, found[0]);
+    rig.fake.remove_item(&failed);
     // It starts and gets an item. The old id leads there.
     let item = rig.fake.users_item(&pack, Stage::Ready);
     let Lookup::Found(started) = rig.account.remote(&found[0].id).await.unwrap() else {
         panic!("gone after it started");
     };
     assert_eq!(started.id.as_str(), item);
-    assert!(!started.is_queued());
+    assert!(!started.id.is_queued());
     // A queue entry without a trace proves nothing.
     let lost = id(&format!("queued:{}", "0123456789".repeat(4)));
     assert!(matches!(

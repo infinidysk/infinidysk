@@ -1005,7 +1005,13 @@ async fn files_the_service_lost_fail_quickly() {
         rig.fake.expire_item(file.remote.as_str());
         let begun = Instant::now();
         let (_, error) = read(&mut play(&rig, &file), &pack, 0, 1).await.unwrap_err();
-        assert!(matches!(error, Error::Unavailable(_)), "{error:?}");
+        // Only Real-Debrid says that they are gone for good.
+        let refused = matches!(error, Error::Refused(_));
+        assert!(refused != rig.is_torbox(), "{error:?}");
+        assert!(
+            refused || matches!(error, Error::Unavailable(_)),
+            "{error:?}"
+        );
         assert!(
             begun.elapsed() < Duration::from_secs(5),
             "a scan would hang"

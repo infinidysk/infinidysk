@@ -2,7 +2,7 @@
 
 use infinidysk_db::torrents::{AccountState, TorrentList, TorrentQuery};
 use infinidysk_debrid::{Remote, RemoteFile, RemoteState, Suspension};
-use infinidysk_testkit::debrid::{ApiFault, Call, Stage, When};
+use infinidysk_testkit::debrid::{ApiFault, Call, Shape, Stage, When};
 
 use super::*;
 
@@ -476,18 +476,48 @@ async fn an_old_item_without_its_files_is_not_used() {
         let torrents = rig.boot();
         let pack = season("Pack");
         rig.hold(&pack, FAST);
-        let old = rig.fake.users_item(&pack, Stage::Expired);
-        let allowed = grab(&pack);
-        let careful = NewTorrent {
-            downloads: Some(false),
-            ..grab(&pack)
-        };
-        refused(&rig, torrents.submit(careful).await).await;
+        let mut old = rig.fake.users_item(&pack, Stage::Expired);
+        refused(&rig, torrents.submit(strict(&pack)).await).await;
         assert_eq!(rig.fake.calls(Call::Add), 0);
-        let job = torrents.submit(allowed).await.unwrap().job;
-        let job = torrents.finish_job(job.id).await;
-        assert_eq!(job.state, TorrentState::Completed);
-        assert_ne!(job.remote_id.as_deref(), Some(old.as_str()));
+        // The second time it is the item of an earlier job.
+        for _ in 0..2 {
+            let id = torrents.submit(grab(&pack)).await.unwrap().job.id;
+            let job = torrents.finish_job(id).await;
+            assert_eq!(job.state, TorrentState::Completed, "{job:?}");
+            let made = job.remote_id.unwrap();
+            assert_ne!(made, old);
+            rig.fake.expire_item(&made);
+            torrents.detach(SONARR, &[id]).await.unwrap();
+            old = made;
+        }
+        rig.database.close().await;
+    }
+}
+
+/// An outage, or an item that finished just now, says nothing against its files.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_that_is_not_known_to_be_empty_is_not_added_again() {
+    for rig in Rig::each(Options::real_debrid).await {
+        let torrents = rig.boot();
+        let (pack, film) = (season("Pack"), Pack::single("Film.mkv", 900_000));
+        rig.hold(&pack, Supply::Cached);
+        rig.hold(&film, Supply::Cached);
+        let held = rig.fake.users_item(&pack, Stage::Ready);
+        for new in [strict(&pack), grab(&pack)] {
+            rig.fake
+                .fault(Call::Check, When::Once, ApiFault::error("19"));
+            let id = torrents.submit(new).await.unwrap().job.id;
+            let job = torrents.finish_job(id).await;
+            assert_eq!(job.state, TorrentState::Completed, "{job:?}");
+            assert_eq!(job.remote_id.as_deref(), Some(held.as_str()));
+            torrents.detach(SONARR, &[id]).await.unwrap();
+        }
+        rig.fake.shape(&film, Shape::LinkMissing);
+        let held = rig.fake.users_item(&film, Stage::Ready);
+        let id = torrents.submit(grab(&film)).await.unwrap().job.id;
+        let job = torrents.bring_to(id, TorrentState::Verifying).await;
+        assert_eq!(job.remote_id.as_deref(), Some(held.as_str()));
+        assert_eq!(rig.fake.calls(Call::Add), 0);
         rig.database.close().await;
     }
 }
@@ -503,33 +533,77 @@ async fn a_torrent_in_the_services_own_queue_waits_for_as_long_as_it_takes() {
     for rig in Rig::each(full).await {
         let mut torrents = rig.boot();
         Arc::get_mut(&mut torrents).unwrap().timing.stall = Duration::from_millis(600);
-        let pack = season("Pack");
-        rig.hold(&pack, Supply::Download { rate: 100_000 });
-        let magnet = pack.magnet();
-        let input = Input::Magnet(&magnet);
-        let link = NewTorrent {
-            input,
-            ..grab(&pack)
-        };
-        let asked = Instant::now();
-        let id = torrents.submit(link).await.unwrap().job.id;
-        assert!(asked.elapsed() < QUICK.answer, "the service has it");
+        // They start without a file list. The second one is finished at once.
+        let cases = [
+            (season("Pack"), Stage::Resolving, "no details"),
+            (
+                Pack::single("Film.mkv", 900_000),
+                Stage::Ready,
+                "does not list the finished files",
+            ),
+        ];
+        for (pack, ..) in &cases {
+            rig.hold(pack, Supply::Download { rate: 100_000 });
+        }
+        rig.fake.shape(&cases[1].0, Shape::FileMissing);
+        let mut ids = Vec::new();
+        for (pack, ..) in &cases {
+            let magnet = pack.magnet();
+            let input = Input::Magnet(&magnet);
+            let link = NewTorrent {
+                input,
+                ..grab(pack)
+            };
+            let asked = Instant::now();
+            ids.push(torrents.submit(link).await.unwrap().job.id);
+            assert!(asked.elapsed() < QUICK.answer, "the service has it");
+        }
         for _ in 0..2 {
             tokio::time::sleep(Duration::from_millis(700)).await;
-            torrents.drive(rig.job(id).await, None, None).await;
-            let job = rig.job(id).await;
-            assert_eq!(job.state, TorrentState::Resolving, "{job:?}");
-            assert!(job.retry_at.is_some() && job.attempts == 0, "{job:?}");
-            assert!(job.last_error.unwrap().contains("in its own queue"));
+            for &id in &ids {
+                torrents.drive(rig.job(id).await, None, None).await;
+                let job = rig.job(id).await;
+                assert_eq!(job.state, TorrentState::Resolving, "{job:?}");
+                assert!(job.retry_at.is_some() && job.attempts == 0, "{job:?}");
+                assert!(job.last_error.unwrap().contains("in its own queue"));
+            }
         }
-        // It starts without its file list, and only from now on it can stand still.
-        rig.fake.users_item(&pack, Stage::Resolving);
-        torrents.drive(rig.job(id).await, None, None).await;
-        assert!(rig.job(id).await.state.is_active(), "its clock starts anew");
+        // Only from now on they can stand still.
+        for (&id, (pack, stage, _)) in ids.iter().zip(&cases) {
+            rig.fake.users_item(pack, stage.clone());
+            torrents.drive(rig.job(id).await, None, None).await;
+            assert!(rig.job(id).await.state.is_active(), "its clock starts anew");
+        }
         tokio::time::sleep(Duration::from_millis(700)).await;
+        for (&id, (.., why)) in ids.iter().zip(&cases) {
+            torrents.drive(rig.job(id).await, None, None).await;
+            let reason = rig.job(id).await.last_error.unwrap();
+            assert!(reason.contains(why), "{reason}");
+        }
+        rig.database.close().await;
+    }
+}
+
+/// Somebody took it out of the service's own queue. Trying again adds it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_that_vanished_from_the_services_own_queue_can_be_added_again() {
+    for rig in Rig::each(Options::torbox).await {
+        let torrents = rig.boot();
+        let pack = season("Pack");
+        rig.hold(&pack, FAST);
+        let entry = rig.fake.users_item(&pack, Stage::Queued);
+        let id = torrents.submit(grab(&pack)).await.unwrap().job.id;
+        torrents.bring_to(id, TorrentState::Resolving).await;
+        rig.fake.remove_item(&entry);
+        // At first it could only be late.
+        tokio::time::sleep(QUICK.settle).await;
+        let last = format!("UPDATE torrent_jobs SET attempts = {MAX_ATTEMPTS}");
+        rig.database.exec(&last).await;
         torrents.drive(rig.job(id).await, None, None).await;
-        let job = rig.job(id).await;
-        assert!(job.last_error.unwrap().contains("no details"));
+        assert_eq!(rig.job(id).await.state, TorrentState::Failed);
+        torrents.retry(id).await.unwrap().expect("it failed");
+        let job = torrents.finish_job(id).await;
+        assert_eq!(job.state, TorrentState::Completed);
         rig.database.close().await;
     }
 }

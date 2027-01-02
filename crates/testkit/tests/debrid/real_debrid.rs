@@ -232,17 +232,14 @@ async fn a_link_can_be_checked_without_using_it() {
         (&json!(50_000), &links[1])
     );
     service.expire_item(&id);
-    let (status, body) = check(&links[1]).await;
-    assert_eq!(
-        (status, &body["error"]),
-        (503, &json!("hoster_unavailable"))
-    );
-    let (status, body) = check(&json!("https://real-debrid.com/d/UNKNOWN")).await;
-    assert_eq!((status, &body["error"]), (503, &json!("unavailable_file")));
+    for dead in [&links[1], &json!("https://real-debrid.com/d/UNKNOWN")] {
+        let (status, body) = check(dead).await;
+        assert_eq!((status, &body["error_code"]), (404, &json!(24)));
+    }
     assert_eq!(service.host().links_made(), 0);
     // Documented: this needs no token.
     service.revoke_token();
-    assert_eq!(check(&links[1]).await.0, 503);
+    assert_eq!(check(&links[1]).await.0, 404);
 }
 
 #[tokio::test]
@@ -378,10 +375,7 @@ async fn the_users_items_can_be_in_any_state() {
     service.expire_item(&partly);
     assert_eq!(client.item(&partly).await["status"], "downloaded");
     let (status, body) = client.link(&partly, 0).await;
-    assert_eq!(
-        (status, &body["error"]),
-        (503, &json!("hoster_unavailable"))
-    );
+    assert_eq!((status, &body["error"]), (503, &json!("unavailable_file")));
 
     // Somebody chooses files for the user. That is a change, and it starts what the
     // service has for the pack.

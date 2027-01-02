@@ -32,7 +32,7 @@ use infinidysk_core::torrent::{Manifest, Metainfo, Source};
 use infinidysk_core::{JobId, media};
 use infinidysk_db::torrents::{TorrentJob, TorrentStamp, TorrentState};
 use infinidysk_db::{Change, Db, now_ms};
-use infinidysk_debrid::{Account, Accounts, Service, Suspension};
+use infinidysk_debrid::{Account, Accounts, RemoteId, Service, Suspension};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -718,7 +718,15 @@ impl Torrents {
     /// stored once somebody else changed it.
     async fn stopped(&self, job: &TorrentJob, stop: Stop, asked: Option<&Asked>) {
         let stop = match stop {
-            Stop::Backoff(reason) if job.attempts >= MAX_ATTEMPTS => Stop::End(reason),
+            Stop::Backoff(reason) if job.attempts >= MAX_ATTEMPTS => {
+                let id = job.remote_id.clone().map(RemoteId::from);
+                // What left the service's own queue without a trace has to be added again.
+                if id.is_some_and(|id| id.is_queued()) {
+                    Stop::Lost(reason)
+                } else {
+                    Stop::End(reason)
+                }
+            }
             // Nothing was started, so whoever asks may as well take another release now.
             Stop::Held(reason) if job.intent.is_none() && asked.is_some_and(Asked::is_waiting) => {
                 Stop::End(reason)

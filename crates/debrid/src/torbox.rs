@@ -38,7 +38,7 @@ pub(crate) const RATES: Rates = Rates {
 const LIST: u64 = 1000;
 /// Prefix of our id for a torrent that waits in the service's own queue. It has no item
 /// yet, so the id carries the info hash that will find it.
-const QUEUED: &str = "queued:";
+pub(crate) const QUEUED: &str = "queued:";
 
 /// The shape of every answer.
 #[derive(Deserialize)]
@@ -336,8 +336,12 @@ pub(crate) async fn lookup(api: Api<'_>, id: &RemoteId) -> Result<Lookup, Error>
 /// an item proves nothing, so this is never [`Lookup::Gone`].
 async fn started(api: Api<'_>, hash: InfoHash) -> Result<Lookup, Error> {
     let found = Box::pin(find(api, hash)).await?;
-    // An item goes before a queue entry of the same torrent.
-    let (waiting, mut items): (Vec<_>, Vec<_>) = found.into_iter().partition(|r| waits(&r.id));
+    // An item goes before a queue entry of the same torrent, unless it ended: then it is from
+    // an earlier try.
+    let (waiting, mut items): (Vec<_>, Vec<_>) = found.into_iter().partition(|r| r.id.is_queued());
+    if !waiting.is_empty() {
+        items.retain(|r| !matches!(r.state, RemoteState::Expired | RemoteState::Failed(_)));
+    }
     if items.len() > 1 {
         return Err(Error::unavailable(
             "TorBox lists several items for the torrent that waited in its queue",
@@ -409,11 +413,6 @@ async fn queue(api: Api<'_>, offset: u64, limit: u64) -> Result<Entries, Error> 
 
 fn queued(hash: InfoHash) -> RemoteId {
     format!("{QUEUED}{hash}").into()
-}
-
-/// Whether `id` is a torrent in the service's own queue, which has no item yet.
-pub(crate) fn waits(id: &RemoteId) -> bool {
-    id.as_str().starts_with(QUEUED)
 }
 
 /// Whether `hash` waits in the service's own queue.

@@ -49,6 +49,15 @@ text_id!(
     RemoteFileId
 );
 
+impl RemoteId {
+    /// Whether it names a torrent in the service's own queue, where it can stay for many
+    /// hours. That has no item yet.
+    #[must_use]
+    pub fn is_queued(&self) -> bool {
+        self.0.starts_with(crate::torbox::QUEUED)
+    }
+}
+
 /// A torrent in an account.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Remote {
@@ -131,12 +140,6 @@ impl Remote {
     #[must_use]
     pub fn is(&self, hash: InfoHash) -> bool {
         self.hash == hash || self.other_hashes.contains(&hash)
-    }
-
-    /// Whether it waits in the service's own queue, where it can stay for many hours.
-    #[must_use]
-    pub fn is_queued(&self) -> bool {
-        crate::torbox::waits(&self.id)
     }
 
     /// Refuses an item in which one id names two files.

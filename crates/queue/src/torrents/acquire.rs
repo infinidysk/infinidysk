@@ -327,9 +327,9 @@ impl Torrents {
         }
         // Items of one torrent end up with the same bytes, so any of them will do.
         fit.sort_by_key(|(r, ready, ours, new)| (*ready, *new, *ours, r.added_at, r.id.as_str()));
-        for (remote, ready, ours, new) in fit.into_iter().rev() {
-            // One that was there before can have lost its files long ago.
-            if !ready || ours || new {
+        for (remote, ready, _, new) in fit.into_iter().rev() {
+            // A finished one can have lost its files long ago.
+            if !ready || new {
                 return Ok(Some(remote));
             }
             match account.delivers(&remote.id).await {
@@ -393,6 +393,22 @@ impl Torrents {
             }
             Err(error) => return Err(self.on_error(job, &error)),
         };
+        if remote.id != id {
+            // It waited in the service's own queue under another id.
+            let to = match job.state {
+                TorrentState::Verifying => TorrentWork::Verifying,
+                TorrentState::Downloading => TorrentWork::Downloading,
+                _ => TorrentWork::Resolving,
+            };
+            let step = TorrentStep {
+                remote_id: Some(remote.id.as_str()),
+                ..TorrentStep::to(to)
+            };
+            self.advance(job, &step, None).await?;
+            job.remote_id = Some(remote.id.as_str().to_owned());
+            // Only now it can make progress.
+            job.progress_at = Some(now_ms());
+        }
         // These are the only bad ends. Anything else can still become ready, also when it
         // went back.
         match &remote.state {
@@ -411,29 +427,13 @@ impl Torrents {
             }
             _ => {}
         }
-        if remote.is_queued() {
+        if remote.id.is_queued() {
             // No stall: the service starts it when it likes, and looks only every few hours.
             let why = format!(
                 "{service} keeps this torrent in its own queue until a download slot is free. \
                  It looks every few hours."
             );
             return Err(Stop::Queued(why));
-        }
-        if remote.id != id {
-            // It waited in the service's own queue under another id.
-            let to = match job.state {
-                TorrentState::Verifying => TorrentWork::Verifying,
-                TorrentState::Downloading => TorrentWork::Downloading,
-                _ => TorrentWork::Resolving,
-            };
-            let step = TorrentStep {
-                remote_id: Some(remote.id.as_str()),
-                ..TorrentStep::to(to)
-            };
-            self.advance(job, &step, None).await?;
-            job.remote_id = Some(remote.id.as_str().to_owned());
-            // Only now it can make progress.
-            job.progress_at = Some(now_ms());
         }
         Ok(remote)
     }
