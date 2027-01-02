@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.6.0](https://github.com/infinidysk/infinidysk/compare/v2.5.0...v2.6.0) (2027-01-02)
+
+
+### Features
+
+* **debrid:** stream torrents from a TorBox or Real-Debrid account ([#2517](https://github.com/infinidysk/infinidysk/issues/2517)) ([@hoivikaj](https://github.com/hoivikaj)) ([da58923](https://github.com/infinidysk/infinidysk/commit/da589234bf1c07d9c1ecb5a6ace66e3855e078f4))
+* **import:** Scryer can now be added as an Arr for movies, series and anime ([#2513](https://github.com/infinidysk/infinidysk/issues/2513)) ([@hoivikaj](https://github.com/hoivikaj)) ([c67ece0](https://github.com/infinidysk/infinidysk/commit/c67ece0af2e64cff5225dbf39621ca305033b7a6))
+
 ## [2.5.0](https://github.com/infinidysk/infinidysk/compare/v2.4.0...v2.5.0) (2027-01-01)
 
 
