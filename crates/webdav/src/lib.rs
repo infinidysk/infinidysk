@@ -765,10 +765,11 @@ fn failed(error: &infinidysk_vfs::Error) -> Response {
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
-/// A hosted file that cannot be served now. The file stays, so this is never a 404. It
-/// names a time only when asking again then can help.
+/// A hosted file that cannot be served now. The file stays, so this is never a 404. The
+/// body says why, which the player of the UI shows. A time is named only when asking again
+/// then can help.
 fn hosted_unavailable(error: &infinidysk_vfs::Error) -> Response {
-    let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let mut response = (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response();
     if let Some(after) = error.retry_after() {
         // Whole seconds, and never too early.
         let seconds = (after.as_secs() + u64::from(after.subsec_nanos() > 0)).max(1);
