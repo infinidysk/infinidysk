@@ -972,7 +972,8 @@ impl Awaited {
             return Some(cause.copied().unwrap_or(Cause::Other));
         }
         let (request, cause) = step.waiting_after()?;
-        if self.causes.insert(request, cause).is_none() {
+        // A new request is for the reader, unless it is an older one that a jump left behind.
+        if self.causes.insert(request, cause).is_none() && request > self.request {
             self.request = request;
         }
         (request == self.request).then_some(cause)
@@ -1440,18 +1441,20 @@ mod tests {
             hosted(50, HostedStep::Answered { request: 2 }),
             hosted(55, waited(35)),
             hosted(60, waiting(70, None)),
-            hosted(60, sent(3, 70, 99)),
-            hosted(65, HostedStep::Answered { request: 3 }),
-            hosted(65, waited(5)),
+            hosted(60, sent(4, 70, 99)),
+            // This one was planned before the jump and had to wait for its turn.
+            hosted(61, sent(3, 99, 120)),
+            hosted(65, HostedStep::Answered { request: 4 }),
+            hosted(67, waited(7)),
             // Back at the second one, which is still in its transfer.
             hosted(70, waiting(95, Some(2))),
-            hosted(72, ended(3, HostedEnd::Parked)),
+            hosted(72, ended(4, HostedEnd::Parked)),
             hosted(77, waited(7)),
         ];
         let causes = Summary::of(&records, 0).causes;
         let expected = Causes {
             latency: 27 + 5,
-            transfer: 5 + 7,
+            transfer: 5 + 2 + 7,
             other: 3,
             ..Causes::default()
         };

@@ -1586,14 +1586,15 @@ impl RangeReader {
             state.task = Some(tokio::spawn(task.run()).abort_handle());
         }
         let request = state.fetch.as_ref().map(|fetch| fetch.id);
-        drop(state);
         if first {
             let waits = &self.account.counters.waits;
             waits.fetch_add(1, Ordering::Relaxed);
             let offset = from;
+            // Under the lock, so that it comes before the request it leads to.
             note(self.trace.as_ref(), HostedStep::Waiting { offset, request });
             self.open.wake.notify_one();
         }
+        drop(state);
         ready!(wait.end.as_mut().poll(cx));
         // Gives out bytes that came in the last moment, or ends the read.
         self.poll_next(cx, max)

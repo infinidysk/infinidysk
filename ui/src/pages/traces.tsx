@@ -437,7 +437,8 @@ function hostedRows(events: TraceEvent[]): Row[] {
     const known = byRequest.get(e.request);
     const own: Row = known ?? { segment: e.request, first: at, last: at, waits: [], attempts: [], stalls: [] };
     if (!known) byRequest.set(e.request, own);
-    if (!known || !row) row = own;
+    // An older one that shows up late was left behind at a jump.
+    if (!row || (!known && e.request > row.segment)) row = own;
     own.last = at;
     const before = open.get(e.request);
     if (before) before.end = at;

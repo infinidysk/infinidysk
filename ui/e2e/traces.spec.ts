@@ -178,11 +178,13 @@ test("a request that a jump left behind keeps its own times", async ({ signedIn:
     hosted(1, "answered", { request: 1 }),
     // The reader jumps to the end of the file and comes back.
     hosted(2, "waiting", { offset: 8_000_000 }),
-    hosted(2, "sent", { request: 2, start: 8_000_000, end: 9_000_000 }),
-    hosted(4, "answered", { request: 2 }),
+    hosted(2, "sent", { request: 3, start: 8_000_000, end: 9_000_000 }),
+    // Planned before the jump, and sent only now.
+    hosted(3, "sent", { request: 2, start: 5_000_000, end: 8_000_000 }),
+    hosted(4, "answered", { request: 3 }),
     hosted(4, "waited", { ns: 2e9 }),
     hosted(6, "waiting", { offset: 3_000_000, request: 1 }),
-    hosted(6.5, "ended", { request: 2, how: "complete" }),
+    hosted(6.5, "ended", { request: 3, how: "complete" }),
     hosted(7, "waited", { ns: 1e9 }),
     hosted(9, "ended", { request: 1, how: "complete" }),
   ];
@@ -190,7 +192,7 @@ test("a request that a jump left behind keeps its own times", async ({ signedIn:
     route.fulfill({ body: [header, ...events].map((row) => JSON.stringify(row)).join("\n") }),
   );
   await page.goto("/system/traces/1");
-  for (const [request, transfer, stalled] of [[1, "8000 ms", "1000 ms"], [2, "2500 ms", "2000 ms"]] as const) {
+  for (const [request, transfer, stalled] of [[1, "8000 ms", "1000 ms"], [3, "2500 ms", "2000 ms"]] as const) {
     const row = page.getByRole("listitem").filter({ has: page.getByRole("button", { name: msg("traces.hosted.row", { request }) }) });
     await row.getByRole("button").click();
     await expect(row.getByText(msg("traces.waterfall.phase.transfer", { time: transfer }), { exact: true })).toBeVisible();
