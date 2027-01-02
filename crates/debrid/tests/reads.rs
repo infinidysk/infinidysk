@@ -1410,13 +1410,34 @@ async fn an_open_that_nobody_reads_gives_its_memory_back() {
     soon("the window", || usage().fetched_bytes >= 34 * MB).await;
     for _ in 0..5 {
         assert_eq!(usage().abandoned_bytes, 0);
-        skip(Duration::from_secs(11)).await;
+        skip(Duration::from_secs(119)).await;
         settle().await;
     }
     skip(Duration::from_secs(11)).await;
     settle().await;
     assert!(usage().abandoned_bytes > 20 * MB, "{:?}", usage());
     read(&mut reader, &pack, 10 * MB, 20 * MB).await.unwrap();
+}
+
+/// Some players load a part and then pause for minutes. Seen with a slow viewer at the real
+/// services: after each pause of 86 seconds the whole read-ahead came again.
+#[tokio::test]
+async fn a_player_that_pauses_between_parts_fetches_each_byte_once() {
+    for rig in Rig::both().await {
+        let (pack, file) = video(&rig, 60 * MB).await;
+        let mut player = play(&rig, &file);
+        for part in 0..6 {
+            read(&mut player, &pack, part * 10 * MB, 10 * MB)
+                .await
+                .unwrap();
+            settle().await;
+            skip(Duration::from_mins(3)).await;
+            settle().await;
+        }
+        drop(player);
+        let usage = rig.account.usage();
+        assert_eq!((usage.fetched_bytes, usage.abandoned_bytes), (60 * MB, 0));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
