@@ -745,23 +745,29 @@ async fn a_renamed_file_is_held_for_all_its_episodes() {
     }
 }
 
-/// An episode the Arr no longer knows needs no replacement.
+/// An episode the Arr no longer knows needs no replacement. Its old file goes, unless somebody
+/// put the library link back after the upgrade failed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hold_ends_when_the_arr_forgets_the_episode() {
-    for rig in Rig::all(Profile::Sonarr).await {
-        let arr = &rig.arr;
-        let old = rig.usenet("old", 1).await;
-        rig.import(arr, &old, 1, 1, &[1], &[]).await;
-        let held = arr.lib().files[&1].clone();
-        arr.remove(1);
-        rig.deliver(arr, &deleted(arr, 1, &held, "upgrade")).await;
-        rig.settle(arr).await;
-        assert!(rig.exists(&old, 1).await, "it has no file for it yet");
-        arr.lib().media.clear();
-        rig.settle(arr).await;
-        assert_eq!(rig.holds().await, []);
-        assert!(!rig.exists(&old, 1).await);
-        rig.close().await;
+    for put_back in [false, true] {
+        for rig in Rig::all(Profile::Sonarr).await {
+            let arr = &rig.arr;
+            let old = rig.usenet("old", 1).await;
+            rig.import(arr, &old, 1, 1, &[1], &[]).await;
+            let held = arr.lib().files[&1].clone();
+            arr.remove(1);
+            rig.deliver(arr, &deleted(arr, 1, &held, "upgrade")).await;
+            rig.settle(arr).await;
+            assert!(rig.exists(&old, 1).await, "it has no file for it yet");
+            if put_back {
+                Rig::link(&rig.map_library().await, "1.mkv", &old, 1);
+            }
+            arr.lib().media.clear();
+            rig.settle(arr).await;
+            assert_eq!(rig.holds().await, []);
+            assert_eq!(rig.exists(&old, 1).await, put_back);
+            rig.close().await;
+        }
     }
 }
 
@@ -1365,16 +1371,17 @@ async fn an_event_never_takes_a_file_by_an_id_that_moved() {
     }
 }
 
-/// The same, while a third file has taken the place of the one in use. The events before the
-/// torrent login leave its record behind: they follow a rename by id and path together.
+/// The same, while a third file has taken the place of the one in use, and then a fourth. The
+/// events before the torrent login leave its record behind: they follow a rename by id and path
+/// together.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_id_that_moved_takes_no_file_whose_place_another_has() {
     for rig in Rig::all(Profile::Sonarr).await {
         let arr = &rig.arr;
         rig.know(arr, true, false);
         let library = rig.map_library().await;
-        let job = rig.usenet("files", 3).await;
-        for n in 1..=3_u8 {
+        let job = rig.usenet("files", 4).await;
+        for n in 1..=4_u8 {
             Rig::link(&library, &format!("{n}.mkv"), &job, n.into());
             let file = i64::from(n);
             rig.import(arr, &job, n.into(), file, &[file], &[]).await;
@@ -1395,8 +1402,18 @@ async fn an_id_that_moved_takes_no_file_whose_place_another_has() {
         arr.remove(1);
         rig.deliver(arr, &deleted(arr, 1, &held, "manual")).await;
         assert!(rig.exists(&job, 1).await, "in use");
+        // The event of the third file comes once the fourth is in its place.
+        let held = arr.lib().files[&3].clone();
+        std::fs::remove_file(library.join("1.mkv")).unwrap();
+        arr.remove(3);
+        let moved = move_file(arr, |name| library.join(name), 4, "1.mkv");
+        for event in [deleted(arr, 3, &held, "manual"), moved] {
+            rig.deliver(arr, &event).await;
+        }
+        assert!(rig.exists(&job, 1).await, "still in use");
+        assert!(!rig.exists(&job, 3).await, "deleted");
         assert!(rig.reconcile(arr).await);
-        assert!(rig.exists(&job, 1).await && rig.exists(&job, 3).await);
+        assert!(rig.exists(&job, 1).await && rig.exists(&job, 4).await);
         rig.close().await;
     }
 }

@@ -173,7 +173,7 @@ impl Discovery {
     ) -> Result<(), Failure> {
         let db = links.db;
         for file in files {
-            for (owner, job) in self.let_go(arr, file, links).await? {
+            for (owner, job) in self.let_go(db, arr, file).await? {
                 let served = if whole && let Some(media) = media {
                     media.ids.clone()
                 } else {
@@ -386,6 +386,8 @@ impl Discovery {
         {
             (old, gone) = (old + gone, 0);
         }
+        // Where nothing took its place, somebody can have put the library link back.
+        let in_use = covers.is_empty() && links.at(&hold.path).await? == Pointer::Leads(hold.item);
         let _writing = db.write_permit().await;
         if old > 0 {
             // The Arr has the file after all, as when a repair was stopped before its delete.
@@ -395,7 +397,7 @@ impl Discovery {
         if !db.release_covered(hold, &covers).await? {
             return Ok(false);
         }
-        if db.delete_unowned(hold.item).await? {
+        if !in_use && db.delete_unowned(hold.item).await? {
             tracing::info!(arr = %arr.name, item = %hold.item, "deleted a file its Arr replaced");
         }
         Ok(true)

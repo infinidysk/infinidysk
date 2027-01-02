@@ -590,21 +590,23 @@ impl Discovery {
     /// is another file's now, or nobody can tell. Every Arr with torrents names the id.
     pub(super) async fn let_go(
         &self,
+        db: &Db,
         arr: &Arr,
         file: &File,
-        links: &Links<'_>,
     ) -> Result<Vec<(ArrOwner, Option<JobId>)>, Failure> {
         let Some(id) = file.id else {
             return Ok(Vec::new());
         };
-        let db = links.db;
         let mut gone = Vec::new();
         let records = db
             .owners_named(arr.id, &which(Some(id), &file.path))
             .await?;
         for (owner, job) in records {
-            let by_id = owner.file_id == Some(id);
-            if by_id && owner.path == file.path {
+            // A record at that path without an id can be of a file that moved on from there.
+            if owner.file_id != Some(id) {
+                continue;
+            }
+            if owner.path == file.path {
                 gone.push((owner, job));
                 continue;
             }
@@ -612,24 +614,16 @@ impl Discovery {
             if owner.remap_pending {
                 continue;
             }
-            if by_id {
-                let _writing = db.write_permit().await;
-                db.rewrite_owner(arr.id, &owner, None, &owner.path).await?;
-                tracing::info!(arr = %arr.name, item = %owner.item, file = id, "kept a file whose id its Arr uses for another one now");
-                continue;
-            }
-            let now = links.at(&owner.path).await?;
-            if matches!(now, Pointer::Leads(item) if item != owner.item) {
-                gone.push((owner, job));
-            }
+            let _writing = db.write_permit().await;
+            db.rewrite_owner(arr.id, &owner, None, &owner.path).await?;
+            tracing::info!(arr = %arr.name, item = %owner.item, file = id, "kept a file whose id its Arr uses for another one now");
         }
         Ok(gone)
     }
 
     /// Lets go of `file`, which `arr` deleted, and deletes its item if nobody owns it anymore.
-    async fn release(&self, arr: &Arr, file: &File, links: &Links<'_>) -> Result<(), Failure> {
-        let db = links.db;
-        for (owner, _) in self.let_go(arr, file, links).await? {
+    async fn release(&self, db: &Db, arr: &Arr, file: &File) -> Result<(), Failure> {
+        for (owner, _) in self.let_go(db, arr, file).await? {
             let _writing = db.write_permit().await;
             if let Some(item) = db.forget_owner(arr.id, &owner).await?
                 && db.delete_unowned(item).await?
@@ -713,11 +707,9 @@ impl Discovery {
     ///
     /// An event takes a file at once only when its id and its path both fit our record. An Arr
     /// with a new or restored database numbers its files anew, events get lost, and paths are
-    /// used again, so either alone can be another file. For an Arr with torrents the library
-    /// link decides about a record at that path which has no id. In every other case, and while
-    /// no link can be seen or read, nothing is let go: the daily look decides, see
-    /// [`Discovery::reconcile`]. A folder the Arr deleted with its files is the exception, as it
-    /// names no file.
+    /// used again, so either alone can be another file. Then nothing is let go: the daily look
+    /// decides, see [`Discovery::reconcile`]. A folder the Arr deleted with its files is the
+    /// exception, as it names no file.
     pub(super) async fn apply(&self, db: &Db, arr: &Arr, body: &[u8]) -> Result<(), Failure> {
         let event = webhook::parse(body).map_err(|e| Failure::Drop(e.to_string()))?;
         if arr.profile == arr::Profile::HolyArrs {
@@ -802,7 +794,7 @@ impl Discovery {
             // A delete by hand, or our own repair's: that one held its item before it asked.
             Event::Deleted { files, .. } if protects => {
                 for file in &files {
-                    self.release(arr, file, &links).await?;
+                    self.release(db, arr, file).await?;
                 }
             }
             Event::Deleted { files, .. } => {
