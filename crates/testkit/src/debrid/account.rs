@@ -69,6 +69,9 @@ pub enum Shape {
     LinkShared,
     /// Real-Debrid only: the last link is not there.
     LinkMissing,
+    /// Real-Debrid only: the service failed to store the last file. Measured in January 2027:
+    /// its link never comes, the item's own page says `downloaded` and the list `error`.
+    NotStored,
 }
 
 /// The stage of an item the user put in the account without us. It stays there until
@@ -381,7 +384,7 @@ impl Item {
                     self.links.fill(first);
                 }
             }
-            Shape::LinkMissing => {
+            Shape::LinkMissing | Shape::NotStored => {
                 self.links.pop();
             }
             Shape::Zipped | Shape::Rar if !self.links.is_empty() => {

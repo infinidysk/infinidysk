@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::RepeatAdd;
-use super::account::{Account, Item, Phase};
+use super::account::{Account, Item, Phase, Shape};
 use super::api::{Api, Ask, Reply, not_modelled};
 use super::content::{Pack, media_type, parse_magnet};
 use super::faults::Call;
@@ -334,7 +334,13 @@ fn list(api: &Api, account: &mut Account, ask: &Ask, now: Duration) -> Result<Re
         .iter()
         .skip(usize::try_from(offset).unwrap_or(usize::MAX))
         .take(usize::try_from(limit).unwrap_or(usize::MAX))
-        .map(|item| summary(api, account, item, now))
+        .map(|item| {
+            let mut body = summary(api, account, item, now);
+            if item.has_shape(Shape::NotStored) && body["status"] == "downloaded" {
+                (body["status"], body["progress"]) = (json!("error"), json!(0));
+            }
+            body
+        })
         .collect();
     account.page_served(now);
     // Measured: an empty page has no body and names no total.

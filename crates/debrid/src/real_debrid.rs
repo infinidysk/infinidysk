@@ -42,6 +42,8 @@ pub(crate) const RATES: Rates = Rates {
 };
 /// Items per page when the whole list is read.
 const LIST: u64 = 1000;
+/// Items read to find a new one in the list. The newest come first.
+const NEWEST: u64 = 100;
 const TOTAL: HeaderName = HeaderName::from_static("x-total-count");
 /// Most links asked about to find a file whose link is not in its place, or to prove that
 /// it is lost.
@@ -283,8 +285,22 @@ async fn info(api: Api<'_>, id: &RemoteId) -> Result<Option<(Remote, Vec<String>
 }
 
 pub(crate) async fn lookup(api: Api<'_>, id: &RemoteId) -> Result<Lookup, Error> {
-    let item = info(api, id).await?;
-    Ok(item.map_or(Lookup::Gone, |(remote, _)| Lookup::Found(remote)))
+    let Some((mut remote, links)) = info(api, id).await? else {
+        return Ok(Lookup::Gone);
+    };
+    let chosen = remote.files.iter().filter(|f| f.selected).count();
+    if remote.state == RemoteState::Complete && links.len() < chosen {
+        // When the service fails to store a file, its link never comes. The item's own page
+        // goes on to say "downloaded" then, and only the list says "error".
+        let (newest, _) = list(api, 0, NEWEST).await?;
+        let mut newest = newest.into_iter().filter_map(|entry| entry.remote);
+        if let Some(listed) = newest.find(|r| r.id == *id)
+            && matches!(listed.state, RemoteState::Failed(_))
+        {
+            remote.state = listed.state;
+        }
+    }
+    Ok(Lookup::Found(remote))
 }
 
 /// An empty page has no content, whatever the total says. One client also saw an empty object.
