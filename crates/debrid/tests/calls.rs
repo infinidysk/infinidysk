@@ -458,10 +458,7 @@ async fn an_item_that_is_not_the_torrent_is_refused() {
                 let file = bind(&item, &pack, 0).unwrap();
                 let mut reader = rig.account.open(file, ReadMode::Probe, None).unwrap();
                 let error = reader.read_u8().await.unwrap_err();
-                assert!(
-                    matches!(Error::of(&error), Some(Error::Unavailable(_))),
-                    "{error}"
-                );
+                assert!(error.to_string().contains("one archive"), "{error}");
                 assert_eq!(rig.fake.calls(Call::Link), 0);
             } else {
                 assert!(
@@ -506,6 +503,19 @@ async fn a_selection_that_gives_no_usable_links_is_refused() {
     // Somebody selected everything, and got one archive for it.
     let packed = rig.fake.users_item_with(&pack, Stage::Ready, &[0, 1, 2, 3]);
     let video = bind(&rig.item(&packed).await, &pack, 2).unwrap();
+    let mut reader = rig.account.open(video, ReadMode::Probe, None).unwrap();
+    let error = reader.read_u8().await.unwrap_err();
+    assert!(error.to_string().contains("archive"), "{error}");
+
+    // Small videos can end in an archive without any other kind of file.
+    let clips = Pack::builder("placeholder-clips")
+        .file("a.mp4", 3_000_000)
+        .file("b.mp4", 2_000_000)
+        .build();
+    rig.fake.hold(&clips, Supply::Cached);
+    rig.fake.shape(&clips, Shape::Rar);
+    let packed = rig.fake.users_item_with(&clips, Stage::Ready, &[0, 1]);
+    let video = bind(&rig.item(&packed).await, &clips, 0).unwrap();
     let mut reader = rig.account.open(video, ReadMode::Probe, None).unwrap();
     let error = reader.read_u8().await.unwrap_err();
     assert!(error.to_string().contains("archive"), "{error}");

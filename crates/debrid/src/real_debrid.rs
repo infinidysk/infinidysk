@@ -431,11 +431,9 @@ fn linked<'a>(
         .iter()
         .position(|f| f.id == file.file)
         .ok_or(Error::Changed)?;
-    // Only a selection with another kind of file in it becomes one archive.
+    // A selection with another kind of file in it always becomes one archive.
     if links.len() == 1 && selected.len() > 1 && selected.iter().any(|f| !streams(base(f))) {
-        return Err(Error::Refused(
-            "Real-Debrid packed several files of this torrent into one archive.".to_owned(),
-        ));
+        return Err(Error::Refused(PACKED.to_owned()));
     }
     if links.len() != selected.len() {
         // The list fills up while the service finishes the torrent.
@@ -612,13 +610,33 @@ async fn unrestrict(api: Api<'_>, link: &str, file: &RemoteFile) -> Result<Optio
 }
 
 const LOST: &str = "Real-Debrid cannot serve this file right now";
+const PACKED: &str = "Real-Debrid packed several files of this torrent into one archive.";
+
+/// Whether the only link of a finished item leads to an archive and to none of its files.
+/// Real-Debrid packs some selections of videos too, such as clips of a few MB.
+async fn is_packed(api: Api<'_>, remote: &Remote, links: &[String]) -> Result<bool, Error> {
+    let [link] = links else {
+        return Ok(false);
+    };
+    let several = remote.files.iter().filter(|f| f.selected).count() > 1;
+    if !several || remote.state != RemoteState::Complete {
+        return Ok(false);
+    }
+    let found = ask(api, link).await?;
+    Ok(found.is_ok_and(|found| !remote.files.iter().any(|file| found.is(file))))
+}
 
 /// A new delivery link for `file`, after checking that the account still holds it. The
 /// order of the item's links is a hint. Name and size decide.
 pub(crate) async fn link(api: Api<'_>, file: &FileRef) -> Result<Url, Fault> {
     let (remote, links) = info(api, &file.remote).await?.ok_or(Error::Gone)?;
     file.confirm_for_link(&remote)?;
-    let (selected, place) = linked(&remote, &links, file).map_err(Fault::Final)?;
+    let (selected, place) = match linked(&remote, &links, file) {
+        Err(Error::Unavailable(_)) if is_packed(api, &remote, &links).await? => {
+            return Err(Fault::Final(Error::Refused(PACKED.to_owned())));
+        }
+        found => found.map_err(Fault::Final)?,
+    };
     let ours = selected[place];
     if twins(&selected).contains(&ours.id) {
         return Err(Error::Refused(
