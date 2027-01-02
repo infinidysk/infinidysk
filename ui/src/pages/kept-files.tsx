@@ -115,7 +115,7 @@ export function KeptFiles() {
               <Link to={`/explorer?${new URLSearchParams({ item: file.item_id, search: file.name })}`} className="min-w-0 truncate py-2 hover:underline max-sm:pt-3" title={file.path}>
                 <ReleaseName name={file.name} />
               </Link>
-              <span className="text-muted-foreground max-sm:pb-3" title={stamp(file.since)}>
+              <span className="text-muted-foreground pb-2 max-sm:pb-3" title={stamp(file.since)}>
                 {whyKept(t, file)}
               </span>
             </li>

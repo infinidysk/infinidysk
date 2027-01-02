@@ -772,7 +772,7 @@ function Debrid({ history: h, span }: { history: History; span: Window }) {
               <TableRow key={id}>
                 <TableCell className="w-full max-w-0">
                   <Status tone={now && !old ? accountTones[now.state] : "muted"} className="max-w-full min-w-0">
-                    <span className={cn("truncate font-medium", !a && "text-muted-foreground")} title={a?.name}>
+                    <span className={cn("font-medium whitespace-normal wrap-anywhere sm:truncate", !a && "text-muted-foreground")} title={a?.name}>
                       {a ? a.name : t("stats.debrid.removed")}
                     </span>
                     {now && <span className="sr-only">{t(accountStates[now.state])}</span>}

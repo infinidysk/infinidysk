@@ -8,7 +8,7 @@ import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import { ago, num, stamp } from "../format";
 import type { MessageKey } from "../i18n";
-import { useDebridOnly } from "../debrid-accounts";
+import { useDebridOnly, useUsesTorrents } from "../debrid-accounts";
 import { useSettings } from "../settings";
 import { HostedFiles } from "./hosted-health";
 import { KeptFiles } from "./kept-files";
@@ -919,6 +919,7 @@ export function Health() {
   const filtered = term !== "" || result !== "any";
   const enabled = useSettings().data?.settings.health.enabled ?? true;
   const debridOnly = useDebridOnly();
+  const torrents = useUsesTorrents();
   const query = { limit: PAGE + 1, offset, search: term || undefined, result: result === "any" ? undefined : result };
   const health = useQuery({
     queryKey: ["health", query],
@@ -933,7 +934,10 @@ export function Health() {
     // fills from the top, and nothing on it moves. A failure is an answer too: `isPending` is true again when a query
     // without data loads once more, so each list asks `isFetched`.
     <div className="[&>[aria-busy]~*]:hidden">
-      <PageHeader title={t("health.title")} description={debridOnly ? t("health.description_hosted") : t("health.description")} />
+      <PageHeader
+        title={t("health.title")}
+        description={debridOnly ? t("health.description_hosted") : torrents ? t("health.description_both") : t("health.description")}
+      />
       <Disabled />
       <Summary />
       <Reconcile />

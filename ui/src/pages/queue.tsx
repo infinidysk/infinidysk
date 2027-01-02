@@ -88,7 +88,7 @@ export function QueueTabs() {
           {label}
           {count > 0 && (
             <>
-              <span aria-hidden className="bg-foreground/10 text-muted-foreground min-w-5 rounded-full px-1.5 text-center text-xs leading-5 font-normal tabular-nums">
+              <span aria-hidden className="bg-muted text-muted-foreground min-w-5 rounded-full px-1.5 text-center text-xs leading-5 font-normal tabular-nums">
                 {num(count)}
               </span>
               <span className="sr-only">{t("queue.tabs.running", { count })}</span>

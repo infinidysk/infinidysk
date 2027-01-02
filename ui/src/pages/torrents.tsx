@@ -516,7 +516,7 @@ function Details({ id, onClose }: { id: string; onClose: () => void }) {
                 </Fact>
                 <Fact label={t("queue.column.size")}>{job.total_bytes > 0 ? bytes(job.total_bytes) : "–"}</Fact>
                 {job.state === "downloading" && <Fact label={t("torrents.details.seeds")}>{old ? "–" : job.seeds}</Fact>}
-                {job.service && (
+                {job.service && job.added_by !== "library" && (
                   <Fact label={t("torrents.details.policy")}>{t(policyTitles[policyId(job.service, job.downloads ? "downloads" : "strict")])}</Fact>
                 )}
                 <Fact label={t("queue.column.category")}>{job.category || "–"}</Fact>

@@ -923,6 +923,7 @@
       "unowned_maybe_single": "If no Arr imported this file and Health settings delete such files, it is deleted."
     },
     "description": "Article checks against your providers from the last 30 days",
+    "description_both": "How your Usenet and torrent files are doing",
     "description_hosted": "How the files at your debrid accounts are doing",
     "disabled": {
       "description": "Files are not checked on a schedule. New files stay unchecked and are not analyzed, unless the import sample size is 100%: then each import is a file’s first check. Re-checks you start and problems found during playback are still handled.",
@@ -3151,7 +3152,7 @@
       },
       "arr": {
         "discard": "Your unsaved changes to Arr instances will be lost.",
-        "purpose": "Shows infinidysk which files each Arr uses. When a Usenet file loses articles, that Arr is asked for a replacement",
+        "purpose": "Shows infinidysk which files each Arr uses, and replaces broken Usenet files",
         "title": "Arr instances"
       },
       "backups": {

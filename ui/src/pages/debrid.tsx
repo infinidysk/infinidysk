@@ -516,7 +516,8 @@ function SignIn({
   // A server that is away for a moment ends nothing.
   const ended = (error: Error | null) => error instanceof HttpError && error.status === 409;
   const answer = useQuery({
-    queryKey: ["debrid", "sign-in", started?.id],
+    // Not below `debrid`: the events of the torrent list would ask the service more often than it allows.
+    queryKey: ["debrid-sign-in", started?.id],
     queryFn: () => body(api.POST("/api/v1/debrid/sign-ins/{id}", { params: { path: { id: started?.id ?? "" } } })),
     enabled: !!started,
     refetchInterval: ({ state }) => (state.data?.token || ended(state.error) ? false : (started?.ask_every ?? 5) * 1000),
