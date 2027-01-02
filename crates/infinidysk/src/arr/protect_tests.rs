@@ -2369,7 +2369,9 @@ async fn the_library_entry_must_lead_to_the_hosted_file() {
         };
         link(&old, 1, 1);
         rig.import(arr, &old, 1, 1, &[1], &[]).await;
-        // It leads to another file of the pack, or nothing is there yet.
+        // The Arr takes the old entry away. The new one leads to another file of the pack, or
+        // nothing is there yet.
+        std::fs::remove_file(library.join("1.mkv")).unwrap();
         link(&new, 2, 2);
         let events = Rig::import_events(arr, &new, 1, 2, &[1], &[1]);
         for event in &events {
