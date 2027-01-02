@@ -3211,9 +3211,9 @@
         "title": "Performance"
       },
       "providers": {
-        "description": "Usenet servers used for imports, health checks and playback",
-        "discard": "Your unsaved changes to Providers will be lost.",
-        "title": "Providers"
+        "description": "Providers used for imports, health checks and playback",
+        "name": "Usenet",
+        "unsaved": "Your unsaved changes to Usenet will be lost."
       },
       "webdav": {
         "discard": "Your unsaved changes to WebDAV will be lost.",
@@ -3629,7 +3629,7 @@
         "password": "change, new, reset",
         "prometheus": "Grafana, monitoring, statistics",
         "provider_proxy": "VPN, SOCKS, server",
-        "providers": "Usenet, news server, NNTP, block account, priority, maximum connections",
+        "providers": "news server, NNTP, block account, priority, maximum connections",
         "public_url": "domain, external address, base URL, HTTPS",
         "rclone": "refresh, VFS cache, remote control",
         "read_ahead": "buffering, prefetch, stuttering, readahead",
@@ -3832,7 +3832,7 @@
       "recovered_tip": "Failed attempts that a retry or another provider recovered.",
       "removed": "Removed",
       "settings": "Settings",
-      "title": "Providers",
+      "title": "Usenet providers",
       "trip_count_one": "{{count, number}} trip",
       "trip_count_other": "{{count, number}} trips",
       "trips_about": "About trips",

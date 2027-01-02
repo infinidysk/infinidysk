@@ -122,6 +122,8 @@ async fn an_account_that_cannot_serve_answers_503_and_the_file_stays() {
     let response = send(&app, "GET", FILE, "").await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(retry_after(&response), None, "waiting alone does not help");
+    let why = body(response).await;
+    assert_eq!(why, b"the debrid account's plan does not allow access");
     assert_eq!(send(&app, "HEAD", FILE, "").await.status(), StatusCode::OK);
     let listed = send(&app, "PROPFIND", FILE, "").await;
     assert_eq!(listed.status(), StatusCode::MULTI_STATUS);

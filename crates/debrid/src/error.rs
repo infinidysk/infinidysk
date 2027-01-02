@@ -31,7 +31,7 @@ pub enum Error {
     #[error("{0}")]
     Refused(String),
     /// The service itself said that this exact item is not in the account.
-    #[error("the item is no longer in the debrid account")]
+    #[error("the torrent is no longer in the debrid account")]
     Gone,
     /// The item or the bytes are not the ones this file was bound to, or nothing proves
     /// that they are.

@@ -207,7 +207,7 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
     (a, b) => (now.get(a)?.priority ?? Number.MAX_SAFE_INTEGER) - (now.get(b)?.priority ?? Number.MAX_SAFE_INTEGER),
   );
   if (keys.length === 0) return null;
-  // Fallback levels are numbered as in Settings › Providers: the distinct priorities after the first.
+  // Fallback levels are numbered as in Settings › Usenet: the distinct priorities after the first.
   // Live data leaves out disabled providers, so the levels come from the configured ones, plus any live priority the
   // cached settings do not hold yet (a provider added in another browser).
   const configured = [...(settings.data?.settings.providers ?? []), ...(live?.providers ?? [])];

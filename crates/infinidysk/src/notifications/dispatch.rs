@@ -1405,7 +1405,7 @@ mod tests {
             (
                 "provider.unavailable",
                 "Primary / EU",
-                "Primary / EU has been unavailable for five minutes. Open Providers for details.",
+                "Primary / EU has been unavailable for five minutes. Open the Usenet settings for details.",
             ),
             ("provider.recovered", "Backup", "Backup is available again."),
         ] {

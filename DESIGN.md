@@ -453,6 +453,7 @@ Pick the width by content, not by page type (Supabase).
 
 - Grid `md:grid-cols-[12rem_1fr] md:gap-10`; 24px gap when stacked.
 - Side nav: groups (Sources, Delivery, Automation, System) with meta-label headings (`px-2 pb-1`) and 20px between groups; items `h-8 rounded-md px-2`, active `bg-accent text-accent-foreground font-medium`, inactive `text-muted-foreground hover:bg-accent/60 hover:text-foreground`. Below `md` it becomes a full-width `Select` with the same groups.
+- **Sources** names each page after the source: Usenet, Debrid. A list of what is in it says what that is: "Usenet providers", "Debrid accounts". "Providers" alone could be both.
 - Above it, in both layouts, a full-width outline button opens the settings search (`SettingsSearch`). From `md` it shows its shortcut.
 - Each category renders a `Section`: header (`section-title` and description, `border-b pb-5 mb-6`), then its groups (`space-y-6`). A group is a `SettingsPanel`: an optional meta-label title, then a `bg-card` bordered panel with one field per row, rows split by 1px dividers and padded 16px. Selects with long choices such as the unowned file action use the full width and wrap the selected text. Short controls (inputs, selects, sliders) sit beside their label (`Field layout="row"`); long ones (lists, tag inputs, option cards, addresses to copy, paths with previews) sit below it. Forms › Saving covers the save bar.
 - The parent stays compact (Supabase): the page header says "Settings" in one line; each category carries its own descriptive header.
@@ -714,7 +715,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 
 ### Provider priority editor
 
-The signature control of the Providers settings (`AGENTS.md`: cascade routing is always on; priority levels are pools).
+The signature control of the Usenet settings (`AGENTS.md`: cascade routing is always on; priority levels are pools).
 
 - Levels stack top to bottom ("Primary", "Fallback 1", …) with an "Articles still missing" arrow between them; providers in one level form a pool.
 - Rows move between levels by drag and drop (`GripVertical` handle, whose tooltip carries the drag hint) and by keyboard; a new level can be added at the end. Screen readers hear translated announcements that name the provider and the level ("Picked up … from Primary", "Moved … to Fallback 1"); a cancel says the provider stays where it was, never that it was dropped.
@@ -885,7 +886,7 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 - `/settings/:category#<control ID>` goes to one setting, for every row of the settings index: it opens the closed group and focuses the control, even when the page loads late, unless the user goes on first. `useSettingLink` is the one owner of that focus.
 - ⌘K on a Mac and Ctrl+K elsewhere open the settings search, on the Settings pages only and not over another dialog, sheet or open list.
 - Detail routes start with a back link (Layout › Page anatomy).
-- Browser titles (Supabase page titles): most specific first, separated by ` | `, ending in `infinidysk`: `Queue | infinidysk`, `Providers | Settings | infinidysk`, `<file name> | Trace | System | infinidysk`. Set them in one shared helper, never ad hoc.
+- Browser titles (Supabase page titles): most specific first, separated by ` | `, ending in `infinidysk`: `Queue | infinidysk`, `Usenet | Settings | infinidysk`, `<file name> | Trace | System | infinidysk`. Set them in one shared helper, never ad hoc.
 - Skip link: the first focusable element is "Skip to content", hidden until focused, pointing at `<main id="main" tabIndex={-1}>`; the sidebar stays outside `main`. `main` is a focus target, not a control, so it carries `outline-none`.
 - Mobile: the top bar's menu button (`icon-lg` with a 44px hit area) sets `aria-expanded`; the menu closes on navigation and on Escape, which returns focus to the button.
 
@@ -1065,7 +1066,7 @@ Voice: direct (say what it does), action-oriented (what happens, not what we bui
 | Nav and page titles | Title case, one or two words: "Overview" | |
 | Headings, section labels, buttons, menus | Sentence case: "Health monitoring", "Arr instances" | "Health Monitoring" |
 | Page descriptions (`PageHeader`, settings categories) | A declarative fragment without a trailing period: "NZBs importing now, then finished imports, newest first" | Instructions: "Use this page to…" |
-| Headings | Name the thing: "Providers" | "Manage your providers" |
+| Headings | Name the thing: "Usenet providers" | "Manage your providers" |
 | Errors | What failed, then the fix: "Connection failed: timeout after 30 seconds. Check the host and port." | "Something went wrong", "Oops", "Sorry" |
 | Success | What happened, briefly: "Settings saved", "Removed" | "Success!", "Operation completed successfully" |
 | Tooltips | Why, in one sentence | What the control is: "This is a switch" |
