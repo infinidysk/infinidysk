@@ -434,7 +434,7 @@ async fn jobs_go_on_once_a_new_token_or_a_reconnect_brings_the_account_back() {
     assert_eq!(rig.log.count("the debrid account works again"), 1);
 }
 
-/// TorBox gives the same key at every sign-in.
+/// A new sign-in can give the same key as before.
 #[tokio::test]
 async fn the_same_token_entered_again_brings_an_account_back() {
     let rig = Rig::new().await;
