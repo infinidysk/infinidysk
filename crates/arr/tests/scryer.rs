@@ -181,6 +181,21 @@ async fn refuses_what_it_cannot_read_in_full() {
                 json!([{"id": "films", "facet": "MOVIE"}, {"id": "anime", "facet": "ANIME"}]),
                 films,
             ),
+            // Scryer leaves a library the key may not view out of both lists.
+            "/hidden/graphql" | "/granted/graphql" => {
+                let second = if uri.path() == "/hidden/graphql" {
+                    json!([])
+                } else {
+                    json!(["VIEW", "MANAGE_TITLES"])
+                };
+                Json(json!({"data": {
+                    "scryerVersion": "0.24.2", "visible": films, "managed": films,
+                    "me": {"libraryPermissions": [
+                        {"permissions": ["VIEW", "MANAGE_TITLES"]}, {"permissions": second},
+                    ]},
+                }}))
+                .into_response()
+            }
             "/none/graphql" => about("0.24.2", json!([]), json!([])),
             "/type/graphql" => {
                 let music = json!([{"id": "music", "facet": "MUSIC"}]);
@@ -210,7 +225,10 @@ async fn refuses_what_it_cannot_read_in_full() {
         infinidysk_arr::version(&http, &scryer("old")).await,
         Err(Error::Outdated { found, oldest: "0.24.2" }) if found == "0.24.0"
     ));
-    assert!(infinidysk_arr::version(&http, &scryer("new")).await.is_ok());
+    for case in ["new", "granted"] {
+        let version = infinidysk_arr::version(&http, &scryer(case)).await;
+        assert!(version.is_ok(), "{case}: {version:?}");
+    }
     for case in ["page", "missing"] {
         let error = infinidysk_arr::version(&http, &scryer(case))
             .await
@@ -244,7 +262,7 @@ async fn refuses_what_it_cannot_read_in_full() {
         .unwrap_err();
     assert!(error.is_transient());
     assert_eq!(error.to_string(), "it answered with an error: busy");
-    for case in ["partial", "none"] {
+    for case in ["partial", "none", "hidden"] {
         let error = infinidysk_arr::version(&http, &scryer(case))
             .await
             .unwrap_err();

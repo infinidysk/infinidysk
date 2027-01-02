@@ -13,7 +13,8 @@ const MOVIES: &str = "compat/radarr";
 const SHOWS: &str = "compat/sonarr";
 /// The first published version that lists the download clients and categories its grabs use.
 const OLDEST: &str = "0.24.2";
-const ABOUT: &str = "{scryerVersion visible: libraries{id facet} \
+const ABOUT: &str = "{scryerVersion me{libraryPermissions{permissions}} \
+                     visible: libraries{id facet} \
                      managed: libraries(permission: MANAGE_TITLES){id facet}}";
 
 /// Whether `url` is one of Scryer's compatibility endpoints, whole or for one library, rather
@@ -46,10 +47,24 @@ struct Refusal {
 #[serde(rename_all = "camelCase")]
 struct About {
     scryer_version: String,
+    me: Option<Caller>,
     /// The libraries the key may view.
     visible: Vec<Library>,
     /// Those whose download clients it may read.
     managed: Vec<Library>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Caller {
+    /// One for each library the key or its owner has a grant of its own for, also where the
+    /// key may not view it.
+    library_permissions: Vec<Grant>,
+}
+
+#[derive(Deserialize)]
+struct Grant {
+    permissions: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -73,8 +88,10 @@ async fn listing<T: serde::de::DeserializeOwned>(
         })
 }
 
-/// Its version and libraries. A library the key may view but not manage is an error: we could
-/// not tell which downloads are its own.
+/// Its version and libraries. A library the key may not manage is an error: we could not tell
+/// which downloads are its own.
+// ponytail: nothing names a library that the key may not view and that no grant names, such as
+// one added later. The setup guide warns about it; check it here once Scryer tells.
 async fn about(http: &reqwest::Client, arr: &Arr) -> Result<About, Error> {
     let other_app = || Error::WrongApp {
         expected: "Scryer",
@@ -110,7 +127,11 @@ async fn about(http: &reqwest::Client, arr: &Arr) -> Result<About, Error> {
             oldest: OLDEST,
         });
     }
-    if about.managed.is_empty() || about.managed.len() < about.visible.len() {
+    let mut grants = about.me.iter().flat_map(|me| &me.library_permissions);
+    if about.managed.is_empty()
+        || about.managed.len() < about.visible.len()
+        || grants.any(|grant| !grant.permissions.iter().any(|p| p == "MANAGE_TITLES"))
+    {
         return Err(Error::MissingAccess);
     }
     Ok(about)
