@@ -468,6 +468,7 @@ mod tests {
             ),
             (jobs::DUE, "torrent_jobs_active"),
             (accounts::RESUME, "torrent_jobs_active"),
+            (accounts::END_HIDDEN, "torrent_jobs_active"),
             (accounts::ACCOUNT_FILES, "INDEX torrent_files_attention"),
             (
                 accounts::ACCOUNT_FILES,

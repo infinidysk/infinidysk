@@ -498,7 +498,7 @@ async fn a_committed_job_ends_whatever_happened_before_it_was_removed() {
             .await
             .expect("account");
         let mut paused = Vec::new();
-        for n in 1..=3 {
+        for n in 1..=4 {
             let new = torrent(Some(client), account, n, 100);
             let (stamp, out) = published(db, &new, &format!("Pack {n}"), &["a.mkv"]).await;
             assert_eq!(
@@ -514,8 +514,8 @@ async fn a_committed_job_ends_whatever_happened_before_it_was_removed() {
             due.into_iter().map(|j| j.id).collect::<Vec<_>>()
         };
         assert_eq!(due().await, []);
-        let [(first, _), (second, _), (third, out)] = &paused[..] else {
-            panic!("three jobs")
+        let [(first, _), (second, _), (third, out), (fourth, late)] = &paused[..] else {
+            panic!("four jobs")
         };
         db.detach_torrents(client, &[first.id], 300)
             .await
@@ -528,11 +528,14 @@ async fn a_committed_job_ends_whatever_happened_before_it_was_removed() {
         assert_eq!(due().await, [first.id, second.id]);
         assert!(db.finish_torrent(first, 310).await.expect("finish"));
         assert!(db.finish_torrent(second, 310).await.expect("finish"));
+        db.remove_torrents(&[fourth.id], 320).await.expect("remove");
+        assert_eq!(due().await, [fourth.id]);
 
         // Without its account it cannot be read back.
         db.set_debrid_account_state(account, AccountState::Plan, None, None, 400)
             .await
             .expect("state");
+        db.delete_item(late.dir().id).await.expect("it ended");
         let folder = out.dir().id;
         assert!(matches!(
             db.delete_item(folder).await,

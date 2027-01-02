@@ -157,6 +157,15 @@ pub(super) const ACCOUNT_FILES: &str = concat!(
 pub(super) const RESUME: &str = "UPDATE torrent_jobs SET progress_at = $2 \
      WHERE state < 6 AND state IN (2, 3) AND NOT account_id <> $1";
 
+/// Ends the jobs of account `$1`, which serves no more reads, that read back and are on no
+/// list, as if they were removed now: nobody else can, and until then their folders cannot be
+/// deleted. One without a folder was cancelled when it left the lists. The account is compared
+/// as in [`RESUME`].
+pub(super) const END_HIDDEN: &str = "UPDATE torrent_jobs \
+     SET state = 7, finished_at = $2, updated_at = $2 \
+     WHERE state < 6 AND state = 5 AND NOT account_id <> $1 \
+     AND NOT client_visible AND NOT history_visible";
+
 /// Files of account `$1` that need a lookup after its complete listing begun at `$2`: it did
 /// not name them, or their last lookup left a doubt and none is set, as after an import of a
 /// file that was closed. One closed as unowned (`handoff_state` 3) is not looked after, and a
@@ -252,6 +261,7 @@ impl Db {
         retry_at: Option<i64>,
         now: i64,
     ) -> Result<bool, Error> {
+        let held = !matches!(state, AccountState::Ready | AccountState::Quota);
         // The time an account was held does not count as a torrent that stands still.
         let changed = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
@@ -274,6 +284,8 @@ impl Db {
             .await?;
             if changed && state == AccountState::Ready {
                 sqlx::query(RESUME).bind(id).bind(now).execute(&mut *tx).await?;
+            } else if held {
+                sqlx::query(END_HIDDEN).bind(id).bind(now).execute(&mut *tx).await?;
             }
             tx.commit().await?;
             changed
