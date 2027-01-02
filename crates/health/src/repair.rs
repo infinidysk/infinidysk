@@ -179,6 +179,10 @@ impl Health {
                             .await?
                         {
                             tracing::warn!(target: TARGET, path = %item.path, reason = %reason, "deleted a broken file no Arr can replace");
+                        } else if self.db.is_held(item.id).await? {
+                            // Only a person can end that now, and not while a repair runs.
+                            let reason = format!("{reason}; kept for its replacement");
+                            return self.give_up(item, status, &reason).await;
                         }
                         Ok(())
                     }

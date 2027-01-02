@@ -5827,6 +5827,25 @@ async fn a_repair_waits_a_day_for_a_torrent_and_only_once() {
     assert_eq!(rig.changes(), asked, "nothing more was asked of the Arr");
 }
 
+/// Once its Arr is gone nothing replaces a held file, and only a person ends its hold. That
+/// waits for the repair, so the repair ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_repair_of_a_held_file_ends_once_its_arr_is_gone() {
+    let mut rig = TorrentRepair::new().await;
+    assert_eq!(rig.repair().await.state, HealthState::Hidden);
+    let (_arrs, no_arr) = watch::channel(Vec::new());
+    let (_settings, settings) = watch::channel(Settings::default());
+    let client = Arc::new(Client::new([]));
+    rig.health = Health::new(rig.db.clone(), client, no_arr, settings).unwrap();
+    assert_eq!(rig.look(true).await.state, HealthState::Repairing);
+    assert!(rig.health.step().await.unwrap());
+    let (_, status) = rig.db.health(rig.item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::ActionNeeded);
+    let holds = rig.db.replacement_holds(None, None).await.unwrap();
+    let ended = rig.db.end_hold(holds[0].id, false).await.unwrap();
+    assert_eq!(ended, infinidysk_db::HoldEnd::Ended);
+}
+
 /// A torrent that failed for good ends the wait at once, with its reason. A row the Arr still
 /// shows for it does not start another wait, and a download beside it does.
 #[tokio::test(flavor = "multi_thread")]
