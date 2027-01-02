@@ -4,7 +4,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use infinidysk_core::InfoHash;
 use infinidysk_core::torrent::Source;
-use reqwest::header::{HeaderMap, HeaderName};
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::multipart::{Form, Part};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
@@ -477,10 +477,14 @@ pub(crate) async fn add(api: Api<'_>, source: &Source, downloads: bool) -> Resul
         form = form.text("add_only_if_cached", "true");
     }
     form = match source.torrent() {
-        Some(torrent) => form.part(
-            "file",
-            Part::bytes(torrent.to_vec()).file_name("upload.torrent"),
-        ),
+        Some(torrent) => {
+            // A file without a type is an invalid one to `TorBox`.
+            let kind = HeaderValue::from_static("application/x-bittorrent");
+            let file = Part::bytes(torrent.to_vec())
+                .file_name("upload.torrent")
+                .headers(HeaderMap::from_iter([(CONTENT_TYPE, kind)]));
+            form.part("file", file)
+        }
         None => form.text("magnet", source.magnet().to_uri()),
     };
     let path = "v1/api/torrents/createtorrent";

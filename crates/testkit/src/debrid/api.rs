@@ -235,7 +235,10 @@ async fn multipart(parts: Parts, body: Bytes) -> Option<HashMap<String, Bytes>> 
     let mut form = HashMap::new();
     while let Some(field) = multipart.next_field().await.ok()? {
         let name = field.name()?.to_owned();
-        form.insert(name, field.bytes().await.ok()?);
+        // TorBox takes no file whose type is not named (seen on 2 January 2027).
+        let untyped = field.file_name().is_some() && field.content_type().is_none();
+        let bytes = field.bytes().await.ok()?;
+        form.insert(name, if untyped { Bytes::new() } else { bytes });
     }
     Some(form)
 }
