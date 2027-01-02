@@ -326,10 +326,19 @@ impl Torrents {
             return Ok(None);
         }
         // Items of one torrent end up with the same bytes, so any of them will do.
-        let best = fit
-            .into_iter()
-            .max_by_key(|(r, ready, ours, new)| (*ready, *new, *ours, r.added_at, r.id.as_str()));
-        Ok(best.map(|(remote, ..)| remote))
+        fit.sort_by_key(|(r, ready, ours, new)| (*ready, *new, *ours, r.added_at, r.id.as_str()));
+        for (remote, ready, ours, new) in fit.into_iter().rev() {
+            // One that was there before can have lost its files long ago.
+            if !ready || ours || new {
+                return Ok(Some(remote));
+            }
+            match account.delivers(&remote.id).await {
+                Ok(true) => return Ok(Some(remote)),
+                Ok(false) => {}
+                Err(error) => return Err(self.on_error(job, &error)),
+            }
+        }
+        Ok(None)
     }
 
     /// Whether the files selected in `remote` are enough for the job, and deliverable.

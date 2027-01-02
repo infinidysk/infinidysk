@@ -338,7 +338,11 @@ impl Hosts {
                 .and_then(|to| url.join(to.to_str().ok()?).ok())
                 .ok_or(Fault::Link(Error::Malformed("a redirect to nowhere")))?;
         }
-        Err(Fault::Link(Error::Malformed("too many redirects")))
+        // Some servers of Real-Debrid do this to every file they are asked for. Another link
+        // leads to another one, sooner or later.
+        Err(Fault::Link(Error::unavailable(
+            "the file server of the debrid service only points to itself",
+        )))
     }
 }
 

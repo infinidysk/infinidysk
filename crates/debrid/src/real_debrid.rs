@@ -489,6 +489,23 @@ async fn ask(api: Api<'_>, link: &str) -> Result<Result<Checked, FileState>, Err
     Ok(Err(state))
 }
 
+/// Whether the files of a finished item can still be had. Real-Debrid goes on listing items
+/// for years after it has thrown their files away: in January 2027 about half of those from
+/// 2024 to 2026 were empty. The files of one torrent go together, so one link tells.
+pub(crate) async fn delivers(api: Api<'_>, id: &RemoteId) -> Result<bool, Error> {
+    let Some((_, links)) = info(api, id).await? else {
+        return Ok(false);
+    };
+    let Some(link) = links.first() else {
+        return Ok(false);
+    };
+    let found = ask(api, link).await?;
+    Ok(!matches!(
+        found,
+        Err(FileState::Missing | FileState::Unavailable)
+    ))
+}
+
 /// The weaker of two statements about links that may be the one of a file.
 const fn weaker(one: FileState, other: FileState) -> FileState {
     match (one, other) {

@@ -469,6 +469,29 @@ async fn a_pause_of_everything_survives_a_restart() {
     }
 }
 
+/// Real-Debrid lists finished torrents for years, also those whose files it has thrown away.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_item_without_its_files_is_not_used() {
+    for rig in Rig::each(Options::real_debrid).await {
+        let torrents = rig.boot();
+        let pack = season("Pack");
+        rig.hold(&pack, FAST);
+        let old = rig.fake.users_item(&pack, Stage::Expired);
+        let allowed = grab(&pack);
+        let careful = NewTorrent {
+            downloads: Some(false),
+            ..grab(&pack)
+        };
+        refused(&rig, torrents.submit(careful).await).await;
+        assert_eq!(rig.fake.calls(Call::Add), 0);
+        let job = torrents.submit(allowed).await.unwrap().job;
+        let job = torrents.finish_job(job.id).await;
+        assert_eq!(job.state, TorrentState::Completed);
+        assert_ne!(job.remote_id.as_deref(), Some(old.as_str()));
+        rig.database.close().await;
+    }
+}
+
 /// The account has no free slot, so the service keeps the torrent in its own queue. That can
 /// take longer than a download may stand still.
 #[tokio::test(flavor = "multi_thread")]

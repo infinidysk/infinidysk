@@ -624,6 +624,17 @@ impl Account {
             .await
     }
 
+    /// Whether the service still has the files of the finished item `id`. Uses no traffic.
+    pub async fn delivers(&self, id: &RemoteId) -> Result<bool, Error> {
+        if self.inner.service == Service::TorBox {
+            // An item without its files says so there.
+            return Ok(true);
+        }
+        let urgency = self.urgency();
+        let api = self.inner.api(&urgency);
+        self.inner.run(real_debrid::delivers(api, id)).await
+    }
+
     /// Asks whether the account can still serve this exact file, without making a delivery
     /// link or using traffic. Never answers from memory.
     ///
