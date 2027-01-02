@@ -34,6 +34,8 @@ pub enum Call {
     Queued,
     /// Real-Debrid `activeCount` and `availableHosts`.
     Limits,
+    /// Signing in with a code, and Real-Debrid's tokens for that.
+    SignIn,
     /// Anything else a client asked for.
     Other,
 }

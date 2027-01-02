@@ -10,6 +10,7 @@ use super::api::{Api, Ask, Reply, not_modelled};
 use super::content::{Pack, media_type, parse_magnet};
 use super::faults::Call;
 use super::host::Served;
+use super::sign_in;
 
 /// The documented error numbers with the status and word they come with.
 // Measured: that the text is a word, and the rows marked with a star. MODEL: the others.
@@ -73,6 +74,9 @@ const PAGE: u64 = 100;
 const HOST: &str = "real-debrid.com";
 const SPLIT: u64 = 2000;
 
+/// Documented: signing in has an address of its own.
+const OAUTH: &str = "/oauth/v2/";
+
 fn error(number: i32) -> Reply {
     ERRORS
         .iter()
@@ -99,6 +103,9 @@ fn target(ask: &Ask) -> Vec<&str> {
 }
 
 pub(super) fn call(ask: &Ask) -> Call {
+    if ask.path.starts_with(OAUTH) {
+        return Call::SignIn;
+    }
     match target(ask).as_slice() {
         ["user"] => Call::User,
         ["torrents"] => Call::List,
@@ -117,6 +124,9 @@ pub(super) fn call(ask: &Ask) -> Call {
 pub(super) fn answer(api: &Api, ask: &Ask) -> Reply {
     let now = api.clock.now();
     let mut account = api.account();
+    if let Some(path) = ask.path.strip_prefix(OAUTH) {
+        return sign_in::real_debrid(api, &mut account.sign_ins, ask, path, now);
+    }
     // Documented: refused requests count in the limit as well.
     if !account.user.request("", now).0 {
         // MODEL: without a Retry-After.
@@ -124,7 +134,8 @@ pub(super) fn answer(api: &Api, ask: &Ask) -> Reply {
     }
     // Documented: the token may come as a parameter, and one endpoint needs none.
     let token = ask.bearer().or_else(|| ask.param("auth_token"));
-    let known = token == Some(account.token.as_str()) && account.token_works;
+    let known = token == Some(account.token.as_str()) && account.token_works
+        || token.is_some_and(|token| account.sign_ins.opens(token, now));
     if !known && call(ask) != Call::Check {
         return error(8);
     }

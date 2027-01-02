@@ -13,6 +13,7 @@ use super::content::{Content, Pack};
 use super::faults::Call;
 use super::host::{Host, Served};
 use super::pace::Window;
+use super::sign_in::SignIns;
 use super::{Options, Service};
 
 /// How fast Real-Debrid fetches a part of a pack that it has only as a whole.
@@ -150,6 +151,9 @@ pub struct Timings {
     /// How long `TorBox` keeps a download. Documented: 30 days. Measured: an item from the
     /// cache shows no end.
     pub keep: Duration,
+    /// How long an access token of a sign-in at Real-Debrid works. Public clients report a
+    /// day.
+    pub access: Duration,
 }
 
 /// A file as the service presents it.
@@ -619,6 +623,7 @@ pub(super) struct Account {
     next_id: u64,
     pub(super) token: String,
     pub(super) token_works: bool,
+    pub(super) sign_ins: SignIns,
     pub(super) user: User,
     others: HashMap<u64, User>,
     /// `TorBox`: what `checkcached` answered, and when.
@@ -641,6 +646,7 @@ impl Account {
             next_id: 1,
             token: options.token.clone(),
             token_works: true,
+            sign_ins: SignIns::default(),
             user: User::new(options.user_id, options.service),
             others: HashMap::new(),
             cache_answers: HashMap::new(),

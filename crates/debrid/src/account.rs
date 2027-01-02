@@ -27,6 +27,7 @@ use crate::remote::{
     Added, Cursor, FileRef, FileState, Lookup, Page, Profile, RemoteFileId, RemoteId, RemoteState,
     Says,
 };
+use crate::sign_in::Sessions;
 use crate::{real_debrid, torbox};
 
 /// Hosted files open at the same time, over all accounts.
@@ -109,6 +110,7 @@ impl FromStr for Service {
 pub struct AccountConfig {
     pub id: Uuid,
     pub service: Service,
+    /// The person's token, or what [`Accounts::signed_in`] returned.
     pub token: String,
     pub enabled: bool,
 }
@@ -174,6 +176,7 @@ pub(crate) struct Common {
     window: AtomicU64,
     open: AtomicUsize,
     suspensions: broadcast::Sender<Suspended>,
+    sessions: Sessions,
 }
 
 impl Common {
@@ -221,6 +224,7 @@ impl Accounts {
                 window: AtomicU64::new(limits.window),
                 open: AtomicUsize::new(0),
                 suspensions: broadcast::channel(SUSPENSIONS).0,
+                sessions: Sessions::default(),
             }),
             accounts: RwLock::default(),
         })
@@ -297,21 +301,37 @@ impl Accounts {
         self.common.suspensions.subscribe()
     }
 
-    fn account(&self, id: Uuid, service: Service, token: String) -> Account {
+    /// What calls `service`, and its base address.
+    pub(crate) fn at(&self, service: Service) -> (&Client, &Url) {
+        let endpoints = &self.common.endpoints;
         let base = match service {
-            Service::TorBox => &self.common.endpoints.torbox,
-            Service::RealDebrid => &self.common.endpoints.real_debrid,
+            Service::TorBox => &endpoints.torbox,
+            Service::RealDebrid => &endpoints.real_debrid,
         };
+        (&self.common.http, base)
+    }
+
+    pub(crate) fn is_simulated(&self) -> bool {
+        self.common.endpoints.simulated
+    }
+
+    fn account(&self, id: Uuid, service: Service, token: String) -> Account {
+        let (http, base) = self.at(service);
         let standing: Arc<Standing> = Arc::default();
         let common = &self.common;
+        let session = match service {
+            Service::RealDebrid => common.sessions.of(&token, http, base),
+            Service::TorBox => None,
+        };
         Account {
             inner: Arc::new(Inner {
                 id,
                 service,
                 line: Line::new(
-                    common.http.clone(),
+                    http.clone(),
                     base.clone(),
                     token,
+                    session,
                     service.rates(),
                     Arc::clone(&standing),
                 ),

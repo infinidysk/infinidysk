@@ -18,6 +18,7 @@ use crate::error::Error;
 use crate::gate::{Gate, Limits, Urgency};
 use crate::net::{failure, retry_after};
 use crate::remote::{Lookup, RemoteId};
+use crate::sign_in::Session;
 
 /// One API call: connect, send and read the whole answer.
 const CALL: Duration = Duration::from_secs(30);
@@ -55,6 +56,8 @@ pub(crate) struct Line {
     http: Client,
     base: Url,
     token: String,
+    /// What stands behind a saved sign-in. Without it the token itself is sent.
+    session: Option<Arc<Session>>,
     rates: Rates,
     total: Arc<Gate>,
     paths: Mutex<HashMap<&'static str, Arc<Gate>>>,
@@ -119,6 +122,7 @@ impl Line {
         http: Client,
         base: Url,
         token: String,
+        session: Option<Arc<Session>>,
         rates: Rates,
         standing: Arc<Standing>,
     ) -> Self {
@@ -126,6 +130,7 @@ impl Line {
             http,
             base,
             token,
+            session,
             rates,
             total: Gate::new(rates.total),
             paths: Mutex::default(),
@@ -238,8 +243,12 @@ impl Api<'_> {
         self.line.http.request(method, url)
     }
 
-    /// The same with the token in its header.
+    /// The same with the token in its header. That of a sign-in changes, so [`Self::send`]
+    /// adds it.
     pub(crate) fn request(&self, method: Method, path: &str) -> Result<RequestBuilder, Error> {
+        if self.line.session.is_some() {
+            return Ok(self.plain(method, path));
+        }
         // A token that no header can hold is none the service ever issued.
         let mut value = HeaderValue::from_str(&format!("Bearer {}", self.line.token))
             .map_err(|_| Error::Unauthorized)?;
@@ -270,25 +279,25 @@ impl Api<'_> {
         if !self.always {
             self.line.standing.check()?;
         }
-        self.line.requests.fetch_add(1, Ordering::Relaxed);
-        let exchange = async {
-            let broke = |e| failure(&e, "the debrid service");
-            let mut response = request.send().await.map_err(broke)?;
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(broke)? {
-                if body.len() + chunk.len() > MAX_ANSWER {
-                    return Err(Error::Malformed("an answer larger than 64 MB"));
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(Answer {
-                status: response.status(),
-                headers: std::mem::take(response.headers_mut()),
-                body,
-                path,
-            })
+        let count = || self.line.requests.fetch_add(1, Ordering::Relaxed);
+        let Some(session) = &self.line.session else {
+            count();
+            return exchange(path, request).await;
         };
-        timeout(CALL, exchange).await.map_err(|_| Error::Timeout)?
+        let again = request.try_clone();
+        let key = session.key().await?;
+        count();
+        let answer = exchange(path, request.bearer_auth(&key)).await?;
+        let rejected = answer.status == StatusCode::UNAUTHORIZED;
+        let (true, Some(again)) = (session.answered(&key, rejected), again) else {
+            return Ok(answer);
+        };
+        // The token ended before its time. With a new one the same request can still work.
+        let key = session.key().await?;
+        count();
+        let answer = exchange(path, again.bearer_auth(&key)).await?;
+        session.answered(&key, answer.status == StatusCode::UNAUTHORIZED);
+        Ok(answer)
     }
 
     /// Holds the path of `answer` back for every caller, because it gets too many calls.
@@ -300,6 +309,28 @@ impl Api<'_> {
         self.line.gate(answer.path).pause(after);
         Error::Throttled { after }
     }
+}
+
+/// Sends `request` once and reads its whole answer.
+pub(crate) async fn exchange(path: &'static str, request: RequestBuilder) -> Result<Answer, Error> {
+    let exchange = async {
+        let broke = |e| failure(&e, "the debrid service");
+        let mut response = request.send().await.map_err(broke)?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(broke)? {
+            if body.len() + chunk.len() > MAX_ANSWER {
+                return Err(Error::Malformed("an answer larger than 64 MB"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(Answer {
+            status: response.status(),
+            headers: std::mem::take(response.headers_mut()),
+            body,
+            path,
+        })
+    };
+    timeout(CALL, exchange).await.map_err(|_| Error::Timeout)?
 }
 
 /// A number a service sends as an integer or a float, as a count. Negative and absent ones
@@ -344,6 +375,7 @@ pub(crate) mod tests {
             http,
             base,
             "placeholder-token".into(),
+            None,
             crate::torbox::RATES,
             Arc::default(),
         )

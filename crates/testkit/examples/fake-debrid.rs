@@ -61,6 +61,7 @@
 //! {"remove_item": "1"}    {"hide_from_list": "1"}    {"expire_item": "1"}
 //! {"subscribed": false}    {"quota_spent": true}    "revoke_token"
 //! {"log_in": {"token": "placeholder-token", "user_id": 2}}
+//! {"confirm_code": "…"}    "withdraw_sign_ins"    "end_access_tokens"
 //! "expire_links"    {"refuse_new_links": 1}    "drop_connections"
 //! {"change_bytes": {"hash": "…", "index": 0, "new_etag": true}}
 //! {"advance": 3600}
@@ -165,6 +166,9 @@ enum Command {
         token: String,
         user_id: u64,
     },
+    ConfirmCode(String),
+    WithdrawSignIns,
+    EndAccessTokens,
     ExpireLinks,
     RefuseNewLinks(usize),
     DropConnections,
@@ -261,6 +265,9 @@ impl Control {
             Command::QuotaSpent(spent) => service.set_quota_spent(spent),
             Command::RevokeToken => service.revoke_token(),
             Command::LogIn { token, user_id } => service.log_in(&token, user_id),
+            Command::ConfirmCode(code) => service.confirm_code(&code),
+            Command::WithdrawSignIns => service.withdraw_sign_ins(),
+            Command::EndAccessTokens => service.end_access_tokens(),
             Command::ExpireLinks => service.host().expire_links(),
             Command::RefuseNewLinks(count) => service.host().refuse_new_links(count),
             Command::DropConnections => service.host().drop_connections(),

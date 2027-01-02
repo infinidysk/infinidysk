@@ -20,6 +20,7 @@ mod net;
 mod reader;
 mod real_debrid;
 mod remote;
+mod sign_in;
 mod torbox;
 
 pub use account::{
@@ -31,3 +32,4 @@ pub use remote::{
     Added, Cursor, FileRef, FileState, InvalidCursor, Lookup, Page, Profile, Proof, Remote,
     RemoteFile, RemoteFileId, RemoteId, RemoteState, Says, match_files,
 };
+pub use sign_in::SignIn;

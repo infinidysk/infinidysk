@@ -64,6 +64,7 @@ mod host;
 mod pace;
 mod real_debrid;
 mod serve;
+mod sign_in;
 mod torbox;
 
 use std::io;
@@ -182,6 +183,7 @@ impl Options {
                 },
                 appear: Duration::ZERO,
                 keep: if torbox { 30 * day } else { Duration::MAX },
+                access: day,
             },
             active_limit: 10,
             repeat_add: if torbox {
@@ -361,6 +363,26 @@ impl FakeDebrid {
     /// Rejects the token from now on.
     pub fn revoke_token(&self) {
         self.api.account().revoke_token();
+    }
+
+    /// Confirms the code of a sign-in, as the user does on the service's website.
+    ///
+    /// # Panics
+    /// If nobody started a sign-in with this code, or it has ended.
+    pub fn confirm_code(&self, code: &str) {
+        let now = self.api.clock.now();
+        let confirmed = self.api.account().sign_ins.confirm(code, now);
+        assert!(confirmed, "no sign-in waits for this code");
+    }
+
+    /// Takes back what the user allowed with codes at Real-Debrid.
+    pub fn withdraw_sign_ins(&self) {
+        self.api.account().sign_ins.withdraw();
+    }
+
+    /// Ends Real-Debrid's access tokens before their time. New ones can be had.
+    pub fn end_access_tokens(&self) {
+        self.api.account().sign_ins.end_access();
     }
 
     /// Accepts `token` instead of the old one, for the user `user_id`. Another id is

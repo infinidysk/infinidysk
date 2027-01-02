@@ -9,11 +9,13 @@ use super::api::{Api, Ask, Reply, not_modelled};
 use super::bencode::sha1_hex;
 use super::content::{Pack, media_type, parse_hash, parse_magnet};
 use super::faults::Call;
-use super::{RepeatAdd, WhenFull};
+use super::{RepeatAdd, WhenFull, sign_in};
 
 /// Every documented endpoint under `/v1/api/` this simulation answers.
 const ROUTES: &[(&str, &[&str], Call)] = &[
     ("user/me", &["GET"], Call::User),
+    ("user/auth/device/start", &["GET"], Call::SignIn),
+    ("user/auth/device/token", &["POST"], Call::SignIn),
     ("torrents/createtorrent", &["POST"], Call::Add),
     ("torrents/mylist", &["GET"], Call::List),
     ("torrents/myitem", &["GET"], Call::Item),
@@ -92,6 +94,8 @@ const ERRORS: &[(&str, u16, &str)] = &[
     ("AUTH_ERROR", 403, "An error occurred while verifying your token. Please try again."),
     ("PLAN_RESTRICTED_FEATURE", 403, "API feature not available on your plan. Please upgrade to a paid plan to access the API."),
     ("ITEM_NOT_ALLOWED", 403, "Your torrent could not be added because it is not allowed for download. Reason: ILLICIT"),
+    ("DEVICE_CODE_NOT_USED", 400, "This device code has not been used yet. Please wait for the user to scan the code."),
+    ("DEVICE_CODE_USED", 400, "This device code has already been redeemed. Please start a new link from your device."),
     ("ENDPOINT_NOT_FOUND", 404, "Endpoint not found. Please check the URL and try again."),
     ("ITEM_NOT_FOUND", 404, "Torrent not found. Please check the torrent_id and try again."),
     ("DOWNLOAD_NOT_CACHED", 404, "Torrent not found in cache. Disable the add only if cached parameter to add the download."),
@@ -222,9 +226,15 @@ pub(super) fn answer(api: &Api, ask: &Ask) -> Reply {
     if !free {
         return too_many(api, now, limit, "1 minute", wait);
     }
-    let reply = authorize(&account, ask, path)
-        .and_then(|()| handle(api, &mut account, ask, path, now))
-        .unwrap_or_else(|refusal| refusal);
+    let reply = if path.starts_with("user/auth/") {
+        let token = account.token.clone();
+        sign_in::torbox(api, &mut account.sign_ins, &token, ask, now)
+            .map_or_else(named_error, |data| success("Success.", data))
+    } else {
+        authorize(&account, ask, path)
+            .and_then(|()| handle(api, &mut account, ask, path, now))
+            .unwrap_or_else(|refusal| refusal)
+    };
     drop(account);
     // Another limit may have refused the call. Then the headers speak of that one.
     if reply.headers.iter().any(|(name, _)| *name == "retry-after") {
