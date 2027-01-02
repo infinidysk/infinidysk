@@ -878,8 +878,9 @@ fn refused(service: Service, state: AccountState) -> String {
             format!("{service} rejected the account's token. Give the account a new one.")
         }
         _ => format!(
-            "{service} does not allow this account access. Check the account and its plan at the \
-             service, then reconnect."
+            "{service} does not allow this account access. Check at the service whether the \
+             plan runs, the account is open and the address of this server is allowed. Then \
+             reconnect."
         ),
     }
 }
