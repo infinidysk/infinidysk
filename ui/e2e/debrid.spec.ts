@@ -81,8 +81,8 @@ test("an account is tested, added, renamed and removed, and its token never come
   expect((await savedSettings(page)).debrid.accounts).toEqual([]);
 });
 
-/** Starts a sign-in and confirms its code, as a person does on the service's website. */
-async function confirmed(page: Page, sheet: Locator, service: string, confirm: (code: string) => Promise<unknown>) {
+/** Starts a sign-in and confirms its code, as a person does on the service's website. `stays`: the sheet does, and waits for a save. */
+async function confirmed(page: Page, sheet: Locator, service: string, confirm: (code: string) => Promise<unknown>, stays = true) {
   const answer = page.waitForResponse((response) => response.url().endsWith("/debrid/sign-ins"));
   await signIn(sheet, service).click();
   const { code } = (await (await answer).json()) as Schemas["DebridSignIn"];
@@ -91,6 +91,7 @@ async function confirmed(page: Page, sheet: Locator, service: string, confirm: (
   const save = sheet.locator("button[type=submit], button:not([type])").last();
   await expect(save).toBeDisabled();
   await confirm(code);
+  if (!stays) return;
   // The page asks every five seconds.
   await expect(sheet.getByText(msg("debrid.sign_in.done"))).toBeVisible({ timeout: 10_000 });
   await expect(save).toBeEnabled();
@@ -113,6 +114,7 @@ test("an account is added by confirming a code at the service, and signs in agai
     const open = sheet.getByRole("link", { name: msg("debrid.sign_in.open", { service: name }) });
     await expect(open).toBeFocused();
     await expect(open).toHaveAttribute("href", /^https:\/\/(real-debrid\.com|torbox\.app)\//);
+    await expect(sheet.getByText(msg("debrid.sign_in.name"))).toHaveCount(service === "real-debrid" ? 1 : 0);
     await sheet.getByRole("button", { name: msg("common.cancel") }).first().click();
     await expect(signIn(sheet, name)).toBeFocused();
 
@@ -131,10 +133,19 @@ test("an account is added by confirming a code at the service, and signs in agai
   expect((await api(page).post(`/api/v1/debrid/accounts/${id}/reconnect`)).status).toBe(409);
   await row(page, "Real-Debrid").getByRole("button", { name: msg("debrid.sign_in.again") }).click();
   const sheet = page.getByRole("dialog", { name: msg("debrid.sheet.title_edit", { name: "Real-Debrid" }) });
+  // Nothing else was changed, so it saves and closes by itself.
+  await confirmed(page, sheet, "Real-Debrid", (code) => simulator.run("real-debrid", { confirm_code: code }), false);
+  await expect(sheet).toBeHidden({ timeout: 10_000 });
+  await expect(row(page, "Real-Debrid").getByText(msg("debrid.state.ready"))).toBeVisible();
+
+  // With another edit it waits for the person.
+  await row(page, "Real-Debrid").getByRole("button", { name: msg("debrid.edit", { name: "Real-Debrid" }) }).click();
+  await sheet.getByLabel(msg("debrid.sheet.name"), { exact: true }).fill("Other name");
   await confirmed(page, sheet, "Real-Debrid", (code) => simulator.run("real-debrid", { confirm_code: code }));
+  await expect(sheet.getByText(msg("debrid.sheet.token_works"))).toBeVisible();
   await sheet.getByRole("button", { name: msg("common.save_changes") }).click();
   await expect(sheet).toBeHidden();
-  await expect(row(page, "Real-Debrid").getByText(msg("debrid.state.ready"))).toBeVisible();
+  await expect(row(page, "Other name").getByText(msg("debrid.state.ready"))).toBeVisible();
 });
 
 test("a code that has ended can be started again", async ({ signedIn: page, simulator }) => {

@@ -380,6 +380,8 @@ function AccountSheet({
   // Closing on success would drop an edit made while the save runs.
   const frozen = locked || saving || !!stale;
   const files = status?.files ?? 0;
+  // Then a sign-in is all there is to save, and it saves by itself: "Signed in" looks as if it had.
+  const signInOnly = existing && JSON.stringify({ ...draft, token: account?.token }) === JSON.stringify(account);
 
   return (
     <EditorSheet
@@ -431,6 +433,7 @@ function AccountSheet({
                   onToken={(token) => {
                     setGiven(token);
                     set({ token });
+                    if (signInOnly) onSave({ ...draft, token });
                   }}
                 />
               </Field>
@@ -475,7 +478,8 @@ function AccountSheet({
               onChange={(enabled) => set({ enabled })}
             />
           </fieldset>
-          {!stale && <TokenTest key={`${draft.service}|${draft.token}`} account={draft} existing={existing} now={signedIn} />}
+          {/* The save asks the service itself. */}
+          {!stale && <TokenTest key={`${draft.service}|${draft.token}`} account={draft} existing={existing} now={signedIn && !signInOnly} />}
           {status && !isNew && (
             <>
               {/* The sheet covers the notice of the page. `EditorSheet` speaks while the whole server is away. */}
@@ -566,6 +570,7 @@ function SignIn({
               <Copy />
             </IconButton>
           </p>
+          {service === "real_debrid" && <p className="text-muted-foreground text-xs">{t("debrid.sign_in.name")}</p>}
           <div className="flex flex-wrap gap-2">
             <Button asChild>
               <a href={waiting.page} target="_blank" rel="noreferrer">

@@ -555,6 +555,7 @@
       "done": "Signed in",
       "hint": "You confirm a code at {{service}}.",
       "label": "Sign in",
+      "name": "Real-Debrid also asks for a name. Enter infinidysk to recognize it later under My Devices.",
       "open": "Open {{service}}",
       "waiting": "Waiting until you confirm it. The code ends {{time}}."
     },
