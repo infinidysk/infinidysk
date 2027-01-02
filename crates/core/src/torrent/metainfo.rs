@@ -5,7 +5,7 @@ use std::fmt;
 use sha1::{Digest as _, Sha1};
 
 use super::bencode::Raw;
-use super::magnet::{plain_name, public_trackers};
+use super::magnet::{plain_name, public_trackers, web_seeds};
 use super::manifest::{Layout, clean_name, is_blank};
 use super::{Error, InfoHash, MAX_PATH_BYTES, MAX_PATH_DEPTH, MAX_TORRENT_BYTES};
 use super::{Magnet, Manifest, ManifestFile};
@@ -26,6 +26,7 @@ pub struct Metainfo {
     /// a torrent with v2 fields, whose file is never forwarded.
     info: Option<Vec<u8>>,
     trackers: Vec<String>,
+    web_seeds: Vec<String>,
 }
 
 /// Leaves out names and trackers, which must not reach a log.
@@ -49,8 +50,13 @@ impl Metainfo {
     /// Reads a torrent file whose size is already bounded. A sanitized file can be a little
     /// longer than the one it was made from.
     pub(super) fn read(input: &[u8]) -> Result<Self, Error> {
-        let [info, private, announce, tiers] =
-            Raw::parse(input)?.fields(["info", "private", "announce", "announce-list"])?;
+        let [info, private, announce, tiers, seeds] = Raw::parse(input)?.fields([
+            "info",
+            "private",
+            "announce",
+            "announce-list",
+            "url-list",
+        ])?;
         let info = info.ok_or(Error::Malformed("it has no info dictionary"))?;
         let encoded = info.encoded();
         let hash = InfoHash(Sha1::digest(encoded).into());
@@ -63,8 +69,11 @@ impl Metainfo {
 
         // Some files list trackers without tiers, or name one without a list.
         let tiers = tiers.into_iter().flat_map(entries).flat_map(entries);
-        let trackers = announce.into_iter().chain(tiers);
-        let (trackers, lost_trackers) = public_trackers(trackers.filter_map(Raw::bytes));
+        let trackers = announce.into_iter().chain(tiers).filter_map(Raw::bytes);
+        let trackers: Vec<&[u8]> = trackers.filter(|t| !t.trim_ascii().is_empty()).collect();
+        let seeds = seeds.into_iter().flat_map(entries).filter_map(Raw::bytes);
+        let web_seeds = web_seeds(&trackers, seeds);
+        let (trackers, lost_trackers) = public_trackers(trackers.into_iter());
         Ok(Self {
             hash,
             name: clean_name(&name, hash),
@@ -72,6 +81,7 @@ impl Metainfo {
             lost_trackers,
             info: (!info.v2).then(|| encoded.to_vec()),
             trackers,
+            web_seeds,
         })
     }
 
@@ -93,9 +103,9 @@ impl Metainfo {
         }
     }
 
-    /// A torrent file that is safe to forward: the untouched `info` bytes and the public
-    /// trackers. Comments, web seeds, creation data and every unknown field are gone, so the
-    /// info hash fixes everything in the file except the trackers.
+    /// A torrent file that is safe to forward: the untouched `info` bytes, the public
+    /// trackers and the web seeds beside them. Comments, creation data and every unknown
+    /// field are gone, so the info hash fixes everything in the file except these addresses.
     ///
     /// `None` for a torrent with v2 fields, which is forwarded as its magnet link only.
     /// Clients refuse a hybrid file without its `piece layers`. Those are beside `info`, and
@@ -116,6 +126,13 @@ impl Metainfo {
         }
         out.extend(b"4:info");
         out.extend(info);
+        if !self.web_seeds.is_empty() {
+            out.extend(b"8:url-listl");
+            for seed in &self.web_seeds {
+                put(&mut out, seed);
+            }
+            out.push(b'e');
+        }
         out.push(b'e');
         Some(out)
     }
@@ -565,6 +582,47 @@ mod tests {
         }
         for input in [&b"le"[..], b"de", b"d4:infoi1ee"] {
             assert!(matches!(refusal(input), Error::Malformed(_)));
+        }
+    }
+
+    #[test]
+    fn web_addresses_pass_only_beside_public_trackers() {
+        let mut fields = info(5);
+        fields.push(("length", int(5)));
+        let info = dict(fields);
+        let seeds = || {
+            list([
+                text("https://Archive.example/download/"),
+                text("http://user:word@a.example/b/"),
+                text("http://a.example/b/?key=1"),
+                text("ftp://a.example/b/"),
+                text("http://a.example/b c/"),
+                text("http://a.example/26/items/a%20b.mkv"),
+            ])
+        };
+        let made = |tracker: &str, seeds: Vec<u8>| {
+            let input = dict([
+                ("announce", text(tracker)),
+                ("info", info.clone()),
+                ("url-list", seeds),
+            ]);
+            Metainfo::parse(&input).unwrap()
+        };
+        let public = made("http://t.example/announce", seeds());
+        assert_eq!(
+            public.web_seeds,
+            [
+                "https://archive.example/download/",
+                "http://a.example/26/items/a%20b.mkv"
+            ]
+        );
+        let clean = public.sanitized().unwrap();
+        assert_eq!(Metainfo::parse(&clean).unwrap(), public);
+        // A single address without a list.
+        let single = made("http://t.example/announce", text("http://a.example/b/"));
+        assert_eq!(single.web_seeds, ["http://a.example/b/"]);
+        for tracker in ["http://t.example/announce?key=1", ""] {
+            assert!(made(tracker, seeds()).web_seeds.is_empty(), "{tracker}");
         }
     }
 

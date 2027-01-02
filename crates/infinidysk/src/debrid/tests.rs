@@ -448,7 +448,7 @@ async fn an_ended_plan_suspends_until_it_is_renewed() {
             v.state == DebridState::Plan
                 && v.reason
                     .as_deref()
-                    .is_some_and(|r| r.ends_with("then reconnect."))
+                    .is_some_and(|r| r.ends_with("Then reconnect."))
         })
         .await;
     assert_eq!(rig.row(MAIN).await.state, AccountState::Plan);

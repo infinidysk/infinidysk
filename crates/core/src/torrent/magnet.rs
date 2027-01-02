@@ -159,6 +159,35 @@ pub(super) fn public_trackers<'a>(urls: impl Iterator<Item = &'a [u8]>) -> (Vec<
     (kept, lost)
 }
 
+/// The web addresses of `seeds` that serve the files. Public archives often have no other
+/// source. None when one of `trackers` could hold a key, as these could hold it too.
+pub(super) fn web_seeds<'a>(
+    trackers: &[&[u8]],
+    seeds: impl Iterator<Item = &'a [u8]>,
+) -> Vec<String> {
+    let text = |url: &'a [u8]| std::str::from_utf8(url).ok();
+    let public = |url: &&[u8]| std::str::from_utf8(url).is_ok_and(|u| public_tracker(u).is_some());
+    if trackers.is_empty() || !trackers.iter().all(public) {
+        return Vec::new();
+    }
+    let seeds = seeds.filter_map(|url| web_seed(text(url)?));
+    seeds.take(MAX_TRACKERS).collect()
+}
+
+/// A web address without user info, query or fragment.
+fn web_seed(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let (authority, path) = rest.split_at(rest.find('/')?);
+    let (scheme, authority) = (scheme.to_ascii_lowercase(), authority.to_ascii_lowercase());
+    let plain = matches!(scheme.as_str(), "http" | "https")
+        && path.len() <= MAX_PATH_BYTES
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#'));
+    let authority = public_authority(&authority).filter(|_| plain)?;
+    Some(format!("{scheme}://{authority}{path}"))
+}
+
 /// The tracker as we forward it, or `None` if any part of it could be a passkey. What is
 /// left is a known scheme, a host, a port and `/announce`, so no user info, query,
 /// fragment, escape or other path can pass. A UDP tracker often has no path, as the
