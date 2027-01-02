@@ -760,7 +760,8 @@ async fn a_suspicion_costs_a_read_a_moment_at_most() {
         let reader = play(&rig, &file).with_trace(Arc::clone(&trace));
         let (result, took) = read_while_time_flies(reader, &pack, 0).await;
         assert_eq!(result, Ok(6 * MB));
-        assert!((3..=6).contains(&took), "{took} s");
+        // Time flies while the bytes are read too. Without a limit the question takes 30 s.
+        assert!((3..=12).contains(&took), "{took} s");
         let steps = told(&trace);
         let late = |s: &String| s.contains("link_refused") && s.contains("timeout");
         assert!(steps.iter().any(late), "{steps:?}");
@@ -1589,7 +1590,8 @@ async fn a_silent_or_crawling_connection_is_replaced() {
     let (pack, reader) = reader_at_5_mb(&rig, stall(500_000), When::Once).await;
     let (result, took) = read_while_time_flies(reader, &pack, 5 * MB).await;
     assert_eq!(result, Ok(7 * MB));
-    assert!((14..=18).contains(&took), "{took} s");
+    // Time flies while the bytes are read too. A connection that only crawls gets 30 s.
+    assert!((14..=25).contains(&took), "{took} s");
 
     // A host that sends a little every now and then is no better.
     let (pack, mut reader) = reader_at_5_mb(&rig, HostFault::Drop, When::Times(0)).await;
