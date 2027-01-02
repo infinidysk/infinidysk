@@ -38,6 +38,7 @@ pub(crate) const RATES: Rates = Rates {
         "unrestrict/link",
         Limits::rate(Duration::from_millis(1200), 25),
     ),
+    careful: Limits::rate(Duration::from_millis(1200), 25),
 };
 /// Items per page when the whole list is read.
 const LIST: u64 = 1000;

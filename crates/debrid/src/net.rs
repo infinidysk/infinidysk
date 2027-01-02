@@ -402,11 +402,11 @@ impl Body {
                 return odd("a refused range inside the file");
             }
             StatusCode::TOO_MANY_REQUESTS => {
-                let after = retry_after(headers).unwrap_or(TOO_MANY);
+                let after = retry_after(headers, MAX_PAUSE).unwrap_or(TOO_MANY);
                 return Err(Error::Throttled { after }.into());
             }
             status if status.is_server_error() => {
-                return Err(match retry_after(headers) {
+                return Err(match retry_after(headers, MAX_PAUSE) {
                     _ if header(headers, &X_ERROR) == Some("bytes_limit_reached") => {
                         Error::Quota { until: None }
                     }
@@ -508,8 +508,8 @@ fn content_range(value: &str) -> Option<(u64, u64, u64)> {
     ))
 }
 
-/// How long `Retry-After` asks to wait, as seconds or as a date.
-pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+/// How long `Retry-After` asks to wait, as seconds or as a date, at most `longest`.
+pub(crate) fn retry_after(headers: &HeaderMap, longest: Duration) -> Option<Duration> {
     let value = header(headers, &RETRY_AFTER)?.trim();
     let after = if let Ok(seconds) = value.parse() {
         Duration::from_secs(seconds)
@@ -519,7 +519,7 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
             .unwrap_or_default()
     };
     // At once is what brought the refusal, and a huge value overflows the clock.
-    Some(after.clamp(Duration::from_secs(1), MAX_PAUSE))
+    Some(after.clamp(Duration::from_secs(1), longest))
 }
 
 /// The error for a request without a usable answer. Nothing of `error` is kept, as its
@@ -784,7 +784,7 @@ mod tests {
         let after = |value: String| {
             let mut headers = HeaderMap::new();
             headers.insert(RETRY_AFTER, value.parse().unwrap());
-            retry_after(&headers)
+            retry_after(&headers, MAX_PAUSE)
         };
         assert_eq!(after("120".into()), Some(Duration::from_mins(2)));
         assert_eq!(after("soon".into()), None);

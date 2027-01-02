@@ -564,9 +564,9 @@ impl User {
             queue: Vec::new(),
             subscribed: true,
             quota_spent: false,
-            // Measured in November 2026: 100 for each path at `TorBox`, which documents 300
-            // in total. Real-Debrid documents 250.
-            request_limit: if torbox { 100 } else { 250 },
+            // Documented, and measured in January 2027: 300 for each path at `TorBox`.
+            // Real-Debrid documents 250.
+            request_limit: if torbox { 300 } else { 250 },
             requests: HashMap::new(),
             // Documented by `TorBox`. Measured at Real-Debrid.
             adds: if torbox {

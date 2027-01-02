@@ -100,7 +100,7 @@ const ERRORS: &[(&str, u16, &str)] = &[
     ("NOT_OWNER", 409, "You are not the owner of this torrent."),
     ("DEPRECATED", 410, "This endpoint is now deprecated. Please use /v1/api/queued/getqueued instead."),
     ("VALIDATION_ERROR", 422, "The request contains invalid values. See data for each problem."),
-    ("RATE_LIMIT_EXCEEDED", 429, "100 per 1 minute"),
+    ("RATE_LIMIT_EXCEEDED", 429, "300 per 1 minute"),
     ("MONTHLY_LIMIT", 429, "You have reached your monthly download limit. Please upgrade your plan to add more torrents."),
     ("COOLDOWN_LIMIT", 429, "You have a cooldown. Please upgrade your plan to get unlimited torrent."),
     ("ACTIVE_LIMIT", 429, "You have reached your active download limit. Please upgrade your plan to add more torrents."),
@@ -233,18 +233,17 @@ pub(super) fn answer(api: &Api, ask: &Ask) -> Reply {
     with_limit(reply, api, limit, left, now + wait)
 }
 
-/// Adds the headers about a limit. Documented: the names. Measured: the reset is the end of
-/// the window, with a fraction, and they came first in November 2026. MODEL: they come with
-/// every reply.
+/// Adds the headers about a limit. Documented: the names. Measured: all of them come with
+/// every reply, good ones too, and the reset has a fraction. So `Retry-After` is no request
+/// to wait unless the call was refused.
 fn with_limit(reply: Reply, api: &Api, limit: usize, left: usize, end: Duration) -> Reply {
-    if !api.options.limit_headers {
-        return reply;
-    }
+    let wait = end.saturating_sub(api.clock.now()).as_secs() + 1;
     let reset = format!("{}.{:03}", api.clock.unix(end), end.subsec_millis());
     reply
         .with("x-ratelimit-limit", &limit)
         .with("x-ratelimit-remaining", &left)
         .with("x-ratelimit-reset", &reset)
+        .with("retry-after", &wait)
 }
 
 /// The refusal by a limit that has a place again after `wait`.

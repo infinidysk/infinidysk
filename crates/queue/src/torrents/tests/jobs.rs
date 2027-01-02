@@ -469,6 +469,48 @@ async fn a_pause_of_everything_survives_a_restart() {
     }
 }
 
+/// The account has no free slot, so the service keeps the torrent in its own queue. That can
+/// take longer than a download may stand still.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_in_the_services_own_queue_waits_for_as_long_as_it_takes() {
+    let full = || Options {
+        active_limit: 0,
+        ..Options::torbox()
+    };
+    for rig in Rig::each(full).await {
+        let mut torrents = rig.boot();
+        Arc::get_mut(&mut torrents).unwrap().timing.stall = Duration::from_millis(600);
+        let pack = season("Pack");
+        rig.hold(&pack, Supply::Download { rate: 100_000 });
+        let magnet = pack.magnet();
+        let input = Input::Magnet(&magnet);
+        let link = NewTorrent {
+            input,
+            ..grab(&pack)
+        };
+        let asked = Instant::now();
+        let id = torrents.submit(link).await.unwrap().job.id;
+        assert!(asked.elapsed() < QUICK.answer, "the service has it");
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            torrents.drive(rig.job(id).await, None, None).await;
+            let job = rig.job(id).await;
+            assert_eq!(job.state, TorrentState::Resolving, "{job:?}");
+            assert!(job.retry_at.is_some() && job.attempts == 0, "{job:?}");
+            assert!(job.last_error.unwrap().contains("in its own queue"));
+        }
+        // It starts without its file list, and only from now on it can stand still.
+        rig.fake.users_item(&pack, Stage::Resolving);
+        torrents.drive(rig.job(id).await, None, None).await;
+        assert!(rig.job(id).await.state.is_active(), "its clock starts anew");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        torrents.drive(rig.job(id).await, None, None).await;
+        let job = rig.job(id).await;
+        assert!(job.last_error.unwrap().contains("no details"));
+        rig.database.close().await;
+    }
+}
+
 /// All slots are taken. The account's new downloads wait, and nothing is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_account_holds_new_downloads_for_a_while() {
@@ -661,40 +703,6 @@ async fn many_downloads_are_looked_after_together() {
         assert_eq!(rig.fake.calls(Call::Item), items);
         round(&torrents).await;
         assert_eq!(rig.fake.calls(Call::Item), items + 1);
-        rig.database.close().await;
-    }
-}
-
-/// No list has a torrent that waits in `TorBox`'s own queue.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_queued_torrent_keeps_out_of_the_listing() {
-    let mut options = Options::torbox();
-    options.active_limit = 4;
-    for database in databases().await {
-        let rig = Rig::new(database, options.clone()).await;
-        let torrents = rig.boot();
-        let jobs = downloads(&rig, &torrents, 5).await;
-        assert!(jobs[4].remote_id.as_deref().unwrap().starts_with(QUEUED));
-        torrents.all_rest(&jobs[..4], Duration::ZERO);
-        torrents.all_rest(&jobs[4..], Duration::from_mins(5));
-        let (items, queue) = (rig.fake.calls(Call::Item), rig.fake.calls(Call::Queued));
-        let lists = rig.fake.calls(Call::List);
-        round(&torrents).await;
-        assert_eq!(rig.fake.calls(Call::List), lists + 1);
-        assert_eq!(rig.fake.calls(Call::Item), items);
-        round(&torrents).await;
-        assert_eq!(
-            rig.fake.calls(Call::Queued),
-            queue,
-            "its own time has not come"
-        );
-        torrents.all_rest(&jobs[..4], Duration::from_mins(5));
-        torrents.all_rest(&jobs[4..], Duration::ZERO);
-        round(&torrents).await;
-        assert!(
-            rig.fake.calls(Call::Queued) > queue,
-            "it is asked about directly"
-        );
         rig.database.close().await;
     }
 }

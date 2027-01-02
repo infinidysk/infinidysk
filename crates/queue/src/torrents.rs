@@ -63,8 +63,6 @@ const LISTING_FROM: usize = 4;
 /// Failed listings in a row after which one download is looked up by itself, to tell a
 /// broken list from a service that is down.
 const LISTING_TRIES: u32 = 3;
-/// How the client names a torrent that waits in `TorBox`'s own queue. No listing has it.
-const QUEUED: &str = "queued:";
 /// Failed attempts in a row before a person has to look: about a day.
 const MAX_ATTEMPTS: u32 = 55;
 
@@ -108,7 +106,7 @@ impl Default for Timing {
             search: Duration::from_mins(10),
             stall: Duration::from_hours(24),
             held: Duration::from_mins(1),
-            full: Duration::from_mins(5),
+            full: Duration::from_mins(15),
             between_adds: Duration::from_secs(20),
             sample: Duration::from_mins(2),
             copy: Duration::from_mins(5),
@@ -137,6 +135,8 @@ enum Stop {
     Wait(Duration, String),
     /// The account cannot be used until somebody changes that. An accepted job waits.
     Held(String),
+    /// The service took the torrent and starts it when it likes.
+    Queued(String),
     /// Something failed. Each wait is longer than the last.
     Backoff(String),
     /// It cannot go on without a person.
@@ -574,11 +574,7 @@ impl Torrents {
                 let wait = Duration::from_millis((watched.next - now).cast_unsigned());
                 idle = idle.min(wait);
             }
-            let queued = job
-                .remote_id
-                .as_ref()
-                .is_some_and(|id| id.starts_with(QUEUED));
-            if job.state == TorrentState::Downloading && !watched.alone && !queued {
+            if job.state == TorrentState::Downloading && !watched.alone {
                 let same = downloads.entry(job.account).or_default();
                 same.push((job, is_due));
             } else if is_due {
@@ -728,6 +724,12 @@ impl Torrents {
                 Stop::End(reason)
             }
             Stop::Held(reason) => Stop::Wait(self.timing.held, reason),
+            Stop::Queued(reason) => {
+                if let Some(asked) = asked {
+                    asked.accept();
+                }
+                Stop::Wait(self.timing.full, reason)
+            }
             stop => stop,
         };
         if let Stop::Rest = stop {
@@ -753,7 +755,7 @@ impl Torrents {
         let _writing = self.db.write_permit().await;
         let (stamp, now) = (job.stamp(), now_ms());
         match stop {
-            Stop::Stale | Stop::Rest | Stop::Held(_) => {}
+            Stop::Stale | Stop::Rest | Stop::Held(_) | Stop::Queued(_) => {}
             Stop::Wait(after, reason) => {
                 let until = now.saturating_add(ms(after));
                 self.db.wait_torrent(&stamp, until, &reason, now).await?;
@@ -832,8 +834,8 @@ impl Torrents {
     fn between_looks(&self, job: &TorrentJob) -> Duration {
         match (now_ms() - job.generation) / 1000 {
             ..20 => self.timing.glance,
-            20..120 => POLL,
-            120..600 => Duration::from_secs(15),
+            // TorBox asks for 10 seconds at least.
+            20..600 => Duration::from_secs(15),
             600..21_600 => Duration::from_mins(1),
             _ => Duration::from_mins(5),
         }

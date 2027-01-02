@@ -133,6 +133,12 @@ impl Remote {
         self.hash == hash || self.other_hashes.contains(&hash)
     }
 
+    /// Whether it waits in the service's own queue, where it can stay for many hours.
+    #[must_use]
+    pub fn is_queued(&self) -> bool {
+        crate::torbox::waits(&self.id)
+    }
+
     /// Refuses an item in which one id names two files.
     pub(crate) fn with_distinct_files(self) -> Result<Self, Error> {
         let mut ids = HashSet::new();

@@ -185,6 +185,37 @@ async fn an_add_with_every_slot_taken_waits_in_the_queue() {
     assert_eq!(rig.item(item.as_str()).await.state, RemoteState::Resolving);
 }
 
+/// The user or another program put it there. That is no full account.
+#[tokio::test]
+async fn an_add_finds_the_torrent_that_waits_in_the_queue_already() {
+    let rig = Rig::torbox().await;
+    rig.fake.hold(&pack(), Supply::Download { rate: 1_000_000 });
+    rig.fake.users_item(&pack(), Stage::Queued);
+    let Added::Item(item) = rig.account.add(&magnet(&pack()), true).await.unwrap() else {
+        panic!("an item without an add");
+    };
+    assert!(rig.item(item.as_str()).await.is_queued());
+}
+
+/// The limit of 60 an hour counts only adds that may download.
+#[tokio::test]
+async fn cached_adds_go_on_while_downloads_have_to_pause() {
+    let rig = Rig::torbox().await;
+    rig.fake.hold(&pack(), Supply::Cached);
+    let retry_after = Some(3000);
+    rig.fake
+        .fault(Call::Add, When::Once, ApiFault::Throttled { retry_after });
+    for _ in 0..2 {
+        let paused = rig.account.add(&magnet(&pack()), true).await;
+        assert!(
+            matches!(paused, Err(Error::Throttled { after }) if after.as_secs() > 2900),
+            "{paused:?}"
+        );
+    }
+    let cached = rig.account.add(&magnet(&pack()), false).await;
+    assert!(matches!(cached, Ok(Added::Item(_))), "{cached:?}");
+}
+
 #[tokio::test]
 async fn an_allowed_add_downloads_the_selected_files() {
     for rig in Rig::both().await {
@@ -325,6 +356,7 @@ async fn a_torrent_in_the_services_own_queue_is_found_and_never_gone() {
     let found = rig.account.find(hash(&pack)).await.unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].state, RemoteState::Resolving);
+    assert!(found[0].is_queued());
     let Lookup::Found(still) = rig.account.remote(&found[0].id).await.unwrap() else {
         panic!("gone from the queue");
     };
@@ -335,6 +367,7 @@ async fn a_torrent_in_the_services_own_queue_is_found_and_never_gone() {
         panic!("gone after it started");
     };
     assert_eq!(started.id.as_str(), item);
+    assert!(!started.is_queued());
     // A queue entry without a trace proves nothing.
     let lost = id(&format!("queued:{}", "0123456789".repeat(4)));
     assert!(matches!(

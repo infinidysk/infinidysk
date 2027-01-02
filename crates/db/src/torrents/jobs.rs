@@ -460,8 +460,8 @@ impl Db {
              remote_id = COALESCE($6, remote_id), name = COALESCE($7, name), \
              name_folded = COALESCE($8, name_folded), total_bytes = COALESCE($9, total_bytes), \
              done_bytes = COALESCE($10, done_bytes), \
-             progress_at = CASE WHEN state <> $4 OR $10 > done_bytes THEN $5 \
-                 ELSE progress_at END \
+             progress_at = CASE WHEN state <> $4 OR $10 > done_bytes OR $6 <> remote_id \
+                 THEN $5 ELSE progress_at END \
              WHERE ",
             stamped!(),
             " AND state < 5 RETURNING info_hash"

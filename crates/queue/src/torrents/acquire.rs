@@ -402,6 +402,14 @@ impl Torrents {
             }
             _ => {}
         }
+        if remote.is_queued() {
+            // No stall: the service starts it when it likes, and looks only every few hours.
+            let why = format!(
+                "{service} keeps this torrent in its own queue until a download slot is free. \
+                 It looks every few hours."
+            );
+            return Err(Stop::Queued(why));
+        }
         if remote.id != id {
             // It waited in the service's own queue under another id.
             let to = match job.state {
@@ -415,6 +423,8 @@ impl Torrents {
             };
             self.advance(job, &step, None).await?;
             job.remote_id = Some(remote.id.as_str().to_owned());
+            // Only now it can make progress.
+            job.progress_at = Some(now_ms());
         }
         Ok(remote)
     }

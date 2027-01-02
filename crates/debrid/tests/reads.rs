@@ -503,43 +503,37 @@ async fn a_lasting_fault_ends_in_an_error_after_the_good_bytes() {
 
 /// A scan opens one file after the other, and each needs a new link.
 #[tokio::test]
-async fn new_links_go_out_as_fast_as_torbox_says() {
-    for (limit_headers, seconds) in [(true, 45..=90), (false, 185..=230)] {
-        let options = Options {
-            limit_headers,
-            ..Options::torbox()
-        };
-        let rig = Rig::new(options, ReadLimits::BALANCED).await;
-        let pack = Pack::season("placeholder-pack", 82, 5_000);
-        rig.fake.hold(&pack, Supply::Cached);
-        let item = rig.item(&rig.ready(&pack)).await;
-        let indexes: Vec<u32> = pack.visible().map(|f| f.index).collect();
-        let open = |account: &Account, n: usize, mode| {
-            let file = bind(&item, &pack, indexes[n]).unwrap();
-            account.open(file, mode, None).unwrap()
-        };
-        let player = |index| open(&rig.account, index, ReadMode::Playback);
-        let mut files: Vec<_> = (0..80).map(player).collect();
-        let scan = tokio::spawn(async move {
-            for file in &mut files {
-                file.read_u8().await.unwrap();
-            }
-        });
-        let took = time_flies(&scan).await;
-        scan.await.unwrap();
-        assert!(seconds.contains(&took), "{limit_headers}: {took} s");
-        assert_eq!(rig.fake.calls(Call::Link), 80);
+async fn new_links_go_out_as_fast_as_torbox_allows() {
+    let rig = Rig::torbox().await;
+    let pack = Pack::season("placeholder-pack", 82, 5_000);
+    rig.fake.hold(&pack, Supply::Cached);
+    let item = rig.item(&rig.ready(&pack)).await;
+    let indexes: Vec<u32> = pack.visible().map(|f| f.index).collect();
+    let open = |account: &Account, n: usize, mode| {
+        let file = bind(&item, &pack, indexes[n]).unwrap();
+        account.open(file, mode, None).unwrap()
+    };
+    let player = |index| open(&rig.account, index, ReadMode::Playback);
+    let mut files: Vec<_> = (0..80).map(player).collect();
+    let scan = tokio::spawn(async move {
+        for file in &mut files {
+            file.read_u8().await.unwrap();
+        }
+    });
+    let took = time_flies(&scan).await;
+    scan.await.unwrap();
+    assert!((15..=45).contains(&took), "{took} s");
+    assert_eq!(rig.fake.calls(Call::Link), 80);
 
-        // A player goes before a check that waited first.
-        let mut check = open(&rig.account.for_health(), 80, ReadMode::Probe);
-        let check = tokio::spawn(async move { check.read_u8().await });
-        settle().await;
-        let mut player = player(81);
-        let player = tokio::spawn(async move { player.read_u8().await.unwrap() });
-        assert!(time_flies(&player).await <= 7);
-        assert!(!check.is_finished());
-        check.abort();
-    }
+    // A player goes before a check that waited first.
+    let mut check = open(&rig.account.for_health(), 80, ReadMode::Probe);
+    let check = tokio::spawn(async move { check.read_u8().await });
+    settle().await;
+    let mut player = player(81);
+    let player = tokio::spawn(async move { player.read_u8().await.unwrap() });
+    assert!(time_flies(&player).await <= 7);
+    assert!(!check.is_finished());
+    check.abort();
 }
 
 #[tokio::test]

@@ -32,6 +32,9 @@ const BETWEEN_ADDS: Duration = Duration::from_secs(20);
 /// How long a service may fail to verify the token before the token counts as wrong.
 const DOUBT: Duration = Duration::from_mins(10);
 
+/// The longest pause a service gets. `TorBox` counts some adds by the hour.
+const LONGEST: Duration = Duration::from_hours(1);
+
 /// A limit that counts by the minute starts over within this, with a second for the clocks.
 pub(crate) const MINUTE: Duration = Duration::from_secs(61);
 
@@ -43,6 +46,8 @@ pub(crate) struct Rates {
     pub(crate) path: Limits,
     /// The path that makes delivery links, and its own limits.
     pub(crate) links: (&'static str, Limits),
+    /// What new links get after they were shut out for longer than a minute.
+    pub(crate) careful: Limits,
 }
 
 /// The API of one account.
@@ -68,8 +73,6 @@ struct Notes {
     /// An add runs, or the next one has to wait until then.
     adding: bool,
     next_add: Option<Instant>,
-    /// New links were shut out for longer than a minute.
-    shut_out: bool,
 }
 
 /// Never shows the token.
@@ -149,13 +152,6 @@ impl Line {
         };
         let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(paths.entry(path).or_insert_with(|| Gate::new(limits)))
-    }
-
-    /// Gives new links the limits of every other path, unless they were shut out before.
-    pub(crate) fn trust_links(&self) {
-        if !self.notes().shut_out {
-            self.limit_links(self.rates.path);
-        }
     }
 
     /// Whoever waits at the gate before goes on there.
@@ -297,11 +293,9 @@ impl Api<'_> {
 
     /// Holds the path of `answer` back for every caller, because it gets too many calls.
     pub(crate) fn throttled(&self, answer: &Answer) -> Error {
-        let after = retry_after(&answer.headers).unwrap_or(PAUSE);
-        let (links, careful) = self.line.rates.links;
-        if answer.path == links && after > MINUTE {
-            self.line.notes().shut_out = true;
-            self.line.limit_links(careful);
+        let after = retry_after(&answer.headers, LONGEST).unwrap_or(PAUSE);
+        if answer.path == self.line.rates.links.0 && after > MINUTE {
+            self.line.limit_links(self.line.rates.careful);
         }
         self.line.gate(answer.path).pause(after);
         Error::Throttled { after }

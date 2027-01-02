@@ -139,8 +139,6 @@ pub struct Options {
     pub top_folder: bool,
     // MODEL: padding files are not listed.
     pub lists_padding: bool,
-    /// Whether every answer of `TorBox` names the limit of its path.
-    pub limit_headers: bool,
     pub host: HostOptions,
 }
 
@@ -194,7 +192,6 @@ impl Options {
             when_full: WhenFull::Queue,
             top_folder: torbox,
             lists_padding: false,
-            limit_headers: true,
             host: HostOptions {
                 names: vec!["127.0.0.1".to_owned()],
                 etag: ETag::Missing,

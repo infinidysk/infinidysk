@@ -1,44 +1,39 @@
 //! `TorBox`, from <https://api.torbox.app/openapi.json>.
 
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use infinidysk_core::InfoHash;
 use infinidysk_core::torrent::Source;
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::multipart::{Form, Part};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Number, Value};
 
-use crate::api::{Answer, Api, MINUTE, Rates, count, unix};
+use crate::api::{Answer, Api, Rates, count, unix};
 use crate::error::{Error, explanation};
 use crate::gate::Limits;
 use crate::listing::{Entries, Listed, whole};
-use crate::net::{Fault, header};
+use crate::net::Fault;
 use crate::remote::{
     FileRef, FileState, Lookup, Profile, Remote, RemoteFile, RemoteId, RemoteState, Says,
     split_path,
 };
 
 pub(crate) const ORIGIN: &str = "https://api.torbox.app/";
-/// The documented limit is 300 calls a minute. This starts at most 280. New links ran into
-/// a tighter limit in August 2026: about 100 in 5 minutes, then 5 minutes of nothing. Since
-/// November 2026 every answer names the limit of its path, 100 a minute for these too. Once
-/// one does, they get what every other path gets, see `trust_links`.
+/// The documented limit is 300 calls a minute for one token. This starts at most 280.
 pub(crate) const RATES: Rates = Rates {
     total: Limits {
         concurrent: 4,
         every: Duration::from_millis(250),
         burst: 40,
     },
-    // Above 100 a minute for one path the service answers with 429. This starts at most 88.
-    path: Limits::rate(Duration::from_secs(1), 28),
-    links: ("requestdl", Limits::rate(Duration::from_secs(5), 40)),
+    path: Limits::rate(Duration::from_millis(250), 40),
+    links: ("requestdl", Limits::rate(Duration::from_millis(250), 40)),
+    // In August 2026 about 100 new links in 5 minutes led to 5 minutes of nothing.
+    careful: Limits::rate(Duration::from_secs(5), 40),
 };
-const LIMIT: HeaderName = HeaderName::from_static("x-ratelimit-limit");
-/// When the limit starts over, in Unix seconds with a fraction.
-const RESET: HeaderName = HeaderName::from_static("x-ratelimit-reset");
 /// The most items a list returns by default.
 const LIST: u64 = 1000;
 /// Prefix of our id for a torrent that waits in the service's own queue. It has no item
@@ -80,19 +75,7 @@ async fn call<T: DeserializeOwned>(
     path: &'static str,
     request: RequestBuilder,
 ) -> Result<Option<T>, Error> {
-    let answer = api.send(path, request).await?;
-    if path == RATES.links.0 && counts_by_minute(&answer.headers) {
-        api.line.trust_links();
-    }
-    settled(api, &answer)
-}
-
-/// Whether an answer names a limit of its path that starts over within a minute.
-fn counts_by_minute(headers: &HeaderMap) -> bool {
-    let number = |name: HeaderName| header(headers, &name)?.parse::<f64>().ok();
-    let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_secs_f64();
-    number(LIMIT).is_some_and(|limit| limit >= 100.0)
-        && number(RESET).is_some_and(|reset| reset - now <= MINUTE.as_secs_f64())
+    settled(api, &api.send(path, request).await?)
 }
 
 fn settled<T: DeserializeOwned>(api: Api<'_>, answer: &Answer) -> Result<Option<T>, Error> {
@@ -296,7 +279,12 @@ fn state(item: &Item, token: &str) -> RemoteState {
         (_, true) if item.download_present == Some(true) => return RemoteState::Complete,
         ("expired" | "reported missing", true) => return RemoteState::Expired,
         ("metadl" | "checking" | "checkingresumedata", false) => return RemoteState::Resolving,
-        (word, false) if word.starts_with("failed") || matches!(word, "error" | "missingfiles") => {
+        // An upload to the service's own storage can fail after the download. The two other
+        // words also show for a moment at a good one.
+        (word, finished)
+            if word.starts_with("failed")
+                || !finished && matches!(word, "error" | "missingfiles") =>
+        {
             return RemoteState::Failed(explanation(text, token).map_or_else(
                 || "TorBox could not fetch the torrent.".to_owned(),
                 |state| format!("TorBox reports \"{state}\"."),
@@ -349,9 +337,7 @@ pub(crate) async fn lookup(api: Api<'_>, id: &RemoteId) -> Result<Lookup, Error>
 async fn started(api: Api<'_>, hash: InfoHash) -> Result<Lookup, Error> {
     let found = Box::pin(find(api, hash)).await?;
     // An item goes before a queue entry of the same torrent.
-    let (waiting, mut items): (Vec<_>, Vec<_>) = found
-        .into_iter()
-        .partition(|r| r.id.as_str().starts_with(QUEUED));
+    let (waiting, mut items): (Vec<_>, Vec<_>) = found.into_iter().partition(|r| waits(&r.id));
     if items.len() > 1 {
         return Err(Error::unavailable(
             "TorBox lists several items for the torrent that waited in its queue",
@@ -425,6 +411,19 @@ fn queued(hash: InfoHash) -> RemoteId {
     format!("{QUEUED}{hash}").into()
 }
 
+/// Whether `id` is a torrent in the service's own queue, which has no item yet.
+pub(crate) fn waits(id: &RemoteId) -> bool {
+    id.as_str().starts_with(QUEUED)
+}
+
+/// Whether `hash` waits in the service's own queue.
+async fn is_queued(api: Api<'_>, hash: InfoHash) -> Result<bool, Error> {
+    let waiting = whole(LIST, |at, limit| Box::pin(queue(api, at, limit))).await?;
+    Ok(waiting
+        .iter()
+        .any(|e| e.remote.as_ref().is_some_and(|r| r.hash == hash)))
+}
+
 /// Everything the account holds of `hash`, with details.
 pub(crate) async fn find(api: Api<'_>, hash: InfoHash) -> Result<Vec<Remote>, Error> {
     // The queue goes first: a torrent that starts in between is then in the list.
@@ -489,7 +488,14 @@ pub(crate) async fn add(api: Api<'_>, source: &Source, downloads: bool) -> Resul
     };
     let path = "v1/api/torrents/createtorrent";
     let request = api.request(Method::POST, path)?.multipart(form);
-    let created = match call(api, path, request).await {
+    // Only an add that may download counts toward the 60 an hour, so a pause for those does
+    // not hold the others.
+    let gate = if downloads {
+        path
+    } else {
+        "createtorrent, cached only"
+    };
+    let created = match call(api, gate, request).await {
         Ok(Some(One::Itself(created) | One::List([created]))) => created,
         Ok(None) => return Err(Error::Malformed("an add without a result")),
         Err(Error::Plan(why)) => {
@@ -501,6 +507,8 @@ pub(crate) async fn add(api: Api<'_>, source: &Source, downloads: bool) -> Resul
         Err(Error::NotCached) if downloads => {
             return Err(Error::unavailable("TorBox did not take the torrent"));
         }
+        // The same name says that its queue is full and that the torrent is in it already.
+        Err(Error::Busy) if downloads && is_queued(api, hash).await? => return Ok(queued(hash)),
         Err(error) => return Err(error),
     };
     made(created, hash, downloads)
@@ -642,6 +650,10 @@ mod tests {
                 "{word}"
             );
         }
+        assert!(matches!(
+            absent("failed (uploading)"),
+            RemoteState::Failed(_)
+        ));
         let RemoteState::Failed(why) = unfinished("failed (placeholder-token)") else {
             panic!("not failed");
         };
@@ -692,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_pause_brings_the_careful_limit_for_links_back() {
+    fn new_links_get_a_careful_limit_after_a_long_pause() {
         let (line, urgency) = (line(), Urgency::call(Class::Health));
         let api = Api {
             line: &line,
@@ -703,15 +715,13 @@ mod tests {
         let throttled = |seconds: u64| {
             let mut answer = Answer::recorded(429, path, "");
             answer.headers.insert(RETRY_AFTER, seconds.into());
-            line.trust_links();
             api.throttled(&answer);
             line.gate(path).limits.every
         };
-        assert_eq!(line.gate(path).limits.every, RATES.links.1.every);
-        assert_eq!(throttled(29), RATES.path.every);
+        assert_eq!(throttled(29), RATES.links.1.every);
         assert!(line.gate(path).is_paused());
         for seconds in [300, 29] {
-            assert_eq!(throttled(seconds), RATES.links.1.every, "for good");
+            assert_eq!(throttled(seconds), RATES.careful.every, "for good");
         }
     }
 
